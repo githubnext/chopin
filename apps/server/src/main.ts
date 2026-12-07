@@ -148,6 +148,7 @@ import {
 } from "./handover/lease-wait";
 import { abandonable, Requests } from "./handover/requests";
 import { type Stopper, stopper } from "./handover/stop";
+import { StandbyWarmup } from "./handover/standby-warmup";
 import { finishTurns } from "./handover/turns";
 import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
@@ -936,13 +937,17 @@ async function plan(
 	let opening = room.opening ??= withDocumentLock(room.id, async () => {
 		if (deletingChannels.has(room.id)) throw new Error("document is unavailable");
 		if (room.plan) return room.plan;
-		let opened = await Service.open(room.id, backend, server, ready).finally(() =>
-			stopAnswering(room)
-		);
+		let opened = await Service.open(
+			room.id,
+			backend,
+			server,
+			ready,
+			standbyWarmup?.take(room.id),
+		).finally(() => stopAnswering(room));
 		let channel: ChannelRecord | undefined;
 		await prepareOpenedPlan(room, opened, async () => {
 			if (deletingChannels.has(room.id)) throw new Error("document is unavailable");
-			channel = Service.channel(opened);
+			channel = Service.openedChannel(opened);
 			room.parentChannelId = channel.parentChannelId;
 			if (room.closing) throw new Error("document is unavailable");
 			if (config.conversationPlan && !channel.archivedAt && !channel.parentChannelId) {
@@ -2426,7 +2431,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 			let answered: Promise<void> | undefined;
 			let answeredPicturesKey: string | undefined;
 			let here = () =>
-				Rooms.get(room.id) === room && !room.closing && !deletingChannels.has(room.id)
+				!cutting && Rooms.get(room.id) === room && !room.closing && !deletingChannels.has(room.id)
 				&& !ws.data.closed && ws.data.room === room.id && room.members.get(ws.data.client) === ws;
 			try {
 				let opened = await plan(room, server, document => {
@@ -3642,6 +3647,8 @@ let frozenHolds: PlannerLinkHold[] = [];
 let resettingLease: Promise<unknown> | undefined;
 /** Ends the wait for the writer lease, if this process is still in it. */
 let leaseWait: AbortController | undefined;
+/** Read-only pre-reads held while waiting in standby, consumed once after takeover. */
+let standbyWarmup: StandbyWarmup | undefined;
 
 /**
  * What a person reads when a restart ends a reply that was running, and what Chat records.
@@ -3704,6 +3711,7 @@ function drain(graceful: boolean): Promise<void> {
 		let serving = graceful && readiness.status() === "ready";
 		if (!serving) readiness.draining();
 		leaseWait?.abort();
+		if (standbyWarmup) await attempt(() => standbyWarmup!.close());
 		requests.close();
 		hostedAuth.sessions.stopRefreshing();
 		// Each refresh GitHub has already answered is stored before the lease goes, however the drain
@@ -5834,6 +5842,8 @@ if (config.handover.wait) {
 	);
 	// Sealing under Key Vault off, there is nothing to unwrap, and Key Vault is asked nothing.
 	if (config.auth.credentialVault) warmCredentials();
+	standbyWarmup = new StandbyWarmup(storage);
+	standbyWarmup.start();
 }
 
 let acquiredAt = 0;
@@ -5894,9 +5904,11 @@ try {
 	}
 	if (warming) clearTimeout(warming);
 	if (!acquired) {
+		await standbyWarmup?.close().catch(() => {});
 		let found = await storage.leases.peek("chopin:writer").catch(() => undefined);
 		throw new Error(writerRefusal(found, LEASE_TTL_MS));
 	}
+	standbyWarmup?.takeover();
 	acquiredAt = performance.now();
 	readiness.acquired();
 	writerLease.hold(acquired);
@@ -5920,6 +5932,7 @@ try {
 		() => storage.collaboration.dropChildConversations(reset.lease),
 	);
 	if (children.cleared.length) {
+		for (let id of children.cleared) standbyWarmup?.evict(id);
 		console.info(`chopin: cleared ${children.cleared.length} child conversation(s)`);
 	}
 	if (children.kept.length) {
@@ -5931,6 +5944,7 @@ try {
 	}
 } catch (err) {
 	await shutdownHarnesses();
+	await standbyWarmup?.close().catch(() => {});
 	if (writerLease.held) await storage.leases.release(writerLease.held).catch(() => {});
 	if (listening) await listening.stop(true).catch(() => {});
 	await storage.close().catch(() => {});
@@ -6098,6 +6112,7 @@ try {
 	ownerBindings.revokeAll();
 	await stoppingJobs.catch(() => {});
 	await shutdownHarnesses();
+	await standbyWarmup?.close().catch(() => {});
 	if (writerLease.held) await storage.leases.release(writerLease.held).catch(() => {});
 	await storage.close().catch(() => {});
 	throw err;

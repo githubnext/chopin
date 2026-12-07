@@ -752,6 +752,54 @@ export async function restoreProjected(
 	}
 }
 
+/**
+ * Bring an already-restored same-epoch document forward to a newer checkpoint and/or journal
+ * updates without rebuilding its Lexical mirror from scratch. When a checkpoint is supplied, only
+ * the Yjs diff missing from `target` is applied and the resulting projection is checked against
+ * `checkpointSource` so any discrepancy triggers a clean fallback to full restoration.
+ */
+export async function catchUpProjected(
+	target: Document,
+	options: {
+		checkpoint?: Uint8Array;
+		checkpointSource?: string;
+		journal: RestoredUpdate[];
+	},
+): Promise<{ document: Document; source: string }> {
+	for (let item of options.journal) {
+		if (item.epoch !== target.epoch) {
+			throw new Error("stored plan journal changes epoch without a checkpoint");
+		}
+	}
+	let projected: string | undefined;
+	if (options.checkpoint) {
+		let delta = Y.diffUpdate(options.checkpoint, Y.encodeStateVector(target.doc));
+		if (delta.byteLength > 2) {
+			Y.applyUpdate(target.doc, delta, REMOTE);
+			await settle();
+		}
+		projected = project(target);
+		if (
+			options.checkpointSource !== undefined
+			&& projected !== options.checkpointSource
+			&& projected !== serialize(parse(options.checkpointSource))
+		) {
+			throw new Error("caught-up plan source does not match its Yjs checkpoint");
+		}
+	}
+	for (let item of options.journal) {
+		Y.applyUpdate(target.doc, item.update, REMOTE);
+		await settle();
+	}
+	if (options.journal.length > 0) {
+		await settle();
+		projected = project(target);
+	}
+	projected ??= project(target);
+	target.checkpoint = Y.encodeStateAsUpdate(target.doc);
+	return { document: target, source: projected };
+}
+
 /** State the given client is missing, or the whole document when it has none. */
 export function sync(target: Document, vector?: Uint8Array): Uint8Array {
 	return Y.encodeStateAsUpdate(target.doc, vector);

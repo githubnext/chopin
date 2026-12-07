@@ -1,0 +1,503 @@
+import { describe, expect, it, spyOn } from "bun:test";
+import * as Y from "yjs";
+
+import * as Service from "./service";
+import * as room from "./room";
+import { openPlan } from "../testing/plan";
+import { running } from "./planner-jobs.test-fixtures";
+
+import type { Chat as Wire } from "@chopin/protocol";
+import type { ChatQueueRow, JsonValue } from "../storage/model";
+import type { StorageAdapter } from "../storage/port";
+
+function notes(count: number, queuedIndex?: number): Wire.Entry[] {
+	return Array.from({ length: count }, (_, index) => ({
+		id: `m${index}`,
+		author: { kind: "member", handle: "ana" },
+		text: `Message ${index}`,
+		ts: 1_700_000_000 + index,
+		seq: index + 1,
+		...(index === queuedIndex ? { queued: { rev: 1, position: 1 } } : {}),
+	}));
+}
+
+async function editAndCommit(plan: Service.Plan, nextSource: string) {
+	let target = await room.restore(
+		plan.document.epoch,
+		Y.encodeStateAsUpdate(plan.document.doc),
+		room.project(plan.document),
+		[],
+	);
+	try {
+		let before = room.parsedBlocks(target);
+		let afterDoc = await room.create(nextSource, true);
+		let after = room.parsedBlocks(afterDoc);
+		afterDoc.doc.destroy();
+		let mutation = room.reconcile(target, [...before], [...after]);
+		expect(mutation).toBeDefined();
+		await Service.publishStaged(
+			plan,
+			plan.server,
+			plan.id,
+			{ ...plan, document: target },
+			mutation,
+		);
+	} finally {
+		target.doc.destroy();
+	}
+}
+
+describe("standby pre-read and takeover catch-up", () => {
+	it("pre-reads without writing storage, and opens an unchanged document with zero load/transcript/queue reads", async () => {
+		let context = await openPlan("# Plan\n\nAlpha.\n", { transcript: notes(5) });
+		await Service.close(context.plan);
+
+		let commits = spyOn(context.storage.collaboration, "commit");
+		let checkpoints = spyOn(context.storage.collaboration, "checkpoint");
+		let replaces = spyOn(context.storage.collaboration, "replace");
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+		expect(commits).toHaveBeenCalledTimes(0);
+		expect(checkpoints).toHaveBeenCalledTimes(0);
+		expect(replaces).toHaveBeenCalledTimes(0);
+		commits.mockRestore();
+		checkpoints.mockRestore();
+		replaces.mockRestore();
+
+		let loads = spyOn(context.storage.collaboration, "load");
+		let transcripts = spyOn(context.storage.collaboration, "transcript");
+		let queueLists = spyOn(context.storage.chatQueue, "list");
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(loads).toHaveBeenCalledTimes(0);
+			expect(transcripts).toHaveBeenCalledTimes(0);
+			expect(queueLists).toHaveBeenCalledTimes(0);
+			expect(Service.source(reopened)).toContain("Alpha.");
+			expect(reopened.chat.entries.map(entry => entry.id)).toEqual(notes(5).map(e => e.id));
+		} finally {
+			loads.mockRestore();
+			transcripts.mockRestore();
+			queueLists.mockRestore();
+			await Service.close(reopened);
+		}
+	});
+
+	it("catches up journal updates after a standby pre-read with zero lost edits and zero double application", async () => {
+		let context = await openPlan("# Plan\n\nFirst paragraph.\n", { transcript: notes(2) });
+		await Service.settle(context.plan);
+
+		// Standby pre-reads while the old writer is still open and serving.
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Old writer commits another edit and a new Chat message WITHOUT checkpointing yet.
+		await editAndCommit(context.plan, "# Plan\n\nFirst paragraph.\n\nSecond paragraph.\n");
+		context.plan.chat.entries.push({
+			id: "m2",
+			author: { kind: "member", handle: "ana" },
+			text: "After pre-read",
+			ts: 1_700_000_010,
+			seq: 3,
+		});
+		await Service.persistExclusive(context.plan);
+		await Service.drain(context.plan);
+		// Simulate crash / handover without checkpointing so edits remain in channel_updates.
+		await Service.abortOpening(context.plan);
+
+		let loads = spyOn(context.storage.collaboration, "load");
+		let transcripts = spyOn(context.storage.collaboration, "transcript");
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(loads).toHaveBeenCalledTimes(0);
+			expect(transcripts).toHaveBeenCalledTimes(0);
+			let text = Service.source(reopened);
+			expect(text).toContain("First paragraph.");
+			expect(text).toContain("Second paragraph.");
+			// Verify no edit was applied twice.
+			expect(text.split("First paragraph.").length - 1).toBe(1);
+			expect(text.split("Second paragraph.").length - 1).toBe(1);
+			expect(reopened.chat.entries.map(entry => entry.id)).toEqual(["m0", "m1", "m2"]);
+		} finally {
+			loads.mockRestore();
+			transcripts.mockRestore();
+			await Service.close(reopened);
+		}
+	});
+
+	it("catches up edits folded into a cut checkpoint (including deletions) with zero lost edits and zero double application", async () => {
+		let context = await openPlan("# Plan\n\nKeep me.\n\nRemove me.\n", { transcript: notes(2) });
+		await Service.settle(context.plan);
+
+		// Standby pre-reads before the old writer's final edits and cut checkpoint.
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Old writer deletes a paragraph, inserts a new one, adds a Chat message, and checkpoints on close.
+		await editAndCommit(context.plan, "# Plan\n\nKeep me.\n\nAdded before cut.\n");
+		context.plan.chat.entries.push({
+			id: "m-cut",
+			author: { kind: "member", handle: "ana" },
+			text: "Before cut",
+			ts: 1_700_000_099,
+			seq: 3,
+		});
+		await Service.close(context.plan);
+
+		let loads = spyOn(context.storage.collaboration, "load");
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(loads).toHaveBeenCalledTimes(0);
+			let text = Service.source(reopened);
+			expect(text).toContain("Keep me.");
+			expect(text).toContain("Added before cut.");
+			expect(text).not.toContain("Remove me.");
+			expect(text.split("Added before cut.").length - 1).toBe(1);
+			expect(reopened.chat.entries.map(entry => entry.id)).toEqual(["m0", "m1", "m-cut"]);
+		} finally {
+			loads.mockRestore();
+			await Service.close(reopened);
+		}
+	});
+
+	it("falls back cleanly to full reload when the epoch changed after standby pre-read", async () => {
+		let context = await openPlan("# Plan\n\nOriginal.\n", { transcript: notes(2) });
+		await Service.close(context.plan);
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Replace storage with a new epoch.
+		let loaded = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		let freshDoc = await room.create("# Plan\n\nReplaced epoch.\n", true);
+		let freshSource = room.project(freshDoc);
+		let freshBytes = Y.encodeStateAsUpdate(freshDoc.doc);
+		let freshEpoch = freshDoc.epoch;
+		freshDoc.doc.destroy();
+		let sourceDigest = `sha256:${new Bun.CryptoHasher("sha256").update(freshSource).digest("hex")}`;
+		await context.storage.collaboration.replace({
+			channelId: context.channel.id,
+			lease: context.lease,
+			expectedRevision: loaded.channel.revision,
+			operationId: crypto.randomUUID(),
+			generation: crypto.randomUUID(),
+			epoch: freshEpoch,
+			source: freshSource,
+			sourceHash: sourceDigest,
+			document: freshBytes,
+			sidecar: (loaded.sidecar ?? loaded.snapshot!.sidecar) as JsonValue,
+			now: context.now,
+		});
+
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(reopened.document.epoch).toBe(freshEpoch);
+			expect(Service.source(reopened)).toContain("Replaced epoch.");
+		} finally {
+			await Service.close(reopened);
+		}
+	});
+
+	it("never serves a deleted document from a standby pre-read, and sees archival after pre-read", async () => {
+		let context = await openPlan("# Plan\n\nSecret.\n", { transcript: notes(1) });
+		await Service.close(context.plan);
+		let preReadArchived = await Service.prepareStandby(
+			context.channel.id,
+			context.storage,
+			context.now,
+		);
+		let preReadDeleted = await Service.prepareStandby(
+			context.channel.id,
+			context.storage,
+			context.now,
+		);
+		expect(preReadArchived).toBeDefined();
+		expect(preReadDeleted).toBeDefined();
+
+		await context.storage.channels.archive({
+			id: context.channel.id,
+			now: context.now,
+			lease: context.lease,
+		});
+		let openedArchived = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preReadArchived,
+		);
+		try {
+			expect(Service.openedChannel(openedArchived).archivedAt).toBeInstanceOf(Date);
+		} finally {
+			await Service.close(openedArchived);
+		}
+
+		await context.storage.channels.delete({ id: context.channel.id, lease: context.lease });
+		await expect(
+			Service.open(
+				context.channel.id,
+				context.backend,
+				context.server,
+				undefined,
+				preReadDeleted,
+			),
+		).rejects.toThrow("does not exist");
+	});
+
+	it("reads waiting Chat queue rows written after standby pre-read even when revision is unchanged", async () => {
+		let context = await openPlan("# Plan\n\nBody.\n", { transcript: notes(2) });
+		await Service.close(context.plan);
+		let stored = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		let sidecar = structuredClone(stored.sidecar ?? stored.snapshot!.sidecar) as Record<
+			string,
+			JsonValue
+		>;
+		sidecar.transcript = notes(2, 1) as unknown as JsonValue;
+		await context.storage.collaboration.commit({
+			channelId: context.channel.id,
+			lease: context.lease,
+			expectedRevision: stored.channel.revision,
+			operationId: crypto.randomUUID(),
+			epoch: stored.snapshot!.epoch,
+			sidecar,
+			events: [],
+			now: context.now,
+		});
+
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Queue row written without changing channels.revision or next_sequence!
+		let queuedRow: ChatQueueRow = {
+			channelId: context.channel.id,
+			thread: "",
+			entryId: "m1",
+			userId: context.channel.createdBy,
+			handle: "ana",
+			createdAt: context.now,
+		};
+		await context.storage.chatQueue.put(context.lease, queuedRow);
+
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(reopened.chat.queue.map(item => item.entry)).toEqual(["m1"]);
+		} finally {
+			await Service.close(reopened);
+		}
+	});
+
+	it("falls back to full restore if checkpoint source verification fails during catch-up", async () => {
+		let context = await openPlan("# Plan\n\nStart.\n", { transcript: notes(1) });
+		await Service.settle(context.plan);
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		await editAndCommit(context.plan, "# Plan\n\nUpdated.\n");
+		await Service.close(context.plan);
+
+		let origCatchUp = context.storage.collaboration.catchUp.bind(context.storage.collaboration);
+		let collaboration = {
+			...context.storage.collaboration,
+			catchUp: async (
+				channelId: string,
+				cursor: Parameters<StorageAdapter["collaboration"]["catchUp"]>[1],
+				now: Date,
+			) => {
+				let res = await origCatchUp(channelId, cursor, now);
+				if (res.kind === "checkpoint") {
+					// Corrupt the checkpoint sourceHash on catchUp only, simulating a verification mismatch.
+					return { ...res, snapshot: { ...res.snapshot, sourceHash: "sha256:mismatch" } };
+				}
+				return res;
+			},
+		};
+		let storage = new Proxy(context.storage, {
+			get: (target, key) => key === "collaboration" ? collaboration : Reflect.get(target, key),
+		}) as StorageAdapter;
+		let backend: Service.Backend = { ...context.backend, storage };
+
+		let reopened = await Service.open(
+			context.channel.id,
+			backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(Service.source(reopened)).toContain("Updated.");
+		} finally {
+			await Service.close(reopened);
+		}
+	});
+
+	it("refreshes a standby pre-read across unchanged, journal delta, checkpoint, and archival eviction", async () => {
+		let context = await openPlan("# Refresh\n\nOne.\n", { transcript: notes(1) });
+		await Service.settle(context.plan);
+		let entry = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(entry).toBeDefined();
+
+		// Unchanged refresh keeps the same document and revision.
+		entry = await Service.refreshStandby(entry!, context.storage, context.now);
+		expect(entry).toBeDefined();
+		expect(entry!.source).toContain("One.");
+
+		// Journal delta refresh brings the new edit in without losing the first.
+		await editAndCommit(context.plan, "# Refresh\n\nOne.\n\nTwo.\n");
+		entry = await Service.refreshStandby(entry!, context.storage, context.now);
+		expect(entry).toBeDefined();
+		expect(entry!.source).toContain("One.");
+		expect(entry!.source).toContain("Two.");
+
+		// Checkpoint refresh (after Service.close) brings in the final edit cleanly.
+		await editAndCommit(context.plan, "# Refresh\n\nOne.\n\nThree.\n");
+		await Service.close(context.plan);
+		entry = await Service.refreshStandby(entry!, context.storage, context.now);
+		expect(entry).toBeDefined();
+		expect(entry!.source).toContain("Three.");
+		expect(entry!.source).not.toContain("Two.");
+
+		// Archiving evicts and destroys the standby entry.
+		await context.storage.channels.archive({
+			id: context.channel.id,
+			now: context.now,
+			lease: context.lease,
+		});
+		let afterArchive = await Service.refreshStandby(entry!, context.storage, context.now);
+		expect(afterArchive).toBeUndefined();
+	});
+
+	it("detects interrupted Planner jobs written after standby pre-read and persists their failure on open", async () => {
+		let context = await openPlan("# Jobs\n\nBody.\n", { transcript: notes(1) });
+		await Service.close(context.plan);
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+		expect(preRead!.interruptedJobs).toBe(false);
+
+		// A running Planner job is persisted after standby pre-read.
+		let loaded = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		let sidecar = structuredClone(loaded.sidecar ?? loaded.snapshot!.sidecar) as Record<
+			string,
+			JsonValue
+		>;
+		sidecar.conversationPlanJobs = [running as unknown as JsonValue];
+		await context.storage.collaboration.commit({
+			channelId: context.channel.id,
+			lease: context.lease,
+			expectedRevision: loaded.channel.revision,
+			operationId: crypto.randomUUID(),
+			epoch: loaded.snapshot!.epoch,
+			sidecar,
+			events: [],
+			now: context.now,
+		});
+
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(reopened.conversationPlanJobs[0]).toMatchObject({
+				id: running.id,
+				status: "failed",
+				reason: "interrupted",
+			});
+			let after = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+			let afterSidecar = (after.sidecar ?? after.snapshot!.sidecar) as {
+				conversationPlanJobs: Array<{ status: string }>;
+			};
+			expect(afterSidecar.conversationPlanJobs[0]?.status).toBe("failed");
+		} finally {
+			await Service.close(reopened);
+		}
+	});
+
+	it("catches up Chat-only entry appends and edits after standby pre-read without a Yjs edit", async () => {
+		let context = await openPlan("# ChatOnly\n\nBody.\n", { transcript: notes(2) });
+		await Service.settle(context.plan);
+
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Old writer updates an existing Chat entry (e.g., streamed reply / queued mark) and appends
+		// a new entry without touching the Yjs document at all.
+		context.plan.chat.entries[1] = {
+			...context.plan.chat.entries[1]!,
+			text: "Message 1 updated",
+		};
+		context.plan.chat.entries.push({
+			id: "m2-only",
+			author: { kind: "member", handle: "ana" },
+			text: "Chat-only append after pre-read",
+			ts: 1_700_000_050,
+			seq: 3,
+		});
+		await Service.persistExclusive(context.plan);
+		await Service.drain(context.plan);
+		await Service.abortOpening(context.plan);
+
+		let catchUpKinds: string[] = [];
+		let origCatchUp = context.storage.collaboration.catchUp.bind(context.storage.collaboration);
+		let catchUpSpy = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
+			async (channelId, cursor, now) => {
+				let res = await origCatchUp(channelId, cursor, now);
+				catchUpKinds.push(res.kind);
+				return res;
+			},
+		);
+		let loads = spyOn(context.storage.collaboration, "load");
+		let transcripts = spyOn(context.storage.collaboration, "transcript");
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(catchUpKinds).toEqual(["delta"]);
+			expect(loads).toHaveBeenCalledTimes(0);
+			expect(transcripts).toHaveBeenCalledTimes(0);
+			expect(reopened.chat.entries.map(entry => [entry.id, entry.text])).toEqual([
+				["m0", "Message 0"],
+				["m1", "Message 1 updated"],
+				["m2-only", "Chat-only append after pre-read"],
+			]);
+		} finally {
+			catchUpSpy.mockRestore();
+			loads.mockRestore();
+			transcripts.mockRestore();
+			await Service.close(reopened);
+		}
+	});
+});
