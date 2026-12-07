@@ -60,6 +60,16 @@ export interface GitHubApp {
 		name: string,
 		nodeId: string,
 	): Promise<number | undefined>;
+	/**
+	 * GitHub's current canonical `owner/name` for `nodeId`, read fresh with a short-lived metadata
+	 * token revoked at once. Undefined when missing, renamed away, or the node ID no longer matches.
+	 */
+	repositoryCanonicalName?(
+		installation: string,
+		owner: string,
+		name: string,
+		nodeId: string,
+	): Promise<string | undefined>;
 	/** Gives an installation token back before it expires. */
 	revoke(token: string): Promise<void>;
 	/** A GitHub account by login, read with `token`; none when there is no such account. */
@@ -337,6 +347,38 @@ export class GitHubAppClient implements GitHubApp {
 				throw new GitHubError("GitHub returned an invalid repository");
 			}
 			return item.node_id === nodeId ? item.id : undefined;
+		} finally {
+			await this.revoke(reader.token).catch(() => {});
+		}
+	}
+
+	/**
+	 * GitHub's current canonical `owner/name` for `nodeId`, read fresh with a token of `installation`
+	 * that only reads metadata and is revoked at once: undefined where missing, renamed out from
+	 * under `owner/name`, replaced by another node ID, or answered without a valid `full_name`.
+	 */
+	async repositoryCanonicalName(
+		installation: string,
+		owner: string,
+		name: string,
+		nodeId: string,
+	): Promise<string | undefined> {
+		let reader = await this.token(installation, name, { metadata: "read" });
+		try {
+			let response = await this.#request(
+				`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`,
+				reader.token,
+				{ missing: true },
+			);
+			if (!response) return undefined;
+			let item = record(await response.json().catch(() => undefined));
+			if (!item || item.node_id !== nodeId || typeof item.full_name !== "string") return undefined;
+			let parts = item.full_name.split("/");
+			if (
+				parts.length !== 2 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/.test(parts[0]!)
+				|| !/^[A-Za-z0-9._-]{1,100}$/.test(parts[1]!) || /^\.+$/.test(parts[1]!)
+			) return undefined;
+			return item.full_name;
 		} finally {
 			await this.revoke(reader.token).catch(() => {});
 		}

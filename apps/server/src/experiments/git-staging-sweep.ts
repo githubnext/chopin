@@ -1,11 +1,12 @@
 /**
  * Sweeps stale `refs/chopin/staging/*` refs left behind by a crashed push. Runs inside Chopin's
  * server so the git proxy never receives a write installation token without a live launch's token.
- * Skips any staging ref whose push holder still has an active, unexpired branch hold in
- * `document_ref_holds`, so a startup or periodic sweep never deletes a draining proxy's live push.
+ * Claims each eligible row under the current writer lease and rechecks `document_ref_holds` before
+ * issuing any external GitHub deletion, so a fenced-out worker never starts a delete and a startup
+ * or periodic sweep never deletes a draining proxy's live push.
  */
 
-import { type AppSigner, SignerRefusal } from "../github/app-signer";
+import type { AppSigner } from "../github/app-signer";
 import { WRITE_PERMISSIONS } from "../github/installation-tokens";
 import { readCapped } from "../git-proxy/internal";
 import type { GitStagingRef, Lease } from "../storage/model";
@@ -14,9 +15,18 @@ import type { DocumentRefStore } from "../storage/port";
 const STAGING_PREFIX = "refs/chopin/staging/";
 const HOLDER_SEGMENT = /^[A-Za-z0-9._-]{1,128}$/;
 const INDEX_SEGMENT = /^[0-9]{1,8}$/;
-const FULL_NAME = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+const OWNER_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/;
+const REPO_SEGMENT = /^[A-Za-z0-9._-]{1,100}$/;
 const MAX_ANSWER_BYTES = 256 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
+
+function isValidFullName(value: unknown): value is string {
+	if (typeof value !== "string") return false;
+	let parts = value.split("/");
+	if (parts.length !== 2) return false;
+	let [owner, repo] = parts as [string, string];
+	return OWNER_SEGMENT.test(owner) && REPO_SEGMENT.test(repo) && !/^\.+$/.test(repo);
+}
 
 /** The staging ref name for one commit of a push identified by `holder`. */
 export function stagingRefName(holder: string, index: number): string {
@@ -52,8 +62,9 @@ export type StagingSweepResult = { swept: number; skipped: number; failed: numbe
 
 /**
  * Deletes stale staging refs recorded before `now - olderThanMs` whose holder no longer holds any
- * branch. On startup (`olderThanMs === 0`), inspects all recorded staging refs up to `limit` while
- * still preserving any held by a concurrent live push.
+ * branch in that repository. On startup (`olderThanMs === 0`), inspects all recorded staging refs
+ * up to `limit` while still preserving any held by a concurrent live push. Claims each row under
+ * the current writer lease before issuing any external GitHub deletion.
  */
 export async function sweepStaleStagingRefs(
 	deps: StagingSweepDeps,
@@ -69,7 +80,15 @@ export async function sweepStaleStagingRefs(
 	let failed = 0;
 	for (let staged of rows) {
 		let holder = stagingHolderOf(staged.ref);
-		if (holder && await deps.refs.hasActiveHold(holder, now)) {
+		let claim = await deps.refs.claimStagingSweep(deps.lease(), {
+			repositoryId: staged.repositoryId,
+			ref: staged.ref,
+			...(holder ? { holder } : {}),
+			now,
+			before,
+		});
+		if (claim === "gone") continue;
+		if (claim === "skip") {
 			skipped++;
 			continue;
 		}
@@ -97,13 +116,15 @@ export type DeleteGitHubStagingDeps = {
 /**
  * Deletes one `refs/chopin/staging/*` ref from GitHub using a short-lived `contents: write` token
  * minted for the row's repository node ID, resolving the current `owner/name` by node ID and
- * revoking the token before returning. Never touches any ref outside `refs/chopin/staging/`.
+ * revoking the token before returning. Never touches any ref outside `refs/chopin/staging/`, and
+ * retains the staging record (`"retry"`) on any unavailable or ambiguous lookup, retiring only on
+ * confirmed deletion (`204`) or confirmed ref absence (`422 Reference does not exist`).
  */
 export async function deleteGitHubStagingRef(
 	deps: DeleteGitHubStagingDeps,
 	staged: GitStagingRef,
 ): Promise<RemoteStagingDeleteResult> {
-	if (!stagingHolderOf(staged.ref)) return "missing";
+	if (!stagingHolderOf(staged.ref)) return "retry";
 	let send = deps.fetch ?? fetch;
 	let apiBase = (deps.apiBase ?? "https://api.github.com").replace(/\/$/, "");
 	let minted;
@@ -115,11 +136,7 @@ export async function deleteGitHubStagingRef(
 			},
 			WRITE_PERMISSIONS,
 		);
-	} catch (error) {
-		if (
-			error instanceof SignerRefusal
-			&& (error.reason === "app-not-installed" || error.reason === "repository-not-found")
-		) return "missing";
+	} catch {
 		return "retry";
 	}
 	try {
@@ -140,22 +157,34 @@ export async function deleteGitHubStagingRef(
 		});
 		if (!lookup.ok) {
 			await lookup.body?.cancel().catch(() => {});
-			return lookup.status === 404 ? "missing" : "retry";
+			return "retry";
 		}
-		let parsed = JSON.parse(
-			new TextDecoder().decode(await readCapped(lookup, MAX_ANSWER_BYTES)),
-		) as { data?: { node?: { id?: unknown; nameWithOwner?: unknown } | null } };
-		let node = parsed.data?.node;
-		if (node === null || node === undefined) return "missing";
-		if (
-			node.id !== staged.repositoryId || typeof node.nameWithOwner !== "string"
-			|| !FULL_NAME.test(node.nameWithOwner)
-		) return "missing";
+		let raw = new TextDecoder().decode(await readCapped(lookup, MAX_ANSWER_BYTES));
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return "retry";
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "retry";
+		let envelope = parsed as {
+			data?: unknown;
+			errors?: unknown;
+		};
+		if (Array.isArray(envelope.errors) && envelope.errors.length > 0) return "retry";
+		if (!envelope.data || typeof envelope.data !== "object" || Array.isArray(envelope.data)) {
+			return "retry";
+		}
+		let node = (envelope.data as { node?: unknown }).node;
+		if (!node || typeof node !== "object" || Array.isArray(node)) return "retry";
+		let { id, nameWithOwner } = node as { id?: unknown; nameWithOwner?: unknown };
+		if (id !== staged.repositoryId || !isValidFullName(nameWithOwner)) return "retry";
+
 		let refPath = staged.ref.slice("refs/".length)
 			.split("/")
 			.map(encodeURIComponent)
 			.join("/");
-		let response = await send(`${apiBase}/repos/${node.nameWithOwner}/git/refs/${refPath}`, {
+		let response = await send(`${apiBase}/repos/${nameWithOwner}/git/refs/${refPath}`, {
 			method: "DELETE",
 			headers: {
 				accept: "application/vnd.github+json",
@@ -170,13 +199,21 @@ export async function deleteGitHubStagingRef(
 			await response.body?.cancel().catch(() => {});
 			return "deleted";
 		}
-		if (response.status === 404) {
-			await response.body?.cancel().catch(() => {});
-			return "missing";
-		}
 		if (response.status === 422) {
-			let text = new TextDecoder().decode(await readCapped(response, 8192)).toLowerCase();
-			return text.includes("reference does not exist") ? "missing" : "retry";
+			let text = new TextDecoder().decode(await readCapped(response, 8192));
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(text);
+			} catch {
+				return "retry";
+			}
+			let message = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+				? (parsed as { message?: unknown }).message
+				: undefined;
+			return typeof message === "string"
+					&& message.toLowerCase().includes("reference does not exist")
+				? "missing"
+				: "retry";
 		}
 		await response.body?.cancel().catch(() => {});
 		return "retry";

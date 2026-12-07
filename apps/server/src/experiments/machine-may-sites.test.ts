@@ -36,6 +36,10 @@ const EXCUSED = new Map([
 		"a token the hosted pull request tools keep on the server for one call; no machine is handed it",
 	],
 	[
+		"experiments/git-staging-sweep.ts, deleteGitHubStagingRef(): deps.signer.mint",
+		"a short-lived server-only token that deletes one stale staging ref and is revoked at once; no machine is handed it",
+	],
+	[
 		"experiments/routes.ts, cloneToken(): signer.mint",
 		"a builder's clone token, for one repository and no document: its live builder lease is its gate (`builderHandoff`), as `machineMay` says yes only for a document's launch",
 	],

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 
+import { SignerRefusal } from "../github/app-signer";
 import { userAndChannel } from "../storage/contract-support";
+import { StorageError } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import {
 	deleteGitHubStagingRef,
@@ -129,6 +131,46 @@ describe("staging ref naming and sweep", () => {
 		}
 	});
 
+	it("fences sweep ownership under the writer lease before invoking remote deletion", async () => {
+		let storage = new MemoryStorage();
+		try {
+			let { repositoryId, lease: oldLease } = await userAndChannel(storage);
+			let staleRef = stagingRefName("run-fenced-55555555", 0);
+			await storage.documentRefs.staging(oldLease, {
+				repositoryId,
+				owner: "octo-org",
+				name: "score",
+				ref: staleRef,
+				createdAt: new Date(NOW.getTime() - 20 * 60_000),
+			});
+			// Old writer loses its lease and a new writer takes over.
+			await storage.leases.release(oldLease);
+			let replacement = await storage.leases.acquire(oldLease.name, "new-writer", 60_000);
+			expect(replacement).toBeDefined();
+
+			let remoteCalls = 0;
+			await expect(
+				sweepStaleStagingRefs(
+					{
+						refs: storage.documentRefs,
+						lease: () => oldLease,
+						now: async () => NOW,
+						deleteRemote: async () => {
+							remoteCalls++;
+							return "deleted";
+						},
+					},
+					{ olderThanMs: 10 * 60_000, limit: 50 },
+				),
+			).rejects.toBeInstanceOf(StorageError);
+			expect(remoteCalls).toBe(0);
+			let remaining = await storage.documentRefs.stagedBefore(new Date(NOW.getTime() + 1), 10);
+			expect(remaining.map(r => r.ref)).toEqual([staleRef]);
+		} finally {
+			await storage.close();
+		}
+	});
+
 	it("deletes only refs/chopin/staging/* on GitHub by node-ID-resolved name and revokes the token", async () => {
 		let seen: { method: string; path: string }[] = [];
 		let revoked: string[] = [];
@@ -204,6 +246,133 @@ describe("staging ref naming and sweep", () => {
 				createdAt: NOW,
 			},
 		);
-		expect(bad).toBe("missing");
+		expect(bad).toBe("retry");
+	});
+
+	it("keeps staging rows on missing installation, GraphQL errors, null/mismatched nodes, and 404s, retiring only on confirmed 204 or 422 missing ref", async () => {
+		let staged: GitStagingRef = {
+			repositoryId: "R_1",
+			owner: "octo-org",
+			name: "score",
+			ref: "refs/chopin/staging/h1/0",
+			createdAt: NOW,
+		};
+		let validSigner = {
+			async mint() {
+				return {
+					token: "ghs_sweep",
+					expiresAt: NOW.getTime() + 3_600_000,
+					permissions: { contents: "write", metadata: "read" },
+				};
+			},
+		};
+
+		// Missing installation or repository-not-found from signer must retry, not treat as absent.
+		for (let reason of ["app-not-installed", "repository-not-found"] as const) {
+			let res = await deleteGitHubStagingRef(
+				{
+					signer: {
+						async mint() {
+							throw new SignerRefusal(reason, "unavailable");
+						},
+					},
+					revoke: async () => {},
+					fetch: (async () => {
+						throw new Error("should not fetch");
+					}) as unknown as typeof fetch,
+				},
+				staged,
+			);
+			expect(res, reason).toBe("retry");
+		}
+
+		// GraphQL 200 with errors and node: null, node: null alone, wrong ID, 404 GraphQL, or 404 DELETE all retry.
+		let ambiguousCases: Array<[string, (method: string, path: string) => Response]> = [
+			[
+				"GraphQL 200 error + node: null",
+				() =>
+					Response.json({
+						data: { node: null },
+						errors: [{ message: "Internal error", type: "INTERNAL" }],
+					}),
+			],
+			[
+				"GraphQL 200 node: null without errors",
+				() => Response.json({ data: { node: null } }),
+			],
+			[
+				"GraphQL 200 mismatched node id",
+				() => Response.json({ data: { node: { id: "R_other", nameWithOwner: "octo-org/score" } } }),
+			],
+			[
+				"GraphQL 200 invalid JSON",
+				() => new Response("not-json", { status: 200 }),
+			],
+			[
+				"GraphQL HTTP 404",
+				() => new Response("not found", { status: 404 }),
+			],
+			[
+				"DELETE HTTP 404",
+				(method, path) =>
+					method === "POST" && path === "/graphql"
+						? Response.json({ data: { node: { id: "R_1", nameWithOwner: "octo-org/score" } } })
+						: new Response(JSON.stringify({ message: "Not Found" }), { status: 404 }),
+			],
+			[
+				"DELETE HTTP 422 other error",
+				(method, path) =>
+					method === "POST" && path === "/graphql"
+						? Response.json({ data: { node: { id: "R_1", nameWithOwner: "octo-org/score" } } })
+						: Response.json({ message: "Validation Failed" }, { status: 422 }),
+			],
+		];
+		for (let [label, responder] of ambiguousCases) {
+			let deleteCalls = 0;
+			let revoked = 0;
+			let res = await deleteGitHubStagingRef(
+				{
+					signer: validSigner,
+					revoke: async () => {
+						revoked++;
+					},
+					fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+						let url = new URL(
+							typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+						);
+						let method = init?.method ?? "GET";
+						if (method === "DELETE") deleteCalls++;
+						return responder(method, url.pathname);
+					}) as unknown as typeof fetch,
+					apiBase: "https://api.github.test",
+				},
+				staged,
+			);
+			expect(res, label).toBe("retry");
+			expect(revoked, label).toBe(1);
+			if (!label.startsWith("DELETE")) expect(deleteCalls, label).toBe(0);
+		}
+
+		// Confirmed absence: DELETE 422 "Reference does not exist" -> missing (retires row).
+		let confirmedMissing = await deleteGitHubStagingRef(
+			{
+				signer: validSigner,
+				revoke: async () => {},
+				fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+					let url = new URL(
+						typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+					);
+					if ((init?.method ?? "GET") === "POST" && url.pathname === "/graphql") {
+						return Response.json({
+							data: { node: { id: "R_1", nameWithOwner: "octo-org/score" } },
+						});
+					}
+					return Response.json({ message: "Reference does not exist" }, { status: 422 });
+				}) as unknown as typeof fetch,
+				apiBase: "https://api.github.test",
+			},
+			staged,
+		);
+		expect(confirmedMissing).toBe("missing");
 	});
 });

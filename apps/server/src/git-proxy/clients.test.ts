@@ -155,18 +155,16 @@ test("access parses readOnly, baseBranch and workflowEdits and rejects malformed
 	await expect(access.check("bad")).rejects.toThrow();
 });
 
-test("write installation tokens separate cache entries by workflowEdits and repositoryFullName", async () => {
+test("write installation tokens separate cache entries by workflowEdits and repositoryFullName without sending repositoryFullName on the wire", async () => {
 	let now = 1_000_000;
 	let count = 0;
 	let { client, seen } = main((_path, body) => {
 		count++;
-		let wire = body as { permissions: string; repositoryFullName?: string };
+		let wire = body as { permissions: string };
 		return Response.json({
 			token: `ghs_${count}`,
 			expiresAt: now + 60 * 60_000,
-			...(wire.permissions === "write" && wire.repositoryFullName === "octo-org/listed"
-				? { workflowEdits: true }
-				: {}),
+			...(wire.permissions === "write" && count === 2 ? { workflowEdits: true } : {}),
 		});
 	});
 	let tokens = new ProxyInstallationTokens(client, () => now);
@@ -192,11 +190,10 @@ test("write installation tokens separate cache entries by workflowEdits and repo
 		token: "g",
 		repositoryId: "R_1",
 		permissions: "write",
-		repositoryFullName: "octo-org/listed",
 	});
 });
 
-test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints and validates answers", async () => {
+test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints with launch and operation tokens", async () => {
 	let sha1 = "a".repeat(40);
 	let { client, seen } = main(path => {
 		if (path === "/api/internal/git/refs/owner") {
@@ -205,8 +202,12 @@ test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints a
 		if (path === "/api/internal/git/refs/in-pr-branches") {
 			return Response.json({ inPullRequestBranches: true });
 		}
-		if (path === "/api/internal/git/refs/take") return Response.json({ taken: true });
-		if (path === "/api/internal/git/refs/renew") return Response.json({ renewed: true });
+		if (path === "/api/internal/git/refs/take") {
+			return Response.json({ taken: true, operationToken: "op_1" });
+		}
+		if (path === "/api/internal/git/refs/renew") {
+			return Response.json({ renewed: true, operationToken: "op_2" });
+		}
 		if (path === "/api/internal/git/refs/created") {
 			return Response.json({ owner: { documentId: "D_1", sha: sha1, epoch: 3 } });
 		}
@@ -217,13 +218,14 @@ test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints a
 		return Response.json({ ok: true });
 	});
 	let refs = new RemoteDocumentRefs(client);
-	expect(await refs.owner({ repositoryId: "R_1", ref: "refs/heads/a" })).toEqual({
+	expect(await refs.owner({ token: "git_tok", repositoryId: "R_1", ref: "refs/heads/a" })).toEqual({
 		documentId: "D_1",
 		sha: sha1,
 		epoch: 2,
 	});
 	expect(
 		await refs.inPullRequestBranches({
+			token: "git_tok",
 			repositoryId: "R_1",
 			ref: "refs/heads/a",
 			documentId: "D_1",
@@ -231,6 +233,7 @@ test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints a
 	).toBe(true);
 	expect(
 		await refs.take({
+			token: "git_tok",
 			repositoryId: "R_1",
 			ref: "refs/heads/a",
 			holder: "h1",
@@ -238,9 +241,11 @@ test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints a
 			operation: "create",
 			holdMs: 60_000,
 		}),
-	).toBe(true);
+	).toEqual({ taken: true, operationToken: "op_1" });
 	expect(
 		await refs.renew({
+			token: "git_tok",
+			operationToken: "op_1",
 			repositoryId: "R_1",
 			ref: "refs/heads/a",
 			holder: "h1",
@@ -248,12 +253,19 @@ test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints a
 			operation: "create",
 			holdMs: 60_000,
 		}),
-	).toBe(true);
+	).toEqual({ renewed: true, operationToken: "op_2" });
 	expect(
-		await refs.created({ repositoryId: "R_1", ref: "refs/heads/a", holder: "h1", sha: sha1 }),
+		await refs.created({
+			operationToken: "op_2",
+			repositoryId: "R_1",
+			ref: "refs/heads/a",
+			holder: "h1",
+			sha: sha1,
+		}),
 	).toEqual({ documentId: "D_1", sha: sha1, epoch: 3 });
 	expect(
 		await refs.updated({
+			operationToken: "op_2",
 			repositoryId: "R_1",
 			ref: "refs/heads/a",
 			holder: "h1",
@@ -261,16 +273,36 @@ test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints a
 			sha: sha1,
 		}),
 	).toBe(true);
-	await refs.deleted({ repositoryId: "R_1", ref: "refs/heads/a", holder: "h1", old: sha1 });
-	await refs.unknown({ repositoryId: "R_1", ref: "refs/heads/a", holder: "h1" });
-	await refs.release({ repositoryId: "R_1", ref: "refs/heads/a", holder: "h1" });
-	await refs.recordStaging({
+	await refs.deleted({
+		operationToken: "op_2",
 		repositoryId: "R_1",
-		owner: "octo-org",
-		name: "score",
+		ref: "refs/heads/a",
+		holder: "h1",
+		old: sha1,
+	});
+	await refs.unknown({
+		operationToken: "op_2",
+		repositoryId: "R_1",
+		ref: "refs/heads/a",
+		holder: "h1",
+	});
+	await refs.release({
+		operationToken: "op_2",
+		repositoryId: "R_1",
+		ref: "refs/heads/a",
+		holder: "h1",
+	});
+	await refs.recordStaging({
+		token: "git_tok",
+		operationToken: "op_2",
+		repositoryId: "R_1",
 		ref: "refs/chopin/staging/h1/0",
 	});
-	await refs.deleteStaging({ repositoryId: "R_1", ref: "refs/chopin/staging/h1/0" });
+	await refs.deleteStaging({
+		operationToken: "op_2",
+		repositoryId: "R_1",
+		ref: "refs/chopin/staging/h1/0",
+	});
 	expect(await refs.sweepStaging({ olderThanMs: 600_000 })).toEqual({
 		swept: 2,
 		skipped: 1,

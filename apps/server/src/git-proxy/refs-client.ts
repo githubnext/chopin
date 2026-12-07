@@ -14,6 +14,7 @@ export type BranchOwner = {
 };
 
 export type PushRefHold = {
+	token: string;
 	repositoryId: string;
 	ref: string;
 	holder: string;
@@ -23,6 +24,9 @@ export type PushRefHold = {
 	holdMs: number;
 };
 
+export type TakeHoldResult = { taken: true; operationToken: string } | { taken: false };
+export type RenewHoldResult = { renewed: true; operationToken: string } | { renewed: false };
+
 export type StagingSweepReport = {
 	swept: number;
 	skipped: number;
@@ -30,25 +34,54 @@ export type StagingSweepReport = {
 };
 
 export interface GitProxyRefs {
-	owner(input: { repositoryId: string; ref: string }): Promise<BranchOwner | undefined>;
+	owner(
+		input: { token: string; repositoryId: string; ref: string },
+	): Promise<BranchOwner | undefined>;
 	inPullRequestBranches(
-		input: { repositoryId: string; ref: string; documentId: string },
+		input: { token: string; repositoryId: string; ref: string; documentId: string },
 	): Promise<boolean>;
-	take(hold: PushRefHold): Promise<boolean>;
-	renew(hold: PushRefHold): Promise<boolean>;
-	release(input: { repositoryId: string; ref: string; holder: string }): Promise<void>;
+	take(hold: PushRefHold): Promise<TakeHoldResult>;
+	renew(hold: PushRefHold & { operationToken: string }): Promise<RenewHoldResult>;
+	release(
+		input: { operationToken: string; repositoryId: string; ref: string; holder: string },
+	): Promise<void>;
 	created(
-		input: { repositoryId: string; ref: string; holder: string; sha: string },
+		input: {
+			operationToken: string;
+			repositoryId: string;
+			ref: string;
+			holder: string;
+			sha: string;
+		},
 	): Promise<BranchOwner | undefined>;
 	updated(
-		input: { repositoryId: string; ref: string; holder: string; old: string; sha: string },
+		input: {
+			operationToken: string;
+			repositoryId: string;
+			ref: string;
+			holder: string;
+			old: string;
+			sha: string;
+		},
 	): Promise<boolean>;
-	deleted(input: { repositoryId: string; ref: string; holder: string; old: string }): Promise<void>;
-	unknown(input: { repositoryId: string; ref: string; holder: string }): Promise<void>;
-	recordStaging(
-		input: { repositoryId: string; owner: string; name: string; ref: string },
+	deleted(
+		input: {
+			operationToken: string;
+			repositoryId: string;
+			ref: string;
+			holder: string;
+			old: string;
+		},
 	): Promise<void>;
-	deleteStaging(input: { repositoryId: string; ref: string }): Promise<void>;
+	unknown(
+		input: { operationToken: string; repositoryId: string; ref: string; holder: string },
+	): Promise<void>;
+	recordStaging(
+		input: { token: string; operationToken: string; repositoryId: string; ref: string },
+	): Promise<void>;
+	deleteStaging(
+		input: { operationToken: string; repositoryId: string; ref: string },
+	): Promise<void>;
 	sweepStaging(input: { olderThanMs: number; limit?: number }): Promise<StagingSweepReport>;
 }
 
@@ -81,6 +114,14 @@ function expectBoolean(path: string, field: string, body: Record<string, unknown
 	return body[field];
 }
 
+function expectOperationToken(path: string, body: Record<string, unknown>): string {
+	let value = body.operationToken;
+	if (typeof value !== "string" || value.length === 0) {
+		throw new Error(`Chopin's server answered ${path} without operationToken`);
+	}
+	return value;
+}
+
 function expectCount(path: string, field: string, body: Record<string, unknown>): number {
 	let value = body[field];
 	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
@@ -102,44 +143,65 @@ export class RemoteDocumentRefs implements GitProxyRefs {
 		return expectOk(path, status, body);
 	}
 
-	async owner(input: { repositoryId: string; ref: string }): Promise<BranchOwner | undefined> {
+	async owner(
+		input: { token: string; repositoryId: string; ref: string },
+	): Promise<BranchOwner | undefined> {
 		let body = await this.#post("/api/internal/git/refs/owner", input);
 		return parseOwner(body.owner);
 	}
 
 	async inPullRequestBranches(
-		input: { repositoryId: string; ref: string; documentId: string },
+		input: { token: string; repositoryId: string; ref: string; documentId: string },
 	): Promise<boolean> {
 		let path = "/api/internal/git/refs/in-pr-branches";
 		let body = await this.#post(path, input);
 		return expectBoolean(path, "inPullRequestBranches", body);
 	}
 
-	async take(hold: PushRefHold): Promise<boolean> {
+	async take(hold: PushRefHold): Promise<TakeHoldResult> {
 		let path = "/api/internal/git/refs/take";
 		let body = await this.#post(path, hold);
-		return expectBoolean(path, "taken", body);
+		let taken = expectBoolean(path, "taken", body);
+		if (!taken) return { taken: false };
+		return { taken: true, operationToken: expectOperationToken(path, body) };
 	}
 
-	async renew(hold: PushRefHold): Promise<boolean> {
+	async renew(hold: PushRefHold & { operationToken: string }): Promise<RenewHoldResult> {
 		let path = "/api/internal/git/refs/renew";
 		let body = await this.#post(path, hold);
-		return expectBoolean(path, "renewed", body);
+		let renewed = expectBoolean(path, "renewed", body);
+		if (!renewed) return { renewed: false };
+		return { renewed: true, operationToken: expectOperationToken(path, body) };
 	}
 
-	async release(input: { repositoryId: string; ref: string; holder: string }): Promise<void> {
+	async release(
+		input: { operationToken: string; repositoryId: string; ref: string; holder: string },
+	): Promise<void> {
 		await this.#post("/api/internal/git/refs/release", input);
 	}
 
 	async created(
-		input: { repositoryId: string; ref: string; holder: string; sha: string },
+		input: {
+			operationToken: string;
+			repositoryId: string;
+			ref: string;
+			holder: string;
+			sha: string;
+		},
 	): Promise<BranchOwner | undefined> {
 		let body = await this.#post("/api/internal/git/refs/created", input);
 		return parseOwner(body.owner);
 	}
 
 	async updated(
-		input: { repositoryId: string; ref: string; holder: string; old: string; sha: string },
+		input: {
+			operationToken: string;
+			repositoryId: string;
+			ref: string;
+			holder: string;
+			old: string;
+			sha: string;
+		},
 	): Promise<boolean> {
 		let path = "/api/internal/git/refs/updated";
 		let body = await this.#post(path, input);
@@ -147,22 +209,32 @@ export class RemoteDocumentRefs implements GitProxyRefs {
 	}
 
 	async deleted(
-		input: { repositoryId: string; ref: string; holder: string; old: string },
+		input: {
+			operationToken: string;
+			repositoryId: string;
+			ref: string;
+			holder: string;
+			old: string;
+		},
 	): Promise<void> {
 		await this.#post("/api/internal/git/refs/deleted", input);
 	}
 
-	async unknown(input: { repositoryId: string; ref: string; holder: string }): Promise<void> {
+	async unknown(
+		input: { operationToken: string; repositoryId: string; ref: string; holder: string },
+	): Promise<void> {
 		await this.#post("/api/internal/git/refs/unknown", input);
 	}
 
 	async recordStaging(
-		input: { repositoryId: string; owner: string; name: string; ref: string },
+		input: { token: string; operationToken: string; repositoryId: string; ref: string },
 	): Promise<void> {
 		await this.#post("/api/internal/git/staging/record", input);
 	}
 
-	async deleteStaging(input: { repositoryId: string; ref: string }): Promise<void> {
+	async deleteStaging(
+		input: { operationToken: string; repositoryId: string; ref: string },
+	): Promise<void> {
 		await this.#post("/api/internal/git/staging/delete", input);
 	}
 

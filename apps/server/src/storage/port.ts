@@ -2203,8 +2203,17 @@ export interface DocumentRefStore {
 	): Promise<{ ref: string } | undefined>;
 	/** Whether `ref` is one of `documentId`'s pull-request branches, or a branch it owns. */
 	inPullRequestBranches(input: RepositoryRef & { documentId: string }): Promise<boolean>;
-	/** Whether `holder` still has any unsettled, unexpired hold at `now`. */
-	hasActiveHold(holder: string, now: Date): Promise<boolean>;
+	/** Whether `holder` still has any unsettled, unexpired hold in `repositoryId` at `now`. */
+	hasActiveHold(repositoryId: string, holder: string, now: Date): Promise<boolean>;
+	/**
+	 * Under the writer lease, locks a staging ref recorded before `before`, rechecks whether `holder`
+	 * still holds any active unexpired branch hold in `repositoryId` at `now`, and records this
+	 * writer's fencing token on the row before any remote GitHub deletion begins.
+	 */
+	claimStagingSweep(
+		lease: Lease,
+		input: RepositoryRef & { holder?: string; now: Date; before: Date },
+	): Promise<"claim" | "skip" | "gone">;
 	/** Records a staging ref before the proxy uploads a pack to it. */
 	staging(lease: Lease, staged: GitStagingRef): Promise<void>;
 	/** The proxy deleted a staging ref, or GitHub doesn't have it. */

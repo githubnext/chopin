@@ -90,7 +90,10 @@ export class SignerRefusal extends Error {
 }
 
 /** What the signer asks GitHub, through the App. */
-export type SignerApp = Pick<GitHubApp, "installation" | "repositoryNumber" | "writeToken">;
+export type SignerApp = Pick<
+	GitHubApp,
+	"installation" | "repositoryNumber" | "repositoryCanonicalName" | "writeToken"
+>;
 
 /**
  * A token a launch kind shares is reused until this long before it expires, counted from before it
@@ -170,7 +173,7 @@ export class AppSigner {
 				`A ${kind} launch's token for ${full} can't hold ${canonical(permissions)}.`,
 			);
 		}
-		if (kind !== "mcp") return this.#mint(repository, permissions);
+		if (kind !== "mcp") return this.#mint(kind, repository, permissions);
 		let key = `${repository.id}\n${canonical(permissions)}`;
 		for (let [held, entry] of this.#held) {
 			if (entry.asked.left(entry.lasts) <= 0) this.#held.delete(held);
@@ -182,7 +185,7 @@ export class AppSigner {
 		let entry: HeldToken = {
 			asked,
 			lasts: Number.POSITIVE_INFINITY,
-			token: this.#mint(repository, permissions).then(async token => {
+			token: this.#mint(kind, repository, permissions).then(async token => {
 				let lasts = token.expiresAt - asked.wall - FRESH_MS;
 				if (asked.left(lasts) > 0) {
 					if (this.#held.get(key) === entry) entry.lasts = lasts;
@@ -192,7 +195,7 @@ export class AppSigner {
 				// those waiting for it gets it. One asked for now is theirs instead, and is shared, dated
 				// from this second asking. Should that come back too late as well, nobody gets it.
 				let again = new TwoClockMoment(this.#clock, this.#monotonic);
-				let fresh = await this.#mint(repository, permissions);
+				let fresh = await this.#mint(kind, repository, permissions);
 				let left = fresh.expiresAt - again.wall - FRESH_MS;
 				if (again.left(left) <= 0) {
 					throw new GitHubError(
@@ -225,6 +228,7 @@ export class AppSigner {
 	}
 
 	async #mint(
+		kind: LaunchKind,
 		repository: SignerRepository,
 		permissions: AppPermissions,
 	): Promise<InstallationToken> {
@@ -235,6 +239,21 @@ export class AppSigner {
 				"app-not-installed",
 				`Chopin's GitHub App isn't installed on ${full}.`,
 			);
+		}
+		if (permissions.workflows !== undefined) {
+			let currentName = await this.#app.repositoryCanonicalName?.(
+				installation.id,
+				repository.owner,
+				repository.name,
+				repository.id,
+			).catch(() => undefined);
+			if (!currentName || !this.#workflowEdits(currentName.toLowerCase())) {
+				throw new SignerRefusal(
+					"permissions-refused",
+					`A ${kind} launch's token for ${full} can't hold workflows: its current GitHub name `
+						+ "couldn't be confirmed on the workflow allow-list.",
+				);
+			}
 		}
 		let number = await this.#number(installation, repository);
 		return this.#app.writeToken(installation.id, number, permissions);

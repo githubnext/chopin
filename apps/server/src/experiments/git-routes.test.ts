@@ -10,6 +10,7 @@ import { userAndChannel } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 
 const SECRET = "s".repeat(48);
+const OP_KEY = new Uint8Array(32).fill(9);
 const CONTEXT: AccessContext = {
 	launch: { kind: "run", runId: "B_1" },
 	machineId: "M_1",
@@ -27,6 +28,8 @@ function routes(overrides: Partial<GitProxyRoutes> = {}) {
 		access: async token =>
 			token === "chopin_git_live"
 				? { ok: true, context: CONTEXT }
+				: token === "chopin_git_spike"
+				? { ok: true, context: { ...CONTEXT, readOnly: true } }
 				: {
 					ok: false,
 					refusal: { status: 401, error: "launch-ended", message: "That launch ended." },
@@ -99,16 +102,16 @@ test("the access route answers the context, or the refusal with its own status",
 	expect((await ask("/api/internal/git/access", { token: "t", extra: 1 })).status).toBe(400);
 });
 
-test("installation tokens serve read and write, gating workflows on repository allow-list and renames", async () => {
+test("installation tokens serve read and write without trusting a proxy-supplied repository name", async () => {
 	let { ask, minted } = routes({
-		workflowEdits: repo => repo === "octo-org/score",
 		installations: {
 			async mint(request) {
 				minted.push(request);
+				let wantsWrite = request.permissions.contents === "write";
 				return {
 					token: "ghs_minted",
 					expiresAt: 1_800_000_000_000,
-					...(request.allowWorkflows ? { workflowEdits: true } : {}),
+					...(wantsWrite ? { workflowEdits: true } : {}),
 				};
 			},
 		},
@@ -125,41 +128,55 @@ test("installation tokens serve read and write, gating workflows on repository a
 			token: "chopin_git_live",
 			repositoryId: "R_kgDOscore",
 			permissions: "write",
-			repositoryFullName: "Octo-Org/Score",
 		}),
 	).toEqual({
 		status: 200,
 		body: { token: "ghs_minted", expiresAt: 1_800_000_000_000, workflowEdits: true },
 	});
-	// A listed repository that has been renamed on GitHub loses workflow edits.
+	// A proxy-supplied repositoryFullName is rejected rather than trusted.
 	expect(
-		await ask("/api/internal/git/installation-token", {
+		(await ask("/api/internal/git/installation-token", {
 			token: "chopin_git_live",
 			repositoryId: "R_kgDOscore",
 			permissions: "write",
-			repositoryFullName: "Octo-Org/Renamed",
-		}),
-	).toEqual({
-		status: 200,
-		body: { token: "ghs_minted", expiresAt: 1_800_000_000_000 },
-	});
-	expect(minted.map(request => [request.permissions, request.allowWorkflows ?? false])).toEqual([
-		[{ contents: "read", metadata: "read" }, false],
-		[{ contents: "write", metadata: "read" }, true],
-		[{ contents: "write", metadata: "read" }, false],
+			repositoryFullName: "Octo-Org/Score",
+		})).status,
+	).toBe(400);
+	expect(minted.map(request => request.permissions)).toEqual([
+		{ contents: "read", metadata: "read" },
+		{ contents: "write", metadata: "read" },
 	]);
 });
 
-test("internal ref and staging routes enforce the shared secret, validate shapes, and round-trip DocumentRefStore", async () => {
+test("internal ref and staging routes bind reads, holds, mutations, and staging to authorized launches and server-signed operations", async () => {
 	let storage = new MemoryStorage();
 	let { channelId, repositoryId, lease } = await userAndChannel(storage);
 	let now = new Date();
 	let deletedRemote: string[] = [];
+	let liveContext: AccessContext = {
+		launch: { kind: "run", runId: "B_1" },
+		machineId: "M_1",
+		userId: "U_alice",
+		documentId: channelId,
+		repository: { id: repositoryId, owner: "octo-org", name: "score" },
+	};
+	let launchLive = true;
 	let { ask } = routes({
+		access: async token => {
+			if (token === "chopin_git_live" && launchLive) return { ok: true, context: liveContext };
+			if (token === "chopin_git_spike") {
+				return { ok: true, context: { ...liveContext, readOnly: true } };
+			}
+			return {
+				ok: false,
+				refusal: { status: 403, error: "launch-ended", message: "That launch ended." },
+			};
+		},
 		refs: {
 			store: storage.documentRefs,
 			lease: () => lease,
 			now: async () => now,
+			operationKey: OP_KEY,
 			sweep: options =>
 				sweepStaleStagingRefs(
 					{
@@ -180,37 +197,146 @@ test("internal ref and staging routes enforce the shared secret, validate shapes
 	let sha2 = "b".repeat(40);
 
 	// Missing secret is refused.
-	expect((await ask("/api/internal/git/refs/owner", { repositoryId, ref }, "wrong")).status).toBe(
-		403,
-	);
-	// Non-branch ref is refused with 400.
-	expect((await ask("/api/internal/git/refs/owner", { repositoryId, ref: "refs/tags/v1" })).status)
-		.toBe(400);
 	expect(
-		(await ask("/api/internal/git/staging/record", {
+		(await ask("/api/internal/git/refs/owner", {
+			token: "chopin_git_live",
 			repositoryId,
-			owner: "octo-org",
-			name: "score",
-			ref: "refs/heads/main",
-		})).status,
-	).toBe(400);
-
-	// Full create -> update -> delete lifecycle via internal routes.
-	expect(await ask("/api/internal/git/refs/owner", { repositoryId, ref })).toEqual({
-		status: 200,
-		body: { owner: null },
-	});
+			ref,
+		}, "wrong")).status,
+	).toBe(403);
+	// Missing token or mismatched repositoryId/documentId are refused on reads and takes.
+	expect((await ask("/api/internal/git/refs/owner", { repositoryId, ref })).status).toBe(400);
 	expect(
-		await ask("/api/internal/git/refs/take", {
+		(await ask("/api/internal/git/refs/owner", {
+			token: "chopin_git_live",
+			repositoryId: "R_other",
+			ref,
+		})).status,
+	).toBe(403);
+	expect(
+		(await ask("/api/internal/git/refs/in-pr-branches", {
+			token: "chopin_git_live",
+			repositoryId,
+			ref,
+			documentId: "D_other",
+		})).status,
+	).toBe(403);
+	expect(
+		(await ask("/api/internal/git/refs/take", {
 			repositoryId,
 			ref,
 			holder: "h1",
 			documentId: channelId,
 			operation: "create",
 			holdMs: 60_000,
+		})).status,
+	).toBe(400);
+	expect(
+		(await ask("/api/internal/git/refs/take", {
+			token: "chopin_git_live",
+			repositoryId: "R_other",
+			ref,
+			holder: "h1",
+			documentId: channelId,
+			operation: "create",
+			holdMs: 60_000,
+		})).status,
+	).toBe(403);
+	expect(
+		(await ask("/api/internal/git/refs/take", {
+			token: "chopin_git_live",
+			repositoryId,
+			ref,
+			holder: "h1",
+			documentId: "D_other",
+			operation: "create",
+			holdMs: 60_000,
+		})).status,
+	).toBe(403);
+	// Prototype (read-only) runs cannot take holds.
+	expect(
+		(await ask("/api/internal/git/refs/take", {
+			token: "chopin_git_spike",
+			repositoryId,
+			ref,
+			holder: "h1",
+			documentId: channelId,
+			operation: "create",
+			holdMs: 60_000,
+		})).status,
+	).toBe(403);
+	// Non-branch ref or non-staging ref is refused with 400.
+	expect(
+		(await ask("/api/internal/git/refs/owner", {
+			token: "chopin_git_live",
+			repositoryId,
+			ref: "refs/tags/v1",
+		})).status,
+	).toBe(400);
+	expect(
+		(await ask("/api/internal/git/staging/record", {
+			token: "chopin_git_live",
+			operationToken: "forged",
+			repositoryId,
+			ref: "refs/heads/main",
+		})).status,
+	).toBe(400);
+
+	// Full create -> update -> delete lifecycle with server-issued operationToken.
+	expect(
+		await ask("/api/internal/git/refs/owner", {
+			token: "chopin_git_live",
+			repositoryId,
+			ref,
 		}),
-	).toEqual({ status: 200, body: { taken: true } });
+	).toEqual({ status: 200, body: { owner: null } });
+
+	let takeCreate = await ask("/api/internal/git/refs/take", {
+		token: "chopin_git_live",
+		repositoryId,
+		ref,
+		holder: "h1",
+		documentId: channelId,
+		operation: "create",
+		holdMs: 60_000,
+	});
+	expect(takeCreate.status).toBe(200);
+	let createOp = (takeCreate.body as { taken: boolean; operationToken: string }).operationToken;
+	expect(typeof createOp).toBe("string");
+	expect(createOp.length).toBeGreaterThan(20);
+
+	// Forged operationToken, wrong operation, or wrong ref are refused.
+	expect(
+		(await ask("/api/internal/git/refs/created", {
+			operationToken: "forged.token",
+			repositoryId,
+			ref,
+			holder: "h1",
+			sha: sha1,
+		})).status,
+	).toBe(403);
+	expect(
+		(await ask("/api/internal/git/refs/updated", {
+			operationToken: createOp,
+			repositoryId,
+			ref,
+			holder: "h1",
+			old: sha1,
+			sha: sha2,
+		})).status,
+	).toBe(403);
+	expect(
+		(await ask("/api/internal/git/refs/created", {
+			operationToken: createOp,
+			repositoryId,
+			ref: "refs/heads/other",
+			holder: "h1",
+			sha: sha1,
+		})).status,
+	).toBe(403);
+
 	let created = await ask("/api/internal/git/refs/created", {
+		operationToken: createOp,
 		repositoryId,
 		ref,
 		holder: "h1",
@@ -221,36 +347,40 @@ test("internal ref and staging routes enforce the shared secret, validate shapes
 	expect(epoch).toBeGreaterThanOrEqual(1);
 	expect(
 		await ask("/api/internal/git/refs/in-pr-branches", {
+			token: "chopin_git_live",
 			repositoryId,
 			ref,
 			documentId: channelId,
 		}),
 	).toEqual({ status: 200, body: { inPullRequestBranches: true } });
 
-	expect(
-		await ask("/api/internal/git/refs/take", {
-			repositoryId,
-			ref,
-			holder: "h2",
-			documentId: channelId,
-			operation: "update",
-			epoch,
-			holdMs: 60_000,
-		}),
-	).toEqual({ status: 200, body: { taken: true } });
-	expect(
-		await ask("/api/internal/git/refs/renew", {
-			repositoryId,
-			ref,
-			holder: "h2",
-			documentId: channelId,
-			operation: "update",
-			epoch,
-			holdMs: 60_000,
-		}),
-	).toEqual({ status: 200, body: { renewed: true } });
+	let takeUpdate = await ask("/api/internal/git/refs/take", {
+		token: "chopin_git_live",
+		repositoryId,
+		ref,
+		holder: "h2",
+		documentId: channelId,
+		operation: "update",
+		epoch,
+		holdMs: 60_000,
+	});
+	let updateOp = (takeUpdate.body as { taken: boolean; operationToken: string }).operationToken;
+	let renewed = await ask("/api/internal/git/refs/renew", {
+		token: "chopin_git_live",
+		operationToken: updateOp,
+		repositoryId,
+		ref,
+		holder: "h2",
+		documentId: channelId,
+		operation: "update",
+		epoch,
+		holdMs: 60_000,
+	});
+	expect(renewed.status).toBe(200);
+	let renewedOp = (renewed.body as { renewed: boolean; operationToken: string }).operationToken;
 	expect(
 		await ask("/api/internal/git/refs/updated", {
+			operationToken: renewedOp,
 			repositoryId,
 			ref,
 			holder: "h2",
@@ -259,47 +389,110 @@ test("internal ref and staging routes enforce the shared secret, validate shapes
 		}),
 	).toEqual({ status: 200, body: { updated: true } });
 
-	// Staging record + sweep respects active hold, then deletes once released.
+	// Staging record requires live writable launch + matching active hold operationToken; refuses mismatched holder.
+	let takeDelete = await ask("/api/internal/git/refs/take", {
+		token: "chopin_git_live",
+		repositoryId,
+		ref,
+		holder: "push-live-1",
+		documentId: channelId,
+		operation: "delete",
+		epoch,
+		holdMs: 60_000,
+	});
+	let deleteOp = (takeDelete.body as { taken: boolean; operationToken: string }).operationToken;
 	expect(
-		await ask("/api/internal/git/refs/take", {
+		(await ask("/api/internal/git/staging/record", {
+			token: "chopin_git_live",
+			operationToken: deleteOp,
 			repositoryId,
-			ref,
-			holder: "push-live-1",
-			documentId: channelId,
-			operation: "delete",
-			epoch,
-			holdMs: 60_000,
-		}),
-	).toEqual({ status: 200, body: { taken: true } });
+			ref: "refs/chopin/staging/other-holder/0",
+		})).status,
+	).toBe(403);
 	expect(
 		await ask("/api/internal/git/staging/record", {
+			token: "chopin_git_live",
+			operationToken: deleteOp,
 			repositoryId,
-			owner: "octo-org",
-			name: "score",
 			ref: "refs/chopin/staging/push-live-1/0",
 		}),
 	).toEqual({ status: 200, body: { ok: true } });
+	// Sweep skips active hold.
 	expect(await ask("/api/internal/git/staging/sweep", { olderThanMs: 0 })).toEqual({
 		status: 200,
 		body: { swept: 0, skipped: 1, failed: 0 },
 	});
+	// Even after the launch ends, the authorized operationToken can settle the in-flight delete,
+	// and crash sweep can still clean up the server-established staging record.
+	launchLive = false;
 	expect(
 		await ask("/api/internal/git/refs/deleted", {
+			operationToken: deleteOp,
 			repositoryId,
 			ref,
 			holder: "push-live-1",
 			old: sha2,
 		}),
 	).toEqual({ status: 200, body: { ok: true } });
+	// Staging delete refuses forged/mismatched operationToken.
+	expect(
+		(await ask("/api/internal/git/staging/delete", {
+			operationToken: createOp,
+			repositoryId,
+			ref: "refs/chopin/staging/push-live-1/0",
+		})).status,
+	).toBe(403);
 	expect(await ask("/api/internal/git/staging/sweep", { olderThanMs: 0 })).toEqual({
 		status: 200,
 		body: { swept: 1, skipped: 0, failed: 0 },
 	});
 	expect(deletedRemote).toEqual(["refs/chopin/staging/push-live-1/0"]);
-	expect(await ask("/api/internal/git/refs/owner", { repositoryId, ref })).toEqual({
-		status: 200,
-		body: { owner: null },
+	launchLive = true;
+	expect(
+		await ask("/api/internal/git/refs/owner", {
+			token: "chopin_git_live",
+			repositoryId,
+			ref,
+		}),
+	).toEqual({ status: 200, body: { owner: null } });
+	// Once the hold is gone, staging/record with an old operationToken is refused.
+	expect(
+		(await ask("/api/internal/git/staging/record", {
+			token: "chopin_git_live",
+			operationToken: deleteOp,
+			repositoryId,
+			ref: "refs/chopin/staging/push-live-1/1",
+		})).status,
+	).toBe(403);
+
+	// An expired operationToken is refused on settle and staging cleanup routes.
+	let expiringTake = await ask("/api/internal/git/refs/take", {
+		token: "chopin_git_live",
+		repositoryId,
+		ref,
+		holder: "push-exp-1",
+		documentId: channelId,
+		operation: "create",
+		holdMs: 1_000,
 	});
+	let expiringOp = (expiringTake.body as { operationToken: string }).operationToken;
+	now = new Date(now.getTime() + 120_000);
+	expect(
+		(await ask("/api/internal/git/refs/created", {
+			operationToken: expiringOp,
+			repositoryId,
+			ref,
+			holder: "push-exp-1",
+			sha: sha1,
+		})).status,
+	).toBe(403);
+	expect(
+		(await ask("/api/internal/git/staging/delete", {
+			operationToken: expiringOp,
+			repositoryId,
+			ref: "refs/chopin/staging/push-exp-1/0",
+		})).status,
+	).toBe(403);
 });
 
 test("a refusal to mint, or a malformed ask, answers in words with its status", async () => {
