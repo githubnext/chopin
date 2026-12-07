@@ -2353,7 +2353,8 @@ describe("what a remote turn armed as it started keeps, and how the next process
 		let before = a.first.plan.revision;
 		await write(a.raw, a.client, before);
 		let { next, raw } = await afterKill(a);
-		await Bun.sleep(100);
+		// Nothing the server sent once it resumed is an answer: it answers a call for no turn only after.
+		await taken(raw, a.session);
 		expect(raw.messages.some(message => message.type === "host-tool-result")).toBe(false);
 		let client = frames(raw, a.session, a.turn, 1);
 		await write(raw, client, before);
@@ -2519,8 +2520,10 @@ describe("what a remote turn armed as it started keeps, and how the next process
 			revision: before,
 			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
 		});
-		// The row is being written with how the write is answered: the client hears nothing yet.
+		// The row is being written with how the write is answered: the client hears nothing yet, as
+		// what the server sent before it answers a call for no turn shows.
 		await entered.promise;
+		await taken(raw, a.session);
 		expect(raw.messages.some(message => message.type === "host-tool-result")).toBe(false);
 		recorded.resolve();
 		expect(await result(raw, "call-edit")).toMatchObject({ isError: true });
