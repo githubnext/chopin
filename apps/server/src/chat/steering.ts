@@ -19,13 +19,16 @@ export const QUEUE_FULL =
 
 /**
  * The way to the running turn's session for a message given to it. `ready` is the session once it
- * can take one (its first model call has been made), or nothing if the turn ends first.
+ * can take one (its first model call has been made), or nothing if the turn ends first. `ended` is
+ * set as the turn's end settles what it took: whether it got to its end. A message its machine says
+ * it took only after that is settled by it, as the turn's end would have.
  */
 export type Steering = {
 	turn: string;
 	ready: Promise<PlannerSession | undefined>;
 	open: (session: PlannerSession) => void;
 	end: () => void;
+	ended?: { reached: boolean };
 };
 
 export function steering(turn: string): Steering {

@@ -1664,14 +1664,16 @@ export function restore(
 		// read it, so it is said to be one that may not have been read, as a steer its machine didn't
 		// confirm is (`unconfirmed`), never run again by itself, and its sender may send it again. A
 		// turn handed to this process goes on, with what it was given still marked so (`adopt`). One
-		// that fell back to the line, its row saved, waits there instead.
+		// that fell back to the line, its row saved, waits there instead, no longer said maybe unread.
 		if (
 			turnGiven && (thread !== "" || entry.fromThread === undefined)
 			&& !(waitsInLine(entry, thread) && rowed.has(entry.id))
 		) {
 			if (adopting) (rest as MemberEntry).turnGiven = true;
 			else rest.unconfirmed = true;
-		}
+		} else if (
+			turnGiven && (thread !== "" || entry.fromThread === undefined)
+		) delete rest.unconfirmed;
 		if (turnRunning && entry.id === adoptedRequest) {
 			(rest as MemberEntry).turnRunning = turnRunning;
 			if (turnWrote) (rest as MemberEntry).turnWrote = true;
@@ -3414,8 +3416,11 @@ async function deliver(
 			sent = true;
 			if (message.waiter) message.waiter.sent = true;
 			await session.steer(prompt);
-			// The turn has it: its end, saved, says it was given to a turn that ended.
-			(chat.givenTaken ??= new Set()).add(message.entry);
+			// The turn has it: its end, saved, says it was given to a turn that ended. Taken only once that
+			// end has settled what it took, it is settled here, as that end would have.
+			let taken = chat.entries.find(value => value.id === message.entry);
+			if (way?.ended && taken) tookGiven(context, [taken], way.ended.reached);
+			else (chat.givenTaken ??= new Set()).add(message.entry);
 			return "reached";
 		} catch (err) {
 			console.error("[chat] a message could not be given to the running turn:", err);
@@ -3589,6 +3594,21 @@ async function unconfirmed(context: Room, id: string): Promise<void> {
 
 /** How long a closing Chat waits for messages given to its last turn to go into line. */
 const CLOSE_GIVING_MS = 1_000;
+
+/**
+ * Settles what a turn took of the messages given to it, as it ended: read, no longer given nor said
+ * maybe unread, where it got to its end (`reached`); else ones that may not have been read
+ * (`unreadGiven`). Saved with whatever the caller saves next.
+ */
+function tookGiven(context: Room, entries: readonly Wire.Entry[], reached: boolean): void {
+	if (!reached) return unreadGiven(context, entries);
+	for (let entry of entries) {
+		delete (entry as MemberEntry).turnGiven;
+		if (!entry.unconfirmed) continue;
+		delete entry.unconfirmed;
+		announce(context.server, context.room, entry);
+	}
+}
 
 /**
  * Marks messages given to a turn that ended without being known to have read them as ones that may
@@ -4099,10 +4119,8 @@ export async function invoke(
 				...(waiter ? { waiter } : {}),
 				...(way ? { way } : {}),
 			});
-			void given.then(outcome => {
-				if (outcome === "reached") confirmed();
-				waiter?.tell(outcome);
-			}, () => waiter?.tell("unread"));
+			// Once the turn has it, its end clears what said it may not have been read (`tookGiven`).
+			void given.then(outcome => waiter?.tell(outcome), () => waiter?.tell("unread"));
 			if (settled) void given.finally(settled).catch(() => {});
 		} else if (item) {
 			// It waits in line, saved there, which is as good as reaching a turn: it starts one of its
@@ -7103,8 +7121,8 @@ async function run(
 		if (!handedOver) {
 			let taken = chat.entries.filter(entry => chat.givenTaken?.has(entry.id));
 			chat.givenTaken = undefined;
-			if (reachedEnd) { for (let entry of taken) delete (entry as MemberEntry).turnGiven; }
-			else unreadGiven(context, taken);
+			if (steered) steered.ended = { reached: reachedEnd };
+			tookGiven(context, taken, reachedEnd);
 		}
 		let ended = false;
 		try {

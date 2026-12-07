@@ -1010,6 +1010,90 @@ test("an instruction said maybe unread, whose caller's retry is given to a turn 
 	expect(await invoking).toMatchObject({ kind: "invoked" });
 });
 
+test("an instruction its caller retried, stored waiting with its row while still marked as given and said maybe unread, waits after a restart and is no longer said so", () => {
+	let entry = {
+		id: "retried",
+		author: { kind: "member", handle: "bo" },
+		text: "Also check the appendix.",
+		ts: 0,
+		turnGiven: true,
+		unconfirmed: true,
+		queued: { rev: 2, position: 1 },
+	} as Wire.Entry;
+	let row = {
+		channelId: "room",
+		thread: "",
+		entryId: "retried",
+		userId: BO.id,
+		handle: BO.login,
+		invoked: true,
+		createdAt: new Date(),
+	};
+	let restored = Chat.restore([entry], false, [row]);
+	expect(restored.queue.map(item => item.entry)).toEqual(["retried"]);
+	expect(restored.entries[0]?.unconfirmed).toBeUndefined();
+	expect(restored.entries[0]).not.toHaveProperty("turnGiven");
+});
+
+test("an instruction said maybe unread, retried, whose turn's machine says it took it only after that turn ended, is no longer said maybe unread after a restart", async () => {
+	let h = harness();
+	let instruction = "Read this when you can.";
+	let call = keyed(h, instruction);
+	let opening = Promise.withResolvers<void>();
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		await opening.promise;
+		return open(...args);
+	};
+	let saved = structuredClone(h.chat.entries);
+	h.context.persist = async () => {
+		saved = structuredClone(h.chat.entries);
+	};
+	try {
+		await Chat.send(h.context, socket(), member("@chopin first turn"));
+		await until(() => !!h.chat.steering);
+		let first = call.invoke();
+		await until(() => h.chat.deliveries?.size === 1);
+		let closing = Chat.close(h.chat);
+		expect(await first).toEqual(UNAVAILABLE);
+		opening.resolve();
+		await closing;
+		await h.context.persist();
+	} finally {
+		opening.resolve();
+	}
+	let next = await reopened({ ...h, chat: { ...h.chat, entries: saved } } as typeof h);
+	let id = call.posted()[0]!.id;
+	call.reopen(next);
+	let stored = structuredClone(next.chat.entries);
+	next.context.persist = async () => {
+		stored = structuredClone(next.chat.entries);
+	};
+	await Chat.send(next.context, socket(), member("@chopin a new turn"));
+	await until(() => next.prompts.length === 1);
+	// The turn's machine says it took the retried instruction only once that turn has ended.
+	let steering = Promise.withResolvers<void>();
+	let accepted = Promise.withResolvers<void>();
+	next.chat.agent!.steer = async () => {
+		steering.resolve();
+		await accepted.promise;
+	};
+	call.restart();
+	let invoking = call.invoke();
+	try {
+		await steering.promise;
+		next.emit("session.idle");
+		await until(() => !next.chat.busy);
+	} finally {
+		accepted.resolve();
+	}
+	expect(await invoking).toMatchObject({ kind: "invoked" });
+	expect(next.chat.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
+	await next.context.persist();
+	let again = Chat.restore(structuredClone(stored), false, await next.line.list("room"));
+	expect(again.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
+});
+
 /**
  * Asserts the call waits on a hand-off the Chat holds, then that `shutdown` tells it its instruction
  * reached no turn, leaving nothing in the Chat still waiting.
