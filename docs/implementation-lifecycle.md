@@ -1,103 +1,110 @@
-# Building from a plan
+# Build from a plan
 
-This guide explains how Chopin turns an approved technical document into a tracked implementation build on the hosted runner pool or through an external coding agent over the Model Context Protocol (MCP) endpoint `/mcp`. It is for Chopin writers starting builds, external agent authors calling task lifecycle tools, and contributors working on `apps/server/src/tasks` or `apps/connector`. For coding-agent build instructions, see the [implementing-chopin-plans skill](../skills/implementing-chopin-plans/SKILL.md).
+This guide explains how Chopin turns an approved technical document into a tracked implementation build on the hosted runner pool or through an external coding agent over the Model Context Protocol (MCP) endpoint `/mcp`. It is for Chopin writers starting builds and external agent authors calling task lifecycle tools. For coding-agent build instructions, see the [implementing-chopin-plans skill](../skills/implementing-chopin-plans/SKILL.md); for internal implementation details, see [Architecture](architecture.md).
 
 ## Actors
 
 Four roles participate in a build lifecycle:
 
 - **Planner:** Reads the document and drafts or updates the task dependency graph (`read_implementation_graph` and `edit_implementation_graph`).
-- **Writer (or write-authorized MCP caller):** Clicking **Build plan** (or calling MCP `build_plan` or `orchestrate build`) approves the task graph and queues the build on the hosted runner pool.
+- **Writer (or write-authorized MCP caller):** Clicks **Build plan** (or calls MCP `build_plan` or `orchestrate build`) to approve the task graph and queue the build on the hosted runner pool.
 - **Pool runner (`chopin` CLI):** Fetches the repository on the host using a 1-hour GitHub App token bound to the run's recorded machine (ignoring the machine's own Git configuration), clones the exact base commit into an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md), runs the coding agent over Agent Client Protocol (ACP), claims the task graph, and exposes run-scoped MCP tools pinned to that document and run.
 - **External coding agent (`/mcp`):** Any write-authorized agent can read an approved task graph over `/mcp` and drive the lifecycle directly.
 
-## Drafting tasks and starting a build
+## Draft tasks and start a build
 
-Clicking **Build plan** in a top-level document's header drafts tasks whenever no tasks exist for the active revision (or the last build returned for changes), then queues the build automatically. If the document's session is asleep, one click is still enough: Chopin keeps the click until the session runs (see [Build plan while the session sleeps](#build-plan-while-the-session-sleeps)). Opening the **Build** tab alone never requests a runner, drafts tasks, or starts a build. Child documents don't support builds.
+Click **Build plan** in a top-level document's header to draft tasks whenever no tasks exist for the active revision (or the last build returned for changes) and queue the build automatically. If the document's session is asleep, one click is enough: Chopin keeps your click until the session runs (see [Build plan while the session sleeps](#build-plan-while-the-session-sleeps)). Opening the **Build** tab alone never requests a runner, drafts tasks, or starts a build. Child documents don't support builds.
 
-Task drafting and build queueing behave as follows:
+Task drafting and build queueing work as follows:
 
 - **What blocks Build plan:** An empty document, unresolved accepted comments, unfinished required investigations, or a plan marked **Draft** (see [Draft or ready to build](#draft-or-ready-to-build)). Clicking a blocked button jumps to the blocker.
 - **What doesn't block Build plan:** Open or reopened Decisions never block a build (see [Open decisions never block a build](#open-decisions-never-block-a-build)).
-- **Status badge:** The badge shows the current stage, such as **Queued**, **Preparing tasks**, **Building 3 of 8**, **Built**, or **Building changes…**. When a press ends without a build, or a first build fails, the badge reads **Build stopped** and offers **Build plan**, which presses it again. When a rebuild fails, the badge reads **Build failed** and offers **Retry**, which runs that rebuild again. A reason that names a button names the one beside it; a reason that a first build and a rebuild can share says to try again. When a blocker prevents a rebuild, the badge shows **Comments pending** or **Waiting to build**.
-- **Incremental rebuilds:** After a build completes, the badge counts unbuilt edits, such as **1 change ready** or **3 changes ready**. Click **Build** to queue a rebuild on the existing pull requests (PRs) without drafting tasks again.
+- **Status badge:** Shows the current stage, such as **Queued**, **Preparing tasks**, **Building 3 of 8**, **Built**, or **Building changes…**. If a click ends without a build or a first build fails, the badge reads **Build stopped** with **Build plan**. If a rebuild fails, it reads **Build failed** with **Retry**. When a blocker prevents a rebuild, it reads **Comments pending** or **Waiting to build**.
+- **Incremental rebuilds:** After a build completes, the badge counts unbuilt edits (for example, **1 change ready** or **3 changes ready**). Click **Build** to queue a rebuild on the existing pull requests (PRs) without drafting tasks again.
 - **Deduplication:** Concurrent **Build plan** clicks start one drafting turn or return the active build rather than duplicating it.
 
 ### Build plan while the session sleeps
 
-When you click **Build plan** and the document's session (its Planner) isn't running, you don't need to click again. Chopin asks the pool for one runner, keeps your click in storage, and builds once the session runs:
+When you click **Build plan** while the document's Planner isn't running, Chopin requests a pool runner, stores your click, and starts the build after the session connects:
 
-1. The badge reads **Queued**. The **Build** tab says where the session stands, such as **Waiting for a machine, 2nd in line**.
-2. After the session starts, Chopin drafts the tasks and queues the build as your request, on your AI accounts. Your page doesn't need to stay open.
-3. The badge moves on to **Preparing tasks**, then **Building**.
+1. The badge reads **Queued**. The **Build** tab shows queue status, such as **Waiting for a machine, 2nd in line**.
+2. After the session starts, Chopin drafts the tasks and queues the build under your AI accounts. You don't need to keep the page open.
+3. The badge advances to **Preparing tasks**, then **Building**.
+
+To confirm that a kept click is waiting, open the **Build** tab and check that its card reads **Queued**. An MCP `build_plan` call behaves the same way and returns `held`; `read_implementation` reports its live status (see [Start a build with `build_plan`](mcp-tools.md#start-a-build-with-build_plan)).
 
 A kept click follows these rules:
 
-- **One build per click:** Clicking **Build plan** again while a click is kept, from another tab or by another writer, joins the kept click instead of starting a second build. If anyone starts a build after your click, that build is the one your click asked for, and Chopin doesn't start a second one.
-- **The revision you clicked:** A kept click builds the document as it was when you clicked. If the document changes before its tasks are drafted, the click ends and says so. A click on the changed document replaces the kept one.
-- **Restarts and deploys:** The click survives a server restart or a zero-downtime deploy. The server that takes over asks for the runner again and carries on.
-- **Time limit:** A kept click whose tasks haven't started drafting an hour after the click ends.
-- **Signing out everywhere:** When Chopin handles your click, it records the time on the database's clock and your sign-out generation, a count that grows with each sign-out everywhere, so no clock decides what follows. It does this before it checks your sign-in again for the Build, and it checks that sign-in once more as it keeps the click. A sign-out everywhere that lands after your click, before it's kept, ends the click at once. If you're signed out everywhere after your click, the click ends without a build: nothing is queued, so no machine gets tokens for it. The build is recorded only in a database write that reads your sign-out everywhere itself, so a sign-out that lands at any moment before the build is recorded ends the click too. This holds even if you sign in again before the Planner attaches, and whether the sign-out comes before its tasks are drafted or while they draft. Chat says: **This build didn't start because you signed out everywhere after pressing Build. Press Build again to start it.** A click you make after signing in again builds as usual.
-- **Signing out of one browser:** Signing out of the browser you clicked in doesn't end the click. You keep your access, so the build starts once the Planner attaches.
-- **A click kept by an earlier release:** A click kept before Chopin recorded when each click was made counts as made before any sign-out everywhere. If you were ever signed out everywhere, it ends without a build, with the same Chat line. Otherwise it builds as before.
-- **A draft that stops answering:** Once Chopin is drafting a kept click's tasks, the draft may take as long as it needs while it keeps producing output. If it produces nothing for 10 minutes, Chopin stops the draft and the click ends with **Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. Select Build plan to try again.** The draft stops even when its session never answered at all, so Chat takes the next message, and the next **Build plan** drafts afresh. A restart doesn't lose this limit: the server that takes over times the draft again.
-- **Cancel:** Click **Cancel** beside the **Queued** badge, or **Cancel build** in the **Build** tab. Any writer can cancel a kept click. Cancelling also gives up the runner request, unless a Chat message or a saved answer still waits for the Planner. If the build has already started, **Cancel build** says so; select **Stop** on the build instead.
-- **A reason for every end without a build:** Chat and the badge say why, for example **Build didn’t start: it waited an hour without starting. Select Build plan once this session is running.** A cancel names who cancelled. Other reasons include a document that changed after the click, losing write access to the repository, an archived document, a blocker such as accepted comments, and a draft that saved no tasks.
-- **Refused at once:** Chopin keeps nothing in two cases:
-  - Nothing would ever start the session: the pool has no runner for it, or, on a server without a pool, no agent client is connected. The badge then reads **Build stopped** and says who can add one.
-  - Your sign-in ended while the click was being kept. Chopin says **You were signed out of Chopin as you pressed Build plan. Sign in again, then select Build plan.**
+- **One build per click:** Clicking **Build plan** again while a click is kept (from another tab or another writer) joins the kept click instead of queueing a second build. If someone starts a build after your click, that build satisfies your click.
+- **Revision match:** A kept click builds the exact revision you clicked. If the document changes before tasks start drafting, the click ends and reports why; clicking again on the new revision replaces it.
+- **Restarts and time limit:** Kept clicks survive server restarts and zero-downtime deploys. A kept click expires if task drafting hasn't started within one hour.
+- **Stalled drafting:** After Chopin starts drafting a kept click's tasks, the draft can run as long as it produces output. If it produces nothing for 10 minutes (tracked across restarts), Chopin stops the draft, ends the click with **Build didn’t start: Chopin stopped answering while drafting tasks; nothing was built. Select Build plan to try again.**, and frees Chat for the next message.
+- **Cancelling:** Any writer can click **Cancel** beside the **Queued** badge, or **Cancel build** in the **Build** tab, releasing the runner request unless a Chat message or saved answer still waits for the Planner. If the build already started, click **Stop** on the build instead.
+- **End notices:** Chat and the badge always state why a click ended without a build — for example, **Build didn’t start: it waited an hour without starting. Select Build plan once this session is running.** Cancels name who cancelled; other reasons include document edits, lost write access, archiving, blockers, or drafting zero tasks.
+- **Immediate refusal:** Chopin refuses without keeping the click when no runner or agent client can start the session (badge reads **Build stopped** and says who can add one), or if your sign-in ends while keeping it (**You were signed out of Chopin as you pressed Build plan. Sign in again, then select Build plan.**).
 
-To confirm that a kept click is waiting, open the **Build** tab: its card reads **Queued** with where the session stands. An MCP `build_plan` call is kept the same way and answers `held`; `read_implementation` then reports how it stands (see [Start a build with `build_plan`](mcp-tools.md#start-a-build-with-build_plan)).
+#### Sign-out behavior for kept clicks
 
-### Running builds on the pool
+- **Signing out everywhere:** Chopin records the database-clock timestamp and your sign-out generation before rechecking your sign-in and saving the click. Signing out everywhere after clicking — before the click is kept, before tasks draft, while tasks draft, or at any moment before the build commits — cancels the click so no machine receives tokens, even if you sign in again before the Planner attaches. Chat posts: **This build didn't start because you signed out everywhere after pressing Build. Press Build again to start it.** Clicks made after signing back in work normally.
+- **Signing out of one browser:** Signing out of a single browser leaves your access intact, so the build still starts after the Planner attaches.
+- **Clicks from earlier releases:** Any kept click recorded without a click timestamp counts as preceding any sign-out everywhere; if you ever signed out everywhere, it ends with the same Chat notice.
 
-Verify that accepted comments are resolved, required investigations are complete, and the plan isn't marked **Draft**, then start the build:
+<a id="running-builds-on-the-pool"></a>
+
+### Run builds on the pool
+
+Confirm that accepted comments are resolved, required investigations are finished, and the plan isn't marked **Draft**, then start the build:
 
 - Click **Build plan** (or call MCP `build_plan`). Chopin drafts tasks if needed and queues the build on the hosted runner pool (see [Hosted runner pool](chopin-cli.md#the-pool)).
 
 After you start a build, Chopin runs it in this order:
 
-1. The pool runner clones from GitHub—the plan's recorded commit from `record_plan_source`, or else the default branch head. If the recorded commit is missing on GitHub, Chopin refuses with `"Push it, or rebuild the plan."`
-2. A document's builds run on its leased pool runner within that VM's capacity. Extra builds wait in line and start in turn by person. Chopin shows **Starts when a machine is free** and adds the number of builds ahead, such as **(2 ahead)**, if any. MCP returns `queued` with `position` and `machine: "Chopin pool"`, and `read_implementation` returns the same as `waiting`.
-   - **Beside the Planner:** On a runner whose `chopin` connector holds the document's work under one budget, the build starts beside the Planner, whatever their sizes, and the two share the runner's memory. If memory runs out, the kernel ends the build first, unless the build lowered its own out-of-memory score, and it reclaims the Planner's memory last. Only this document's work shares that runner. The two bullets below apply only to a runner whose connector doesn't do that.
-   - **When the Planner holds the room:** On a runner whose memory fits the document's Planner or a build but not both, the build waits for the Planner to stop. A Planner that is idle with its latest reply saved stops at once, and the build starts; the Planner starts again the next time you use it. While the Planner is replying, Chopin shows **Starts when this document's Planner finishes its reply. They share one machine, and the Planner starts again the next time you use it**, and MCP adds `waitingForPlanner: { "replying": true }`. Otherwise it shows **Starts when this document's Planner stops**, with the same second sentence, and MCP adds `waitingForPlanner: {}`.
-   - **When the Planner kept unsaved files:** A Planner whose latest reply left files only on its machine (files it changed there, not your repository) keeps its room until a later reply saves them. If you need those files, send the Planner a message now: its next reply may save them, and then the build starts. Or select **Stop** on the build. Chopin shows **Starts when this document's Planner saves the files its last reply left on its machine. Its next reply may save them: send it a message now if you need them, or stop the build. Its machine stops taking work by TIME, or sooner if it's lost; files still unsaved when it then closes are dropped, and the build moves to another machine**, where `TIME` is your local time 12 hours after the runner was leased. TIME is when the runner's life ends, not a promise that the files are kept until then: the runner can close sooner, for example when its VM is lost, and it closes once its last reply there is done, dropping what is still unsaved. MCP adds `waitingForPlanner: { "unsaved": true, "closingBy": "…" }`, with `closingBy` as an ISO 8601 time. The runner's 4-hour release for unsaved files doesn't apply while the build waits, because the build counts as work on the runner.
+1. The pool runner clones from GitHub — the plan's recorded commit from `record_plan_source`, or else the default branch head. If the recorded commit isn't on GitHub, Chopin refuses with `"Push it, or rebuild the plan."`
+2. Builds run on the document's leased pool runner within that VM's capacity. Extra builds wait in line in turn by person, showing **Starts when a machine is free** (plus the queue count such as **(2 ahead)**); MCP returns `queued` with `position` and `machine: "Chopin pool"`, and `read_implementation` reports the same as `waiting`.
 3. Inside the sandbox, the coding agent receives a run-scoped MCP server exposing only `read_implementation` and the task lifecycle tools (`start_implementation`, `start_task`, `block_task`, `report_pr`, `complete_task`, `report_verification`, and `request_revision`). It implements ready tasks, opens reviewable PRs crediting the starter, and submits whole-graph verification.
 
-The starter can select **Stop** on the build at any time, including while it is queued. `#task-TASK_ID` links (where `TASK_ID` is a task identifier) open the **Build** tab with that task expanded.
+The starter can select **Stop** on a build at any time, including while queued. `#task-TASK_ID` links (where `TASK_ID` is a task identifier) open the **Build** tab with that task expanded.
+
+#### How builds share a runner with the Planner
+
+- **Shared memory budget:** On runners whose connector manages the document's work under one budget, the build runs alongside the Planner and shares the runner's memory. Under memory pressure, the kernel stops the build first (unless the build lowered its own out-of-memory score) and protects the Planner's memory last. Only that document's work shares the runner.
+- **Older connectors without shared budgets:** If the runner's memory fits only the Planner or the build, the build waits for the Planner to stop. An idle Planner whose latest reply is saved stops right away and restarts the next time you use it. While the Planner replies, Chopin shows **Starts when this document's Planner finishes its reply. They share one machine, and the Planner starts again the next time you use it** (`waitingForPlanner: { "replying": true }`); otherwise it shows **Starts when this document's Planner stops** (`waitingForPlanner: {}`).
+- **Unsaved Planner files:** If the Planner's latest reply left unsaved files on its machine (changed machine files, not your repository), it keeps the runner until a later reply saves them. Send the Planner a message if you need those files, or click **Stop** on the build. Chopin shows **Starts when this document's Planner saves the files its last reply left on its machine. Its next reply may save them: send it a message now if you need them, or stop the build. Its machine stops taking work by TIME, or sooner if it's lost; files still unsaved when it then closes are dropped, and the build moves to another machine**, where `TIME` is 12 hours after runner lease in your local time.
+
+  `TIME` is the runner's maximum lifetime, not a retention guarantee: the runner can close earlier if the VM is lost, and drops unsaved files after its last reply finishes. MCP adds `waitingForPlanner: { "unsaved": true, "closingBy": "ISO_TIMESTAMP" }` (where `ISO_TIMESTAMP` is the runner's closing deadline in ISO 8601 UTC). The 4-hour idle release for unsaved files doesn't apply while a build waits.
 
 ### How builds end and recover
 
 When a claimed build ends, Chopin releases the graph lock and unlocks the document. The following table summarizes each build outcome (where `LOGIN` is the starter's GitHub login):
 
-| Outcome                  | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Built**                | All tasks completed and whole-graph verification passed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| **Stopped by @LOGIN**    | Stopped manually; existing commits and PRs stay intact.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **Blocked**              | Agent recorded a task blocker and ended its turn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| **Build failed**         | Run errored, its pool VM stayed unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes), or its VM's `chopin` connector started again without the build: it ends once the VM has been connected again for a minute and the build's old connection has gone 90 seconds unheard, saying the machine running it stopped. A build that ran out of memory on its runner reads "Ran out of memory: its machine's memory was full, so chopin stopped it. Start it again; if it runs out again, ask whoever runs this Chopin server for larger runners." |
-| **Returned for changes** | Agent called `request_revision` so the plan can be revised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Outcome                  | Meaning                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Built**                | All tasks completed and whole-graph verification passed.                                                                                                                                                                                                                                                                                                                                                        |
+| **Stopped by @LOGIN**    | Stopped manually; existing commits and PRs stay intact.                                                                                                                                                                                                                                                                                                                                                         |
+| **Blocked**              | Agent recorded a task blocker and ended its turn.                                                                                                                                                                                                                                                                                                                                                               |
+| **Build failed**         | Run errored, its pool VM stayed unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes), or its connector restarted without the build (ending after 1 minute reconnected and 90 seconds unheard). An out-of-memory build shows `"Ran out of memory: its machine's memory was full, so chopin stopped it. Start it again; if it runs out again, ask whoever runs this Chopin server for larger runners."` |
+| **Returned for changes** | Agent called `request_revision` so the plan can be revised.                                                                                                                                                                                                                                                                                                                                                     |
 
 Build duration, Planner handoffs, and boundaries follow these rules:
 
-- **No fixed time limit:** Builds run until finished, stopped, failed, or unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes; configurable from 1 second to 60 minutes). Pool runners renew GitHub App tokens, MCP tokens, and AI launches automatically, surviving brief server restarts (`503` triggers retries).
-- **Failure handoff to the Planner:** When a build ends blocked, failed, unfinished, or returned for changes (or a rebuild fails), Chopin posts a one-line summary in Chat. Chopin asks the Planner to explain the result and recommend next steps without starting a new build. If the Planner is asleep, Chopin waits until it attaches after another request. This handoff doesn't start a runner. Manual stops and successes trigger no handoff.
-- **Where a build works:** The agent's repository is its own clone in the run's sandbox, and it adds extra worktrees in a folder beside it. The build's prompt names both paths, and `CHOPIN_RUN_WORKTREES` holds the worktrees folder, so tools and hooks can find it without parsing the prompt.
-- **Known limits:** Only ACP-compatible agents are supported, the agent schedules ready tasks from the graph, reported PRs always wait for human review, and mid-build blockers don't auto-resume.
+- **No fixed time limit:** Builds run until finished, stopped, failed, or unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes; range 1 second to 60 minutes). Pool runners renew GitHub App tokens, MCP tokens, and AI launches automatically, surviving brief server restarts (`503` triggers retries).
+- **Failure handoff to the Planner:** When a build ends blocked, failed, unfinished, or returned for changes (or a rebuild fails), Chopin posts a one-line summary in Chat and asks the Planner to explain the result and suggest next steps without starting a new build. If the Planner is asleep, Chopin waits for its next attachment instead of starting a runner. Manual stops and successes trigger no handoff.
+- **Working directories:** The agent works in its own clone inside the run's sandbox and adds extra worktrees in a sibling directory named by both the build prompt and `CHOPIN_RUN_WORKTREES`.
+- **Known limits:** Only ACP-compatible agents are supported, the agent schedules ready tasks from the graph, reported PRs wait for human review, and mid-build blockers don't auto-resume.
 
 ## Draft or ready to build
 
 A document's plan can be marked **draft** or **ready** to build (unmarked plans build normally):
 
 - **Who marks it:** The Planner (`set_plan_state`), any repository writer (**Mark ready…** or **Convert to draft…** in the **Build** view), or `/mcp` (`set_plan_state`).
-- **Revision-scoped:** A `ready` mark applies only to its exact document revision; any subsequent edit turns it back to `draft` until marked ready again.
-- **Build gate:** Draft plans refuse all builds under the document lock (`not-ready` with `blockers`). Converting to `draft` while a build is queued, starting, or running is refused with `building`.
-- **Member draft hold:** After a person clicks **Convert to draft**, neither the Planner nor an agent MCP token can mark it `ready` (`member-draft`) until a person marks it ready or asks the Planner to in Chat or Decisions.
+- **Revision-scoped:** A `ready` mark applies only to its exact document revision; any subsequent edit reverts it to `draft` until marked ready again.
+- **Build gate:** Draft plans refuse all builds under the document lock (`not-ready` with `blockers`). Converting to `draft` while a build is queued, starting, or running fails with `building`.
+- **Member draft hold:** After a person clicks **Convert to draft**, neither the Planner nor an agent MCP token can mark it `ready` (`member-draft`) until a person marks it ready or asks the Planner in Chat or Decisions.
 - **Auto re-check after human edits:** 30 seconds after a person edits a ready plan, Chopin asks the Planner once (at most once per revision and every 5 minutes) to review and re-mark ready or revise.
 
 ## Which model a build runs
 
-Every build reads the document's Chat model and reasoning-level choice when claimed (`modelChoice`, or `{}` if unset; see [Choosing the model and reasoning level](hosted-agent.md#choosing-the-model-and-reasoning-level)). Before prompting, the connector applies `model` and `thought_level` through ACP `session/set_config_option` (`apps/connector/src/build-model.ts`), falling back to the agent's default if the starter's AI accounts don't offer that model without carrying an incompatible thinking level to the fallback model.
+Every build reads the document's Chat model and reasoning-level choice when claimed (`modelChoice`, or `{}` if unset; see [Choosing the model and reasoning level](hosted-agent.md#choosing-the-model-and-reasoning-level)). Before prompting, the runner applies `model` and `thought_level` over ACP `session/set_config_option`. If the starter's AI accounts don't offer that model, the runner falls back to the agent's default without carrying an incompatible thinking level onto the fallback model.
 
 ## Open decisions never block a build
 
@@ -123,12 +130,10 @@ Every call after `start_implementation` requires a unique `idempotencyKey` and t
 
 ## When a model provider asks to wait
 
-Unattended builds and investigations on Chopin's AI accounts wait out provider `Retry-After` pauses for up to 10 minutes (`httpIdleTimeoutMs`). Longer waits or other provider errors end the run with a classified reason (rate limit, quota, auth refused, unavailable, too large, output limit, model refusal, or other failure), HTTP status, provider and model, and `retryAt`—never raw upstream text. Chopin disables **Retry** and **Build plan** until `retryAt` (shown on each reader's clock) and passes `retryAt` to the Planner handoff.
+Unattended builds and investigations on Chopin's AI accounts wait out provider `Retry-After` pauses for up to 10 minutes. Longer waits or other provider errors end the run with a classified reason (rate limit, quota, auth refused, unavailable, too large, output limit, model refusal, or other failure), HTTP status, provider and model, and `retryAt` — never raw upstream text. Chopin disables **Retry** and **Build plan** until `retryAt` (shown on each reader's clock) and passes `retryAt` to the Planner handoff.
 
-## Verify changes locally
+## What's next
 
-To run the build launcher and connector end-to-end specs, run:
-
-```bash
-bun run e2e e2e/implementation-launcher.e2e.ts e2e/connector.e2e.ts
-```
+- Follow the build workflow for coding agents in the [implementing-chopin-plans skill](../skills/implementing-chopin-plans/SKILL.md).
+- Look up MCP build tool inputs and responses in [Chopin MCP tool reference](mcp-tools.md).
+- Run codebase investigations before building with [Codebase investigations](investigations.md).
