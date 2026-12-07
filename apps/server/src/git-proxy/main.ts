@@ -11,6 +11,7 @@ import { createPublicKey, type KeyObject } from "node:crypto";
 import { RemoteGitAccess } from "./access";
 import { InternalClient } from "./internal";
 import { ProxyInstallationTokens } from "./installation-tokens";
+import { createLfsBatchHandler } from "./lfs";
 import { createReceivePackHandlers } from "./receive-pack";
 import { MAX_PUSH_BYTES } from "./receive-pack-wire";
 import { RemoteDocumentRefs } from "./refs-client";
@@ -248,6 +249,9 @@ async function main() {
 		tokens,
 		upstream,
 		write,
+		lfs: {
+			batch: createLfsBatchHandler({ access, tokens, upstream }),
+		},
 	});
 	let listening = Bun.serve(proxyServeOptions(settings, request => proxy.fetch(request)));
 	console.info(`chopin: the git proxy listens on ${settings.host}:${listening.port}`);

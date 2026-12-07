@@ -20,7 +20,8 @@ export type UpstreamEndpoint =
 	| "info/refs?service=git-upload-pack"
 	| "git-upload-pack"
 	| "info/refs?service=git-receive-pack"
-	| "git-receive-pack";
+	| "git-receive-pack"
+	| "info/lfs/objects/batch";
 
 export type UpstreamRequest = {
 	method: "GET" | "POST";
