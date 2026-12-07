@@ -53,7 +53,7 @@ import type { Server } from "bun";
 import type { BuildRequest, HeldBuild } from "@chopin/protocol/implementation";
 import type { HostedAuth } from "../auth/routes";
 import type { KeyedInvocation } from "./invoke";
-import type { Orchestrated } from "../chat/service";
+import type { InvokedEntry, Orchestrated } from "../chat/service";
 import type { GitHubUser, Repository as GitHubRepository } from "../github/client";
 import type { AuthenticatedSession } from "../auth/session";
 import { signOutGeneration } from "../auth/session";
@@ -117,6 +117,11 @@ export type HostedCaller = {
 	 */
 	standing?: () => Promise<"standing" | "ended" | "nobody">;
 	/**
+	 * The OAuth grant a token Chopin issued for `/mcp` names: an instruction kept for this caller
+	 * starts only while it still names them. None for any other credential.
+	 */
+	grant?: string;
+	/**
 	 * A launch's MCP token: the documents it may reach, in one repository, and how that
 	 * repository's access is read (with the machine's own grant) instead of `oauthToken`.
 	 */
@@ -157,6 +162,11 @@ export type PlannerInvocation = {
 	keyed?: KeyedInvocation;
 	/** Set when another document's `orchestrate` or `create_document` sent the instruction. */
 	orchestrated?: Orchestrated;
+	/**
+	 * For an OAuth caller's own instruction: kept in line while a machine starts the document's
+	 * Planner instead of refused, and started only while the caller still stands (`Chat.InvokedEntry`).
+	 */
+	keep?: InvokedEntry["keep"];
 };
 
 export type ImplementationPersistence = { lease(): Lease };
@@ -868,6 +878,13 @@ export function hosted(
 		invoke: callbacks.invokePlanner
 			? {
 				async invoke(caller, input) {
+					// For a member's own instruction from an OAuth grant, which may be kept while a machine
+					// starts the Planner: when it was asked for on the database's clock, with its person's
+					// sign-out generation, both before their access and standing are read again, so a
+					// sign-out everywhere from then on keeps it from starting.
+					let keepable = caller.grant !== undefined && !caller.launch && input.as !== "system";
+					let asked = keepable ? await storedNow() : undefined;
+					let generation = keepable ? await signOutGeneration(auth.storage, caller.user.id) : 0;
 					let located = await locatedChannel(caller, input.id);
 					if (!located) return { kind: "refused", code: "document-unavailable" };
 					if (
@@ -890,6 +907,7 @@ export function hosted(
 					};
 					let deliver = async (keyed?: KeyedInvocation) => {
 						if (channel.archivedAt) return { kind: "refused", code: "document-archived" } as const;
+						let waiting = false;
 						let code = await callbacks.invokePlanner!({
 							channel,
 							repository,
@@ -899,6 +917,17 @@ export function hosted(
 							...(input.checkout === undefined ? {} : { checkout: input.checkout }),
 							...(input.as === "system" ? { system: true } : {}),
 							...(keyed ? { keyed } : {}),
+							...(asked && caller.grant
+								? {
+									keep: {
+										caller: { asked: asked.toISOString(), generation, grant: caller.grant },
+										stands: async () => await caller.standing?.() === "standing",
+										waiting: () => {
+											waiting = true;
+										},
+									},
+								}
+								: {}),
 						});
 						if (code === "planner-not-attached") {
 							let fullName = `${repository.owner}/${repository.name}`;
@@ -922,7 +951,9 @@ export function hosted(
 							return { kind: "refused", code, message: SYSTEM_TURNS_LIMITED } as const;
 						}
 						if (code) return { kind: "refused", code } as const;
-						return { kind: "invoked", document } as const;
+						return waiting
+							? { kind: "invoked", document, waiting: true } as const
+							: { kind: "invoked", document } as const;
 					};
 					if (input.idempotencyKey === undefined) return deliver();
 					if (!invocations) throw new Error("storage writer lease is unavailable");
@@ -966,6 +997,7 @@ export function hosted(
 					oauthToken: person.githubToken,
 					user: person.user,
 					scopes: person.scopes,
+					grant: person.grantId,
 					signal: request.signal,
 					standing: async () =>
 						(await auth.oauth?.current(person.grantId, auth.oauth.resource))?.user.id

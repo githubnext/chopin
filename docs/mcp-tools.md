@@ -49,7 +49,26 @@ The instruction appears under your GitHub handle and runs under normal Planner o
 - Otherwise, if you have an active browser sign-in on this server, Chopin claims ownership for you.
 - Without either, it returns `planner-owner-unavailable` and posts nothing.
 
-Under `HARNESS=remote`, an instruction attributed to you can request a pool runner. If no Planner can take it, Chopin returns `planner-not-attached`.
+Under `HARNESS=remote`, an instruction attributed to you can request a pool runner. Chopin waits up to 20 seconds for the runner's Planner. If it's still starting after that, what happens depends on how you call:
+
+- **With a token Chopin issued to your MCP client, while you're signed in to Chopin in a browser:** the instruction waits in the document's Chat, marked **starting the machine**, and runs once the Planner is ready. The result adds `"waiting": true` and a `message` that says so. If the machine doesn't start, or the instruction waits an hour, Chat says why and it doesn't run.
+- **Otherwise:** Chopin returns `planner-not-attached`, and you send it again in a moment.
+
+If the runner's start has already failed, or no runner can take the document, Chopin returns `planner-not-attached` either way.
+
+Before a waiting instruction runs, Chopin checks again that your client's access, that browser sign-in, and your write access still stand. If you signed out of that browser, signed out everywhere, or removed the client's access while it waited, Chat says it wasn't read, and nothing runs for it. Signing in again doesn't bring it back.
+
+For example, the following result says an instruction is waiting for its Planner:
+
+```json
+{
+	"id": "0198f7c2-4c1e-7a51-9d1b-2f6c3a8e5b10",
+	"title": "Release readiness",
+	"url": "https://chopin.example.com/documents/octo-org/score/release-readiness",
+	"waiting": true,
+	"message": "A machine is starting this document's Planner, so the instruction waits in its Chat and runs once the Planner is ready; if the machine doesn't start within an hour, Chat says why and the instruction doesn't run."
+}
+```
 
 For example, the following arguments hand the Planner an instruction under an idempotency key:
 
@@ -64,7 +83,7 @@ For example, the following arguments hand the Planner an instruction under an id
 The following rules apply to every instruction:
 
 - **Limits and `checkout`.** Instructions must be non-empty UTF-8 up to 64 KiB. Optional `checkout` applies only under `HARNESS=atomic` (Chopin verifies its Git `origin` matches the repository); other harnesses ignore it.
-- **Idempotency.** `idempotencyKey` (up to 128 characters, kept 7 days per user and document) waits until the instruction enters a turn or Chat's queue. Retrying the exact call returns the original result; changing fields returns `idempotency-conflict`. Refusals that post nothing free the key; an unconfirmed remote delivery returns `planner-unavailable` and locks the key so retries never double-send.
+- **Idempotency.** `idempotencyKey` (up to 128 characters, kept 7 days per user and document) waits until the instruction enters a turn or Chat's queue. Retrying the exact call returns the original document and posts nothing; a retry of a waiting instruction doesn't repeat `waiting`. Changing fields returns `idempotency-conflict`. Refusals that post nothing free the key; an unconfirmed remote delivery returns `planner-unavailable` and locks the key so retries never double-send.
 
 ### Send an automatic follow-up
 
@@ -100,18 +119,18 @@ Chopin counts a follow-up as delivered when its prompt reaches the Planner, not 
 
 Instead of a result, `invoke_planner` can return one of the following refusal codes:
 
-| Refusal code                                                          | Meaning                                                                                                                                                                                                                  |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `planner-not-attached`                                                | No Planner is attached to this document, or one didn't attach within 20 seconds while starting or reconnecting (send it again in a moment).                                                                              |
-| `planner-owner-unavailable`                                           | No Planner owner and no active browser sign-in for your account.                                                                                                                                                         |
-| `checkout-unverified`                                                 | Under `HARNESS=atomic`, the `checkout` you passed isn't a Git checkout whose `origin` matches the repository. You can leave `checkout` out.                                                                              |
-| `planner-unavailable`                                                 | Planner disabled, room closing, or unconfirmed keyed delivery.                                                                                                                                                           |
-| `planner-busy`                                                        | An automatic follow-up needs a free turn, and a turn is running.                                                                                                                                                         |
-| `queue-full`                                                          | 50 messages already wait in line for this document's Planner.                                                                                                                                                            |
-| `system-turn-forbidden`                                               | You aren't the document's creator (the parent's, for a child document) or the account that holds its Planner, so you can't send an automatic follow-up. Send it without `"as": "system"` to post it as your own message. |
-| `system-turn-limited`                                                 | The document and its child documents together have taken 10 automatic follow-ups in the last hour, or 10 already wait for their sleeping Planner. The `message` says when to try again.                                  |
-| `idempotency-conflict`                                                | `idempotencyKey` was already used with a different request.                                                                                                                                                              |
-| `document-archived` / `document-unavailable` / `repository-forbidden` | Archived, missing, or caller lacks write access.                                                                                                                                                                         |
+| Refusal code                                                          | Meaning                                                                                                                                                                                                                                                                                                                         |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `planner-not-attached`                                                | No Planner is attached to this document and none can wait for it: no runner can take the document, its start failed, its machine is reconnecting, or one is still starting after 20 seconds and the call can't wait (see [above](#hand-an-instruction-to-the-planner)). The `message` says which, and whether to send it again. |
+| `planner-owner-unavailable`                                           | No Planner owner and no active browser sign-in for your account.                                                                                                                                                                                                                                                                |
+| `checkout-unverified`                                                 | Under `HARNESS=atomic`, the `checkout` you passed isn't a Git checkout whose `origin` matches the repository. You can leave `checkout` out.                                                                                                                                                                                     |
+| `planner-unavailable`                                                 | Planner disabled, room closing, or unconfirmed keyed delivery.                                                                                                                                                                                                                                                                  |
+| `planner-busy`                                                        | An automatic follow-up needs a free turn, and a turn is running.                                                                                                                                                                                                                                                                |
+| `queue-full`                                                          | 50 messages already wait in line for this document's Planner.                                                                                                                                                                                                                                                                   |
+| `system-turn-forbidden`                                               | You aren't the document's creator (the parent's, for a child document) or the account that holds its Planner, so you can't send an automatic follow-up. Send it without `"as": "system"` to post it as your own message.                                                                                                        |
+| `system-turn-limited`                                                 | The document and its child documents together have taken 10 automatic follow-ups in the last hour, or 10 already wait for their sleeping Planner. The `message` says when to try again.                                                                                                                                         |
+| `idempotency-conflict`                                                | `idempotencyKey` was already used with a different request.                                                                                                                                                                                                                                                                     |
+| `document-archived` / `document-unavailable` / `repository-forbidden` | Archived, missing, or caller lacks write access.                                                                                                                                                                                                                                                                                |
 
 (`create_document` also returns `title-taken` if another document in the repository uses that title case-insensitively.)
 

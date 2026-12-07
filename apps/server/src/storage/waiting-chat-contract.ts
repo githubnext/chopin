@@ -36,6 +36,7 @@ export function waitingChatContract(name: string, factory: StorageFactory) {
 						focus: { channelId: "child", title: "Child" },
 						orchestrated: { source: "doc", from: "Whole app" },
 						invoked: true,
+						caller: { asked: "2026-12-07T00:00:00.000Z", generation: 4, grant: "g" },
 						repository: { id: "R", owner: "o", name: "n", defaultBranch: "main" },
 					}),
 				);
@@ -52,6 +53,7 @@ export function waitingChatContract(name: string, factory: StorageFactory) {
 					focus: { channelId: "child", title: "Child" },
 					orchestrated: { source: "doc", from: "Whole app" },
 					invoked: true,
+					caller: { asked: "2026-12-07T00:00:00.000Z", generation: 4, grant: "g" },
 					repository: { id: "R", owner: "o", name: "n", defaultBranch: "main" },
 				}));
 				await storage.chatQueue.delete(lease, channelId, "", "a");

@@ -1,0 +1,207 @@
+/**
+ * A member's `invoke_planner` instruction sent while a machine starts the document's Planner, from a
+ * caller who can be asked about again as it starts (an MCP caller's grant and Chopin login), waits
+ * in line for the Planner as a Chat message does, instead of being refused: it starts once, as the
+ * caller's request, when the Planner attaches, and only while the caller still stands then. A start
+ * that failed, a machine that is away, an automatic follow-up, or a caller who can't be asked about
+ * again is still refused, posting nothing.
+ */
+import { expect, test } from "bun:test";
+import { refusal } from "@chopin/protocol/reasons";
+
+import * as Chat from "./service";
+import { harness, installJobCleanup, reopened, until } from "./job.test-fixtures";
+
+import type { Chat as Wire } from "@chopin/protocol";
+import type { KeptCaller } from "./service";
+
+installJobCleanup();
+
+const ANA = { id: "U_ana", login: "ana" };
+const CALLER: KeptCaller = { asked: "2026-12-07T00:00:00.000Z", generation: 3, grant: "grant-ana" };
+
+/** The document's Planner is being started, as a machine is leased or boots for it. */
+function starting(h: ReturnType<typeof harness>): void {
+	h.context.plannerNotAttached = async () => refusal("still-starting");
+}
+
+/** Its Planner attaches: the line is told, as `resumeLine` tells it. */
+function attach(h: ReturnType<typeof harness>): void {
+	h.context.plannerNotAttached = undefined;
+	Chat.resume(h.context);
+}
+
+/** An MCP caller who can be asked about again, and what they were told. */
+function keeping(stands = true) {
+	let told = { waiting: 0, stands: 0 };
+	return {
+		told,
+		keep: {
+			caller: CALLER,
+			stands: async () => {
+				told.stands++;
+				return stands;
+			},
+			waiting: () => {
+				told.waiting++;
+			},
+		},
+	};
+}
+
+function entryOf(h: ReturnType<typeof harness>, id: string): Wire.Entry {
+	let found = h.chat.entries.find(entry => entry.id === id);
+	if (!found) throw new Error("not in the transcript");
+	return found;
+}
+
+function invoke(
+	h: ReturnType<typeof harness>,
+	entryId: string,
+	keep?: ReturnType<typeof keeping>["keep"],
+	notice?: string,
+) {
+	return Chat.invoke(h.context, ANA, "draft it", undefined, undefined, undefined, notice, {
+		entryId,
+		...(keep ? { keep } : {}),
+	});
+}
+
+test("an instruction sent while its machine starts waits in line, says so, and starts once, as its caller's request, when the Planner attaches", async () => {
+	let h = harness();
+	starting(h);
+	let asked: Array<[string, string | undefined, KeptCaller]> = [];
+	h.context.callerStands = async (userId, sessionId, caller) => {
+		asked.push([userId, sessionId, caller]);
+		return true;
+	};
+	let { keep, told } = keeping();
+	expect(await invoke(h, "e1", keep)).toBeUndefined();
+	expect(told).toEqual({ waiting: 1, stands: 1 });
+	expect(entryOf(h, "e1").queued).toMatchObject({ position: 1, machine: true });
+	expect([...h.line.rows.values()]).toEqual([
+		expect.objectContaining({ entryId: "e1", invoked: true, sessionId: "session", caller: CALLER }),
+	]);
+	await Bun.sleep(10);
+	expect(h.prompts).toEqual([]);
+	// Told twice, as a room hears it from the attachment and again from its runner.
+	attach(h);
+	Chat.resume(h.context);
+	await until(() => h.prompts.length === 1);
+	await Bun.sleep(10);
+	expect(h.prompts).toEqual(["@ana: draft it"]);
+	expect(asked).toEqual([["U_ana", "session", CALLER]]);
+	expect(entryOf(h, "e1").queued?.position).toBeUndefined();
+});
+
+test("the same instruction sent again while it waits posts nothing, and it still starts once", async () => {
+	let h = harness();
+	starting(h);
+	h.context.callerStands = async () => true;
+	let first = keeping();
+	let again = keeping();
+	expect(await invoke(h, "e1", first.keep)).toBeUndefined();
+	expect(await invoke(h, "e1", again.keep)).toBeUndefined();
+	expect(again.told.waiting).toBe(1);
+	expect(h.chat.entries.map(entry => entry.id)).toEqual(["e1"]);
+	expect(h.chat.queue.map(item => item.entry)).toEqual(["e1"]);
+	attach(h);
+	await until(() => h.prompts.length === 1);
+	await Bun.sleep(10);
+	expect(h.prompts).toEqual(["@ana: draft it"]);
+});
+
+test("a caller whose grant or sign-in ended while it waited has it let go as the Planner attaches, saying so, and no turn starts", async () => {
+	let h = harness();
+	starting(h);
+	h.context.callerStands = async () => false;
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	attach(h);
+	await until(() => h.chat.queue.length === 0);
+	await Bun.sleep(10);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.entries.at(-1)?.text).toBe(
+		"chopin did not read @ana's message: its sender's Chopin sign-in, or the access of the MCP "
+			+ "client that sent it, ended while it waited for the Planner's machine.",
+	);
+	expect([...h.line.rows.values()]).toEqual([]);
+});
+
+test("a caller who can't be asked about now holds it, and one no process can ask about never starts", async () => {
+	let h = harness();
+	starting(h);
+	let answer: boolean | undefined = undefined;
+	h.context.callerStands = async () => answer;
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	attach(h);
+	await until(() => entryOf(h, "e1").queued?.held === true);
+	expect(h.prompts).toEqual([]);
+	expect(h.chat.queue.map(item => item.entry)).toEqual(["e1"]);
+	// Kept through a restart into a process that can't ask about its caller: it never starts.
+	let next = await reopened(h);
+	expect(next.chat.queue.map(item => item.caller)).toEqual([CALLER]);
+	next.context.callerStands = undefined;
+	attach(next);
+	await until(() => next.chat.queue.length === 0);
+	await Bun.sleep(10);
+	expect(next.prompts).toEqual([]);
+});
+
+test("a failed start, a machine that is away, no machine, an automatic follow-up, an orchestrated instruction, or a caller who can't be asked about again is still refused, posting nothing", async () => {
+	let refusals = [
+		refusal("cant-start", "its machine didn't boot"),
+		refusal("start-stalled"),
+		refusal("pool-start-paused"),
+		refusal("no-machine"),
+	];
+	for (let refused of refusals) {
+		let h = harness();
+		h.context.plannerNotAttached = async () => refused;
+		let { keep, told } = keeping();
+		expect(await invoke(h, "e1", keep), refused.reason).toBe("planner-not-attached");
+		expect(told, refused.reason).toEqual({ waiting: 0, stands: 0 });
+		expect(h.chat.entries).toEqual([]);
+		expect([...h.line.rows.values()]).toEqual([]);
+	}
+	let h = harness();
+	starting(h);
+	// No caller to ask about again.
+	expect(await invoke(h, "e1")).toBe("planner-not-attached");
+	// An automatic follow-up.
+	expect(await invoke(h, "e2", keeping().keep, "Automatic follow-up requested by @ana."))
+		.toBe("planner-not-attached");
+	// Another document's orchestration.
+	expect(
+		await Chat.invoke(h.context, ANA, "draft it", undefined, undefined, undefined, undefined, {
+			entryId: "e3",
+			keep: keeping().keep,
+			orchestrated: { source: "other", from: "Other" },
+		}),
+	).toBe("planner-not-attached");
+	// Sent from no Chopin login.
+	h.context.claimantSessionId = undefined;
+	expect(await invoke(h, "e4", keeping().keep)).toBe("planner-not-attached");
+	// A caller whose standing ended as it was to be kept.
+	h.context.claimantSessionId = "session";
+	let ended = keeping(false);
+	expect(await invoke(h, "e5", ended.keep)).toBe("planner-not-attached");
+	expect(ended.told).toEqual({ waiting: 0, stands: 1 });
+	expect(h.chat.entries).toEqual([]);
+	expect([...h.line.rows.values()]).toEqual([]);
+});
+
+test("a machine that didn't start ends it as failed, and no Planner that attaches afterwards starts it", async () => {
+	let h = harness();
+	starting(h);
+	h.context.callerStands = async () => true;
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	h.context.plannerNotAttached = async () => refusal("cant-start", "its machine didn't boot");
+	Chat.resume(h.context);
+	await until(() => h.chat.queue.length === 0);
+	expect(h.chat.entries.at(-1)).toMatchObject({
+		turnFailure: { kind: "error", code: "machine-didnt-start", request: "e1" },
+	});
+	attach(h);
+	await Bun.sleep(20);
+	expect(h.prompts).toEqual([]);
+});

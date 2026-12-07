@@ -166,6 +166,7 @@ import { JobService } from "./jobs/service";
 import { DocumentSummaryCoordinator } from "./jobs/summary-coordinator";
 import {
 	invokeRouted,
+	keptCallerStands,
 	mayInvokeSystem,
 	SYSTEM_TURN_FORBIDDEN,
 	SYSTEM_TURNS_LIMITED,
@@ -1161,6 +1162,8 @@ function conversation(
 			: {}),
 		writes: (userId, sessionId, handle) => memberWrites(repository, userId, sessionId, handle),
 		signedIn: (userId, sessionId) => senderSignedIn(storage, userId, sessionId, new Date()),
+		// An MCP caller's instruction kept for its machine starts only while its caller still stands.
+		callerStands: keptCallerStands(hostedAuth),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
 			? {

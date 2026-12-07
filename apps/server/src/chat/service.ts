@@ -82,6 +82,7 @@ import { type Announcer, createNotices } from "./notices";
 import { MAX_QUEUED_MESSAGES, QUEUE_FULL, type Steering, steering } from "./steering";
 import {
 	fromEntries,
+	type KeptCaller,
 	leave,
 	type LetGo,
 	placeOf,
@@ -117,7 +118,7 @@ import {
 } from "../harness/remote/handed-turns";
 import type { JsonValue, PlannerDecidedCall } from "../storage/model";
 import type { Job, JobOutcome } from "../conversation-plan/jobs";
-export type { LetGo } from "./message-queue";
+export type { KeptCaller, LetGo } from "./message-queue";
 export type { Announcer, NoticeInput } from "./notices";
 export { QUEUE_FULL } from "./steering";
 export type { MemberEntry };
@@ -2246,6 +2247,17 @@ export type Room = {
 	 * about to start again (`SignedIn`). Absent where nothing keeps sign-ins: it starts as any other.
 	 */
 	signedIn?: (userId: string, sessionId: string | undefined) => Promise<SignedIn>;
+	/**
+	 * Whether the caller of an MCP instruction kept while a machine started the Planner still stands,
+	 * asked as it is about to start its turn (`KeptCaller`): `false` lets it go, saying why, and
+	 * `undefined`, where it could not be asked, holds it as `writes` does. Absent, such an instruction
+	 * never starts.
+	 */
+	callerStands?: (
+		userId: string,
+		sessionId: string | undefined,
+		caller: KeptCaller,
+	) => Promise<boolean | undefined>;
 	activeOwner?: () => Promise<ActiveOwnerBinding | undefined>;
 	/** Saves the Chat. */
 	persist: (chat?: () => Pick<Chat, "entries" | "initiativePaused">) => Promise<void>;
@@ -3477,6 +3489,13 @@ const GITHUB_REFUSED_SINCE =
 	"GitHub refused its sender's sign-in after a restart stopped its reply.";
 
 /**
+ * Why an MCP caller's instruction kept for its machine is let go as it would start: the caller's
+ * Chopin sign-in, or the MCP client's access it was sent with, ended while it waited.
+ */
+const CALLER_ENDED = "its sender's Chopin sign-in, or the access of the MCP client that sent it, "
+	+ "ended while it waited for the Planner's machine.";
+
+/**
  * Why a message a restart sent back is let go when, just before its prompt goes out, whether its
  * sender is still signed in can't be confirmed.
  */
@@ -3583,6 +3602,14 @@ export type InvokedEntry = {
 	delivered?: (outcome: Reached) => void;
 	/** Set when another document's orchestration sent the instruction. */
 	orchestrated?: Orchestrated;
+	/**
+	 * For a member's instruction whose caller can be asked about again when it starts (an MCP
+	 * caller's grant and Chopin login): one sent while a machine starts the document's Planner waits
+	 * in line for it (`Queued.machine`), as a Chat message does, instead of being refused. `stands`
+	 * reads the caller's standing again just before it is kept, `caller` is kept with it for its start
+	 * to read again (`callerStands`), and `waiting` is told once it waits.
+	 */
+	keep?: { caller: KeptCaller; stands: () => Promise<boolean>; waiting: () => void };
 };
 
 /**
@@ -3676,14 +3703,28 @@ export async function invoke(
 		if (!context.config.agent || chat.closed || context.rootChannelId) {
 			return "planner-unavailable" as const;
 		}
-		if (await context.plannerNotAttached?.()) return "planner-not-attached" as const;
+		// With no machine to take it, the instruction is refused. A member's own instruction sent while
+		// a machine starts the Planner, which a member's instruction asks for, from a caller who can be
+		// asked about again as it starts (`keep`), from the Chopin login it was sent from, waits in line
+		// for it instead, as a Chat message does (`Queued.machine`). A start that failed, or a machine
+		// that is away, still refuses it.
+		let unattached = await context.plannerNotAttached?.();
+		let keep = unattached && notice === undefined && !invoked.orchestrated
+				&& context.claimantSessionId !== undefined && startsMachine(unattached)
+			? invoked.keep
+			: undefined;
+		if (unattached && !keep) return "planner-not-attached" as const;
+		// Its caller's grant and login are read again last before it is kept.
+		if (keep && !await keep.stands()) return "planner-not-attached" as const;
 		let verified: string | undefined;
 		if (checkout !== undefined && context.config.harness === "atomic") {
 			verified = await verifiedCheckout(context.repository, checkout);
 			if (!verified) return "checkout-unverified" as const;
 		}
 		try {
-			await resolveOwner(context.auth, context.repository, room, claimant(context));
+			// One kept for its machine finds its owner as its turn starts, as a waiting message does: under
+			// a remote harness only the Planner's attachment takes ownership.
+			if (!keep) await resolveOwner(context.auth, context.repository, room, claimant(context));
 		} catch {
 			return "planner-owner-unavailable" as const;
 		}
@@ -3751,17 +3792,19 @@ export async function invoke(
 		// from it, is not started again: it reached, or will reach, a turn of its own.
 		if (posted?.queued) {
 			if (verified) rememberCheckout(room, verified);
+			if (posted.queued.machine && posted.queued.position !== undefined) keep?.waiting();
 			awaiting(chat, invoked.delivered)?.tell("reached");
 			settled?.();
 			return undefined;
 		}
 		let interrupt = invoked.orchestrated?.interrupt;
 		let own = behindOwn(chat, user.id);
-		let idle = !occupied(chat) && !own;
+		// One kept for its machine waits in line, given to no turn.
+		let idle = !keep && !occupied(chat) && !own;
 		// An orchestrated instruction that interrupts is never given to a turn mid-run.
 		// Nor is any given to a turn while the process stops: that turn may be cut off.
-		let steer = !idle && !interrupt && canSteer(context, user.id) && !lineAhead(chat) && !own
-			&& !chat.lining && !startsHeld;
+		let steer = !keep && !idle && !interrupt && canSteer(context, user.id) && !lineAhead(chat)
+			&& !own && !chat.lining && !startsHeld;
 		// The turn it may be given to, as checked now: a turn that starts while it is saved is not it.
 		let way = steer ? chat.steering : undefined;
 		if (!idle && !steer) {
@@ -3783,6 +3826,7 @@ export async function invoke(
 				...(focus ? { focus } : {}),
 				...(source ? { orchestrated: source } : {}),
 				invoked: true,
+				...(keep ? { caller: keep.caller } : {}),
 			}
 			: undefined;
 		let entry = posted;
@@ -3803,6 +3847,7 @@ export async function invoke(
 					...(steer ? { turnGiven: true as const } : {}),
 				};
 				if (item) lineUp(context, fresh, item);
+				if (keep) fresh.queued = { ...fresh.queued!, machine: true };
 				let row = idle && !source && lineStore(context)
 					? runningRow(
 						{ ...context, invokedBy: user.id },
@@ -3832,6 +3877,7 @@ export async function invoke(
 				entry = fresh;
 			} else if (item) {
 				lineUp(context, entry, item);
+				if (keep) entry.queued = { ...entry.queued!, machine: true };
 				try {
 					await saveRow(context, item);
 					await context.persist();
@@ -3897,6 +3943,7 @@ export async function invoke(
 			if (interrupt) interrupt(place(context, item, invoked.orchestrated!, started.promise));
 			else joinLine(context, item);
 			announce(server, room, entry);
+			keep?.waiting();
 			waiter?.tell("reached");
 		} else {
 			if (!posted) announce(server, room, entry);
@@ -7017,6 +7064,14 @@ async function startQueued(
 		let signedIn: SignedIn | undefined = sentBack && context.signedIn
 			? await context.signedIn(item.userId, item.sessionId).catch(() => undefined)
 			: "live";
+		// An MCP caller's instruction kept for its machine starts only while its caller still stands
+		// (`KeptCaller`), read last: never where that can't be asked.
+		let stands = !item.caller
+			|| (context.callerStands
+				? await context.callerStands(item.userId, item.sessionId, item.caller).catch(() =>
+					undefined
+				)
+				: false);
 		if (chat.closed) return "closed";
 		if (startsHeld) return "held";
 		// Edited, taken out or started by another call meanwhile: the line is read again.
@@ -7026,7 +7081,10 @@ async function startQueued(
 			await endWaitingForMachine(context, machineDidntStart(), value => value.id === entry.id);
 			continue;
 		}
-		if (writes === undefined || signedIn === undefined || signedIn === "pending") {
+		if (
+			writes === undefined || signedIn === undefined || signedIn === "pending"
+			|| stands === undefined
+		) {
 			// Who may edit, or whether GitHub refused them, could not be read yet: this sender's
 			// messages wait, and the others go on.
 			await hold(context, item);
@@ -7034,14 +7092,18 @@ async function startQueued(
 		}
 		release(context, item.userId);
 		chat.queue.splice(chat.queue.indexOf(item), 1);
-		if (writes === false || signedIn !== "live") {
+		if (writes === false || signedIn !== "live" || !stands) {
 			if (recovery) delete recovery.pending;
 			leave(entry);
 			announce(server, room, entry);
 			item.delivered?.("access");
 			settleItem(item);
 			reline(context);
-			let reason = writes === false ? NO_ACCESS : signedInReason(signedIn);
+			let reason = writes === false
+				? NO_ACCESS
+				: !stands
+				? CALLER_ENDED
+				: signedInReason(signedIn);
 			await postNotice(context, unread(item.handle, reason), undefined, ulid()).catch(err =>
 				console.error("[chat] could not say that a waiting message was not read:", err)
 			);

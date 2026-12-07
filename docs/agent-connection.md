@@ -65,7 +65,7 @@ In this handshake:
 - `DOCUMENT_ID_OR_URL` is the document UUID or Chopin document URL.
 - `REFUSAL_CODE` is Chopin's machine-readable refusal reason.
 
-Attaching requires write access and live Chopin sign-in; permissions recheck before each `start` or `turn` and every 5 minutes. One client holds a document at a time (`planner-attached`, close code `4409` otherwise, except same-account `resumable-sessions` takeover through `resume`). Clean `detach` holds ownership for `PLANNER_ATTACH_GRACE_MS` (2 minutes); unexpected drops with open questions hold indefinitely. While unattached, `@chopin` and `invoke_planner` wait up to 30 seconds if a pool runner is starting, then fail with `planner-not-attached` without queueing (inside a deploy handover window, requests wait for `resume`).
+Attaching requires write access and live Chopin sign-in; permissions recheck before each `start` or `turn` and every 5 minutes. One client holds a document at a time (`planner-attached`, close code `4409` otherwise, except same-account `resumable-sessions` takeover through `resume`). Clean `detach` holds ownership for `PLANNER_ATTACH_GRACE_MS` (2 minutes); unexpected drops with open questions hold indefinitely. While unattached, `@chopin` and `invoke_planner` wait up to 20 seconds if a pool runner is starting. After that, a Chat message waits in line for the Planner, and so does an `invoke_planner` instruction sent with a token Chopin issued, by someone signed in to Chopin in a browser (see [Hand an instruction to the Planner](mcp-tools.md#hand-an-instruction-to-the-planner)); any other request fails with `planner-not-attached` and keeps nothing (inside a deploy handover window, requests wait for `resume`).
 
 ## Server and client frames
 
