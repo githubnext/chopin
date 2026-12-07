@@ -5296,6 +5296,7 @@ describe("a sweep's idle check, for each document it reads", () => {
 		try {
 			await attached(env, "pool-1", env.channel.id);
 			let other = await document(env, "Other");
+			env.advance(5 * 60_000 + 1_000);
 			let read = holdNextRead(env, env.channel.id);
 			let sweep = env.runtime.sweep();
 			await read.held;
@@ -5310,6 +5311,56 @@ describe("a sweep's idle check, for each document it reads", () => {
 			await env.cleanup();
 		}
 	}, 60_000);
+
+	it(
+		"skips idle-time storage reads when snapshot images are off or an operator override is set, and skips fresh documents when snapshot images are on",
+		async () => {
+			for (
+				let opts of [
+					{},
+					{ snapshotImages: true, poolRunnerReleaseMs: 10 * 60_000 },
+				] as const
+			) {
+				let env = await poolServer(opts);
+				try {
+					let opened = await document(env, "Opened");
+					await env.runtime.plannerSeen(opened);
+					let reads: string[] = [];
+					let orig = env.storage.channels.get.bind(env.storage.channels);
+					env.storage.channels.get = async (id: string) => {
+						if ((new Error().stack ?? "").includes("plannerIdleMs")) reads.push(id);
+						return orig(id);
+					};
+					env.advance(40 * 60_000);
+					await env.runtime.sweep();
+					expect(reads).toEqual([]);
+				} finally {
+					await env.cleanup();
+				}
+			}
+			// With snapshot images on and no override, only documents past the shortest OS idle time are read.
+			let env = await poolServer({ snapshotImages: true });
+			try {
+				let dueDoc = await document(env, "Due");
+				let freshDoc = await document(env, "Fresh");
+				await env.runtime.plannerSeen(dueDoc);
+				env.advance(4 * 60_000);
+				await env.runtime.plannerSeen(freshDoc);
+				env.advance(2 * 60_000);
+				let reads: string[] = [];
+				let orig = env.storage.channels.get.bind(env.storage.channels);
+				env.storage.channels.get = async (id: string) => {
+					if ((new Error().stack ?? "").includes("plannerIdleMs")) reads.push(id);
+					return orig(id);
+				};
+				await env.runtime.sweep();
+				expect(reads).toEqual([dueDoc]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
 
 	it("still releases the others when a document it reads has been deleted", async () => {
 		let env = await poolServer({ snapshotImages: true });
