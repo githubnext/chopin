@@ -13,7 +13,9 @@ The `HARNESS` environment variable selects where the Planner runs (`@ai-sdk/harn
 > [!WARNING]
 > **`HARNESS=atomic` runs every Planner session as the server process's user with no OS sandbox.** Direct write tools stay blocked on Planner turns, while local file reads, operator extensions, Model Context Protocol (MCP) servers, and verified checkout packages use the server user's authority. See [Choose and trust a harness](self-hosting.md#choose-and-trust-a-harness).
 
-## Choosing the model and reasoning level
+<a id="choosing-the-model-and-reasoning-level"></a>
+
+## Choose the model and reasoning level
 
 Writers pick the Planner's model and reasoning level in the Chat composer. Chopin saves each selection per document in `planner_model_choices`, syncs it live, and applies it to builds (see [Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs) and [Chat](chat.md)).
 
@@ -64,8 +66,9 @@ Under `HARNESS=remote`, a pool runner (or external client) connects over `/api/v
   - **This session's machine is offline, last seen TIME.** (or **This session's machine is offline. Your work is kept.** when no last-seen time is known) when its machine disconnects.
 - **Machine light:** After a person sends chopin a message or a comment, or clicks **Build plan** or **Build**, and while the server reports the document's runner as `waiting`, `starting`, or `connecting`, a petrol light runs around the edge of that person's Chat composer beside those words, around the comment's reply field, and around the card of a build they started there. Opening, reconnecting to, or editing a document never starts it. The light stops when the runner is ready, the start fails, or the room loses its connection; for details, see _Machine light_ in [the web app's design record](../apps/web/DESIGN.md).
 - **Start failure lines:** `POST /api/connector/planner/failure` sends up to five scrubbed output lines (`stdout` and `stderr`, sandbox launcher lines first, matching `chopin status`) when Chopin accepts them (`takesLines`).
-- **Runner requests:** Opening a document doesn't start a runner. Explicit work (such as sending a message or comment to the Planner, saving an answer to a Planner decision, starting a build, or typing in Chat's composer while the Planner sleeps; see [Hosted runner pool](chopin-cli.md#the-pool) for the full list) requests a runner. If a runner is starting, or its Planner is coming back after a restart, Chopin waits for it at most 20 seconds from the request, well within the 30 seconds an MCP client commonly gives a call. If no Planner attaches by then, Chopin returns `planner-not-attached`, saying the session is still starting or reconnecting to its machine, so send it again in a moment. A Chat message to the Planner that arrives while its runner is still being found or started is an exception: it waits in line for it, for up to an hour (see [A message while the session's machine starts](chat.md#talk-with-the-planner)). So is an `invoke_planner` instruction sent with a token Chopin issued to the MCP client by someone signed in to Chopin in a browser (see [Hand an instruction to the Planner](mcp-tools.md#hand-an-instruction-to-the-planner)), and a **Build plan** click: Chopin keeps it until the Planner runs, for up to an hour (see [Build plan while the session sleeps](implementation-lifecycle.md#build-plan-while-the-session-sleeps)). Automatic follow-ups don't request a runner. A document in view with its window focused keeps its runner awake but never requests one. When the Planner is asleep, an automatic instruction can wait for a later work request; see [Hand an instruction to the Planner](mcp-tools.md#hand-an-instruction-to-the-planner).
-- **Background jobs:** Run as `isolated` sessions (no client tools or Decisions) on the attached runner. While no machine has the document's Planner, a job waits in `pending` and doesn't start. A job whose runner's machine turns out to be away, or not yet connected, when its turn starts returns to `pending` without spending a retry attempt. It runs again only once a machine attaches the Planner. A job whose prompt reached the machine before the machine left fails, and can be retried.
+- **Runner requests:** Opening a document never starts a runner. Explicit work — sending a Chat message or comment to the Planner, saving an answer to a Planner decision, starting a build, or typing in Chat's composer while the Planner sleeps (see [Hosted runner pool](chopin-cli.md#the-pool)) — requests one. A focused open document keeps its existing runner awake without requesting a new one; automatic follow-ups never request a runner (waiting for the next work request instead; see [Hand an instruction to the Planner](mcp-tools.md#hand-an-instruction-to-the-planner)).
+- **Waiting while a runner starts:** While a runner is starting or reconnecting after a restart, Chopin waits up to 20 seconds (within a 30-second MCP client timeout) before returning `planner-not-attached`. Three requests wait up to an hour instead: a Chat message to the Planner (see [Chat](chat.md#talk-with-the-planner)), an `invoke_planner` call with a Chopin-issued MCP token from a browser-signed-in user (see [Hand an instruction to the Planner](mcp-tools.md#hand-an-instruction-to-the-planner)), and a **Build plan** click (see [Build plan while the session sleeps](implementation-lifecycle.md#build-plan-while-the-session-sleeps)).
+- **Background jobs:** Run as `isolated` sessions (no client tools or Decisions) on the attached runner. While no machine holds the Planner, jobs stay `pending`. A job whose runner disconnects before the turn starts returns to `pending` without spending a retry and runs after a machine attaches the Planner; a job whose prompt already reached the machine fails and can be retried.
 
 ## AI credentials
 
@@ -105,7 +108,9 @@ Every proxied request enforces these security and accounting checks:
 - **Scrubbing, catalog, and usage:** The proxy follows no credential-bearing redirects, fails undecodable encodings with `502 upstream-encoding`, and redacts or stops responses that echo a secret in headers or streams. `GET /api/v1/ai/models.dev/api.json` serves a 10-minute cached catalog to live launches. `ai_usage` records `pending` before dispatch (`503 unrecorded` on database failure) and purges ended rows after 90 days.
 - **Refusal statuses (`{ "error": { "type": "chopin_proxy", "code", "message" } }`):** `400` (`dropped-header`, `dropped-query`, `unreadable-query`), `401` (`no-placeholder`, `no-launch`, `unknown-placeholder`, `other-provider`, `other-launch`, `launch-ended`), `403` (`not-connected`, `sign-in-unavailable`, `no-copilot-access`, `sign-in-ended`, `catalog-only`), `404` (`route`, `not-found`), `405` (`method`), `409` (`credential-changed`, retryable), `410` (`account-changed`), `413` (`too-large`), `499` (`cancelled`), `502` (`copilot-unavailable`, `renew-unavailable`, `upstream`, `upstream-encoding`, `upstream-headers`), `503` (`restarting`, `busy`, `unrecorded`, `credential-unavailable`, retryable).
 
-### Handing launches to runners
+<a id="handing-launches-to-runners"></a>
+
+### Hand launches to runners
 
 `handOut` (`apps/server/src/ai/launches.ts`) creates scoped launches storing only SHA-256 digests in `ai_placeholders`, failing with `no-ai-account` if the payer has no usable provider:
 
@@ -131,7 +136,9 @@ Every model call runs on the AI accounts of the person who caused it, never on a
 
 Only the running turn's payer can steer it; other writers wait in line. Each member sees their own models in the composer; if the document's chosen model is unavailable on their accounts, their turn runs their own default and notes it in Chat. Pool Planners require `ai-credentials` and `turn-launches` (`unsupported-version` otherwise). Under `HARNESS=copilot-sdk`, each turn and worker runs on the payer's GitHub token (waiting while signed out). Under `HARNESS=atomic`, turns run on `HARNESS_AUTH`.
 
-## Reading a large document
+<a id="reading-a-large-document"></a>
+
+## Read a large document
 
 `read_plan`, `read_child`, `orchestrate read`, and MCP `read_document` paginate text output at **16,000 UTF-8 bytes** with a heading outline, block digests, and a `next:` call (`offset`, `limit`, `column`) so agents read large documents verbatim without truncation.
 
@@ -144,7 +151,9 @@ Provider rate limits, manual stops, and Chat attachments behave as follows:
 - **Provider waits:** Planner turns wait at most 60 seconds on a provider `Retry-After` header (builds and investigations wait up to 10 minutes; see [When a model provider asks to wait](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)). Longer waits fail immediately with a fixed Chopin reason and `retryAt` on each reader's clock (disabling **Retry** until then); raw upstream text stays in server logs masked.
 - **Stop Planner and files:** Clicking **Stop** gives in-flight `edit_plan` writes 5 seconds to finish and withdraws open questions. A stopped turn ends even if its session never opened or never answered: Chopin waits 2 seconds for the session to stop, then ends the turn without it, so the next message in line starts. That session is ended too, even one that opens only afterwards, so it is never left open beside the next turn's. Chat files (`POST /api/channels/:channelId/attachments`) validate magic bytes (`PNG`, `JPEG`, `WebP`, `GIF`, and UTF-8 text; images pass to the Planner only when `inputTypes` includes `"image"`; see [Images and files in a turn](agent-connection.md#images-and-files-in-a-turn)). See [Chat](chat.md) for dictation and attachments.
 
-## Creating documents
+<a id="creating-documents"></a>
+
+## Create documents
 
 `create_document` and `orchestrate` run only on human-initiated turns (Chat, `invoke_planner`, or browser Save within 1 hour), creating separate top-level documents in the same repository (`createdFrom`, up to 200 per umbrella; see [Orchestrate created documents with `orchestrate`](mcp-tools.md#orchestrate-created-documents-with-orchestrate)).
 

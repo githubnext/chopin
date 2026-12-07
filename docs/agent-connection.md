@@ -65,7 +65,9 @@ In this handshake:
 - `DOCUMENT_ID_OR_URL` is the document UUID or Chopin document URL.
 - `REFUSAL_CODE` is Chopin's machine-readable refusal reason.
 
-Attaching requires write access and live Chopin sign-in; permissions recheck before each `start` or `turn` and every 5 minutes. One client holds a document at a time (`planner-attached`, close code `4409` otherwise, except same-account `resumable-sessions` takeover through `resume`). Clean `detach` holds ownership for `PLANNER_ATTACH_GRACE_MS` (2 minutes); unexpected drops with open questions hold indefinitely. While unattached, `@chopin` and `invoke_planner` wait up to 20 seconds if a pool runner is starting. After that, a Chat message waits in line for the Planner, and so does an `invoke_planner` instruction sent with a token Chopin issued, by someone signed in to Chopin in a browser (see [Hand an instruction to the Planner](mcp-tools.md#hand-an-instruction-to-the-planner)); any other request fails with `planner-not-attached` and keeps nothing (inside a deploy handover window, requests wait for `resume`).
+Attaching requires write access and live Chopin sign-in; permissions recheck before each `start` or `turn` and every 5 minutes. One client holds a document at a time (`planner-attached`, close code `4409` otherwise, except same-account `resumable-sessions` takeover through `resume`). Clean `detach` holds ownership for `PLANNER_ATTACH_GRACE_MS` (2 minutes); unexpected drops with open questions hold indefinitely.
+
+While unattached, `@chopin` and `invoke_planner` wait up to 20 seconds if a pool runner is starting. After that, a Chat message waits in line for the Planner, and so does an `invoke_planner` instruction sent with a Chopin-issued token by someone signed in to Chopin in a browser (see [Hand an instruction to the Planner](mcp-tools.md#hand-an-instruction-to-the-planner)); any other request fails with `planner-not-attached` and keeps nothing (inside a deploy handover window, requests wait for `resume`).
 
 ## Server and client frames
 
@@ -124,7 +126,9 @@ Each frame group enforces these timing and protocol constraints:
 
 With `portable-idle`, the client sends `flushed` after each turn's `turn-end`, including `isolated` background job turns (a later `flushed` for the same turn replaces an earlier one):
 
-- **`flushed: true`:** The client has saved the turn's files and closed the session. For a launch with an image grant, `snapshot` names the committed manifest, `generation` is its number, and `attestation` carries the helper's signed `checkpoint`. Chopin checks the helper key, document, chain, generation, base, and turn, and records a new generation only for a turn it gave this lease. It reads the manifest that `snapshot` names from the snapshot store and keeps the SHA-256 of its bytes. A missing or invalid attestation, or a manifest Chopin can't read or match, leaves the files unsaved. A late valid checkpoint advances the record but doesn't mark a later turn saved. A launch without an image grant reports saves without an attestation.
+- **`flushed: true`:** The client has saved the turn's files and closed the session. For a launch with an image grant, `snapshot` names the committed manifest, `generation` is its number, and `attestation` carries the helper's signed `checkpoint`. Chopin checks the helper key, document, chain, generation, base, and turn, recording a new generation only for a turn it gave this lease and storing the manifest's SHA-256 from the snapshot store.
+
+  A missing or invalid attestation, or an unreadable or mismatched manifest, leaves the files unsaved. A late valid checkpoint advances the record without marking a later turn saved. Launches without an image grant report saves without an attestation.
 - **`flushed: false`:** The latest capture omitted items (`omitted`, up to 32 entries with a short reason, relative `path`, `bytes`, or `commits`).
 
 Chopin keeps the `omitted` of the Planner's own latest `flushed: false` with its runner, in storage, until a later `flushed` replaces it or a new turn begins. If the runner closes or lets the Planner go before it saved, the Chat notice names what was dropped and why:
@@ -135,7 +139,9 @@ Chopin keeps the `omitted` of the Planner's own latest `flushed: false` with its
 
 For example, with seven changed files, two unpushed commits and saving off: "This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped: `src/a.ts`, `src/b.ts`, `src/c.ts`, `notes.md`, `README.md` and 2 more, plus 2 commits not pushed. Saving was off on this machine."
 
-A Planner that stays idle (no running turn and no open question) for 5 minutes yields its VM room when waiting work needs it and its latest Planner turn and all background job turns report `flushed: true`. A build or investigation of the Planner's own document doesn't wait the 5 minutes: after the Planner is idle with those turns saved, it yields its room at once. Chopin closes the link with `access-revoked`, ends credentials and tokens, and returns `yielded` on the connector poll, whose stop reason names the work that took the room, such as "MACHINE runs this document's build in the room its Planner had, so the Planner stopped once it had saved its work.", where `MACHINE` is the runner's label. A Planner whose latest turn reported `flushed: false` keeps its room until a later turn saves, so its document's build waits (see [Running builds on the pool](implementation-lifecycle.md#running-builds-on-the-pool)). Clients without `portable-idle` yield only after 4 hours idle to work no other VM can take, warning Chat that unsaved files were dropped. For the separate idle runner release timeout, see **Runner lifecycle** in [Hosted runner pool and `chopin` CLI](chopin-cli.md#the-pool).
+An idle Planner (no running turn and no open question) yields its VM room after 5 minutes when waiting work needs it and its latest Planner turn plus all background job turns report `flushed: true`. A build or investigation of the same document doesn't wait the 5 minutes — it claims the room immediately after those turns save. Chopin closes the link with `access-revoked`, ends credentials and tokens, and returns `yielded` on the connector poll (for example, "MACHINE runs this document's build in the room its Planner had, so the Planner stopped once it had saved its work.", where `MACHINE` is the runner label).
+
+A Planner whose latest turn reported `flushed: false` keeps its room until a later turn saves, causing its document's build to wait (see [Run builds on the pool](implementation-lifecycle.md#running-builds-on-the-pool)). Clients without `portable-idle` yield only after 4 hours idle to work no other VM can take, warning Chat that unsaved files were dropped. For the separate idle runner release timeout, see **Runner lifecycle** in [Hosted runner pool and `chopin` CLI](chopin-cli.md#the-pool).
 
 ### Capability catalog
 
@@ -182,7 +188,9 @@ Streaming turn output and tool payloads follow these formats:
 
 `input-request` (`questionnaire`, `confirm`, `select`, `input`, or `editor`; up to 16 open per link, 1–16 questions, up to 32 options, `preview` up to 16,000 characters, optional `block: { index, digest }`) opens shared Decision cards with no timeout. With `decision-option-previews`, options render Markdown `preview` blocks—including document images uploaded through `upload_plan_image` at `/images/SHA256.EXT` (where `SHA256` is the image digest and `EXT` is its file extension; uploads up to 16 MiB resize under 1 MiB, alt text up to 200 characters). With `resumable-sessions`, acknowledge every `input-result` (`answered`, `cancelled`, `expired`, or `failed`) with `input-received`.
 
-## Closing, resumes, and handover
+<a id="closing-resumes-and-handover"></a>
+
+## Close codes, resumes, and handover
 
 The following table lists the WebSocket close codes Chopin sends:
 
@@ -221,7 +229,9 @@ To keep an armed turn alive across a server that stops without warning, follow t
 
 Arming covers a server that stops, not a link that drops while the server runs on. Then the server ends the turn as it would without `turn-reattach`: its `resumed` doesn't list the turn, so you abort it.
 
-The next server process writes the reply again from the frames you send. It answers each write host call the turn made before as that call came out, and never runs it again. If the old process was killed before it saved how a write came out, the call's result is an error that says it isn't known whether the write applied. Read host calls run again. If no client takes the turn back in time, Chopin ends it in Chat and says why it stopped, however little of the reply it saved, with Retry when the turn answered a person's message. A turn that had ended, whose reply Chopin saved before it stopped, isn't taken back: `resumed` doesn't list it.
+The next server process writes the reply again from the frames you send. It answers each prior write host call with its saved outcome without re-running it (or returns an error stating the outcome is unknown if the old process stopped before saving it). Read host calls run again.
+
+If no client takes the turn back in time, Chopin ends it in Chat with why it stopped, however little of the reply it saved, offering **Retry** when the turn answered a person's message. A turn whose reply Chopin saved before stopping isn't taken back (`resumed` doesn't list it).
 
 ## Planner backend commands
 
@@ -242,7 +252,7 @@ Each Planner launch receives operator `--env` values plus the following environm
 
 The backend connects to `/api/v1/agent` (advertising `ai-credentials` and `turn-launches` when `CHOPIN_AI=chopin`), works inside `CHOPIN_WORKTREE`, closes sessions cleanly on a final `refused`, and keeps nothing critical solely in memory (stopping sends no grace signal on Linux and gives 5 seconds on Windows). When a document is archived or deleted, the connector removes its Planner slot, including the disk, tokens, and agent state.
 
-### Using stand-in credential files
+### Use stand-in credential files
 
 When a launch declares `relay-credentials` (`--planner-uses relay-credentials` for a Planner, or `_meta["chopin/uses"]` for an ACP agent), `CHOPIN_MCP_TOKEN_FILE` and `CHOPIN_PLANNER_TOKEN_FILE` each contain a single-line JSON object instead of a raw Chopin token:
 
@@ -255,8 +265,8 @@ Replace `HOST` with the host the sandbox uses to reach the connector (`host.chop
 To connect with stand-in files:
 
 1. Parse the JSON object from `CHOPIN_MCP_TOKEN_FILE` or `CHOPIN_PLANNER_TOKEN_FILE`. If the file starts with a plain token (non-declaring connector), send that token to `CHOPIN_URL` as before.
-2. For `/mcp` tool calls, send HTTP `POST`, `GET`, or `DELETE` requests to `url` with `Authorization: Bearer <token>` (and `x-chopin-launch` on `turn-launches` clients). Never send a `chopin_relay_` stand-in directly to `CHOPIN_URL`.
-3. For the Planner link, convert `url`'s `http:` scheme to `ws:` and open a WebSocket with subprotocol `chopin.agent.v1`, header `Chopin-Agent-Features` (see [Features (`Chopin-Agent-Features`)](#features-chopin-agent-features)), and header `Authorization: Bearer <token>`.
+2. For `/mcp` tool calls, send HTTP `POST`, `GET`, or `DELETE` requests to `url` with `Authorization: Bearer RELAY_TOKEN` (where `RELAY_TOKEN` is the parsed `token` field, plus `x-chopin-launch` on `turn-launches` clients). Never send a `chopin_relay_` stand-in directly to `CHOPIN_URL`.
+3. For the Planner link, convert `url`'s `http:` scheme to `ws:` and open a WebSocket with subprotocol `chopin.agent.v1`, header `Chopin-Agent-Features` (see [Features (`Chopin-Agent-Features`)](#features-chopin-agent-features)), and header `Authorization: Bearer RELAY_TOKEN`.
 4. Keep the stand-in's `url` and `token` stable for the life of the launch while the connector renews the real credentials in memory behind them. On disk, the connector may rewrite `CHOPIN_MCP_TOKEN_FILE` with the same stand-in on renewal and removes it if the MCP token expires without renewal or the run ends; `CHOPIN_PLANNER_TOKEN_FILE` stays across transient expiry while the connector can still renew and is removed on a permanent refusal, guest-kind change, or launch stop. Re-read the file before reconnecting so a Planner woken from a memory snapshot picks up the new relay's `url` and `token`.
 5. Handle relay refusals distinctly from Chopin refusals: `401` (`{"code":"invalid-token"}`) means the stand-in is missing, mismatched, or the launch's real token expired; `404` (`{"code":"no-launch"}`) means the launch ended or the connector restarted and invalidated all prior stand-ins.
 
