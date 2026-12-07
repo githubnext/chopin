@@ -123,7 +123,8 @@ export const PULL_REQUEST_TOOLS = [
 		description: "Change the title or body of one of this document's pull requests " + SCOPE
 			+ " It edits pull requests the document opened with open_pull_request, or whose branch "
 			+ "and latest commit are its own push. Base, state, draft and head can't be changed. Chopin "
-			+ "keeps the line that credits the person at the end of a new body.",
+			+ "replaces everything from <!-- chopin:requested-by --> onward with the line that credits "
+			+ "the person at the end of a new body, so put any new content before that marker.",
 		inputSchema: {
 			type: "object",
 			properties: {

@@ -273,7 +273,7 @@ For `resource=APP_ORIGIN/git`, when `GIT_RELAY` is not `off`, `GITHUB_TOOLS=on`,
 }
 ```
 
-Replace `APP_SLUG`, `LOGIN`, and `NAME` with the App's slug and the requester's GitHub login and display name. Both fields are omitted when the App isn't configured or `GITHUB_TOOLS` is off, and other clients ignore them.
+Replace `APP_SLUG`, `LOGIN`, and `NAME` with the App's slug and the requester's GitHub login and display name. Both fields are omitted whenever any of those conditions aren't met, and other clients ignore them.
 
 Every exchange follows these rules:
 

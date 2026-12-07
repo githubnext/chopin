@@ -81,6 +81,7 @@ test("build and rebuild prompts switch from gh to Chopin's /mcp pull request too
 	expect(rebuild).toContain('git fetch origin -- "refs/heads/<head>"');
 	expect(rebuild).toContain("git rev-parse FETCH_HEAD");
 	expect(rebuild).toContain('git checkout -B "<head>" FETCH_HEAD');
+	expect(rebuild).toContain("<!-- chopin:requested-by -->");
 	expect(rebuild).toContain("Do not run gh");
 	expect(rebuild).not.toContain("gh pr");
 });
