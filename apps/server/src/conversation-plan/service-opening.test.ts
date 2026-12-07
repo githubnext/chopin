@@ -536,6 +536,43 @@ describe("conversation-plan open and join ordering", () => {
 			late.resolve([{ login: "ben", avatarUrl: "https://example.test/ben.png" }]);
 			await latePresent;
 			expect(sentWhenGone).toBe(0);
+
+			// 5. Already-open room (`answered = false`): greetJoinedPlan sends plan:open before
+			// awaiting pictures, then sends present ahead of history frames.
+			let joiner = socket();
+			let joinPictures = Promise.withResolvers<Array<{ login: string; avatarUrl: string }>>();
+			let enteredPictures = Promise.withResolvers<void>();
+			let joinOrder: string[] = [];
+			let greeting = greetJoinedPlan(
+				context.plan,
+				joiner.ws,
+				{ kind: "plan:open", ts: 0, rid: "open-pic-2" },
+				true,
+				() => true,
+				undefined,
+				false,
+				async () => {
+					enteredPictures.resolve();
+					await presentAfterAccess(
+						joinPictures.promise,
+						() => true,
+						people => {
+							joinOrder.push(`present:${people.map(p => p.login).join(",")}`);
+							joiner.frames.push({ kind: "session:people" });
+						},
+					);
+				},
+			);
+			await enteredPictures.promise;
+			// plan:open is already sent while pictures are still held, and history frames have not run.
+			expect(joiner.frames.map(frame => frame.kind)).toEqual(["plan:open"]);
+			joinPictures.resolve([{ login: "ana", avatarUrl: "https://example.test/ana.png" }]);
+			expect(await greeting).toBe(true);
+			expect(joinOrder).toEqual(["present:ana"]);
+			let kinds = joiner.frames.map(frame => frame.kind);
+			expect(kinds.indexOf("plan:open")).toBe(0);
+			expect(kinds.indexOf("session:people")).toBe(1);
+			expect(kinds.indexOf("chat:history")).toBeGreaterThan(kinds.indexOf("session:people"));
 		} finally {
 			await Service.close(context.plan);
 		}

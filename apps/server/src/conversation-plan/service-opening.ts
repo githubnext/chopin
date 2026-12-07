@@ -268,6 +268,7 @@ export async function greetJoinedPlan(
 	current: () => boolean,
 	root?: Pick<Chat.RootChat, "working">,
 	answered = false,
+	beforeHistory?: () => Promise<void>,
 ): Promise<boolean> {
 	if (!answered) {
 		await Service.exclusive(opened, async () => {
@@ -276,6 +277,7 @@ export async function greetJoinedPlan(
 		});
 		await servedMeanwhile();
 	}
+	if (beforeHistory) await beforeHistory();
 	return Service.exclusive(opened, async () => {
 		// The reply was answered; a socket or room gone since hears of it through its own close.
 		if (!current()) return false;
