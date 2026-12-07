@@ -7,6 +7,53 @@ const BLOB_HOST = /^[a-z0-9]{3,24}\.blob\.core\.windows\.net$/;
 const KEY_ID = /^[a-f0-9]{16}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 
+export const MEMORY_REFUSALS = [
+	"other-document",
+	"not-terminal",
+	"digest-mismatch",
+	"already-restored",
+	"bad-snapshot",
+	"not-found",
+	"state-unavailable",
+	"config-mismatch",
+	"compat-mismatch",
+	"restore-failed",
+	"restore-timeout",
+	"fetch-failed",
+	"apply-failed",
+] as const;
+
+export type MemoryRefusalCode = (typeof MEMORY_REFUSALS)[number];
+
+export type RestoreCompatibility = {
+	cpuFeatures: string | null;
+	vmm: string;
+	snapshotFormat: number;
+	firmware: string;
+	toolsDisk: string | null;
+	devices: string;
+	memoryBytes: number;
+};
+
+export type SnapshotMemoryKey = {
+	version: number;
+	key: string;
+	snapshotId: string;
+};
+
+export type SnapshotMemoryGrant =
+	& (
+		| { resume: "memory"; key: SnapshotMemoryKey }
+		| { resume: "disk"; reason: { code: string; field?: string } }
+	)
+	& {
+		writeKey?: SnapshotMemoryKey;
+	};
+
+const MEMORY_SNAPSHOT_ID = /^mem-[0-9a-f]{32}$/;
+const REASON_CODE = /^[a-z][a-z0-9-]{0,63}$/;
+const REASON_FIELD = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
+
 export type SignedImageRecord = { v: 1; keyId: string; payload: string; signature: string };
 type Credential = { type: "azure-sas"; sas: string; expiresAt: string };
 type StorageGrant = { url: string; host: string; credential: Credential };
@@ -19,6 +66,7 @@ export type SnapshotGrant = StorageGrant & {
 	 * it as the generation after `head`, Chopin's newest.
 	 */
 	rollback?: { head: number };
+	memory?: SnapshotMemoryGrant;
 	record: SignedImageRecord;
 	recordExpiresAt: number;
 	/**
@@ -68,7 +116,7 @@ function readRecord(value: unknown) {
 	let { v, keyId, payload, signature } = envelope;
 	if (
 		v !== 1 || typeof keyId !== "string" || !KEY_ID.test(keyId)
-		|| typeof payload !== "string" || !/^[A-Za-z0-9_-]{1,2048}$/.test(payload)
+		|| typeof payload !== "string" || !/^[A-Za-z0-9_-]{1,12288}$/.test(payload)
 		|| typeof signature !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(signature)
 	) return undefined;
 	let fields: Record<string, unknown> | undefined;
@@ -116,6 +164,67 @@ function readStore(value: Record<string, unknown>) {
 	return { storage, parts };
 }
 
+function readKeyMaterial(value: unknown) {
+	if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) return undefined;
+	let bytes = Buffer.from(value, "base64url");
+	return bytes.length === 32 && bytes.toString("base64url") === value ? value : undefined;
+}
+
+function readMemoryKey(value: unknown): SnapshotMemoryKey | undefined {
+	let entry = snapshotObject(value);
+	if (!entry) return undefined;
+	let { version, key, snapshotId } = entry;
+	let checkedKey = readKeyMaterial(key);
+	if (
+		typeof version !== "number" || !Number.isSafeInteger(version) || version < 1
+		|| !checkedKey || typeof snapshotId !== "string" || !MEMORY_SNAPSHOT_ID.test(snapshotId)
+	) return undefined;
+	return { version, key: checkedKey, snapshotId };
+}
+
+function readMemoryGrant(value: unknown): SnapshotMemoryGrant | null | undefined {
+	if (value === undefined) return null;
+	let data = snapshotObject(value);
+	if (!data) return undefined;
+	let writeKey: SnapshotMemoryKey | undefined;
+	if (data.writeKey !== undefined) {
+		writeKey = readMemoryKey(data.writeKey);
+		if (!writeKey) return undefined;
+	}
+	if (data.resume === "memory") {
+		let keyEntry = snapshotObject(data.key);
+		let checkedKey = readKeyMaterial(keyEntry?.key);
+		if (
+			!keyEntry || typeof keyEntry.version !== "number"
+			|| !Number.isSafeInteger(keyEntry.version) || keyEntry.version < 1
+			|| !checkedKey || typeof data.snapshotId !== "string"
+			|| !MEMORY_SNAPSHOT_ID.test(data.snapshotId)
+		) return undefined;
+		return {
+			resume: "memory",
+			key: { version: keyEntry.version, key: checkedKey, snapshotId: data.snapshotId },
+			...(writeKey ? { writeKey } : {}),
+		};
+	}
+	if (data.resume === "disk") {
+		let reason = snapshotObject(data.reason);
+		if (
+			!reason || typeof reason.code !== "string" || !REASON_CODE.test(reason.code)
+			|| (reason.field !== undefined
+				&& (typeof reason.field !== "string" || !REASON_FIELD.test(reason.field)))
+		) return undefined;
+		return {
+			resume: "disk",
+			reason: {
+				code: reason.code,
+				...(typeof reason.field === "string" ? { field: reason.field } : {}),
+			},
+			...(writeKey ? { writeKey } : {}),
+		};
+	}
+	return undefined;
+}
+
 export function snapshotGrant(value: unknown, document: string): SnapshotGrant | undefined {
 	let data = snapshotObject(value);
 	if (!data || typeof data.chain !== "string" || !CHAIN.test(data.chain)) return undefined;
@@ -132,6 +241,7 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 	let baseStore = readStore(base);
 	let wake = readRecord(data.record);
 	let adopted = readRecord(base.record);
+	let memory = readMemoryGrant(data.memory);
 	let generation = wake?.fields.generation;
 	// Keys Chopin handed out that can't be read are a grant this connector can't use, never one without.
 	let sealed = data.encryption === undefined ? undefined : snapshotObject(data.encryption);
@@ -150,7 +260,8 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 			|| head <= generation)
 	) return undefined;
 	if (
-		!main || !baseStore || !wake || !adopted || wake.fields.document !== document
+		!main || !baseStore || !wake || !adopted || memory === undefined
+		|| wake.fields.document !== document
 		|| typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0
 		|| adopted.fields.baseId !== base.id || wake.fields.helperKeyId !== adopted.fields.helperKeyId
 		|| (generation === 0 && wake.fields.digest !== adopted.fields.digest)
@@ -166,6 +277,7 @@ export function snapshotGrant(value: unknown, document: string): SnapshotGrant |
 			? { turn: data.turn }
 			: {}),
 		...(typeof head === "number" ? { rollback: { head } } : {}),
+		...(memory ? { memory } : {}),
 		record: wake.envelope,
 		recordExpiresAt: Math.min(wake.expiresAt, adopted.expiresAt),
 		...(disk && baseKey ? { encryption: { disk, base: baseKey } } : {}),
