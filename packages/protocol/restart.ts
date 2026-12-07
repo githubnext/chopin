@@ -46,9 +46,9 @@ export const PAGE_PARAM = "page";
  * changes the entry's hash. Undefined when the HTML loads none.
  */
 export function entryOf(html: string): string | undefined {
-	for (let [tag] of html.matchAll(/<script\b[^>]*>/g)) {
-		if (/\btype="module"/.test(tag)) {
-			let source = /\bsrc="([^"]+)"/.exec(tag);
+	for (let [tag] of html.matchAll(/<script\b[^>]*>/gi)) {
+		if (/\stype="module"(?=[\s/>])/i.test(tag)) {
+			let source = /\ssrc="([^"]+)"/i.exec(tag);
 			if (source) return source[1];
 		}
 	}

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 
 import { GitHubError } from "../github/client";
 import { TwoClockMoment } from "../two-clocks";
@@ -17,8 +17,10 @@ type CachedDecision = {
 /** How long a decision is relied on before it is asked again, by the wall and monotonic clocks. */
 const CACHE_MS = 30_000;
 
+const CACHE_KEY = randomBytes(32);
+
 function tokenKey(token: string): string {
-	return createHash("sha256").update(token).digest("base64url");
+	return createHmac("sha256", CACHE_KEY).update(token).digest("base64url");
 }
 
 /** A verified GitHub identity that is outside this instance's admission policy. */

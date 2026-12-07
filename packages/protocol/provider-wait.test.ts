@@ -24,6 +24,21 @@ test("keeps Atomic's words for a provider's wait without its retry limit or its 
 		),
 	).toBe("503 Service Unavailable: An earlier server error asked to wait 70s more.");
 	expect(withoutRetryLimit("Connection reset by peer")).toBe("Connection reset by peer");
+	expect(
+		withoutRetryLimit(
+			"Rate limited.\t\tThe 120s wait exceeds the configured 60s retry limit.\t\tSwitch models or try again later.",
+		),
+	).toBe("Rate limited.");
+	expect(withoutRetryLimit("The 120s wait exceeds the configured 60s retry limit.")).toBe(
+		"The 120s wait exceeds the configured 60s retry limit.",
+	);
+});
+
+test("handles long whitespace inputs without quadratic backtracking", () => {
+	let tabs = "\t".repeat(100_000);
+	let started = performance.now();
+	expect(withoutRetryLimit(tabs)).toBe(tabs);
+	expect(performance.now() - started).toBeLessThan(200);
 });
 
 test("ends a provider's wait counted from now, and only a wait", () => {

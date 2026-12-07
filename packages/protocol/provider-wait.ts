@@ -4,6 +4,18 @@
  * its own retry limit (a setting nobody in Chopin can change) and about trying again go.
  */
 
+const RETRY_LIMIT_SENTENCE = /The \d+s wait exceeds the configured \d+m?s retry limit\./;
+const SWITCH_MODELS_SENTENCE =
+	/Switch models or try again (?:in \d+s|after the rate limit resets|later)\./;
+
+function stripSentence(text: string, sentence: RegExp): string {
+	let match = sentence.exec(text);
+	if (!match) return text;
+	let start = match.index;
+	while (start > 0 && /\s/.test(text[start - 1]!)) start--;
+	return text.slice(0, start) + text.slice(match.index + match[0].length);
+}
+
 /**
  * `text` without Atomic's sentences about its retry limit and about trying again, as its rate-limit
  * guidance, its provider retry and its refusal while an earlier server error's wait lasts word them
@@ -13,15 +25,13 @@
  * Anything else is kept as it is.
  */
 export function withoutRetryLimit(text: string): string {
-	let kept = text
-		.replace(/^Server requested \d+s retry delay \(max: \d+m?s\)\.\s*/, "")
-		.replace(/\s*The \d+s wait exceeds the configured \d+m?s retry limit\./, "")
-		.replace(/, longer than the configured \d+m?s retry limit\./, ".")
-		.replace(
-			/\s*Switch models or try again (?:in \d+s|after the rate limit resets|later)\./,
-			"",
-		)
-		.trim();
+	let kept = stripSentence(
+		stripSentence(
+			text.replace(/^Server requested \d+s retry delay \(max: \d+m?s\)\.\s*/, ""),
+			RETRY_LIMIT_SENTENCE,
+		).replace(/, longer than the configured \d+m?s retry limit\./, "."),
+		SWITCH_MODELS_SENTENCE,
+	).trim();
 	return kept || text;
 }
 

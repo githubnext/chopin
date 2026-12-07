@@ -124,5 +124,5 @@ export function describeWireframeProblem(problems: readonly WireframeProblem[]):
 }
 
 function oneLine(text: string): string {
-	return text.replace(/\s*\n\s*/g, " ");
+	return text.replace(/\s+/g, run => (run.includes("\n") ? " " : run));
 }

@@ -1060,7 +1060,10 @@ describe("fanning a frame out", () => {
 		wire.on("session:ping", () => reached.push("second"));
 
 		let complain = console.error;
-		console.error = () => {};
+		let logged: unknown[][] = [];
+		console.error = (...args: unknown[]) => {
+			logged.push(args);
+		};
 		try {
 			wire.send("session:ping");
 			await until(() => reached.length > 0, "the listener behind the broken one");
@@ -1069,6 +1072,10 @@ describe("fanning a frame out", () => {
 		}
 
 		expect(reached).toEqual(["second"]);
+		expect(logged).toHaveLength(1);
+		expect(logged[0]![0]).toBe("[wire] %s listener failed:");
+		expect(logged[0]![1]).toBe("session:ping");
+		expect(logged[0]![2]).toBeInstanceOf(Error);
 	});
 });
 
