@@ -1,3 +1,4 @@
+import { accessChannel } from "./socket/access-channel";
 import {
 	ChannelMutationEpochs,
 	freshOpenChannel,
@@ -3328,7 +3329,13 @@ async function checkAccess(ws: Socket, forceGitHub: boolean): Promise<Authorizat
 		if (!session || session.user.id !== data.principalId) return "denied";
 		// Being deleted: the socket hears so once the delete commits, or is served again if it fails.
 		if (deletingChannels.has(data.room)) return "unavailable";
-		let channel = await storage.channels.get(data.room);
+		// The socket's own last read, while nothing changed the channel since; a forced check reads now.
+		let channel = await accessChannel(
+			data,
+			openChannelCheck(ws),
+			id => storage.channels.get(id),
+			forceGitHub,
+		);
 		if (!channel || channel.repositoryId !== data.repositoryId) return "denied";
 		if (!forceGitHub && accessHolds(data.accessChecked)) {
 			applyChannelAccess(ws, channel, data.canManage);

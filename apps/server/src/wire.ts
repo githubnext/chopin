@@ -78,6 +78,8 @@ export type SocketData = Identity & {
 	 * this socket's open validation and first `plan:open` only while its mutation epoch holds.
 	 */
 	openChannel?: SocketOpenChannel;
+	/** The channel this socket's last access check read, kept for its next (`accessChannel`). */
+	accessChannel?: SocketOpenChannel;
 };
 
 export type Socket = ServerWebSocket<SocketData>;
