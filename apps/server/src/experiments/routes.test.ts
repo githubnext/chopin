@@ -1228,12 +1228,16 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 	"in PostgreSQL public lookups at capacity leave connections for other work and end within 2 seconds",
 	async () => {
 		let url = process.env.TEST_DATABASE_URL!;
-		let storage = new PostgresStorage(url);
+		// The server's connections carry a name of this test's own, so it watches only its own lookups.
+		let name = `chopin-lookup-test-${crypto.randomUUID()}`;
+		let named = new URL(url);
+		named.searchParams.set("application_name", name);
+		let storage = new PostgresStorage(named.toString());
 		let sql = new SQL(url);
 		try {
 			await storage.migrate();
 			let lease = await storage.leases.acquire("lookup-pool-test", crypto.randomUUID(), 60_000);
-			let locked = Promise.withResolvers<void>();
+			let locked = Promise.withResolvers<number>();
 			let unlock = Promise.withResolvers<void>();
 			let lock: Promise<void> | undefined;
 			try {
@@ -1242,17 +1246,18 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				let resourceId = keys.resource("lookup-pool");
 				// Every eligibility lookup waits on this lock while it is held.
 				lock = sql.begin(async transaction => {
+					let [row] = await transaction<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
 					await transaction`LOCK TABLE pool_vm_mappings IN ACCESS EXCLUSIVE MODE`;
-					locked.resolve();
+					locked.resolve(row!.pid);
 					await unlock.promise;
 				});
-				await locked.promise;
-				// How many eligibility lookups PostgreSQL holds waiting on the lock.
+				let holder = await locked.promise;
+				// How many of this test's eligibility lookups PostgreSQL holds waiting on its lock.
 				let waitingOnLock = async () => {
 					let [row] = await sql<{ waiting: number }[]>`
 						SELECT count(*)::int AS waiting FROM pg_stat_activity
-						WHERE datname = current_database() AND wait_event_type = 'Lock'
-							AND query LIKE '%FROM pool_vm_mappings%'
+						WHERE application_name = ${name} AND ${holder} = ANY(pg_blocking_pids(pid))
+							AND query LIKE ${"%FROM pool_vm_mappings WHERE resource_id = $1%AND NOT consumed%"}
 					`;
 					return row!.waiting;
 				};
