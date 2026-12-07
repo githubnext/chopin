@@ -22,6 +22,7 @@ import {
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 } from "../packages/protocol/connector";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 
 import { registerTestDatabase } from "./database";
 import { fixtureCheckout } from "./fixture-checkout";
@@ -52,10 +53,15 @@ export function freePort(): number {
 }
 
 async function stopped(child: Child) {
-	if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+	if (
+		child.exitCode !== null
+		|| child.signalCode !== null
+		|| !isSafeProcessGroupId(child.pid)
+	) return;
+	let pid = child.pid;
 	let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-	process.kill(-child.pid, "SIGTERM");
-	let timer = setTimeout(() => child.pid && process.kill(-child.pid, "SIGKILL"), 5_000);
+	signalProcessGroup(pid, "SIGTERM");
+	let timer = setTimeout(() => signalProcessGroup(pid, "SIGKILL"), 5_000);
 	await exit;
 	clearTimeout(timer);
 }

@@ -35,6 +35,7 @@ import {
 	startProxy,
 	watchLease,
 } from "../scripts/overlap";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { backgroundBrowser } from "./background-browser";
 import { reconnectGaps, reconnectProblems } from "./reconnect-gaps";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
@@ -137,9 +138,11 @@ test.afterEach(async () => {
 /** SIGTERM, as a deploy sends it; resolves with the exit code once the process has gone. */
 function signal(running: Running): Promise<number | null> {
 	let { child } = running;
-	if (child.exitCode !== null || child.pid === undefined) return Promise.resolve(child.exitCode);
+	if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) {
+		return Promise.resolve(child.exitCode);
+	}
 	let exit = new Promise<number | null>(resolve => child.once("close", code => resolve(code)));
-	process.kill(-child.pid, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	return exit;
 }
 

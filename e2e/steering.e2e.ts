@@ -12,6 +12,7 @@ import { SQL } from "bun";
 import { connectAgent } from "../packages/agent-link/src/client";
 import { finishTurn } from "../apps/server/src/testing/agent-link";
 import { sessionContextOf } from "../apps/server/src/chat/session-context";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
 import { createChannel, registerTestDatabase, seedChannel } from "./database";
 import { authenticate, expect, ready, roomPath, test } from "./room";
@@ -125,9 +126,9 @@ async function remoteServer(database: string) {
 
 test.afterEach(async () => {
 	for (let child of processes.splice(0)) {
-		if (child.exitCode !== null || child.pid === undefined) continue;
+		if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) continue;
 		let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-		process.kill(-child.pid, "SIGTERM");
+		signalProcessGroup(child.pid, "SIGTERM");
 		await exit;
 	}
 });

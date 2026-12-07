@@ -10,6 +10,7 @@ import { SQL } from "bun";
 import { RESTART_QUIET_MS } from "../packages/protocol/restart";
 import { OFFLINE_BAR_GRACE } from "../packages/editor/src/connection-notice";
 import { RESTART_JITTER_MS } from "../apps/web/src/wire-loss";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, expectChatValue } from "./chat-input";
 import {
 	createChannel,
@@ -112,9 +113,9 @@ test.describe.configure({ mode: "default" });
 async function stop(running: Running): Promise<number | null> {
 	processes = processes.filter(value => value !== running);
 	let { child } = running;
-	if (child.exitCode !== null || child.pid === undefined) return child.exitCode;
+	if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) return child.exitCode;
 	let exit = new Promise<number | null>(resolve => child.once("close", code => resolve(code)));
-	process.kill(-child.pid, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	return exit;
 }
 

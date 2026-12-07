@@ -15,6 +15,7 @@ import { SQL } from "bun";
 import { connectAgent } from "../packages/agent-link/src/client";
 import { finishTurn } from "../apps/server/src/testing/agent-link";
 import { sessionContextOf } from "../apps/server/src/chat/session-context";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, fillChat } from "./chat-input";
 import { createChannel, registerTestDatabase } from "./database";
 import { e2eDatabaseName, e2ePort } from "./ports";
@@ -129,9 +130,9 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
 	let child = server;
 	server = undefined;
-	if (!child || child.exitCode !== null || child.pid === undefined) return;
+	if (!child || child.exitCode !== null || !isSafeProcessGroupId(child.pid)) return;
 	let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-	process.kill(-child.pid, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	await exit;
 });
 

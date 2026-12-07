@@ -12,6 +12,7 @@ import { SQL } from "bun";
 import { connectAgent } from "../packages/agent-link/src/client";
 import { finishTurn } from "../apps/server/src/testing/agent-link";
 import { storedQuestion } from "../apps/server/src/testing/plan";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, expectChatValue, fillChat } from "./chat-input";
 import {
 	createChannel,
@@ -150,9 +151,9 @@ test.beforeAll(async () => {
 test.afterAll(async () => {
 	let child = server;
 	server = undefined;
-	if (!child || child.exitCode !== null || child.pid === undefined) return;
+	if (!child || child.exitCode !== null || !isSafeProcessGroupId(child.pid)) return;
 	let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-	process.kill(-child.pid, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	await exit;
 });
 
