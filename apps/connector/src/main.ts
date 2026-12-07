@@ -18,6 +18,7 @@ import { parseArgs, UsageError } from "./args";
 import {
 	connectorMessage,
 	forget,
+	IMAGE_REQUEST_MS,
 	machineHelperKeyPending,
 	machinePairedWithoutHelper,
 	machineToken,
@@ -1088,7 +1089,11 @@ export async function connect(
 			}
 			let snapshotsOn: boolean;
 			try {
-				snapshotsOn = await snapshotPairingEnabled(url, new AbortController().signal);
+				snapshotsOn = await snapshotPairingEnabled(
+					url,
+					new AbortController().signal,
+					IMAGE_REQUEST_MS,
+				);
 			} catch (error) {
 				throw pairingFailure(error, url);
 			}

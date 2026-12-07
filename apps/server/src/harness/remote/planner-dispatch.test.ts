@@ -6599,6 +6599,77 @@ describe("the pool", () => {
 			.toMatchObject({ generation: 1, digest });
 	});
 
+	it("a machine paired while snapshot images were off gets no snapshot lease, wake, base build or key binding after snapshot images turn on", async () => {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { auth, storage, channel, send, machine, visit } = world;
+		// Save generation 1 for `channel` so it requires a snapshot-capable runner when snapshots are on.
+		let { grant } = await savePoolImage(world, store.objects);
+		// Turn snapshot images OFF and pair a Linux pool machine without a helper (advertising image:).
+		delete auth.config.snapshotImages;
+		await world.restart();
+		expect(
+			(await (await send("/api/connector/version", {})).json()).snapshotImages,
+		).toBeUndefined();
+		let pairedOff = await machine("paired-off", {
+			noSnapshotHelper: true,
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,image:test-image" },
+		});
+		expect((await storage.machines.get(pairedOff.id))?.helperPublicKey).toBeUndefined();
+		// Flip snapshot images back ON, restart, and reconnect `pairedOff` with its existing token.
+		auth.config.snapshotImages = { signing, openssl: "openssl" };
+		await world.restart();
+		expect(await (await send("/api/connector/version", {})).json()).toMatchObject({
+			snapshotImages: true,
+			snapshotImagesOs: ["linux"],
+		});
+		await pairedOff.reconnect();
+		await visit(channel.id);
+		// `pairedOff` keeps `image:test-image`, but has no registered helper key: it is never offered the snapshot Planner.
+		expect(await pairedOff.poll([], 50)).toEqual({ waiting: true });
+		expect((await storage.machines.get(pairedOff.id))?.lease).toBeUndefined();
+		// Even on a brand-new document it can lease as a legacy runner, Chopin refuses any snapshot wake/status grant.
+		let freshDoc = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Fresh doc",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit(freshDoc.id);
+		expect(await pairedOff.poll([])).toMatchObject({ planners: [{ id: freshDoc.id }] });
+		let wakeRefused = await grant(pairedOff, freshDoc.id);
+		expect(wakeRefused.status).toBe(409);
+		expect(await wakeRefused.json()).toMatchObject({ error: "run-unknown" });
+		let statusRefused = await send("/api/connector/snapshot-store/status", {
+			bearer: pairedOff.token,
+			headers: CONNECTOR,
+			body: { planner: await pairedOff.credential(freshDoc.id), state: "ready" },
+		});
+		expect(statusRefused.status).toBe(409);
+		expect(await statusRefused.json()).toMatchObject({ error: "run-unknown" });
+		let baseRefused = await send("/api/connector/base-build", {
+			bearer: pairedOff.token,
+			headers: CONNECTOR,
+			body: {},
+		});
+		expect(baseRefused.status).toBe(403);
+		expect(await baseRefused.json()).toMatchObject({ error: "attestation-required" });
+		let keyRefused = await send("/api/connector/register-key-challenges", {
+			bearer: pairedOff.token,
+			headers: CONNECTOR,
+			body: { publicKey: snapshotTestKey().publicKey },
+		});
+		expect(keyRefused.status).toBe(403);
+		expect(await keyRefused.json()).toMatchObject({ error: "attestation-required" });
+	});
+
 	for (
 		let [asker, cleanup] of [
 			["its person", "ends at once"],

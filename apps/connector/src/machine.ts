@@ -717,12 +717,13 @@ export async function pair(options: {
 	untrustedHelper?: string | undefined;
 }) {
 	let attestation = options.attestation;
-	let image = attestation && await snapshotPairingEnabled(options.url, options.signal)
-		? attestation
-		: undefined;
-	if (image && options.untrustedHelper !== undefined) {
+	let snapshotsOn = attestation || options.untrustedHelper !== undefined
+		? await snapshotPairingEnabled(options.url, options.signal)
+		: false;
+	if (snapshotsOn && options.untrustedHelper !== undefined) {
 		throw untrustedHelperError(options.untrustedHelper);
 	}
+	let image = attestation && snapshotsOn ? attestation : undefined;
 	let legacy = image ? undefined : await attestation?.legacy();
 	try {
 		return await pairOnce(options, legacy, image);
@@ -744,23 +745,36 @@ export function pairingFailure(error: unknown, url: string) {
 	return error;
 }
 
-export async function snapshotPairingEnabled(url: string, signal: AbortSignal) {
-	let { ok, status, value: version } = await imageRequest(url, "version", signal);
+export async function snapshotPairingEnabled(
+	url: string,
+	signal: AbortSignal,
+	timeoutMs = IMAGE_REQUEST_MS,
+) {
+	let { ok, status, value: body } = await imageRequest(url, "version", signal, {
+		liveFor: timeoutMs,
+	});
 	if (!ok) throw new Error(`Can't check pairing support at ${url} (HTTP ${status}).`);
-	if (!version) {
+	let version = body?.version;
+	if (
+		!body || !isProtocolRange(body.protocol)
+		|| (version !== undefined && version !== null && typeof version !== "string")
+	) {
 		throw new Error(`Can't check pairing support at ${url}: invalid server version reply.`);
 	}
-	if (version.snapshotImages !== true) return false;
-	let os = version.snapshotImagesOs;
-	if (os === undefined) return true;
-	if (!Array.isArray(os) || os.some(value => typeof value !== "string")) {
+	if (body.snapshotImages !== undefined && typeof body.snapshotImages !== "boolean") {
+		throw new Error(`Can't check pairing support at ${url}: invalid snapshotImages flag.`);
+	}
+	let os = body.snapshotImagesOs;
+	if (os !== undefined && (!Array.isArray(os) || os.some(value => typeof value !== "string"))) {
 		throw new Error(`Can't check pairing support at ${url}: invalid snapshot OS list.`);
 	}
+	if (body.snapshotImages !== true) return false;
+	if (os === undefined) return true;
 	let platform = connectorOs();
 	return platform !== undefined && os.includes(platform);
 }
 
-const IMAGE_REQUEST_MS = 30_000;
+export const IMAGE_REQUEST_MS = 30_000;
 const IMAGE_CHALLENGE_WAIT_MS = 120_000;
 const IMAGE_REPLY_BYTES = 16 * 1024;
 const SNAPSHOT_GRANT_REPLY_BYTES = 32 * 1024;
@@ -769,7 +783,7 @@ async function imageRequest(
 	url: string,
 	endpoint: string,
 	signal: AbortSignal,
-	options?: { body: string; token?: string; liveFor?: number },
+	options?: { body?: string; token?: string; liveFor?: number },
 ) {
 	let timedOut = () =>
 		new ConnectorError(
@@ -782,7 +796,7 @@ async function imageRequest(
 	let requestSignal = AbortSignal.any([signal, deadline]);
 	let address = `${url}/api/connector/${endpoint}`;
 	try {
-		let response = options
+		let response = options?.body !== undefined
 			? await postResponse(address, options.body, options.token, requestSignal, undefined, "manual")
 			: await fetch(address, {
 				headers: CONNECTOR_HEADERS,
