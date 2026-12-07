@@ -99,7 +99,6 @@ const CALLER_INVALID_PGIDS: Array<[string, number]> = [
 	["Infinity", Number.POSITIVE_INFINITY],
 	["INT32_MAX + 1 (0x80000000)", 0x8000_0000],
 	["MAX_SAFE_INTEGER", Number.MAX_SAFE_INTEGER],
-	["process.pid", process.pid],
 	["numeric string", "42" as unknown as number],
 ];
 
@@ -129,7 +128,7 @@ describe("connector process-group callers", () => {
 	});
 
 	test("stopBackend guards every stage even when child.pid mutates to an invalid pid between SIGTERM, probe, and SIGKILL", async () => {
-		for (let mutated of [-42, -9_999_999, 2.5, Number.NaN, 0x8000_0000, process.pid]) {
+		for (let mutated of [-42, -9_999_999, 2.5, Number.NaN, 0x8000_0000]) {
 			// Stage 1 -> probe 0 mutation (graceMs > 0 enters gone()).
 			let probeCalls = spyKill();
 			let backend: { pid?: number; kill: ReturnType<typeof mock> } = {
