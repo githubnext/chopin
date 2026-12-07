@@ -4215,7 +4215,9 @@ describe("the pool", () => {
 
 	it("copies a sealed fork's saved point on a copier alone, records it, and wakes the fork only once every copier is gone", async () => {
 		let wrapper = localWrapper(new Uint8Array(32).fill(6));
-		let world = await forkable({ snapshotKeyWrapper: wrapper });
+		// The source's base names its guest base, which every signed record of the fork names too.
+		let guestBase = "ef".repeat(32);
+		let world = await forkable({ snapshotKeyWrapper: wrapper, snapshotGuestBase: guestBase });
 		let { runtime, channel, fork, grant, visit, second, storage, send, signing, base, digest } =
 			world;
 		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
@@ -4273,7 +4275,7 @@ describe("the pool", () => {
 		expect(job.store.url.endsWith(`/${channel.repositoryId}/${fork}`)).toBe(true);
 		expect(
 			verifySigned(job.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields,
-		).toMatchObject({ document: fork, generation: 0, digest });
+		).toMatchObject({ document: fork, generation: 0, digest, guestBase });
 		// It asks again: the same copy.
 		expect((await (await claim()).json()).copy).toBe(job.copy);
 		// It saves the saved point as the fork's generation 1, as its helper signs it for that copy.
@@ -4335,7 +4337,7 @@ describe("the pool", () => {
 		let wake = await woken.json();
 		expect(
 			verifySigned(wake.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields,
-		).toMatchObject({ document: fork, generation: 1, digest });
+		).toMatchObject({ document: fork, generation: 1, digest, guestBase });
 		expect(wake.encryption.disk.key).toBe(job.store.key.key);
 		expect(wake.fork).toBeUndefined();
 	});
