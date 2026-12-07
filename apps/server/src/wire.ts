@@ -14,6 +14,7 @@ import type { Server, ServerWebSocket } from "bun";
 import type { Frame, Outgoing, Session } from "@chopin/protocol";
 import type { DemoActor } from "./demo/roster";
 import type { DecisionWatch } from "./socket/decision-watch";
+import type { SocketOpenChannel } from "./socket/open-channel";
 import type { TwoClockMoment } from "./two-clocks";
 
 export type Identity = {
@@ -72,6 +73,11 @@ export type SocketData = Identity & {
 	focusedAt?: number;
 	/** When such a report last kept the document's runner awake (`focusTaken` paces it). */
 	focusTakenAt?: number;
+	/**
+	 * Per-socket one-shot snapshot of the channel row read at `/ws` admission (`admit`), consumed on
+	 * this socket's open validation and first `plan:open` only while its mutation epoch holds.
+	 */
+	openChannel?: SocketOpenChannel;
 };
 
 export type Socket = ServerWebSocket<SocketData>;

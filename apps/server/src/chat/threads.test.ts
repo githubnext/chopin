@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 
 import { connectAgent } from "@chopin/agent-link/client";
 import { ActiveOwnerBindings } from "../agent/active-owner";
@@ -3394,5 +3394,51 @@ describe("messages waiting for the document's machine, in Chat and in a thread",
 		await settle(() => w.prompts.length === 2);
 		expect(w.prompts.map(prompt => prompt.prompt).join("\n")).toContain("in Chat");
 		expect(w.prompts.map(prompt => prompt.prompt).join("\n")).toContain("in the thread");
+	});
+
+	test("skips reading chatQueue when greeting a document with no stored threads, and reads it when a stored thread exists", async () => {
+		let w = await buildWorld();
+		let alice = w.makeSocket("alice", "U_alice");
+		let lists = spyOn(w.storage.chatQueue, "list");
+		try {
+			await Threads.greetThreads(w.context, alice.ws);
+			expect(lists).toHaveBeenCalledTimes(0);
+		} finally {
+			lists.mockRestore();
+		}
+
+		// With a stored thread carrying a queued message, a fresh room reload reads chatQueue once
+		// and restores that thread's queued message.
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root-stored",
+			requestId: rootId,
+			to: "room",
+			text: "Root with stored thread",
+			ts: 0,
+		});
+		w.context.plannerNotAttached = async () => refusal("still-starting");
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "queued-in-thread",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "queued thread message",
+			ts: 0,
+		});
+		let freshChat = Chat.restore(w.plan.chat.entries, false);
+		let freshContext: Chat.Room = { ...w.context, chat: freshChat };
+		let reloadLists = spyOn(w.storage.chatQueue, "list");
+		try {
+			await Threads.greetThreads(freshContext, alice.ws);
+			expect(reloadLists).toHaveBeenCalledTimes(1);
+			expect(freshChat.childChats?.get(rootId)?.queue.map(item => item.text)).toEqual([
+				"queued thread message",
+			]);
+		} finally {
+			reloadLists.mockRestore();
+		}
 	});
 });
