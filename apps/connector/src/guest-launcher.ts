@@ -19,7 +19,7 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { background, later } from "./background";
 import {
@@ -821,10 +821,43 @@ if (import.meta.main) {
 		process.exit(2);
 	}
 	let socket = given ?? join(CREDENTIALS_ROOT, "launcher.sock");
-	// Only a socket at that path is replaced, whoever made it: anything else there stays.
+	// Its folder is its own, a real folder no other account can change (as the service's private
+	// /run/chopin is), and only its own socket there is replaced: anything else stays as it is.
+	let uid = process.getuid?.();
+	let folder = lstatSync(dirname(socket), { throwIfNoEntry: false });
+	if (!folder?.isDirectory() || folder.uid !== uid || (folder.mode & 0o022) !== 0) {
+		console.error(
+			`launcher.mjs won't serve in ${
+				dirname(socket)
+			}, which isn't a folder of its own that no other account can change.`,
+		);
+		process.exit(1);
+	}
 	let there = lstatSync(socket, { throwIfNoEntry: false });
-	if (there && !there.isSocket()) {
-		console.error(`launcher.mjs won't serve on ${socket}, which isn't a socket.`);
+	if (there && (!there.isSocket() || there.uid !== uid)) {
+		console.error(`launcher.mjs won't serve on ${socket}, which isn't a socket of its own.`);
+		process.exit(1);
+	}
+	// Only a socket a launcher that ended left is replaced: one that still answers, or doesn't say in
+	// time, is another launcher's, which keeps it.
+	let live = there && await new Promise<boolean>(resolve => {
+		let probe = createConnection({ path: socket });
+		let waited = later("ask whether a launcher still serves on its socket", 2_000, () => {
+			probe.destroy();
+			resolve(true);
+		});
+		probe.once("connect", () => {
+			clearTimeout(waited);
+			probe.destroy();
+			resolve(true);
+		});
+		probe.once("error", () => {
+			clearTimeout(waited);
+			resolve(false);
+		});
+	});
+	if (live) {
+		console.error(`launcher.mjs won't serve on ${socket}: another launcher still serves on it.`);
 		process.exit(1);
 	}
 	rmSync(socket, { force: true });

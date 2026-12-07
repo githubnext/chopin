@@ -1,5 +1,16 @@
 import { expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	lstat,
+	mkdir,
+	mkdtemp,
+	readdir,
+	rm,
+	stat,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { CodingAgent } from "@chopin/protocol/agents";
@@ -233,9 +244,71 @@ test.skipIf(!Bun.which("node"))(
 						{ cwd, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
 					);
 					expect(refused.exitCode, name).toBe(1);
-					expect(refused.stderr.toString(), name).toContain("which isn't a socket");
+					expect(refused.stderr.toString(), name).toContain("which isn't a socket of its own");
 				}
 				expect(await Bun.file(join(cwd, "file")).text()).toBe("kept");
+				// Nor in a folder another account could change, or through a link to one: a socket there
+				// may be anyone's.
+				let shared = join(cwd, "shared");
+				await mkdir(shared);
+				await chmod(shared, 0o777);
+				await symlink(cwd, join(cwd, "via"));
+				for (let path of [join(shared, "launcher.sock"), join(cwd, "via", "launcher.sock")]) {
+					let refused = Bun.spawnSync(
+						[Bun.which("node")!, join(root, "guest", "launcher.mjs"), path],
+						{ cwd, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
+					);
+					expect(refused.exitCode, path).toBe(1);
+					expect(refused.stderr.toString(), path).toContain("isn't a folder of its own");
+				}
+				expect(await readdir(shared)).toEqual([]);
+				// A socket of its own that another launcher still serves on isn't taken from it.
+				let live = join(cwd, "live.sock");
+				let serving = createServer(() => {}).listen(live);
+				await new Promise(resolve => serving.once("listening", resolve));
+				try {
+					let refused = Bun.spawnSync(
+						[Bun.which("node")!, join(root, "guest", "launcher.mjs"), live],
+						{ cwd, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
+					);
+					expect(refused.exitCode).toBe(1);
+					expect(refused.stderr.toString()).toContain("another launcher still serves on it");
+				} finally {
+					await new Promise(resolve => serving.close(resolve));
+				}
+				// One a launcher left as it ended, which nothing answers on, is replaced and served on.
+				let stale = join(cwd, "stale.sock");
+				let made = Bun.spawnSync([
+					"python3",
+					"-c",
+					"import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])",
+					stale,
+				]);
+				expect(made.exitCode).toBe(0);
+				let started = Bun.spawn([Bun.which("node")!, join(root, "guest", "launcher.mjs"), stale], {
+					cwd,
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				try {
+					let answered = false;
+					for (let deadline = Date.now() + 10_000; !answered && Date.now() < deadline;) {
+						answered = await new Promise<boolean>(resolve => {
+							let probe = connect(stale);
+							probe.once("connect", () => {
+								probe.destroy();
+								resolve(true);
+							});
+							probe.once("error", () => resolve(false));
+						});
+						if (!answered) await Bun.sleep(100);
+					}
+					expect(answered).toBe(true);
+					expect(started.exitCode).toBeNull();
+				} finally {
+					started.kill();
+					await started.exited;
+				}
 				expect((await lstat(join(cwd, "folder"))).isDirectory()).toBe(true);
 				expect((await lstat(join(cwd, "link"))).isSymbolicLink()).toBe(true);
 			} finally {
