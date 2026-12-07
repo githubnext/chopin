@@ -1269,11 +1269,13 @@ export async function sendMessage(
 		fail(ws, msg.rid, "thread root message was not found");
 		return;
 	}
+	// Before its id is checked and claimed, which nothing may come between, as another transcript
+	// could take the id meanwhile.
+	if (!await repairedOrRefused(boundTop, managed, ws, msg.rid, override)) return;
 	if (takenElsewhere(boundTop.chat, state, msg.thread, requestId)) {
 		fail(ws, msg.rid, "chat request id conflicts with existing state");
 		return;
 	}
-	if (!await repairedOrRefused(boundTop, managed, ws, msg.rid, override)) return;
 	let also = msg.alsoToChat === true && typeof requestId === "string"
 		&& !managed.copied.has(requestId);
 	if (also) managed.copyNext.add(requestId as string);
@@ -1335,7 +1337,10 @@ export async function threadRoomFor(
 	let boundTop = bindTopLevel(topContext, override);
 	let state = await ensureLoaded(boundTop, override);
 	let { managed } = await ensureThreadForRoot(boundTop, state, rootId, handle, create, override);
-	// Nothing is done in a thread before what its restore made of a turn a restart left running is saved.
-	if (managed && !await saveRepair(boundTop, managed, override)) return undefined;
+	// Nothing is done in a thread before what its restore made of a turn a restart left running is
+	// saved: one that can't be yet fails as a passing error, which its caller says as such.
+	if (managed && !await saveRepair(boundTop, managed, override)) {
+		throw new Error("Chopin couldn't save this thread after its restart yet.");
+	}
 	return managed && buildThreadRoom(boundTop, managed, override);
 }

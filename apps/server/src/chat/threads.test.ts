@@ -17,6 +17,7 @@ import { appendEntries, snapshotSeq, takeOut } from "./chronology";
 import * as Chat from "./service";
 import { sessionContextOf } from "./session-context";
 import { MAX_UNREAD_NOTES } from "./thread-notes";
+import { reactInThread } from "./thread-reactions";
 import * as Threads from "./threads";
 import { refusal } from "@chopin/protocol/reasons";
 
@@ -2426,6 +2427,20 @@ describe("a thread's messages waiting in line", () => {
 				ts: 0,
 			});
 			expect(retrying.frames.find(frame => frame.rid === "again")).toMatchObject({
+				kind: "session:error",
+				code: "temporarily-unavailable",
+			});
+			// A reaction in the thread is refused as passing too, not as a thread that isn't there.
+			await reactInThread(reopened, retrying.ws, {
+				kind: "chat:react",
+				rid: "react",
+				ts: 0,
+				id: askedId,
+				emoji: "\u{1F44D}",
+				on: true,
+				thread: rootId,
+			});
+			expect(retrying.frames.find(frame => frame.rid === "react")).toMatchObject({
 				kind: "session:error",
 				code: "temporarily-unavailable",
 			});
