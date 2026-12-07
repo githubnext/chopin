@@ -360,11 +360,12 @@ fn verify(pipe: HANDLE, settings: &Settings) -> Result<(), String> {
 	Ok(())
 }
 
-/// The pipe's security: full control for this service, which makes its instances; for SYSTEM and the launcher's
-/// account, only a client's rights.
+/// The pipe's security: owned by this service's SID, which the launcher checks before it sends anything, with full
+/// control for it, which makes the pipe's instances; for SYSTEM and the launcher's account, only a client's rights.
 fn pipe_security(owner: &str) -> Result<(PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES), String> {
-	let sddl =
-		HSTRING::from(format!("D:P(A;;FA;;;{SERVICE_SID})(A;;{CLIENT_RIGHTS};;;SY)(A;;{CLIENT_RIGHTS};;;{owner})"));
+	let sddl = HSTRING::from(format!(
+		"O:{SERVICE_SID}D:P(A;;FA;;;{SERVICE_SID})(A;;{CLIENT_RIGHTS};;;SY)(A;;{CLIENT_RIGHTS};;;{owner})"
+	));
 	let mut descriptor = PSECURITY_DESCRIPTOR::default();
 	unsafe {
 		ConvertStringSecurityDescriptorToSecurityDescriptorW(
