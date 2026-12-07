@@ -13,6 +13,7 @@ import * as Room from "./room";
 import * as Service from "./service";
 import { appendEntries } from "../chat/chronology";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { seedOpenThread } from "../testing/plan";
 
 import type { Server } from "bun";
 import type { Chat, Plan as Wire, Request } from "@chopin/protocol";
@@ -166,5 +167,42 @@ describe("what a document edit saves of Chat", () => {
 			}
 		},
 		30_000,
+	);
+});
+
+describe("what any other save writes of Chat", () => {
+	it(
+		"keeps the Chat storage holds while Chat reads as it saved it, and writes it once it doesn't",
+		async () => {
+			let { plan, type, stored, storage } = await typed();
+			try {
+				await type("A paragraph to comment on.");
+				appendEntries(plan.chat, said("saved", "A reply."));
+				await Service.persist(plan);
+				let commits = spyOn(storage.collaboration, "commit");
+				try {
+					// A comment saves, and Chat is as it saved it.
+					seedOpenThread(plan, 0);
+					await Service.persist(plan);
+					// A reply streaming into the entry it saved, written in place, and another comment.
+					(plan.chat.entries.at(-1) as { text: string }).text = "A reply, longer.";
+					seedOpenThread(plan, 0);
+					await Service.persist(plan);
+					expect(commits.mock.calls.map(([input]) => input.transcriptKept)).toEqual([
+						true,
+						undefined,
+					]);
+				} finally {
+					commits.mockRestore();
+				}
+				expect(await stored()).toEqual(["saved"]);
+				let loaded = (await storage.collaboration.load(plan.id, new Date()))!;
+				let sidecar = (loaded.sidecar ?? loaded.snapshot!.sidecar) as { transcript: Chat.Entry[] };
+				expect(sidecar.transcript.map(entry => entry.text)).toEqual(["A reply, longer."]);
+			} finally {
+				await Service.close(plan);
+			}
+		},
+		20_000,
 	);
 });
