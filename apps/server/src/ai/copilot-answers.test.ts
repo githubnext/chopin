@@ -350,4 +350,18 @@ describe("Copilot's answers about a person's GitHub token", () => {
 		expect(await given(credentials, "U_mona")).toBe("nothing");
 		expect(setting.state.asked).toBe(asked + 1);
 	});
+
+	it("reuse no kept answer that has lapsed by storage's own clock, however far back a restarted process's wall clock is set", async () => {
+		let setting = await world();
+		// Storage keeps time by its own clock, here the real one, not by any process's.
+		(setting.storage as { now?: () => Promise<Date> }).now = async () => new Date();
+		setting.advance(Date.now() - 40 * 60_000 - setting.now().getTime());
+		// Kept until a minute short of 30 minutes on: lapsed 11 minutes ago by storage's clock.
+		expect(await given(setting.start(), "U_mona")).toBe("github-copilot");
+		let asked = setting.state.asked;
+		setting.state.answer = "none";
+		setting.advance(-60 * 60_000);
+		expect(await given(setting.start(), "U_mona")).toBe("nothing");
+		expect(setting.state.asked).toBe(asked + 1);
+	});
 });
