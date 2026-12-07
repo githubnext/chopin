@@ -630,11 +630,54 @@ test("closing a launch git relay aborts in-flight upstream header waits and mid-
 		),
 		Bun.sleep(3_000).then(() => "timeout"),
 	]);
-	expect(["ended", "errored"]).toContain(nextOutcome);
+	// Ended, never errored: Bun reports a response body that errors while its server sends it as an
+	// unhandled rejection, which fails the test run it lands in.
+	expect(nextOutcome).toBe("ended");
 	await expect(
 		Promise.race([
 			streamCancelled.promise.then(() => "cancelled"),
 			Bun.sleep(3_000).then(() => "timeout"),
 		]),
 	).resolves.toBe("cancelled");
+});
+
+test("a download whose upstream connection breaks part way ends the client's body, never errors it", async () => {
+	// GitHub's side says 100 bytes, sends 8 and hangs up.
+	let upstream = Bun.listen({
+		hostname: "127.0.0.1",
+		port: 0,
+		socket: {
+			data(socket) {
+				socket.write(
+					"HTTP/1.1 200 OK\r\ncontent-type: application/x-git-upload-pack-advertisement\r\n"
+						+ "content-length: 100\r\n\r\n0008#ok\n",
+				);
+				socket.end();
+			},
+		},
+	});
+	stops.push(() => upstream.stop(true));
+	let started = relay();
+	let held = started.openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: FULL_TOKEN, expiresAt: Date.now() + 3_600_000 }),
+		upstreamBase: `http://127.0.0.1:${upstream.port}`,
+	});
+	let answer = await fetch(`${held.url}/info/refs?service=git-upload-pack`);
+	expect(answer.status).toBe(200);
+	let reader = answer.body!.getReader();
+	let received = "";
+	let outcome = await Promise.race([
+		(async () => {
+			for (;;) {
+				let step = await reader.read();
+				if (step.done) return "ended";
+				received += new TextDecoder().decode(step.value);
+			}
+		})().catch(() => "errored"),
+		Bun.sleep(3_000).then(() => "timeout"),
+	]);
+	expect(outcome).toBe("ended");
+	// git finds the advertisement cut short itself: it has no flush packet.
+	expect(received).toBe("0008#ok\n");
 });
