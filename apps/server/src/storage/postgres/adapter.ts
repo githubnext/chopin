@@ -948,6 +948,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.credentialForms = new PostgresCredentialFormStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
 		);
 		this.aiCredentials = new PostgresAiCredentialStore(
 			this.#sql,
@@ -1583,6 +1584,17 @@ export class PostgresStorage implements StorageAdapter {
 					LIMIT ${limit}
 				`;
 				return rows.map(owed);
+			}),
+		get: sessionId =>
+			this.#run("read an owed revocation", async () => {
+				let [row] = await this.#sql<OwedRow[]>`
+					SELECT session_id AS "sessionId", user_id AS "userId", created_at AS "createdAt",
+						expires_at AS "expiresAt", secret_hash AS "secretHash", ciphertext, revision, presented,
+						ended_at AS "endedAt", attempts
+					FROM revocations_owed
+					WHERE session_id = ${sessionId}
+				`;
+				return row && owed(row);
 			}),
 		present: (sessionId, revision, claim, lease, _now, intent) =>
 			this.#run("claim a revocation's refresh token", () =>

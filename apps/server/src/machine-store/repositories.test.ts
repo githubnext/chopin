@@ -4,6 +4,7 @@ import { keyVaultKeyId } from "../azure/key-vault";
 import { machine, owner } from "../storage/machine-contract";
 import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { credentialForm } from "../storage/credential-forms";
 import { FakeMachineStoreServer as FakeServer } from "./fake-server.test-fixtures";
 import { repositoryStoreName } from "./names";
 import {
@@ -447,6 +448,64 @@ describe("repository database logins", () => {
 		);
 		state.up = true;
 		let again = await process().open(planner);
+		expect([again.login, again.password]).toEqual([first.login, first.password]);
+	});
+
+	test("move a launch's login off a form being retired, opened for its role and sealed afresh, so it still opens with the same password", async () => {
+		let { storage, stores, paired, launch, now, lease, server } = await setup();
+		let laptop = await paired("doc-1");
+		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		let first = await stores.open(planner);
+		let [before] = await storage.repositoryLogins.list();
+		expect(credentialForm(before!.ciphertext)).toBe("local");
+		let kept = new Map<string, Uint8Array>();
+		let key: CredentialVault["key"] = {
+			id: keyVaultKeyId(
+				"https://chopin.vault.azure.net/keys/credentials",
+				"CREDENTIAL_KEY_VAULT_KEY",
+			),
+			wrap: async (_algorithm, dataKey) => {
+				let handle = crypto.getRandomValues(new Uint8Array(256));
+				kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+				return {
+					keyId: "https://chopin.vault.azure.net/keys/credentials/0123456789abcdef0123456789abcdef",
+					value: handle,
+				};
+			},
+			unwrap: async (_algorithm, wrapped, keyId) => ({
+				keyId,
+				value: kept.get(Buffer.from(wrapped).toString("hex"))!.slice(),
+			}),
+		};
+		let sealing = new RepositoryStores({
+			writer: () => true,
+			storage,
+			lease: () => lease,
+			machineMay: storedMachineMay(storage.machines),
+			server,
+			key: KEY,
+			vault: { key, seal: "key-vault" },
+			clock: now,
+			live: async () => true,
+		});
+		await storage.credentialForms.retire("local");
+		let [value] = await storage.credentialForms.unmoved(
+			"repository_logins.ciphertext",
+			["local"],
+			undefined,
+			10,
+		);
+		expect(await sealing.moveStored({ ...value!, column: "repository_logins.ciphertext" })).toBe(
+			"moved",
+		);
+		// Moved once, it is no longer under the form, and moving what was read again finds it changed.
+		expect(await sealing.moveStored({ ...value!, column: "repository_logins.ciphertext" })).toBe(
+			"lost",
+		);
+		let [after] = await storage.repositoryLogins.list();
+		expect(credentialForm(after!.ciphertext)).toStartWith("kv:");
+		expect(after!.revision).toBe(before!.revision);
+		let again = await sealing.open(planner);
 		expect([again.login, again.password]).toEqual([first.login, first.password]);
 	});
 

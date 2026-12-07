@@ -530,5 +530,110 @@ export function credentialFormContract(name: string, factory: StorageFactory) {
 				await storage.close();
 			}
 		});
+
+		test("the move job reads only values under a form being retired, and a move writes one column only while it holds the very bytes read, as the writer", async () => {
+			let storage = await openedStorage(factory);
+			let form = version();
+			let target = version();
+			try {
+				let lease = await testLease(storage);
+				let userId = await person(storage);
+				let live = await login(storage, userId, underVault(form));
+				let claimed = await login(storage, userId, underVault(form));
+				let claim = new Uint8Array(40).fill(5);
+				expect(await storage.sessions.present(claimed, 1, claim, lease, NOW)).toBe(true);
+				let ended = await login(storage, userId, underVault(form));
+				expect(await storage.sessions.delete(ended)).toBe(true);
+				await login(storage, userId, local());
+				let machineId = id("machine");
+				await storage.machines.create(machine(await owner(storage), { id: machineId }));
+				let database = repositoryStoreName(id("repository"));
+				let repository = await storage.repositoryLogins.claim(lease, {
+					role: repositoryLoginName(database),
+					database,
+					repositoryId: id("repository"),
+					machineId,
+					slot: { kind: "planner", documentId: id("document") },
+					key: id("slot"),
+					ciphertext: underVault(form),
+					revision: 1,
+					state: "live",
+					expiresAt: LATER,
+					createdAt: NOW,
+				});
+				// Nothing is read until the form's retirement begins.
+				let unmoved = (column: Parameters<StorageAdapter["credentialForms"]["unmoved"]>[0]) =>
+					storage.credentialForms.unmoved(column, [`kv:${form}`], undefined, 100);
+				expect(await storage.credentialForms.retiring()).not.toContain(`kv:${form}`);
+				await storage.credentialForms.retire(`kv:${form}`);
+				expect(await storage.credentialForms.retiring()).toContain(`kv:${form}`);
+				let logins = await unmoved("web_sessions.credential_ciphertext");
+				expect(logins.map(value => value.key)).toEqual([live, claimed].toSorted());
+				let [owed] = await unmoved("revocations_owed.ciphertext");
+				expect(owed?.key).toBe(ended);
+				let [kept] = await unmoved("repository_logins.ciphertext");
+				expect(kept?.key).toBe(repository.role);
+				// One page after another, by key.
+				let [first] = await storage.credentialForms.unmoved(
+					"web_sessions.credential_ciphertext",
+					[`kv:${form}`],
+					undefined,
+					1,
+				);
+				let [second] = await storage.credentialForms.unmoved(
+					"web_sessions.credential_ciphertext",
+					[`kv:${form}`],
+					first!.key,
+					1,
+				);
+				expect([first!.key, second!.key]).toEqual([live, claimed].toSorted());
+				// A move writes its column alone: the claim and the revision stay as they were.
+				let moved = (value: typeof logins[number]) =>
+					value as typeof value & { column: "web_sessions.credential_ciphertext" };
+				let claimedValue = logins.find(value => value.key === claimed)!;
+				let next = underVault(target);
+				expect(await storage.credentialForms.move(moved(claimedValue), next, lease)).toBe(true);
+				let stored = await storage.sessions.get(claimed, LATER);
+				expect(stored?.credentials?.ciphertext).toEqual(next);
+				expect(stored?.credentials?.revision).toBe(1);
+				expect(stored?.presented).toEqual(claim);
+				// Bytes changed since they were read: nothing is written.
+				let liveValue = logins.find(value => value.key === live)!;
+				expect(await storage.sessions.rotate(live, 1, credentials(underVault(form), 2))).toBe(true);
+				expect(await storage.credentialForms.move(moved(liveValue), underVault(target), lease))
+					.toBe(false);
+				expect((await storage.sessions.get(live, LATER))?.credentials?.revision).toBe(2);
+				// What is owed, and a repository's login, move the same way.
+				expect(
+					await storage.credentialForms.move(
+						{ ...owed!, column: "revocations_owed.ciphertext" },
+						underVault(target),
+						lease,
+					),
+				).toBe(true);
+				expect(
+					await storage.credentialForms.move(
+						{ ...kept!, column: "repository_logins.ciphertext" },
+						underVault(target),
+						lease,
+					),
+				).toBe(true);
+				expect((await storage.repositoryLogins.get(repository.role))?.revision).toBe(1);
+				expect((await unmoved("revocations_owed.ciphertext")).length).toBe(0);
+				expect((await unmoved("repository_logins.ciphertext")).length).toBe(0);
+				// A move to a fenced form is refused.
+				await fenced(storage, `kv:${target}`);
+				let rotated = (await unmoved("web_sessions.credential_ciphertext"))[0]!;
+				expect(
+					await refused(
+						storage.credentialForms.move(moved(rotated), underVault(target), lease),
+					),
+				).toBeInstanceOf(CredentialFormFenced);
+			} finally {
+				await storage.credentialForms.unretire(`kv:${form}`);
+				await storage.credentialForms.unretire(`kv:${target}`);
+				await storage.close();
+			}
+		});
 	});
 }

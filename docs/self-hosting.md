@@ -794,6 +794,14 @@ To retire a form:
 
    The census names each attempt, sign-in, row and process ID to use.
 
+   The writer moves values off a form being retired every 10 minutes. Each stored credential is opened for its own record and sealed afresh under the form new credentials are sealed under now. It is written only if nothing changed it meanwhile; otherwise the next pass moves it. Each pass logs `[credentials] moved N stored credentials off FORM to FORM`, then what it left:
+
+   - A credential written meanwhile is moved by the next pass.
+   - A sign-in that expired or ended is deleted by the clean-up.
+   - A credential this deployment can't open, or one in a column nothing moves, stays. Machines' database logins are in such a column. The census keeps naming it until you deal with that row.
+
+   If new credentials are sealed under the form being retired, a pass moves nothing and says so. If Key Vault doesn't answer, it stops, and the next pass tries again.
+
    If Key Vault doesn't answer during a retirement, a renewal the fence refused is held in its process's memory, at most 32 per process, and the census waits for it: wait for Key Vault, then run the census again. [`GET /api/health/credentials`](#health-endpoints-and-smoke-test) shows what the process that answers holds; only the census also sees what an earlier process held before a handover or restart.
 3. Run the census again, and repeat step 2 until it's certified:
 
