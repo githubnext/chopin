@@ -907,18 +907,26 @@ function proxyAddress(proxy: string): { host: string; port: number } | undefined
 /**
  * Has the helper replace the fence on machine `imageId`'s slot with its usual rules, so its guest may
  * reach its own proxy and nothing else: only once Chopin said the guest may have the network
- * (`awaitPlannerFence`). Anything but the helper's answer that it did throws `VmRefused` with the
- * helper's code. That leaves the machine's network unconfirmed, not fenced: the helper may have
- * changed its rules and lost its answer, so the caller stops the machine and confirms it down before
- * anything runs in it.
+ * (`awaitPlannerFence`), and only while the slot runs `launchId` (`other-launch` otherwise, so a late
+ * answer never opens a replacement machine's network). Anything but the helper's answer that it did
+ * throws `VmRefused` with the helper's code. That leaves the machine's network unconfirmed, not
+ * fenced: the helper may have changed its rules and lost its answer, so the caller stops the machine
+ * and confirms it down before anything runs in it.
  */
-export async function openEgress(helper: string, imageId: string, signal: AbortSignal) {
-	if (!LAUNCH_ID.test(imageId)) {
-		throw new VmRefused("malformed", "A guest machine needs a plain image id.");
+export async function openEgress(
+	helper: string,
+	imageId: string,
+	launchId: string,
+	signal: AbortSignal,
+) {
+	if (!LAUNCH_ID.test(imageId) || !LAUNCH_ID.test(launchId)) {
+		throw new VmRefused("malformed", "A guest machine needs a plain image id and launch id.");
 	}
-	let reply = await imageHelperReply(helper, { op: "open-egress", imageId }, signal).catch(
-		() => undefined,
-	);
+	let reply = await imageHelperReply(
+		helper,
+		{ op: "open-egress", imageId, launchId },
+		signal,
+	).catch(() => undefined);
 	if (reply?.ok === true && reply.op === "open-egress") return;
 	throw new VmRefused(
 		!reply
