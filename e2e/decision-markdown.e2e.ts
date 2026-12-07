@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 
 import { storedQuestion } from "../apps/server/src/testing/plan";
 import { seedChannelImage } from "./database";
+import { isRemoteImageUrl } from "./decision-markdown-remote";
 import { expect, ready, test } from "./room";
 
 import type { SeedState } from "../apps/server/src/testing/plan";
@@ -209,7 +210,7 @@ test("a Markdown decision reads the same inline in the document and in Decisions
 	let remote: string[] = [];
 	let page = await join("ana", DESKTOP);
 	page.on("request", request => {
-		if (request.url().startsWith("https://images.example.com")) remote.push(request.url());
+		if (isRemoteImageUrl(request.url(), REMOTE)) remote.push(request.url());
 	});
 
 	let inline = card(page, "plan", HEADING);

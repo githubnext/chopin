@@ -2,6 +2,9 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { createHash, createHmac, hkdfSync } from "node:crypto";
 import { SQL } from "bun";
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT } from "jose";
+import { parse } from "parse5";
+
+import type { DefaultTreeAdapterTypes } from "parse5";
 
 import { registerAuthRoutes } from "../auth/routes";
 import { Router } from "../http/router";
@@ -34,6 +37,30 @@ import type {
 	Repository,
 	RepositoryPage,
 } from "../github/client";
+
+/** Hidden `<input>` fields from an HTML form, decoded once by the HTML5 parser. */
+function hiddenFormFields(html: string): Record<string, string> {
+	let fields: Record<string, string> = {};
+	let visit = (node: DefaultTreeAdapterTypes.Node) => {
+		if ("tagName" in node && node.tagName === "input") {
+			let type = node.attrs.find(attr => attr.name === "type")?.value.toLowerCase();
+			let name = node.attrs.find(attr => attr.name === "name")?.value;
+			if (type === "hidden" && name) {
+				Object.defineProperty(fields, name, {
+					value: node.attrs.find(attr => attr.name === "value")?.value ?? "",
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				});
+			}
+		}
+		if ("childNodes" in node) {
+			for (let child of node.childNodes) visit(child);
+		}
+	};
+	visit(parse(html));
+	return fields;
+}
 
 const ORIGIN = "https://chopin.test";
 const RESOURCE = `${ORIGIN}/mcp`;
@@ -249,12 +276,7 @@ function setup<Storage extends MemoryStorage | PostgresStorage = MemoryStorage>(
 		let page = await handle(path, { headers: { cookie } });
 		expect(page.status).toBe(200);
 		expect(page.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
-		let html = await page.text();
-		let fields: Record<string, string> = {};
-		for (let match of html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)) {
-			fields[match[1]!] = match[2]!.replaceAll("&amp;", "&").replaceAll("&quot;", '"');
-		}
-		return fields;
+		return hiddenFormFields(await page.text());
 	}
 
 	/** A person approves `clientId` and the app redeems the code: its tokens. */
@@ -2520,15 +2542,7 @@ function deviceFlow(harness: ReturnType<typeof setup>) {
 			form({ user_code: userCode }, { cookie, origin: ORIGIN }),
 		);
 		expect(page.status).toBe(200);
-		let fields: Record<string, string> = {};
-		for (
-			let match of (await page.text()).matchAll(
-				/<input type="hidden" name="([^"]+)" value="([^"]*)">/g,
-			)
-		) {
-			fields[match[1]!] = match[2]!;
-		}
-		return fields;
+		return hiddenFormFields(await page.text());
 	}
 
 	function decide(
@@ -5146,6 +5160,21 @@ describe("Chopin's OAuth authorization page, to the letter and at its edges", ()
 		// Nothing but those hidden fields comes before the buttons, whatever the markup's spacing.
 		let rest = hidden.reduce((left, input) => left.replace(input.tag, ""), fields);
 		expect(rest.trim()).toBe("");
+	});
+
+	it("round-trips entity-like state values through the consent form without double-unescaping", async () => {
+		let { register, authorizePath, signIn, consent, handle } = setup();
+		let literal = '&quot;keep&quot;&amp;&lt;"raw"&gt;';
+		let path = authorizePath(await register(), { state: literal }, await challengeOf(VERIFIER));
+		let { cookie, resume, response } = await signIn(path);
+		let fields = await consent(response.headers.get("location")!, `${cookie}; ${resume}`);
+		expect(fields.state).toBe(literal);
+		let approved = await handle(
+			"/oauth/authorize",
+			form({ ...fields, decision: "approve" }, { cookie, origin: ORIGIN }),
+		);
+		expect(approved.status).toBe(303);
+		expect(new URL(approved.headers.get("location")!).searchParams.get("state")).toBe(literal);
 	});
 
 	it("sets no cookie on a consent page reached without a sign-in round", async () => {

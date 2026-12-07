@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { markupText } from "../html-markup.test-fixtures";
 import { RunnerPool, sizeNote, sizeWords } from "./runner-pool";
 
 import type { PoolGroup } from "../pool-summary";
@@ -11,8 +12,11 @@ const counts: PoolGroup["counts"] = [
 
 /** The words a page shows, tags dropped and spaces kept as one. */
 function words(markup: string) {
-	return markup.replace(/<script>.*?<\/script>/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")
-		.trim();
+	return markupText(markup, {
+		excludeTags: ["script", "style"],
+		separator: " ",
+		collapseWhitespace: true,
+	});
 }
 
 test("a runner size reads as its vCPUs and its memory", () => {

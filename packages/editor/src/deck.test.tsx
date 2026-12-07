@@ -1,9 +1,32 @@
 // packages/editor/src/deck.test.tsx
 import { describe, expect, it } from "bun:test";
+import { parseFragment } from "parse5";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import type { DefaultTreeAdapterTypes } from "parse5";
+
 import { Deck, deckAnnouncement, deckKey, parseMs } from "./deck";
+
+function markupText(html: string): string {
+	let parts: string[] = [];
+	let visit = (node: DefaultTreeAdapterTypes.Node) => {
+		if (node.nodeName === "#text" && "value" in node) {
+			parts.push(node.value);
+			return;
+		}
+		if (node.nodeName === "#comment") return;
+		if (
+			"tagName" in node
+			&& (node.tagName.toLowerCase() === "script" || node.tagName.toLowerCase() === "style")
+		) return;
+		if ("childNodes" in node) {
+			for (let child of node.childNodes) visit(child);
+		}
+	};
+	visit(parseFragment(html));
+	return parts.join("");
+}
 
 function markup(settled: string[] = []) {
 	return renderToStaticMarkup(createElement(Deck, {
@@ -39,7 +62,8 @@ describe("deck semantics", () => {
 		let html = markup(["a"]);
 		expect(html).toContain('aria-label="Previous decision"');
 		expect(html).toContain('aria-label="Next decision"');
-		expect(html.replace(/<[^>]*>|<!-- -->/g, "")).toContain("1 of 3");
+		expect(markupText(html)).toContain("1 of 3");
+		expect(markupText('<span title="a > b">1<!-- a > b --> of &amp; 3</span>')).toBe("1 of & 3");
 		expect(html).toMatch(
 			/disabled=""[^>]*aria-label="Previous decision"|aria-label="Previous decision"[^>]*disabled=""/,
 		);

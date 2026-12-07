@@ -47,4 +47,88 @@ describe("decisions-v1 corpus", () => {
 			}
 		}
 	});
+
+	test("recognises only real peps.python.org and github.com hosts in corpus scripts", () => {
+		let analysePath = fileURLToPath(new URL("analysis/analyse_corpus.py", root));
+		let validatePath = fileURLToPath(new URL("validate.py", root));
+		let script = `
+import importlib.util, json, sys
+
+def load(name, path):
+	spec = importlib.util.spec_from_file_location(name, path)
+	mod = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(mod)
+	return mod
+
+analyse = load("analyse_corpus", sys.argv[1])
+validate = load("decisions_validate", sys.argv[2])
+
+pep_accept = [
+	"https://peps.python.org/pep-0572/",
+	"https://PEPS.PYTHON.ORG/pep-8001/",
+	"http://peps.python.org/pep-0008/",
+]
+pep_reject = [
+	"https://evil.example/peps.python.org/pep-0572/",
+	"https://peps.python.org.evil.example/pep-0572/",
+	"https://evil.example/?next=peps.python.org",
+	"https://peps.python.org@evil.example/pep-0572/",
+	"https://peps.python.org:8443/pep-0572/",
+	"https://peps.python.org:badport/pep-0572/",
+	"ftp://peps.python.org/pep-0572/",
+	"https://[invalid",
+	None,
+]
+for url in pep_accept:
+	assert analyse.is_pep_url(url), f"expected PEP url: {url}"
+for url in pep_reject:
+	assert not analyse.is_pep_url(url), f"unexpected PEP url: {url}"
+
+assert analyse.is_formal_document({"repo": "other/repo", "sources": [{"url": "https://peps.python.org/pep-0572/"}]})
+assert not analyse.is_formal_document({"repo": "other/repo", "sources": [{"url": "https://evil.example/peps.python.org/pep-0572/"}]})
+assert analyse.is_formal_document({"repo": "python/peps", "sources": [{"url": "https://github.com/python/peps"}]})
+
+gh_accept = [
+	("https://github.com/org/repo/issues/42", "org__repo__issue__42"),
+	("https://github.com/org/repo/pull/7/", "org__repo__pr__7"),
+	("https://github.com/org/repo/discussions/9#discussioncomment-1", "org__repo__discussion__9"),
+	("https://GITHUB.COM/org/repo/issues/1?tab=1", "org__repo__issue__1"),
+]
+gh_reject = [
+	"https://evil.example/github.com/org/repo/issues/42",
+	"https://github.com.evil.example/org/repo/issues/42",
+	"https://github.com@evil.example/org/repo/issues/42",
+	"http://github.com/org/repo/issues/42",
+	"https://github.com:8443/org/repo/issues/42",
+	"https://github.com:badport/org/repo/issues/42",
+	"https://github.com/../repo/issues/42",
+	"https://github.com/org/../issues/42",
+	"https://github.com/org/repo/issues/42extra",
+	"https://github.com/org/repo/issues/42/files",
+	"https://[invalid",
+	None,
+]
+for url, expected in gh_accept:
+	assert validate.is_github_url(url), f"expected GitHub url: {url}"
+	assert validate.cache_key(url) == expected, f"wrong key for {url}: {validate.cache_key(url)}"
+for url in gh_reject:
+	assert validate.cache_key(url) is None, f"expected None cache_key for {url}"
+
+case = {"source": {"url": "https://github.com/org/repo/issues/1", "related": []}}
+records = [{"sources": [
+	{"url": "https://github.com/org/repo/pull/2"},
+	{"url": "https://evil.example/github.com/org/repo/pull/3"},
+	{"url": "https://github.com.evil.example/org/repo/pull/4"},
+]}]
+assert validate.source_github_urls(case, records) == [
+	"https://github.com/org/repo/issues/1",
+	"https://github.com/org/repo/pull/2",
+]
+print("OK")
+`;
+		let run = Bun.spawnSync(["python3", "-I", "-c", script, analysePath, validatePath]);
+		expect(run.stderr.toString()).toBe("");
+		expect(run.stdout.toString().trim()).toBe("OK");
+		expect(run.exitCode).toBe(0);
+	});
 });

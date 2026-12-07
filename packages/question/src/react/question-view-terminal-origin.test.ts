@@ -1,9 +1,31 @@
 import { expect, test } from "bun:test";
+import { parseFragment } from "parse5";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { DefaultTreeAdapterTypes } from "parse5";
 import { QuestionView } from "./question-view";
 import { AUTH } from "./question-view.test-fixtures";
 import type { QuestionViewProps } from "./question-view";
+
+function markupText(html: string): string {
+	let parts: string[] = [];
+	let visit = (node: DefaultTreeAdapterTypes.Node) => {
+		if (node.nodeName === "#text" && "value" in node) {
+			parts.push(node.value);
+			return;
+		}
+		if (node.nodeName === "#comment") return;
+		if (
+			"tagName" in node
+			&& (node.tagName.toLowerCase() === "script" || node.tagName.toLowerCase() === "style")
+		) return;
+		if ("childNodes" in node) {
+			for (let child of node.childNodes) visit(child);
+		}
+	};
+	visit(parseFragment(html));
+	return parts.join("").replace(/\s+/g, " ");
+}
 
 let MULTIPLE = { questions: [{ ...AUTH.questions[0]!, multiple: true }] };
 
@@ -76,7 +98,11 @@ test("only the untouched projected suggestion row is labelled from chat without 
 	let markup = render({ definition: AUTH, drafts, suggested: { optionId: "b", revision: 7 } });
 	expect(markup.match(/from chat/g)).toHaveLength(1);
 	expect(markup).toMatch(/GitHub Apps[\s\S]*?from chat/);
-	expect(markup.replace(/<[^>]*>/g, "").replace(/\s+/g, " ")).toContain("GitHub Apps from chat");
+	expect(markupText(markup)).toContain("GitHub Apps from chat");
+	expect(
+		markupText('<span title="a > b">GitHub &amp; Apps</span> <!-- x > y --><span>from chat</span>'),
+	)
+		.toBe("GitHub & Apps from chat");
 	expect(markup).toMatch(/<input[^>]*checked=""[^>]*\/>/);
 	expect(drafts).toEqual(before);
 });

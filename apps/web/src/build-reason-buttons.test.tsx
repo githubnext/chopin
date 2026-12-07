@@ -4,6 +4,7 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 
 import { draftRefusalCopy } from "./build-model";
 import { BuildPlanButton } from "./build-plan-button";
+import { buttonTexts } from "./html-markup.test-fixtures";
 import { REFUSALS, RUN_REASONS } from "@chopin/protocol/reasons";
 import type { BuildLook } from "./build-model";
 import type { RefusalCode } from "@chopin/protocol/reasons";
@@ -28,9 +29,7 @@ function buttons(look: BuildLook): string[] {
 			onOpen: () => {},
 		}),
 	);
-	return [...markup.matchAll(/<button\b[^>]*>(.*?)<\/button>/gs)]
-		.map(match => match[1]!.replace(/<[^>]*>/g, "").trim())
-		.filter(Boolean);
+	return buttonTexts(markup);
 }
 
 /** The buttons a reason tells its reader to select or press. */
