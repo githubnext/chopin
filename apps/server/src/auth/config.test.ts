@@ -91,9 +91,11 @@ describe("GITHUB_BEARER", () => {
 });
 
 describe("GIT_RELAY", () => {
-	test("is on by default and when on: the version answer advertises the relay", () => {
+	test("is on by default, when on, and when empty, which counts as unset as for Chopin's other settings", () => {
 		expect(loadAuth(8787, "127.0.0.1").gitRelayOff).toBeUndefined();
 		base({ GIT_RELAY: "on" });
+		expect(loadAuth(8787, "127.0.0.1").gitRelayOff).toBeUndefined();
+		base({ GIT_RELAY: "" });
 		expect(loadAuth(8787, "127.0.0.1").gitRelayOff).toBeUndefined();
 	});
 
