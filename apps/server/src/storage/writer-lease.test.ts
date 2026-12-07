@@ -171,20 +171,25 @@ describe("WriterLease", () => {
 
 	it("makes no further renewal attempt once stopped while a failed renewal waits to retry", async () => {
 		let attempts = 0;
-		let failed = Promise.withResolvers<void>();
+		let sent = Promise.withResolvers<void>();
+		let renewal = Promise.withResolvers<Lease | undefined>();
 		let writer = new WriterLease(
-			leases(async () => {
+			leases(() => {
 				attempts++;
-				failed.resolve();
-				throw new Error("unavailable");
+				sent.resolve();
+				return renewal.promise;
 			}),
-			{ ttlMs: 1_000, renewMs: 20, safetyMs: 100, retryMs: 30 },
+			{ ttlMs: 10_000, renewMs: 20, safetyMs: 100, retryMs: 30 },
 			() => {},
 		);
 		writer.hold(lease());
 		writer.start();
-		await failed.promise;
-		await Bun.sleep(5);
+		await sent.promise;
+		// Rejecting here lets WriterLease's rejection handler arm its retry timer in the microtask
+		// queue before stop() runs, with no timer macrotask able to interleave under load.
+		renewal.reject(new Error("unavailable"));
+		await renewal.promise.catch(() => {});
+		await Promise.resolve();
 
 		await writer.stop();
 		await Bun.sleep(100);
