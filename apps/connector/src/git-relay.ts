@@ -256,11 +256,14 @@ function whenEnded(
 		launch.removeEventListener("abort", onClose);
 		end();
 	};
+	// The client's body ends, never errors: Bun reports a response body that errors while its server
+	// sends it as an unhandled rejection. git finds a cut-short answer itself, as each ends with a
+	// flush packet or a pack's checksum, and Git LFS finds its JSON cut short.
 	let onClose = () => {
 		if (done) return;
 		let reason = new Error("The launch this git relay was opened for has ended.");
 		try {
-			streamController?.error(reason);
+			streamController?.close();
 		} catch {}
 		finish();
 		background("cancel closed git relay stream", reader.cancel(reason).catch(() => {}));
@@ -270,7 +273,7 @@ function whenEnded(
 		background("cancel closed git relay stream", reader.cancel().catch(() => {}));
 		return new ReadableStream<Uint8Array>({
 			start(controller) {
-				controller.error(new Error("The launch this git relay was opened for has ended."));
+				controller.close();
 			},
 		});
 	}
@@ -293,8 +296,9 @@ function whenEnded(
 				} else {
 					controller.enqueue(step.value);
 				}
-			} catch (error) {
-				if (!done) controller.error(error);
+			} catch {
+				// GitHub's side broke off: the client's body ends here, as on a closed launch.
+				if (!done) controller.close();
 				finish();
 			}
 		},
