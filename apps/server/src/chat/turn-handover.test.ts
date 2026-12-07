@@ -31,6 +31,7 @@ import { runnerKey } from "../experiments/runner-key";
 import type { Server } from "bun";
 import type { AgentHandlers, TurnContext } from "@chopin/agent-link/client";
 import type { HostedAuth } from "../auth/routes";
+import type { PlannerSession } from "../harness/session";
 import type { Lease, PlannerLinkHold } from "../storage/model";
 import type { Socket, SocketData } from "../wire";
 
@@ -88,6 +89,8 @@ async function startProcess(
 		: linked.auth) as typeof linked.auth;
 	/** Killed: nothing it does reaches storage any more. */
 	let killed = false;
+	/** The Planner sessions it opened, each registered with this runtime's remote Planners. */
+	let opened: PlannerSession[] = [];
 	let attachments = new PlannerAttachments(auth, 60_000, {
 		machineMay: holdsMachineMay(auth.storage),
 		...options.memoryHolds ? {} : {
@@ -151,8 +154,8 @@ async function startProcess(
 			await Plan.persist(plan);
 			await options.saved?.();
 		},
-		openPlannerSession: (binding, opening) =>
-			openPlannerSession(binding, opening, {
+		openPlannerSession: async (binding, opening) => {
+			let result = await openPlannerSession(binding, opening, {
 				githubTools: async () => ({ ok: true, value: {} }),
 				createSandbox: async () =>
 					({
@@ -162,7 +165,10 @@ async function startProcess(
 					}) as never,
 				registerCredential: () => () => {},
 				agent,
-			}),
+			});
+			if (result.ok) opened.push(result.value);
+			return result;
+		},
 	};
 	let closed = false;
 	let close = async () => {
@@ -205,6 +211,12 @@ async function startProcess(
 		clearTimeout(durable.checkpointTimer);
 		durable.checkpointTimer = undefined;
 		await storage.leases.release(lease);
+		// Nor does it keep anything in memory, or say anything more: its sockets end with no close
+		// frame, and this runtime's registry of remote Planners, which every process of a test shares,
+		// lets go of its sessions, those its Chat never let go of included, such as one waiting on a
+		// question, for the next process to open them again.
+		for (let socket of server.sockets) socket.terminate();
+		await Promise.all(opened.splice(0).map(session => session.destroy().catch(() => {})));
 	};
 	return { lease, server, attachments, plan, context, events, send, close, kill };
 }
