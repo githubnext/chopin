@@ -83,11 +83,103 @@ function injectsHost(call: Node) {
 		&& !(value.type === "UnaryExpression" && value.operator === "void");
 }
 
+function isWordChar(code: number): boolean {
+	return (
+		(code >= 0x30 && code <= 0x39)
+		|| (code >= 0x41 && code <= 0x5a)
+		|| (code >= 0x61 && code <= 0x7a)
+		|| code === 0x5f
+		|| code === 0x24
+	);
+}
+
+function isLineTerminator(code: number): boolean {
+	return code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;
+}
+
+function isWhitespace(code: number): boolean {
+	if (code <= 0x20) {
+		return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+	}
+	if (code < 0xa0) return false;
+	return (
+		code === 0xa0
+		|| code === 0x1680
+		|| (code >= 0x2000 && code <= 0x200a)
+		|| code === 0x2028
+		|| code === 0x2029
+		|| code === 0x202f
+		|| code === 0x205f
+		|| code === 0x3000
+		|| code === 0xfeff
+	);
+}
+
 /**
- * `import(`, with any space or comment between: a module loaded as the program runs. The keyword
- * can't be escaped.
+ * Whether `source` contains a standalone `import` keyword followed by zero or more whitespace
+ * characters or JavaScript comments (`/* … *\/`, `// …`) and `(`. The keyword can't be escaped.
+ * Scans right-to-left in one linear pass with constant space so repeated comment delimiters never
+ * backtrack or mask a later `import(`.
  */
-const IMPORTS = /\bimport(?:\s|\/\*[\s\S]*?\*\/|\/\/.*)*\(/;
+export function hasDynamicImport(source: string): boolean {
+	let firstImport = source.indexOf("import");
+	if (firstImport < 0) return false;
+	let lastParen = source.lastIndexOf("(");
+	if (lastParen < firstImport + 6) return false;
+
+	let n = source.length;
+	// Sliding reachability to `(` from j + 1 .. j + 4, plus the next line end and block-comment end.
+	let r1 = false;
+	let r2 = false;
+	let r3 = false;
+	let r4 = false;
+	let afterLine = false;
+	let afterBlock = false;
+
+	for (let j = lastParen; j >= firstImport + 6; j--) {
+		if (j + 2 < n && isLineTerminator(source.charCodeAt(j + 2))) {
+			afterLine = r2;
+		}
+		if (
+			j + 3 < n
+			&& source.charCodeAt(j + 2) === 0x2a
+			&& source.charCodeAt(j + 3) === 0x2f
+		) {
+			afterBlock = r4;
+		}
+
+		let c = source.charCodeAt(j);
+		let rj = false;
+		if (c === 0x28) {
+			rj = true;
+		} else if (isWhitespace(c)) {
+			rj = r1;
+		} else if (c === 0x2f && j + 1 < n) {
+			let next = source.charCodeAt(j + 1);
+			if (next === 0x2f) rj = afterLine;
+			else if (next === 0x2a) rj = afterBlock;
+		}
+
+		if (
+			rj
+			&& source.charCodeAt(j - 6) === 0x69
+			&& source.charCodeAt(j - 5) === 0x6d
+			&& source.charCodeAt(j - 4) === 0x70
+			&& source.charCodeAt(j - 3) === 0x6f
+			&& source.charCodeAt(j - 2) === 0x72
+			&& source.charCodeAt(j - 1) === 0x74
+			&& (j === 6 || !isWordChar(source.charCodeAt(j - 7)))
+		) {
+			return true;
+		}
+
+		r4 = r3;
+		r3 = r2;
+		r2 = r1;
+		r1 = rj;
+	}
+	return false;
+}
 
 /**
  * Whether `source` may hold anything `unhosted` finds: each starts from main.ts or service.ts named
@@ -96,7 +188,8 @@ const IMPORTS = /\bimport(?:\s|\/\*[\s\S]*?\*\/|\/\/.*)*\(/;
  * only known as the program runs.
  */
 function mayLoad(source: string) {
-	return ["main", "service", "require"].some(word => spells(source, word)) || IMPORTS.test(source);
+	return ["main", "service", "require"].some(word => spells(source, word))
+		|| hasDynamicImport(source);
 }
 
 /** A pattern a name is given a value by, which `held` follows: a name, or a module's names taken. */
