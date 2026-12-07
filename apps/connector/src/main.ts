@@ -514,7 +514,9 @@ export function createAgentUsesTracker(options: {
 		let tag = probedBinary;
 		let next: CachedAgent = { ...agent, ...(tag === undefined ? {} : { binary: tag }) };
 		latestAgent = next;
-		confirmedProbe = { binary: tag, uses: next.uses ?? [] };
+		if (tag !== undefined) {
+			confirmedProbe = { binary: tag, uses: next.uses ?? [] };
+		}
 		let before = (await readConfig(directory)).agents?.[program];
 		let sameConfig = before?.name === next.name && before?.version === next.version
 			&& sameStrings(before?.uses, next.uses) && before?.binary === next.binary;
@@ -550,7 +552,9 @@ export function createAgentUsesTracker(options: {
 					},
 					onUses: uses => {
 						probedUses = uses;
-						if (fingerprint() === binary) confirmedProbe = { binary, uses };
+						if (binary !== undefined && fingerprint() === binary) {
+							confirmedProbe = { binary, uses };
+						}
 					},
 				});
 				if (failure) return { ok: false, error: failure.how };
@@ -559,7 +563,7 @@ export function createAgentUsesTracker(options: {
 					return { ok: false, stale: true, error: "agent binary changed during declaration probe" };
 				}
 				let uses = probedUses ?? [];
-				confirmedProbe = { binary, uses };
+				if (binary !== undefined) confirmedProbe = { binary, uses };
 				return { ok: true, uses, binary };
 			} catch (error) {
 				return {
@@ -581,15 +585,27 @@ export function createAgentUsesTracker(options: {
 	): Promise<readonly string[]> => {
 		for (let attempt = 0; attempt < 3; attempt++) {
 			let binary = fingerprint();
-			if (confirmedProbe && confirmedProbe.binary === binary) {
-				return confirmedProbe.uses;
-			}
-			let cached = latestAgent ?? (await readConfig(directory)).agents?.[program];
-			if (cached && binary !== undefined && cached.binary === binary) {
-				return cached.uses ?? [];
+			// Never reuse any declaration cache when the binary fingerprint is unknown (`undefined`).
+			if (binary !== undefined) {
+				if (confirmedProbe && confirmedProbe.binary === binary) {
+					return confirmedProbe.uses;
+				}
+				let cached = latestAgent ?? (await readConfig(directory)).agents?.[program];
+				let afterRead = fingerprint();
+				if (afterRead !== binary) {
+					if (confirmedProbe && confirmedProbe.binary !== afterRead) confirmedProbe = undefined;
+					continue;
+				}
+				if (
+					cached && cached.binary === binary
+					&& (cached.uses === undefined
+						|| (Array.isArray(cached.uses) && cached.uses.every(item => typeof item === "string")))
+				) {
+					return cached.uses ?? [];
+				}
 			}
 			if (signal.aborted) throw signal.reason;
-			let pending = activeProbe && activeProbe.binary === binary
+			let pending = binary !== undefined && activeProbe && activeProbe.binary === binary
 				? activeProbe.done
 				: runProbe(getToken(), probeSignal);
 			let rejectOnAbort!: (reason: unknown) => void;
@@ -625,7 +641,7 @@ export function createAgentUsesTracker(options: {
 		fingerprint,
 		rememberAgent,
 		recordConfirmed(binary: string | undefined, uses: string[]) {
-			if (fingerprint() === binary) confirmedProbe = { binary, uses };
+			if (binary !== undefined && fingerprint() === binary) confirmedProbe = { binary, uses };
 		},
 		probeAgent(token: string, signal: AbortSignal) {
 			background("ask the agent its name", runProbe(token, signal));
