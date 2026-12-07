@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 
 import { DeferredWarm } from "./deferred-warm";
 
@@ -67,6 +67,39 @@ test("caps queued keys while deferring and clears without warming on cancel()", 
 	gate.cancel();
 	await Bun.sleep(60);
 	expect(warmed).toEqual([]);
+});
+
+test("continues timer-driven paced draining and clears deferring when a warm callback throws", async () => {
+	let seen: string[] = [];
+	let done = Promise.withResolvers<void>();
+	let logged: unknown[][] = [];
+	let errorSpy = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+		logged.push(args);
+	});
+	try {
+		let gate = new DeferredWarm(key => {
+			seen.push(key);
+			if (key === "boom") throw new Error("timer boom");
+			if (key === "ok") done.resolve();
+		});
+		gate.defer(10, 15);
+		gate.request("boom");
+		gate.request("ok");
+		let outcome = await Promise.race([
+			done.promise.then(() => "drained" as const),
+			Bun.sleep(2_000).then(() => "timed-out" as const),
+		]);
+		expect(outcome).toBe("drained");
+		expect(seen).toEqual(["boom", "ok"]);
+		expect(logged).toHaveLength(1);
+		expect(logged[0]![0]).toBe("chopin: deferred warm failed -");
+		expect(logged[0]![1]).toBeInstanceOf(Error);
+		// Deferring has cleared, so a later request warms immediately.
+		gate.request("after");
+		expect(seen).toEqual(["boom", "ok", "after"]);
+	} finally {
+		errorSpy.mockRestore();
+	}
 });
 
 test("clears deferring and keeps flushing safe even if a warm callback throws", () => {

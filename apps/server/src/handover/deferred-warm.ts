@@ -77,6 +77,8 @@ export class DeferredWarm {
 		this.#queued.delete(key);
 		try {
 			this.#warm(key);
+		} catch (err) {
+			console.error("chopin: deferred warm failed -", err);
 		} finally {
 			if (this.#deferring) {
 				if (!this.#queued.size) {
