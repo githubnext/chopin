@@ -3237,6 +3237,7 @@ if (shared) {
 				"118_snapshot_base_guest",
 				"119_builder_lease_too_large",
 				"120_snapshot_collections",
+				"126_ai_credential_binding",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

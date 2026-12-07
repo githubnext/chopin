@@ -1,4 +1,4 @@
-import { createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 
 import {
 	AI_KEY_VARIABLES,
@@ -17,6 +17,14 @@ import {
 } from "../auth/sealing";
 import { KeyVaultHold } from "../auth/key-vault-hold";
 import type { HoldPlace } from "../auth/key-vault-hold";
+import {
+	accountHash,
+	accountMac,
+	accountOf,
+	aiAccountKey,
+	bindingVerifies,
+	withNewAccount,
+} from "./credential-binding";
 import { SUPERSEDED, whileStill } from "../external-calls";
 import { CredentialFormFenced, StorageError } from "../storage/errors";
 import { WriterLeaseLost } from "../storage/errors";
@@ -64,10 +72,6 @@ import type { PendingSignIn, SignInEndpoints, SubscriptionTokens } from "./subsc
 import type { StorageAdapter } from "../storage/port";
 
 const CREDENTIAL_CONTEXT = "chopin:ai-credential:v1";
-/** What the key account ids are made with is derived for, from the deployment's own. */
-const ACCOUNT_CONTEXT = "chopin:ai-account:v1";
-/** How many base64url characters of its HMAC an account id keeps: 132 bits. */
-const ACCOUNT_LENGTH = 22;
 const PLACEHOLDER_PREFIX = "chopin_ai_";
 /**
  * What a Claude sign-in's stand-in starts with after the prefix: the mark of Claude's OAuth tokens,
@@ -501,15 +505,29 @@ function aad(userId: string, provider: AiProvider) {
  * connected at the same time, and for a key the same ciphertext, which every connect makes anew
  * with a fresh nonce, so a key replaced, or removed and added again, is never the same.
  */
-function unchanged(read: AiCredentialRecord, current: AiCredentialRecord | undefined): boolean {
+function unchanged(
+	key: Uint8Array,
+	read: AiCredentialRecord,
+	current: AiCredentialRecord | undefined,
+): boolean {
 	return current !== undefined
 		&& current.userId === read.userId
 		&& current.provider === read.provider
 		&& current.kind === read.kind
 		&& current.updatedAt.getTime() === read.updatedAt.getTime()
-		&& (current.ciphertext && read.ciphertext
-			? Buffer.from(current.ciphertext).equals(read.ciphertext)
-			: !current.ciphertext && !read.ciphertext);
+		// The same sealed secret, or the same connection re-sealed by a move since.
+		&& (sameBytes(current.ciphertext, read.ciphertext)
+			|| accountOf(key, current) === accountOf(key, read));
+}
+
+/**
+ * Whether `current` keeps the values `read` was read with, a move since aside: its lineage, which
+ * every other write of them changes; a record read without one compares its bytes.
+ */
+function sameValues(read: AiCredentialRecord, current: AiCredentialRecord): boolean {
+	return read.lineage !== undefined && current.lineage !== undefined
+		? read.lineage === current.lineage
+		: sameBytes(read.ciphertext, current.ciphertext) && sameBytes(read.tokens, current.tokens);
 }
 
 /** Whether two stored ciphertexts are the same, or both absent. */
@@ -526,11 +544,15 @@ function expired(authorized: AiAuthorized, now: Date): boolean {
  * Whether `current` is the very set of credentials `read` was, provider by provider, each refused
  * as invalid or not as it was read: a key refused since is no longer one a launch may be given.
  */
-function sameSet(read: AiCredentialRecord[], current: AiCredentialRecord[]): boolean {
+function sameSet(
+	key: Uint8Array,
+	read: AiCredentialRecord[],
+	current: AiCredentialRecord[],
+): boolean {
 	return read.length === current.length
 		&& read.every(record => {
 			let now = current.find(value => value.provider === record.provider);
-			return unchanged(record, now)
+			return unchanged(key, record, now)
 				&& now!.rejectedAt?.getTime() === record.rejectedAt?.getTime();
 		});
 }
@@ -569,37 +591,13 @@ export function aiBaseUrl(origin: string, provider: AiProvider): string {
 	return `${origin}${AI_PROXY_PATH}/${provider}${versioned ? "/v1" : ""}`;
 }
 
-/** The connection a credential is, across its sign-in's refreshes: its person, provider and secret. */
-function connection(record: AiCredentialRecord): string {
-	return `${record.userId}\n${record.provider}\n${record.updatedAt.getTime()}\n${
-		record.ciphertext ? Buffer.from(record.ciphertext).toString("hex") : ""
-	}`;
-}
-
-/**
- * The id of the connection `record` is, for a launch's grant to name (`AiLaunchGrant.account`): an
- * HMAC of the connection under `key`, a key of the deployment's own, cut to `ACCOUNT_LENGTH`
- * base64url characters. Nothing of the credential can be read from it. It is the same for every
- * launch, renewal and process of a deployment that keeps its key, a sign-in's token refreshes
- * included, and new once the person connects, replaces or removes the provider. GitHub Copilot
- * through the person's GitHub sign-in is one account however its row was saved, since a Chopin user
- * is one GitHub account.
- */
-function accountId(key: Uint8Array, record: AiCredentialRecord): string {
-	let identity = record.kind === "github-sign-in"
-		? `${record.userId}\n${record.provider}\ngithub-sign-in`
-		: connection(record);
-	return createHmac("sha256", key).update(identity).digest("base64url").slice(0, ACCOUNT_LENGTH);
-}
-
 /**
  * The id a launch's grants name its person by (`AiGrants.payer`): an HMAC of the person under `key`,
- * cut as `accountId` is. The same for them across launches, renewals, links and processes of a
+ * cut as an account id is (`accountOf`). The same for them across launches, renewals, links and processes of a
  * deployment that keeps its key, and nothing of who they are can be read from it.
  */
 function personId(key: Uint8Array, userId: string): string {
-	return createHmac("sha256", key).update(`person\n${userId}`).digest("base64url")
-		.slice(0, ACCOUNT_LENGTH);
+	return accountHash(key, `person\n${userId}`);
 }
 
 /** A UUID of this deployment's own, derived from its key, which ChatGPT takes as the agent host. */
@@ -756,7 +754,7 @@ export class AiCredentials {
 			options.vault,
 			() => this.#clock().getTime(),
 		);
-		this.#accountKey = new Uint8Array(hkdfSync("sha256", options.key, "", ACCOUNT_CONTEXT, 32));
+		this.#accountKey = aiAccountKey(options.key);
 		this.#origin = options.origin;
 		this.#clock = options.clock ?? (() => new Date());
 		this.#monotonic = options.monotonic ?? (() => performance.now());
@@ -899,17 +897,25 @@ export class AiCredentials {
 				}
 				throw err;
 			}
+			// The connection it replaces, as it was read: a move since keeps its account.
+			let replacedIdentity = replaced && accountOf(this.#accountKey, replaced);
 			let save = async (sealed: Uint8Array) => {
-				let record: AiCredentialRecord = {
+				let record = withNewAccount(this.#accountKey, {
 					userId,
 					provider,
 					kind: "subscription",
 					ciphertext: sealed,
 					updatedAt: this.#clock(),
-				};
+				});
 				let saved = await this.#serially(key, async () =>
 					this.#attempts.get(key) === attempt
-					&& await this.#storage.aiCredentials.signedIn(this.#lease(), record, replaced, custody));
+					&& await this.#storage.aiCredentials.signedIn(
+						this.#lease(),
+						record,
+						replaced,
+						custody,
+						replacedIdentity,
+					));
 				return { record, saved };
 			};
 			let { record, saved } = await save(await sealing.seal(aad(userId, provider), { tokens }))
@@ -932,7 +938,7 @@ export class AiCredentials {
 					true,
 				);
 			}
-			this.#forgetReplaced(userId, provider, connection(record));
+			this.#forgetReplaced(userId, provider, this.#identity(record));
 			this.#told(userId);
 			return summary(record);
 		} finally {
@@ -994,6 +1000,8 @@ export class AiCredentials {
 				suffix: secret.slice(-SUFFIX_LENGTH),
 				updatedAt,
 			};
+			// Its account is its own, bound to what it is sealed in, never derived from those bytes.
+			record = withNewAccount(this.#accountKey, record);
 		}
 		await this.#storage.aiCredentials.put(this.#lease(), record);
 		this.#told(userId);
@@ -1184,7 +1192,7 @@ export class AiCredentials {
 					? PLACEHOLDER_PREFIX + CLAUDE_TOKEN_MARK + randomBytes(22).toString("base64url")
 					: PLACEHOLDER_PREFIX + randomBytes(32).toString("base64url"),
 				keyVariable: AI_KEY_VARIABLES[record.provider],
-				account: accountId(this.#accountKey, record),
+				account: accountOf(this.#accountKey, record),
 			}));
 			let rows = this.#rows(
 				launchId,
@@ -1226,7 +1234,7 @@ export class AiCredentials {
 			took("checked");
 			let held = this.#storage.aiCredentials.version(input.userId) === version
 				&& this.#storage.aiPlaceholders.cutoffs() === cutoffs
-				&& sameSet(admitted.connected, current)
+				&& sameSet(this.#accountKey, admitted.connected, current)
 				&& !this.#contradicted(admitted.copilot);
 			// The launch's deadline and that of what Copilot takes for its token, on one reading.
 			let now = this.#clock();
@@ -1477,7 +1485,7 @@ export class AiCredentials {
 	 */
 	async rejected(record: AiCredentialRecord, secret: string): Promise<void> {
 		if (record.kind === "subscription") {
-			let identity = connection(record);
+			let identity = this.#identity(record);
 			await this.#serially(identity, () => this.#due(record, identity, secret));
 			return;
 		}
@@ -1905,7 +1913,10 @@ export class AiCredentials {
 			if (this.#otherAccount(found, record)) return this.#accountChanged(found);
 			// The credential that gave a renewed Copilot token must be the one admitted and the one
 			// connected now: a credential connected only while it was renewed is another account's.
-			if (!unchanged(authorized.record, record) || !unchanged(current.record, record)) {
+			if (
+				!unchanged(this.#accountKey, authorized.record, record)
+				|| !unchanged(this.#accountKey, current.record, record)
+			) {
 				return { refused: "credential-changed" };
 			}
 			let signedIn = record.kind === "subscription";
@@ -1913,7 +1924,7 @@ export class AiCredentials {
 				if (record.rejectedAt) return { refused: "sign-in-ended" };
 				// The pair as the sign-in has it now, held unsaved or stored, which a refusal of its
 				// access token makes due and a renewal replaces.
-				let pair = this.#unsaved.get(connection(record))?.tokens ?? await this.#tokens(record);
+				let pair = this.#unsaved.get(this.#identity(record))?.tokens ?? await this.#tokens(record);
 				if (!pair) return { refused: "not-connected" };
 				if (pair.access !== current.secret || pair.expires !== current.expiresAt) {
 					reread = true;
@@ -1968,7 +1979,7 @@ export class AiCredentials {
 			&& (last >= now.getTime()
 				|| Math.floor(last / USE_MINUTE_MS) === Math.floor(now.getTime() / USE_MINUTE_MS))
 		) return;
-		this.#storage.aiCredentials.used(record, now).catch(err =>
+		this.#storage.aiCredentials.used(record, now, accountOf(this.#accountKey, record)).catch(err =>
 			console.warn("[ai] couldn't record when a credential was last used", err)
 		);
 	}
@@ -2040,7 +2051,7 @@ export class AiCredentials {
 	 */
 	#otherAccount(found: AiPlaceholder, record: AiCredentialRecord): boolean {
 		return catalogOnly(found.owner) && found.account !== undefined
-			&& found.account !== accountId(this.#accountKey, record);
+			&& found.account !== accountOf(this.#accountKey, record);
 	}
 
 	/**
@@ -2161,7 +2172,7 @@ export class AiCredentials {
 	 * decrypt or the connection changed meanwhile. An expired access token is never returned.
 	 */
 	async #signedIn(record: AiCredentialRecord, renew: boolean): Promise<Renewed> {
-		let identity = connection(record);
+		let identity = this.#identity(record);
 		let tokens = this.#unsaved.get(identity)?.tokens ?? await this.#tokens(record);
 		if (!tokens) return undefined;
 		if (!renew && !this.#unsaved.has(identity) && this.#current(tokens)) return tokens;
@@ -2182,7 +2193,7 @@ export class AiCredentials {
 	 */
 	async #due(record: AiCredentialRecord, identity: string, refused: string): Promise<void> {
 		let current = await this.#record(record.userId, record.provider);
-		if (!current || connection(current) !== identity || current.rejectedAt) return;
+		if (!current || this.#identity(current) !== identity || current.rejectedAt) return;
 		let unsaved = this.#unsaved.get(identity);
 		let tokens = unsaved?.tokens ?? await this.#tokens(current);
 		if (!tokens || tokens.access !== refused || !this.#current(tokens)) return;
@@ -2237,7 +2248,7 @@ export class AiCredentials {
 	 */
 	async #renew(record: AiCredentialRecord, identity: string, seen?: string): Promise<Renewed> {
 		let current = await this.#record(record.userId, record.provider);
-		if (!current || connection(current) !== identity) {
+		if (!current || this.#identity(current) !== identity) {
 			this.#forget(identity);
 			return undefined;
 		}
@@ -2246,7 +2257,8 @@ export class AiCredentials {
 		if (unsaved) {
 			let saved = await this.#save(current, identity, unsaved);
 			if (saved === "lost") return undefined;
-			if (saved === "saved") current = { ...current, tokens: unsaved.sealed };
+			// Its lineage is storage's to give: compared by its bytes until read again.
+			if (saved === "saved") current = { ...current, tokens: unsaved.sealed, lineage: undefined };
 		}
 		let tokens = unsaved?.tokens ?? await this.#tokens(current);
 		if (!tokens) return undefined;
@@ -2294,9 +2306,9 @@ export class AiCredentials {
 		// The same connection with the same pair, neither refused nor renewed since.
 		let unchangedSince = async () => {
 			let again = await this.#record(record.userId, record.provider);
-			if (!again || connection(again) !== identity || again.rejectedAt) return false;
+			if (!again || this.#identity(again) !== identity || again.rejectedAt) return false;
 			return this.#unsaved.has(identity)
-				|| (unchanged(current, again) && sameBytes(current.tokens, again.tokens));
+				|| (unchanged(this.#accountKey, current, again) && sameValues(current, again));
 		};
 		let intend = async () => {
 			await this.#storage.credentialForms.intend({
@@ -2419,6 +2431,7 @@ export class AiCredentials {
 				current,
 				pending.sealed,
 				pending.attempt,
+				now => this.#rebound(current, now, pending.sealed),
 			);
 		} catch (err) {
 			if (err instanceof CredentialFormFenced && !resealed) {
@@ -2502,6 +2515,80 @@ export class AiCredentials {
 		if (refused) this.#settleAttempt(dropped.attempt);
 		else this.#unknownAttempt(dropped.attempt);
 		this.#pairs++;
+	}
+
+	/**
+	 * What this process keeps of a connection under: its person, provider and account id, which a
+	 * move of its sealed values keeps (`accountOf`).
+	 */
+	#identity(record: AiCredentialRecord): string {
+		return `${record.userId}\n${record.provider}\n${accountOf(this.#accountKey, record)}`;
+	}
+
+	/**
+	 * The binding a renewal stores with `tokens`, its successor of `read`'s pair, over `now`, the row
+	 * as it is as it stores them: only where `read`'s binding verified over what was read and `now`'s
+	 * verifies with the same account, as after a move that sealed the same secret again; otherwise
+	 * none, and the row keeps the one it has, so one written before connections were bound stays so.
+	 */
+	#rebound(
+		read: AiCredentialRecord,
+		now: AiCredentialRecord,
+		tokens: Uint8Array,
+	): Uint8Array | undefined {
+		let key = this.#accountKey;
+		if (!bindingVerifies(key, read) || !bindingVerifies(key, now) || now.account !== read.account) {
+			return undefined;
+		}
+		return accountMac(key, { ...now, tokens, account: now.account! });
+	}
+
+	/**
+	 * Moves `userId`'s credential for `provider` to the form new values are sealed under, as the job
+	 * that retires a form does. Each sealed value is opened under the row's own AAD, which verifies
+	 * it, and sealed afresh under the same AAD; the row is bound to the account it was read as, over
+	 * the new bytes, with `tokensBound` as found, so one written before connections were bound keeps
+	 * its account and is bound to it, never as a pair. Stored only while the row is exactly as read,
+	 * keeping its lineage, so a renewal of it under way still stores: `lost` where it changed since,
+	 * for the next pass; `gone` where there is none to move; `unopenable` where a value doesn't open
+	 * under the row's AAD, which is never moved. Throws where Key Vault can't seal or open now.
+	 */
+	async moveStored(
+		userId: string,
+		provider: AiProvider,
+	): Promise<"moved" | "lost" | "gone" | "unopenable"> {
+		let read = await this.#storage.aiCredentials.get(userId, provider);
+		if (!read || (!read.ciphertext && !read.tokens)) return "gone";
+		let again = async (value: Uint8Array | undefined) => {
+			if (!value) return undefined;
+			let opened: unknown;
+			try {
+				opened = await this.#sealer.open(aad(userId, provider), value);
+			} catch (err) {
+				if (err instanceof StorageError && err.failure === "unavailable") throw err;
+				return null;
+			}
+			return this.#sealer.seal(aad(userId, provider), opened);
+		};
+		let ciphertext = await again(read.ciphertext);
+		let tokens = await again(read.tokens);
+		if (ciphertext === null || tokens === null) return "unopenable";
+		let account = accountOf(this.#accountKey, read);
+		let accountMacOf = accountMac(this.#accountKey, {
+			userId,
+			provider,
+			account,
+			...(ciphertext ? { ciphertext } : {}),
+			...(tokens ? { tokens } : {}),
+			tokensBound: read.tokensBound ?? false,
+		});
+		let moved = await this.#storage.aiCredentials.moved(this.#lease(), read, {
+			...(ciphertext ? { ciphertext } : {}),
+			...(tokens ? { tokens } : {}),
+			account,
+			accountMac: accountMacOf,
+		});
+		return moved ? "moved" : "lost";
 	}
 
 	/** Drops what this process holds for every connection of a person's provider but `kept`. */

@@ -1596,28 +1596,33 @@ export interface AiCredentialStore {
 	delete(lease: Lease, userId: string, provider: AiCredentialRecord["provider"]): Promise<boolean>;
 	/**
 	 * Records that `record`, the credential as it was read, was used `at`. Never moves the time back,
-	 * and changes nothing once that credential was replaced or removed.
+	 * and changes nothing once that credential was replaced or removed. The same connection is one
+	 * connected when `record` was, with its sealed secret or, once a move re-sealed that, `identity`
+	 * as its account: the account `record` was read as (`ai/credential-binding.ts`).
 	 */
-	used(record: AiCredentialRecord, at: Date): Promise<void>;
+	used(record: AiCredentialRecord, at: Date, identity?: string): Promise<void>;
 	/**
 	 * Records that `record`'s provider refused it, the key as it was read, as invalid `at`. Changes
 	 * nothing once that key was replaced or removed, so a late refusal of a key never marks the one
 	 * that replaced it, nor one already marked, and for a sign-in nothing once a refresh saved tokens
-	 * newer than those it was read with. Returns whether it marked the key; a mark is counted
+	 * newer than those it was read with: storage compares `record`'s lineage, which a move keeps. Returns whether it marked the key; a mark is counted
 	 * for its person as `version` counts a replacement, so a launch reading meanwhile reads again.
 	 */
 	rejected(record: AiCredentialRecord, at: Date): Promise<boolean>;
 	/**
 	 * Saves `tokens`, a sign-in's refreshed tokens, in place of those `record` was read with, only
-	 * while the connection is still `record`'s and its tokens are still the ones it was read with, so
-	 * a refresh that lost a race never replaces newer tokens. Returns whether it saved them. It is no
-	 * cutoff: the connection is the same.
+	 * while the row keeps the lineage `record` was read with (a move keeps it; any other write of its
+	 * values changes it), so a refresh that lost a race never replaces newer tokens and one across a
+	 * move still stores. Under the row's lock, `rebind` answers the row as it is then with a new
+	 * `account_mac` for it with `tokens`, or none to keep the one it has. Returns whether it saved
+	 * them. It is no cutoff: the connection is the same.
 	 */
 	refreshed(
 		lease: Lease,
 		record: AiCredentialRecord,
 		tokens: Uint8Array,
 		attempt?: string,
+		rebind?: (current: AiCredentialRecord) => Uint8Array | undefined,
 	): Promise<boolean>;
 	/**
 	 * Connects a sign-in, `record`, in place of `replaced`, the connection stored for its person and
@@ -1631,6 +1636,19 @@ export interface AiCredentialStore {
 		record: AiCredentialRecord,
 		replaced: AiCredentialRecord | undefined,
 		attempt?: string,
+		/** The account `replaced` was read as, which a move of it since keeps (see `used`). */
+		replacedIdentity?: string,
+	): Promise<boolean>;
+	/**
+	 * Moves a credential to another form: `next`'s sealed values, the same secret and tokens sealed
+	 * again, with the account the row was read as and its binding over them, in place of `read`'s, only
+	 * while the row is still exactly as read. Under the writer lease. Keeps its lineage, so a renewal of
+	 * it under way still stores, and its time and `tokens_bound`. Returns whether it moved it.
+	 */
+	moved(
+		lease: Lease,
+		read: AiCredentialRecord,
+		next: { ciphertext?: Uint8Array; tokens?: Uint8Array; account: string; accountMac: Uint8Array },
 	): Promise<boolean>;
 	/**
 	 * How many times this process has connected, replaced or removed one of `userId`'s credentials,

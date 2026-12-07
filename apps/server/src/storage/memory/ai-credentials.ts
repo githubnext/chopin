@@ -10,11 +10,15 @@ function hex(value: Uint8Array): string {
 	return Buffer.from(value).toString("hex");
 }
 
+/** The lineage each write of a credential's sealed values takes, as PostgreSQL's sequence gives it. */
+let lineages = 0;
+
 function copyCredential(value: AiCredentialRecord): AiCredentialRecord {
 	return {
 		...value,
 		...(value.ciphertext ? { ciphertext: new Uint8Array(value.ciphertext) } : {}),
 		...(value.tokens ? { tokens: new Uint8Array(value.tokens) } : {}),
+		...(value.accountMac ? { accountMac: new Uint8Array(value.accountMac) } : {}),
 		updatedAt: new Date(value.updatedAt),
 		...(value.lastUsedAt ? { lastUsedAt: new Date(value.lastUsedAt) } : {}),
 		...(value.rejectedAt ? { rejectedAt: new Date(value.rejectedAt) } : {}),
@@ -60,7 +64,7 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 		this.deps.assertLease(lease);
 		if (!this.deps.userExists(record.userId)) throw missing(`user ${record.userId} does not exist`);
 		this.#admit(record, this.#records.get(`${record.userId}\n${record.provider}`));
-		this.#records.set(`${record.userId}\n${record.provider}`, copyCredential(record));
+		this.#records.set(`${record.userId}\n${record.provider}`, written(record));
 		this.deps.cutoffs.cut(record.userId);
 	}
 	async get(userId: string, provider: AiCredentialRecord["provider"]) {
@@ -81,23 +85,32 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 		this.deps.cutoffs.cut(userId);
 		return removed;
 	}
-	async used(record: AiCredentialRecord, at: Date) {
-		let found = this.#same(record);
+	async used(record: AiCredentialRecord, at: Date, identity?: string) {
+		let found = this.#same(record, identity);
 		if (found && (!found.lastUsedAt || found.lastUsedAt < at)) found.lastUsedAt = new Date(at);
 	}
 	async rejected(record: AiCredentialRecord, at: Date) {
-		let found = this.#same(record);
-		if (!found || found.rejectedAt || !sameBytes(found.tokens, record.tokens)) return false;
+		let found = this.#unchanged(record);
+		if (!found || found.rejectedAt) return false;
 		found.rejectedAt = new Date(at);
 		this.deps.cutoffs.cut(record.userId);
 		return true;
 	}
-	async refreshed(lease: Lease, record: AiCredentialRecord, tokens: Uint8Array, attempt?: string) {
+	async refreshed(
+		lease: Lease,
+		record: AiCredentialRecord,
+		tokens: Uint8Array,
+		attempt?: string,
+		rebind?: (current: AiCredentialRecord) => Uint8Array | undefined,
+	) {
 		this.deps.assertLease(lease);
-		let found = this.#same(record);
-		if (!found || !sameBytes(found.tokens, record.tokens)) return false;
+		let found = this.#unchanged(record);
+		if (!found) return false;
 		this.deps.admit?.(tokens, [found.ciphertext, found.tokens]);
+		let mac = rebind?.(copyCredential(found));
 		found.tokens = new Uint8Array(tokens);
+		if (mac) found.accountMac = new Uint8Array(mac);
+		found.lineage = ++lineages;
 		this.deps.settled?.(attempt);
 		return true;
 	}
@@ -106,15 +119,18 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 		record: AiCredentialRecord,
 		replaced: AiCredentialRecord | undefined,
 		attempt?: string,
+		replacedIdentity?: string,
 	) {
 		this.deps.assertLease(lease);
 		if (!this.deps.userExists(record.userId)) throw missing(`user ${record.userId} does not exist`);
 		let key = `${record.userId}\n${record.provider}`;
-		let current = replaced ? this.#same(replaced) !== undefined : !this.#records.has(key);
+		let current = replaced
+			? this.#same(replaced, replacedIdentity) !== undefined
+			: !this.#records.has(key);
 		try {
 			if (current) {
 				this.#admit(record, this.#records.get(key));
-				this.#records.set(key, copyCredential(record));
+				this.#records.set(key, written(record));
 				this.deps.settled?.(attempt);
 			}
 		} finally {
@@ -123,11 +139,48 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 		}
 		return current;
 	}
-	/** The stored row while it is still the credential `record` was read as. */
-	#same(record: AiCredentialRecord) {
+	async moved(
+		lease: Lease,
+		read: AiCredentialRecord,
+		next: { ciphertext?: Uint8Array; tokens?: Uint8Array; account: string; accountMac: Uint8Array },
+	) {
+		this.deps.assertLease(lease);
+		let found = this.#records.get(`${read.userId}\n${read.provider}`);
+		if (
+			!found || found.updatedAt.getTime() !== read.updatedAt.getTime()
+			|| !sameBytes(found.ciphertext, read.ciphertext) || !sameBytes(found.tokens, read.tokens)
+			|| found.account !== read.account || !sameBytes(found.accountMac, read.accountMac)
+		) return false;
+		this.#admit({ ...found, ...next }, found);
+		// Its lineage, time and `tokensBound` stay.
+		found.ciphertext = next.ciphertext && new Uint8Array(next.ciphertext);
+		found.tokens = next.tokens && new Uint8Array(next.tokens);
+		if (!found.ciphertext) delete found.ciphertext;
+		if (!found.tokens) delete found.tokens;
+		found.account = next.account;
+		found.accountMac = new Uint8Array(next.accountMac);
+		return true;
+	}
+	/**
+	 * The stored row while it is still the connection `record` was read as: connected at the same
+	 * time, with the same sealed secret or, once a move re-sealed it, `identity` as its account.
+	 */
+	#same(record: AiCredentialRecord, identity?: string) {
 		let found = this.#records.get(`${record.userId}\n${record.provider}`);
 		if (!found || found.updatedAt.getTime() !== record.updatedAt.getTime()) return undefined;
-		return sameBytes(found.ciphertext, record.ciphertext) ? found : undefined;
+		return sameBytes(found.ciphertext, record.ciphertext)
+				|| (identity !== undefined && found.account === identity)
+			? found
+			: undefined;
+	}
+	/** The stored row while it keeps the values `record` was read with, a move since aside. */
+	#unchanged(record: AiCredentialRecord) {
+		let found = this.#records.get(`${record.userId}\n${record.provider}`);
+		if (!found || found.updatedAt.getTime() !== record.updatedAt.getTime()) return undefined;
+		if (record.lineage !== undefined) return found.lineage === record.lineage ? found : undefined;
+		return sameBytes(found.ciphertext, record.ciphertext) && sameBytes(found.tokens, record.tokens)
+			? found
+			: undefined;
 	}
 	version(userId: string) {
 		return this.deps.cutoffs.person(userId);
@@ -136,6 +189,15 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 
 function sameBytes(left: Uint8Array | undefined, right: Uint8Array | undefined): boolean {
 	return left && right ? Buffer.from(left).equals(right) : !left && !right;
+}
+
+/** `record` as a write of its sealed values stores it: with a lineage of its own. */
+function written(record: AiCredentialRecord): AiCredentialRecord {
+	return {
+		...copyCredential(record),
+		tokensBound: record.tokensBound ?? false,
+		lineage: ++lineages,
+	};
 }
 
 export class MemoryAiPlaceholderStore implements AiPlaceholderStore {

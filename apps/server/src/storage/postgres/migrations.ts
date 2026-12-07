@@ -351,6 +351,9 @@ const MIGRATIONS = [{
 }, {
 	id: "120_snapshot_collections",
 	path: join(import.meta.dir, "migrations/120_snapshot_collections.sql"),
+}, {
+	id: "126_ai_credential_binding",
+	path: join(import.meta.dir, "migrations/126_ai_credential_binding.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

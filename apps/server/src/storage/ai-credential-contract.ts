@@ -51,6 +51,13 @@ async function launched(storage: StorageAdapter) {
 	};
 }
 
+/** What was stored, without what storage adds of its own: a lineage, and `tokensBound` left false. */
+function plain<T extends AiCredentialRecord | undefined>(record: T): T {
+	if (!record) return record;
+	let { lineage: _, tokensBound, ...rest } = record;
+	return (tokensBound ? { ...rest, tokensBound } : rest) as T;
+}
+
 async function failure(action: () => Promise<unknown>) {
 	let error = await action().then(() => undefined, (err: unknown) => err);
 	expect(error).toBeInstanceOf(StorageError);
@@ -80,17 +87,20 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				await storage.aiCredentials.put(lease, key);
 				await storage.aiCredentials.put(lease, signIn);
 				await storage.aiCredentials.put(lease, { ...key, userId: other });
-				expect(await storage.aiCredentials.list(userId)).toEqual([signIn, key]);
+				expect((await storage.aiCredentials.list(userId)).map(plain)).toEqual([signIn, key]);
 
 				let replaced = { ...key, ciphertext: bytes(48), updatedAt: later(60) };
 				await storage.aiCredentials.put(lease, replaced);
-				expect(await storage.aiCredentials.get(userId, "openai")).toEqual(replaced);
-				expect(await storage.aiCredentials.get(other, "openai")).toEqual({ ...key, userId: other });
+				expect(plain(await storage.aiCredentials.get(userId, "openai"))).toEqual(replaced);
+				expect(plain(await storage.aiCredentials.get(other, "openai"))).toEqual({
+					...key,
+					userId: other,
+				});
 
 				expect(await storage.aiCredentials.delete(lease, userId, "openai")).toBe(true);
 				expect(await storage.aiCredentials.delete(lease, userId, "openai")).toBe(false);
 				expect(await storage.aiCredentials.get(userId, "openai")).toBeUndefined();
-				expect(await storage.aiCredentials.list(userId)).toEqual([signIn]);
+				expect((await storage.aiCredentials.list(userId)).map(plain)).toEqual([signIn]);
 				expect(
 					await failure(() => storage.aiCredentials.put(lease, { ...key, userId: id("nobody") })),
 				).toBe("missing");
@@ -112,11 +122,11 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 					updatedAt: AT,
 				};
 				await storage.aiCredentials.put(lease, key);
-				expect(await storage.aiCredentials.get(userId, "anthropic")).toEqual(key);
+				expect(plain(await storage.aiCredentials.get(userId, "anthropic"))).toEqual(key);
 
 				await storage.aiCredentials.used(key, later(60));
 				await storage.aiCredentials.used(key, later(30));
-				expect(await storage.aiCredentials.get(userId, "anthropic")).toEqual({
+				expect(plain(await storage.aiCredentials.get(userId, "anthropic"))).toEqual({
 					...key,
 					lastUsedAt: later(60),
 				});
@@ -124,9 +134,9 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				let replaced = { ...key, ciphertext: bytes(48), suffix: "4321" };
 				await storage.aiCredentials.put(lease, replaced);
 				await storage.aiCredentials.used(key, later(90));
-				expect(await storage.aiCredentials.get(userId, "anthropic")).toEqual(replaced);
+				expect(plain(await storage.aiCredentials.get(userId, "anthropic"))).toEqual(replaced);
 				await storage.aiCredentials.used(replaced, later(120));
-				expect(await storage.aiCredentials.list(userId)).toEqual([
+				expect((await storage.aiCredentials.list(userId)).map(plain)).toEqual([
 					{ ...replaced, lastUsedAt: later(120) },
 				]);
 
@@ -157,7 +167,7 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				expect(storage.aiCredentials.version(userId)).toBe(version + 1);
 				expect(await storage.aiCredentials.rejected(key, later(90))).toBe(false);
 				expect(storage.aiCredentials.version(userId)).toBe(version + 1);
-				expect(await storage.aiCredentials.get(userId, "openai")).toEqual({
+				expect(plain(await storage.aiCredentials.get(userId, "openai"))).toEqual({
 					...key,
 					rejectedAt: later(60),
 				});
@@ -165,7 +175,7 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				let replaced = { ...key, ciphertext: bytes(48), suffix: "4321", updatedAt: later(120) };
 				await storage.aiCredentials.put(lease, replaced);
 				expect(await storage.aiCredentials.rejected(key, later(150))).toBe(false);
-				expect(await storage.aiCredentials.list(userId)).toEqual([replaced]);
+				expect((await storage.aiCredentials.list(userId)).map(plain)).toEqual([replaced]);
 			} finally {
 				await storage.close();
 			}
@@ -190,7 +200,7 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				// A second refresh that began from the same tokens lost the race: the newer pair stays.
 				expect(await storage.aiCredentials.refreshed(lease, signIn, second)).toBe(false);
 				let stored = await storage.aiCredentials.get(userId, "claude");
-				expect(stored).toEqual({ ...signIn, tokens: first });
+				expect(plain(stored)).toEqual({ ...signIn, tokens: first });
 				expect(storage.aiCredentials.version(userId)).toBe(version);
 
 				expect(await storage.aiCredentials.refreshed(lease, stored!, second)).toBe(true);
@@ -206,7 +216,77 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				await storage.aiCredentials.put(lease, again);
 				expect(await storage.aiCredentials.refreshed(lease, { ...stored!, tokens: second }, first))
 					.toBe(false);
-				expect(await storage.aiCredentials.list(userId)).toEqual([again]);
+				expect((await storage.aiCredentials.list(userId)).map(plain)).toEqual([again]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a move keeps a connection and its lineage: a renewal and a sign-in begun before it still store, and only over the row as read", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, lease } = await userAndChannel(storage);
+				await storage.aiCredentials.put(lease, {
+					userId,
+					provider: "claude",
+					kind: "subscription",
+					ciphertext: bytes(48),
+					tokens: bytes(48),
+					updatedAt: AT,
+					tokensBound: true,
+				});
+				let read = (await storage.aiCredentials.get(userId, "claude"))!;
+				let move = {
+					ciphertext: bytes(48),
+					tokens: bytes(48),
+					account: "account-a",
+					accountMac: bytes(32),
+				};
+				expect(await storage.aiCredentials.moved(lease, read, move)).toBe(true);
+				let moved = (await storage.aiCredentials.get(userId, "claude"))!;
+				expect(moved).toEqual({ ...read, ...move });
+				// Moved again from the row as first read: it changed since, so nothing moves.
+				expect(await storage.aiCredentials.moved(lease, read, { ...move, ciphertext: bytes(48) }))
+					.toBe(false);
+
+				// A refusal and a renewal begun before the move still mark and store; the renewal's binding
+				// is made over the row as it is then.
+				expect(await storage.aiCredentials.rejected(read, later(10))).toBe(true);
+				let seen: AiCredentialRecord | undefined;
+				let renewed = bytes(48);
+				let rebound = bytes(32);
+				expect(
+					await storage.aiCredentials.refreshed(lease, read, renewed, undefined, current => {
+						seen = current;
+						return rebound;
+					}),
+				).toBe(true);
+				expect(seen?.ciphertext).toEqual(move.ciphertext);
+				let after = (await storage.aiCredentials.get(userId, "claude"))!;
+				expect([after.tokens, after.accountMac, after.account]).toEqual([
+					renewed,
+					rebound,
+					"account-a",
+				]);
+				// Any write but a move gives it a new lineage: a renewal begun before this one saves nothing,
+				// nor does a move of the row as it was.
+				expect(after.lineage).not.toBe(read.lineage);
+				expect(await storage.aiCredentials.refreshed(lease, moved, bytes(48))).toBe(false);
+				expect(await storage.aiCredentials.moved(lease, moved, move)).toBe(false);
+
+				// A sign-in begun from the connection before the move replaces it, by the account it was read
+				// as; without that account, the re-sealed bytes look like another connection.
+				let signIn: AiCredentialRecord = {
+					userId,
+					provider: "claude",
+					kind: "subscription",
+					ciphertext: bytes(48),
+					updatedAt: later(60),
+				};
+				expect(await storage.aiCredentials.signedIn(lease, signIn, read)).toBe(false);
+				expect(await storage.aiCredentials.signedIn(lease, signIn, read, undefined, "account-a"))
+					.toBe(true);
+				expect(plain(await storage.aiCredentials.get(userId, "claude"))).toEqual(signIn);
 			} finally {
 				await storage.close();
 			}
@@ -231,7 +311,7 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				expect(await storage.aiCredentials.signedIn(lease, signIn(later(10)), undefined)).toBe(
 					false,
 				);
-				expect(await storage.aiCredentials.get(userId, "chatgpt")).toEqual(first);
+				expect(plain(await storage.aiCredentials.get(userId, "chatgpt"))).toEqual(first);
 
 				// Over the connection it began from, refreshed and refused since, it replaces it whole.
 				expect(await storage.aiCredentials.refreshed(lease, first, bytes(48))).toBe(true);
@@ -239,11 +319,11 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				expect(await storage.aiCredentials.rejected(refreshed, later(20))).toBe(true);
 				let second = signIn(later(30));
 				expect(await storage.aiCredentials.signedIn(lease, second, first)).toBe(true);
-				expect(await storage.aiCredentials.get(userId, "chatgpt")).toEqual(second);
+				expect(plain(await storage.aiCredentials.get(userId, "chatgpt"))).toEqual(second);
 
 				// One that began from a connection replaced or removed since saves nothing.
 				expect(await storage.aiCredentials.signedIn(lease, signIn(later(40)), first)).toBe(false);
-				expect(await storage.aiCredentials.get(userId, "chatgpt")).toEqual(second);
+				expect(plain(await storage.aiCredentials.get(userId, "chatgpt"))).toEqual(second);
 				expect(await storage.aiCredentials.delete(lease, userId, "chatgpt")).toBe(true);
 				expect(await storage.aiCredentials.signedIn(lease, signIn(later(50)), second)).toBe(false);
 				expect(await storage.aiCredentials.get(userId, "chatgpt")).toBeUndefined();
@@ -527,7 +607,7 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				for (let write of writes) expect(await failure(write)).toBe("conflict");
 				expect((await storage.machines.get(machineId))!.revokedAt).toBeUndefined();
 				expect((await storage.channels.get(channelId))!.archivedAt).toBeUndefined();
-				expect(await storage.aiCredentials.get(userId, "openai")).toEqual(key);
+				expect(plain(await storage.aiCredentials.get(userId, "openai"))).toEqual(key);
 				expect(await storage.aiPlaceholders.find(stored.digest, AT)).toEqual(stored);
 
 				expect(await storage.machines.revoke(successor!, machineId, machineOwner, AT)).toBe(true);

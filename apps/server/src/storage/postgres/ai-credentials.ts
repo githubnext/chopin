@@ -17,6 +17,10 @@ type CredentialRow = {
 	updatedAt: Date | string;
 	lastUsedAt: Date | string | null;
 	rejectedAt: Date | string | null;
+	account: string | null;
+	accountMac: Uint8Array | null;
+	tokensBound: boolean;
+	lineage: number | string;
 };
 
 type PlaceholderRow = {
@@ -37,7 +41,8 @@ type PlaceholderRow = {
 };
 
 const CREDENTIAL_COLUMNS = `user_id AS "userId", provider, kind, ciphertext, tokens, suffix,
-	updated_at AS "updatedAt", last_used_at AS "lastUsedAt", rejected_at AS "rejectedAt"`;
+	updated_at AS "updatedAt", last_used_at AS "lastUsedAt", rejected_at AS "rejectedAt", account,
+	account_mac AS "accountMac", tokens_bound AS "tokensBound", lineage`;
 const PLACEHOLDER_COLUMNS = `digest, launch_id AS "launchId",
 	launch_digest AS "launchDigest", user_id AS "userId", provider,
 	machine_id AS "machineId", machine_token_hash AS "machineTokenHash", channel_id AS "channelId",
@@ -58,7 +63,33 @@ function credential(row: CredentialRow): AiCredentialRecord {
 		updatedAt: new Date(row.updatedAt),
 		...(row.lastUsedAt ? { lastUsedAt: new Date(row.lastUsedAt) } : {}),
 		...(row.rejectedAt ? { rejectedAt: new Date(row.rejectedAt) } : {}),
+		...(row.account !== null ? { account: row.account } : {}),
+		...(row.accountMac ? { accountMac: new Uint8Array(row.accountMac) } : {}),
+		tokensBound: row.tokensBound,
+		lineage: Number(row.lineage),
 	};
+}
+
+/**
+ * Still the connection `record` was read as: connected at the same time, with the same sealed secret
+ * or, since a move re-sealed it, the same account (`identity`, as read).
+ */
+function sameConnection(sql: SQL, record: AiCredentialRecord, identity: string | undefined) {
+	return sql`updated_at = ${record.updatedAt}
+		AND (ciphertext IS NOT DISTINCT FROM ${record.ciphertext ?? null}
+			OR (${identity ?? null}::text IS NOT NULL AND account = ${identity ?? null}))`;
+}
+
+/**
+ * Still the very values `record` was read with, a move since aside: its lineage, which every other
+ * write of the sealed secret or tokens changes. A record read without one compares its bytes.
+ */
+function sameValues(sql: SQL, record: AiCredentialRecord) {
+	return record.lineage === undefined
+		? sql`updated_at = ${record.updatedAt}
+			AND ciphertext IS NOT DISTINCT FROM ${record.ciphertext ?? null}
+			AND tokens IS NOT DISTINCT FROM ${record.tokens ?? null}`
+		: sql`updated_at = ${record.updatedAt} AND lineage = ${record.lineage}`;
 }
 
 function placeholder(row: PlaceholderRow): AiPlaceholder {
@@ -98,12 +129,13 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 					await transaction`
 				INSERT INTO ai_credentials (
 					user_id, provider, kind, ciphertext, tokens, suffix, updated_at, last_used_at,
-					rejected_at
+					rejected_at, account, account_mac, tokens_bound
 				)
 				VALUES (
 					${record.userId}, ${record.provider}, ${record.kind}, ${record.ciphertext ?? null},
 					${record.tokens ?? null}, ${record.suffix ?? null}, ${record.updatedAt},
-					${record.lastUsedAt ?? null}, ${record.rejectedAt ?? null}
+					${record.lastUsedAt ?? null}, ${record.rejectedAt ?? null}, ${record.account ?? null},
+					${record.accountMac ?? null}, ${record.tokensBound ?? false}
 				)
 				ON CONFLICT (user_id, provider) DO UPDATE SET
 					kind = EXCLUDED.kind,
@@ -112,7 +144,10 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 					suffix = EXCLUDED.suffix,
 					updated_at = EXCLUDED.updated_at,
 					last_used_at = EXCLUDED.last_used_at,
-					rejected_at = EXCLUDED.rejected_at
+					rejected_at = EXCLUDED.rejected_at,
+					account = EXCLUDED.account,
+					account_mac = EXCLUDED.account_mac,
+					tokens_bound = EXCLUDED.tokens_bound
 			`;
 				})),
 		);
@@ -149,13 +184,12 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 				})),
 		);
 	}
-	used(record: AiCredentialRecord, at: Date) {
+	used(record: AiCredentialRecord, at: Date, identity?: string) {
 		return this.run("record an AI credential's use", async () => {
 			await this.sql`
 				UPDATE ai_credentials SET last_used_at = ${at}
 				WHERE user_id = ${record.userId} AND provider = ${record.provider}
-					AND updated_at = ${record.updatedAt}
-					AND ciphertext IS NOT DISTINCT FROM ${record.ciphertext ?? null}
+					AND ${sameConnection(this.sql, record, identity)}
 					AND (last_used_at IS NULL OR last_used_at < ${at})
 			`;
 		});
@@ -165,9 +199,7 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 			let rows = await this.sql<{ provider: string }[]>`
 				UPDATE ai_credentials SET rejected_at = ${at}
 				WHERE user_id = ${record.userId} AND provider = ${record.provider}
-					AND updated_at = ${record.updatedAt}
-					AND ciphertext IS NOT DISTINCT FROM ${record.ciphertext ?? null}
-					AND tokens IS NOT DISTINCT FROM ${record.tokens ?? null}
+					AND ${sameValues(this.sql, record)}
 					AND rejected_at IS NULL
 				RETURNING provider
 			`;
@@ -177,18 +209,31 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 		if (marked) this.cutoffs.cut(record.userId);
 		return marked;
 	}
-	refreshed(lease: Lease, record: AiCredentialRecord, tokens: Uint8Array, attempt?: string) {
+	refreshed(
+		lease: Lease,
+		record: AiCredentialRecord,
+		tokens: Uint8Array,
+		attempt?: string,
+		rebind?: (current: AiCredentialRecord) => Uint8Array | undefined,
+	) {
 		return this.run(
 			"save an AI sign-in's refreshed tokens",
 			() =>
 				this.sql.begin(async transaction => {
 					await this.fence(transaction, lease);
+					// Under the row's lock, so its binding is made again over the row as it is when stored.
+					let [current] = await transaction<CredentialRow[]>`
+						SELECT ${transaction.unsafe(CREDENTIAL_COLUMNS)} FROM ai_credentials
+						WHERE user_id = ${record.userId} AND provider = ${record.provider}
+							AND ${sameValues(transaction, record)}
+						FOR UPDATE
+					`;
+					if (!current) return false;
+					let mac = rebind?.(credential(current)) ?? null;
 					let rows = await transaction<{ provider: string }[]>`
-					UPDATE ai_credentials SET tokens = ${tokens}
+					UPDATE ai_credentials
+					SET tokens = ${tokens}, account_mac = COALESCE(${mac}::bytea, account_mac)
 					WHERE user_id = ${record.userId} AND provider = ${record.provider}
-						AND updated_at = ${record.updatedAt}
-						AND ciphertext IS NOT DISTINCT FROM ${record.ciphertext ?? null}
-						AND tokens IS NOT DISTINCT FROM ${record.tokens ?? null}
 					RETURNING provider
 				`;
 					if (rows.length === 0) return false;
@@ -204,6 +249,7 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 		record: AiCredentialRecord,
 		replaced: AiCredentialRecord | undefined,
 		attempt?: string,
+		replacedIdentity?: string,
 	) {
 		return this.#cut(
 			record.userId,
@@ -219,21 +265,24 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 							suffix = ${record.suffix ?? null},
 							updated_at = ${record.updatedAt},
 							last_used_at = ${record.lastUsedAt ?? null},
-							rejected_at = ${record.rejectedAt ?? null}
+							rejected_at = ${record.rejectedAt ?? null},
+							account = ${record.account ?? null},
+							account_mac = ${record.accountMac ?? null},
+							tokens_bound = ${record.tokensBound ?? false}
 						WHERE user_id = ${record.userId} AND provider = ${record.provider}
-							AND updated_at = ${replaced.updatedAt}
-							AND ciphertext IS NOT DISTINCT FROM ${replaced.ciphertext ?? null}
+							AND ${sameConnection(transaction, replaced, replacedIdentity)}
 						RETURNING provider
 					`
 						: await transaction<{ provider: string }[]>`
 						INSERT INTO ai_credentials (
 							user_id, provider, kind, ciphertext, tokens, suffix, updated_at, last_used_at,
-							rejected_at
+							rejected_at, account, account_mac, tokens_bound
 						)
 						VALUES (
 							${record.userId}, ${record.provider}, ${record.kind}, ${record.ciphertext ?? null},
 							${record.tokens ?? null}, ${record.suffix ?? null}, ${record.updatedAt},
-							${record.lastUsedAt ?? null}, ${record.rejectedAt ?? null}
+							${record.lastUsedAt ?? null}, ${record.rejectedAt ?? null}, ${record.account ?? null},
+							${record.accountMac ?? null}, ${record.tokensBound ?? false}
 						)
 						ON CONFLICT (user_id, provider) DO NOTHING
 						RETURNING provider
@@ -244,6 +293,34 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 					}
 					return true;
 				})),
+		);
+	}
+	moved(
+		lease: Lease,
+		read: AiCredentialRecord,
+		next: { ciphertext?: Uint8Array; tokens?: Uint8Array; account: string; accountMac: Uint8Array },
+	) {
+		return this.run(
+			"move an AI credential to another form",
+			() =>
+				this.sql.begin(async transaction => {
+					await this.fence(transaction, lease);
+					// A move keeps the row's lineage, so a renewal of what it moved still stores.
+					await transaction`SELECT set_config('chopin.move', 'on', true)`;
+					let rows = await transaction<{ provider: string }[]>`
+					UPDATE ai_credentials
+					SET ciphertext = ${next.ciphertext ?? null}, tokens = ${next.tokens ?? null},
+						account = ${next.account}, account_mac = ${next.accountMac}
+					WHERE user_id = ${read.userId} AND provider = ${read.provider}
+						AND updated_at = ${read.updatedAt}
+						AND ciphertext IS NOT DISTINCT FROM ${read.ciphertext ?? null}
+						AND tokens IS NOT DISTINCT FROM ${read.tokens ?? null}
+						AND account IS NOT DISTINCT FROM ${read.account ?? null}
+						AND account_mac IS NOT DISTINCT FROM ${read.accountMac ?? null}
+					RETURNING provider
+				`;
+					return rows.length > 0;
+				}),
 		);
 	}
 	version(userId: string) {

@@ -2016,6 +2016,24 @@ export type AiCredentialRecord = {
 	updatedAt: Date;
 	lastUsedAt?: Date;
 	rejectedAt?: Date;
+	/**
+	 * The id a launch's grants name this connection by, written with it by a release that binds it
+	 * (`accountMac`); absent for one written before.
+	 */
+	account?: string;
+	/**
+	 * An HMAC binding `account` to the row's person, provider, sealed values and `tokensBound`, under a
+	 * key of the deployment's own: `account` is the connection's identity only where it verifies over
+	 * the row as it is (`ai/credential-binding.ts`).
+	 */
+	accountMac?: Uint8Array;
+	/** Whether its secret and refreshed tokens were written as one pair by a connection that bound it. */
+	tokensBound?: boolean;
+	/**
+	 * What storage gives each write that changes the sealed secret or tokens, except a move: a renewal
+	 * stores only on the lineage it read. Absent on a record not read from storage.
+	 */
+	lineage?: number;
 };
 
 /**
