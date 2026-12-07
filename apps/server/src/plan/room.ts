@@ -728,6 +728,11 @@ export type Applied =
 		researchProjections: ResearchProjectionChange[];
 		/** The batch changed the title's text. */
 		retitled?: true;
+		/**
+		 * The top-level blocks the batch changed, by index, where that is all it changed: the
+		 * document holds the same blocks as before, in the same order.
+		 */
+		changed?: number[];
 	}
 	| { ok: false; issues: string[] };
 
@@ -757,6 +762,7 @@ export async function apply(
 	);
 	let researchProjections: ResearchProjectionChange[] = [];
 	let retitled = false;
+	let changed: number[] | undefined;
 	let held = open > 0 ? Buffer.byteLength(converted.source) : 0;
 	try {
 		for (let update of updates) Y.applyUpdate(target.doc, update, REMOTE);
@@ -771,7 +777,7 @@ export async function apply(
 		let after = parsedOf(next).tree.children;
 		// Only plain paragraphs changed: what they hold is all that can bring in a link or a
 		// component, and the title reads only the first block.
-		let changed = next.changed?.from === converted ? next.changed.indices : undefined;
+		changed = next.changed?.from === converted ? next.changed.indices : undefined;
 		// Title normalization restores this node's position and H1 tag after validation.
 		let afterTitle = target.titleKey === undefined
 			? undefined
@@ -859,6 +865,7 @@ export async function apply(
 		seq: target.seq,
 		researchProjections,
 		...(retitled ? { retitled: true as const } : {}),
+		...(changed ? { changed } : {}),
 	};
 }
 

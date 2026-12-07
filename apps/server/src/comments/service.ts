@@ -32,6 +32,7 @@ import { broadcast, fail, relay, reply, tell } from "../wire";
 import * as Service from "../plan/service";
 
 import type { Server } from "bun";
+import type { EditorState } from "lexical";
 // `Plan` is the room's plan here; the protocol namespace of the same name is
 // aliased so the two cannot be confused at a glance.
 import type { Comment as Wire, Plan as Wired, Request } from "@chopin/protocol";
@@ -194,10 +195,31 @@ export function anchors(plan: Plan): Wired.ThreadAnchors[] {
 	return out;
 }
 
-/** Bring every thread forward onto the document as it is now. */
-export function rebase(plan: Plan): void {
+/** The editor state each plan's threads were last brought forward onto, and the records that left. */
+const rebased = new WeakMap<Plan, { state: EditorState; records: WeakSet<Record> }>();
+
+/**
+ * Bring every thread forward onto the document as it is now, and say whether any now reads otherwise:
+ * its passage or its result.
+ *
+ * `edit`: a batch that changed only the blocks whose digests were `changed`, from the editor state
+ * `before`. A thread brought forward onto `before` and not changed since, none of whose blocks is one
+ * of those, reads exactly as it did, and is left as it is.
+ */
+export function rebase(
+	plan: Plan,
+	edit?: { before: EditorState; changed: ReadonlySet<string> },
+): boolean {
+	let last = rebased.get(plan);
+	let kept = edit && last?.state === edit.before ? last.records : undefined;
+	let records = new WeakSet<Record>();
+	let moved = false;
 	for (let [id, record] of plan.threads) {
 		if (!tracked(record)) continue;
+		if (kept?.has(record) && !names(record, edit!.changed)) {
+			records.add(record);
+			continue;
+		}
 
 		let next: Record = {
 			...record,
@@ -205,17 +227,28 @@ export function rebase(plan: Plan): void {
 		};
 
 		if (record.result) {
-			let moved = room.rebase(plan.document, record.result.anchors);
-			let lost = moved.some(anchor => anchor.orphaned);
+			let anchors = room.rebase(plan.document, record.result.anchors);
+			let lost = anchors.some(anchor => anchor.orphaned);
 			next.result = {
 				...record.result,
-				anchors: moved,
+				anchors,
 				...(lost ? { pending: true, reason: "orphaned" as const } : {}),
 			};
 		}
 
+		moved ||= JSON.stringify([next.passage, next.result])
+			!== JSON.stringify([record.passage, record.result]);
 		plan.threads.set(id, next);
+		records.add(next);
 	}
+	rebased.set(plan, { state: plan.document.editor.getEditorState(), records });
+	return moved;
+}
+
+/** Whether a thread's passage or result names a block whose digest is one of `digests`. */
+function names(record: Record, digests: ReadonlySet<string>): boolean {
+	return record.passage.blocks.some(block => digests.has(block.digest))
+		|| !!record.result?.anchors.some(anchor => digests.has(anchor.digest));
 }
 
 /** What one edit did to threads: those it took every word of, and those whose words it brought back. */
