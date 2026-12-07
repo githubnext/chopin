@@ -168,21 +168,32 @@ function fakeHelper(
 }
 
 /** Stand-in credential pipes that log what is done to them, without the value. */
-function fakePipes(log: Log, squatted?: () => boolean) {
+/**
+ * Pipes made, changed and closed as the launcher's thread does, each logged once made; `slow`
+ * holds each making or change until the test lets it go, as a busy thread would.
+ */
+function fakePipes(log: Log, squatted?: () => boolean, slow?: { until: Promise<void> }) {
+	let made = async (line: string) => {
+		await slow?.until;
+		log.push(line);
+	};
 	return {
 		async serve(pipe: { name: string; reader: string; value: Buffer }) {
 			if (squatted?.()) throw new PipeSquatted(`The pipe ${pipe.name} was already there (5).`);
 			let short = pipe.name.slice(0, 13);
-			log.push(`pipe for ${pipe.reader} holds ${pipe.value.length} bytes`);
+			await made(`pipe for ${pipe.reader} holds ${pipe.value.length} bytes`);
 			return {
 				path: `\\\\.\\pipe\\${pipe.name}`,
-				set: (value: Buffer) => log.push(`pipe ${short} holds ${value.length} bytes`),
-				session: (session: number) => log.push(`pipe ${short} serves session ${session}`),
-				close: () => log.push(`pipe ${short} closed`),
+				set: (value: Buffer) => made(`pipe ${short} holds ${value.length} bytes`),
+				session: (session: number) => made(`pipe ${short} serves session ${session}`),
+				close: () => made(`pipe ${short} closed`),
 			};
 		},
 	};
 }
+
+/** `text`'s bytes, as a credential's. */
+const data = (text: string) => new TextEncoder().encode(text);
 
 function fakeFolders(log: Log): FolderAccess {
 	return {
@@ -238,6 +249,8 @@ async function windowsLauncher(
 		watch?: Watch;
 		/** A pipe name that is already taken, as a squatter's would be. */
 		squatted?: () => boolean;
+		/** Holds each pipe's making or change until it settles (see `fakePipes`). */
+		slow?: { until: Promise<void> };
 	} = {},
 ) {
 	let folder = mkdtempSync(join(tmpdir(), "chopin-windows-launcher-"));
@@ -253,7 +266,7 @@ async function windowsLauncher(
 			state: options.state ?? join(folder, "state"),
 			wxcExec: "wxc-exec.exe",
 			helper: fakeHelper(log, secrets, options.watch),
-			pipes: fakePipes(log, options.squatted),
+			pipes: fakePipes(log, options.squatted, options.slow),
 			launcherSid: "S-1-5-21-1-2-3-500",
 			forwarder,
 			folders: fakeFolders(log),
@@ -693,6 +706,86 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		await client.forget("planner-1");
 		let closed = log.findIndex(line => line.endsWith(" closed"));
 		expect(closed).toBeGreaterThan(log.indexOf("deprovision A1"));
+	});
+
+	test("a launch's start and credential changes take turns: two first puts of a name make one pipe, a forget waits for a put's pipe and closes it, and a remove answers once its pipe serves nothing", async () => {
+		let log: Log = [];
+		let slow = Promise.withResolvers<void>();
+		let { client } = await windowsLauncher(log, {
+			watch: { status: true, echo: true, session: 3 },
+			slow: { until: slow.promise },
+		});
+		let first = client.put("planner-1", "planner", data("one"));
+		let second = client.put("planner-1", "planner", data("two!"));
+		// Both are making the pipe by now; the forget comes meanwhile.
+		await Bun.sleep(50);
+		let forgotten = client.forget("planner-1");
+		await Bun.sleep(50);
+		// Nothing answered while the pipe is still being made.
+		expect(log.filter(line => line.startsWith("pipe "))).toEqual([]);
+		slow.resolve();
+		let [one, two] = await Promise.all([first, second]);
+		await forgotten;
+		// One pipe, its value replaced by the second put, then closed by the forget.
+		expect(one).toBe(two);
+		expect(
+			log.filter(line => line.startsWith("pipe ")).map(line =>
+				line.replace(/^pipe chopin-\w+/, "pipe")
+			),
+		).toEqual([
+			"pipe for S-1-5-21-1-2-3-1001 holds 3 bytes",
+			"pipe holds 4 bytes",
+			"pipe closed",
+		]);
+		// A remove answers only once its pipe serves nothing.
+		let busy = { until: Promise.resolve() };
+		let removing = await windowsLauncher(log, {
+			watch: { status: true, echo: true, session: 3 },
+			slow: busy,
+		});
+		await removing.client.put("planner-2", "planner", data("token"));
+		let emptied = Promise.withResolvers<void>();
+		busy.until = emptied.promise;
+		let answered = false;
+		let removed = removing.client.remove("planner-2", "planner").then(value => {
+			answered = true;
+			return value;
+		});
+		await Bun.sleep(50);
+		expect(answered).toBe(false);
+		emptied.resolve();
+		expect(await removed).toBe(true);
+		expect(log.filter(line => line.endsWith(" holds 0 bytes"))).toHaveLength(1);
+	});
+
+	test("a start waits for a put under way, and a launch whose helper won't end it with the launcher then starts with no credentials", async () => {
+		let log: Log = [];
+		let slow = Promise.withResolvers<void>();
+		let { client } = await windowsLauncher(log, {
+			watch: { status: true, echo: false, session: 3 },
+			slow: { until: slow.promise },
+		});
+		let putting = client.put("planner-1", "planner", new TextEncoder().encode("token"));
+		let starting = client.start("planner-1", sh("true")).catch(error => error);
+		await Bun.sleep(50);
+		expect(log.some(line => line.startsWith("start "))).toBe(false);
+		slow.resolve();
+		await putting;
+		expect((await starting).refusal).toBe("not-watched");
+	});
+
+	test("a launch's credentials serve its session before its process runs", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, {
+			watch: { status: true, echo: true, session: 3 },
+		});
+		await client.put("planner-1", "planner", new TextEncoder().encode("token"));
+		await client.start("planner-1", sh("true"));
+		await hear(client, "planner-1").ended;
+		let pinned = log.findIndex(line => line.endsWith(" serves session 3"));
+		let ran = log.findIndex(line => line.startsWith("exec A1"));
+		expect(pinned).toBeGreaterThanOrEqual(0);
+		expect(pinned).toBeLessThan(ran);
 	});
 
 	test("a put and then a forget, with no start, leave no session, account or pipe name", async () => {
