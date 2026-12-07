@@ -399,7 +399,8 @@ export interface RevocationOwedStore {
 	 * again with it. Only while `claim` is still exactly what is recorded, which only its attempt
 	 * made: so with or without the writer lease, as an attempt keeps what it learned though its
 	 * process has let the lease go meanwhile. Where it keeps it, the custody record of `attempt`, the
-	 * attempt that got it, goes in the same write.
+	 * attempt that got it, goes in the same write; with `attempt`, it keeps nothing unless that record
+	 * stands unmarked, as `SessionStore.rotate`.
 	 */
 	restage(
 		sessionId: string,
