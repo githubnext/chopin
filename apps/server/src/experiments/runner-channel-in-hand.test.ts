@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { AGENT_FEATURES } from "@chopin/agent-link";
+import {
+	ChannelMutationEpochs,
+	trackChannelMutations,
+	withFreshOpenChannel,
+} from "../socket/open-channel";
 import { poolServer } from "../testing/pool-runners";
 
 type Env = Awaited<ReturnType<typeof poolServer>>;
@@ -169,6 +174,63 @@ describe("a pool runner's answers, from the channel its caller already holds", (
 				await Bun.sleep(5);
 			});
 			expect(woken.reads).toBe(1);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("suppresses stale plannerStarting after a post-validation archive when guarded by withFreshOpenChannel", async () => {
+		let env = await poolServer();
+		try {
+			let epochs = new ChannelMutationEpochs();
+			trackChannelMutations(env.storage, epochs);
+			let doc = env.channel.id;
+			await env.connectPool("pool-1");
+			await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+			let beforeArchive = (await env.storage.channels.get(doc))!;
+			let snapshot = {
+				channel: beforeArchive,
+				epoch: epochs.epoch(doc),
+				at: performance.now(),
+			};
+			let check = {
+				epochs,
+				repositoryId: beforeArchive.repositoryId,
+				deleting: () => false,
+				archiving: () => false,
+				recentlyDeleted: () => false,
+			};
+
+			// While unarchived, withFreshOpenChannel reuses the snapshot with 0 channel reads.
+			let initial = await reads(
+				env,
+				() =>
+					withFreshOpenChannel(
+						snapshot,
+						doc,
+						check,
+						known => env.runtime.plannerStarting(doc, known),
+					),
+			);
+			expect(initial.value).toBeDefined();
+			expect(initial.reads).toBe(0);
+
+			// Archive lands after validation: raw stale row would still report starting, whereas
+			// withFreshOpenChannel sees the epoch bump and falls back to a fresh read -> undefined.
+			await env.storage.channels.archive({ id: doc, now: new Date(), lease: env.lease });
+			expect(await env.runtime.plannerStarting(doc, beforeArchive)).toBeDefined();
+			let afterArchive = await reads(
+				env,
+				() =>
+					withFreshOpenChannel(
+						snapshot,
+						doc,
+						check,
+						known => env.runtime.plannerStarting(doc, known),
+					),
+			);
+			expect(afterArchive.value).toBeUndefined();
+			expect(afterArchive.reads).toBe(1);
 		} finally {
 			await env.cleanup();
 		}
