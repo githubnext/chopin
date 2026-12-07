@@ -2327,6 +2327,79 @@ describe("a document's Planner, placed by the line", () => {
 			planners: [{ id: channel.id, url }],
 		});
 	});
+
+	it("drops a parked Planner whose hold ends while plannerDocuments reads its channel", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, restart, storage } = dispatch;
+		let laptop = await machine("laptop");
+		await visit();
+		await laptop.poll([]);
+		let link = await laptop.backend("resumable-sessions");
+		await link.next("attached");
+		let room = await hostInputRoom();
+		cleanups.push(room.close);
+		let planner: RemotePlanner = {
+			channelId: channel.id,
+			isolated: false,
+			humanInput: report => createHumanInput(room.room, report),
+		};
+		let started = link.next("start").then(start => {
+			link.send({ type: "started", session: start.session });
+		});
+		let session = await dispatch.server.links.at(-1)!.startSession("planner-session", planner);
+		cleanups.push(() => session.doDestroy?.());
+		await started;
+		link.send({
+			type: "input-request",
+			request: "ship",
+			session: "planner-session",
+			input: { method: "confirm", title: "Ship?", message: "Now." },
+		});
+		await room.cards(1);
+
+		dispatch.server.attachments.shutdown();
+		let frozen = dispatch.server.attachments.freeze(10_000);
+		await storage.plannerCredentials.deleteExpired(new Date(Date.now() + 86_400_000));
+		await restart();
+		await laptop.reconnect();
+		// Let recoverPool/claimPool finish while no holds or credentials exist so inUse is empty
+		// and parkedForMachine() is the sole source for plannerDocuments().
+		expect(await laptop.poll([], 50)).toEqual({ waiting: true });
+		await dispatch.server.attachments.restore(
+			frozen.map(row => ({ ...row, fencing: 1 })),
+		);
+		expect(dispatch.server.attachments.parkedForMachine(laptop.id)).toEqual([channel.id]);
+
+		let origGet = storage.channels.get.bind(storage.channels);
+		let release!: () => void;
+		let gate = new Promise<void>(resolve => {
+			release = resolve;
+		});
+		let reached!: () => void;
+		let held = new Promise<void>(resolve => {
+			reached = resolve;
+		});
+		let armed = true;
+		storage.channels.get = (async (id: string) => {
+			if (armed && id === channel.id && (new Error().stack ?? "").includes("plannerDocuments")) {
+				armed = false;
+				reached();
+				await gate;
+			}
+			return origGet(id);
+		}) as never;
+
+		// Ensure inUse is empty by letting the test reach the parkedForMachine() loop directly
+		// (clear stored plannerCredentials before restart so claimPool does not populate inUse).
+		let polled = laptop.poll([], 200);
+		await held;
+		await dispatch.server.attachments.stopMachine(channel.id, laptop.id, "stopped");
+		expect(dispatch.server.attachments.parkedForMachine(laptop.id)).toEqual([]);
+		expect(dispatch.server.attachments.holding(channel.id)).toBeUndefined();
+		release();
+		let answer = await polled;
+		expect(answer).toEqual({ waiting: true });
+	});
 });
 
 describe("a pool machine running a person's Planner", () => {

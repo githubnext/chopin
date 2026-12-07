@@ -5349,6 +5349,68 @@ describe("a runner's sleep, as a Devin session's", () => {
 		},
 		60_000,
 	);
+
+	it(
+		"bounds serial idle-time storage reads per sweep oldest-first and drains remaining due documents on the next sweep without starving Linux behind Windows",
+		async () => {
+			let env = await poolServer({ snapshotImages: true });
+			try {
+				// 1. 40 due Linux documents: sweep 1 reads 32 oldest-first, sweep 2 reads the remaining 8.
+				let docs: string[] = [];
+				for (let i = 0; i < 40; i++) {
+					let id = await document(env, `Due-${i}`);
+					docs.push(id);
+					await env.runtime.plannerSeen(id);
+					env.advance(1_000);
+				}
+				env.advance(6 * 60_000);
+				let reads: string[] = [];
+				let orig = env.storage.channels.get.bind(env.storage.channels);
+				env.storage.channels.get = async (id: string) => {
+					if ((new Error().stack ?? "").includes("plannerIdleMs")) reads.push(id);
+					return orig(id);
+				};
+				await env.runtime.sweep();
+				expect(reads).toEqual(docs.slice(0, 32));
+				reads = [];
+				await env.runtime.sweep();
+				expect(reads).toEqual(docs.slice(32));
+				reads = [];
+				await env.runtime.sweep();
+				expect(reads).toEqual([]);
+
+				// 2. 35 older Windows documents (10 min idle, not yet past 30 min) do not starve a newer
+				// Linux document (6 min idle) across consecutive sweeps.
+				env.storage.channels.get = orig;
+				let winDocs: string[] = [];
+				for (let i = 0; i < 35; i++) {
+					let id = await document(env, `Win-${i}`);
+					await env.storage.channels.setNeeds({ id, needs: ["os:windows"] });
+					winDocs.push(id);
+					await env.runtime.plannerSeen(id);
+					env.advance(1_000);
+				}
+				env.advance(4 * 60_000);
+				let linuxDoc = await document(env, "Linux-behind-win");
+				await env.runtime.plannerSeen(linuxDoc);
+				env.advance(6 * 60_000);
+				reads = [];
+				env.storage.channels.get = async (id: string) => {
+					if ((new Error().stack ?? "").includes("plannerIdleMs")) reads.push(id);
+					return orig(id);
+				};
+				await env.runtime.sweep();
+				expect(reads).toHaveLength(32);
+				expect(reads).not.toContain(linuxDoc);
+				reads = [];
+				await env.runtime.sweep();
+				expect(reads).toContain(linuxDoc);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
 });
 
 /**
