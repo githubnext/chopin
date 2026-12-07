@@ -30,9 +30,23 @@ export type Waits = {
 	orchestrated?: { source: string; from: string };
 	/** An MCP caller's instruction, read as written. */
 	invoked?: true;
+	/**
+	 * An MCP caller's instruction kept while a machine starts the document's Planner: what its start
+	 * reads again, so it starts only while its caller still stands (`KeptCaller`).
+	 */
+	caller?: KeptCaller;
 	/** The document's repository as the request named it, for a process that opens the Chat again. */
 	repository?: { id: string; owner: string; name: string; defaultBranch: string };
 };
+
+/**
+ * The caller of an MCP instruction kept in line while a machine starts the document's Planner, as
+ * its call found them: when the call began on the database's clock (ISO 8601) and their sign-out
+ * generation then, both read before their standing was, and the OAuth grant the call came through.
+ * Its turn starts only while that grant still names them, the Chopin login it was sent from is still
+ * signed in, and nothing signed them out everywhere since the call began.
+ */
+export type KeptCaller = { asked: string; generation: number; grant: string };
 
 /** Why a waiting message left the line without starting, for whoever waits to hear. */
 export type LetGo = "archived" | "deleted" | "access" | "removed" | "kept" | "closed";
@@ -130,6 +144,7 @@ export function itemOf(entry: Wire.Entry, row: ChatQueueRow): Queued {
 		...(row.focus ? { focus: row.focus } : {}),
 		...(row.orchestrated ? { orchestrated: row.orchestrated } : {}),
 		...(row.invoked ? { invoked: true as const } : {}),
+		...(row.caller ? { caller: row.caller } : {}),
 		...(row.repository ? { repository: row.repository } : {}),
 	};
 }
@@ -151,6 +166,7 @@ export function rowOf(
 		...(item.focus ? { focus: item.focus } : {}),
 		...(item.orchestrated ? { orchestrated: item.orchestrated } : {}),
 		...(item.invoked ? { invoked: true } : {}),
+		...(item.caller ? { caller: item.caller } : {}),
 		...(item.repository ? { repository: item.repository } : {}),
 		createdAt,
 	};

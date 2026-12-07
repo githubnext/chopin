@@ -79,6 +79,11 @@ export type ChatQueueRow = {
 	orchestrated?: { source: string; from: string };
 	/** An MCP caller's instruction, read as written. */
 	invoked?: boolean;
+	/**
+	 * Set on an MCP caller's instruction kept while a machine starts the document's Planner: what its
+	 * start reads again of its caller (`KeptCaller` in `chat/message-queue.ts`).
+	 */
+	caller?: { asked: string; generation: number; grant: string };
 	repository?: { id: string; owner: string; name: string; defaultBranch: string };
 	createdAt: Date;
 };

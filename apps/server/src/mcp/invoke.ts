@@ -22,7 +22,10 @@ import { PLANNER_NAME } from "@chopin/protocol/address";
 
 import { resolveChild } from "../chat/children";
 import * as Chat from "../chat/service";
+import { signedOutSince } from "../auth/session";
 
+import type { HostedAuth } from "../auth/routes";
+import type { KeptCaller } from "../chat/service";
 import type { InvokePlanner, InvokePlannerError } from "../mcp";
 import type {
 	Lease,
@@ -101,6 +104,32 @@ export function mayInvokeSystem(
 	requester: string,
 ): boolean {
 	return requester === creator || requester === holder;
+}
+
+/**
+ * Whether the caller of an instruction kept while a machine started its Planner still stands as
+ * it starts (`KeptCaller`): the very Chopin login it was sent from is signed in, the OAuth grant it
+ * came through still names them, and nothing signed them out everywhere since the call began, by
+ * the sign-out generation read then. Throws where storage can't say, which holds it.
+ */
+export function keptCallerStands(auth: Pick<HostedAuth, "sessions" | "oauth" | "storage">) {
+	return async (
+		userId: string,
+		sessionId: string | undefined,
+		caller: KeptCaller,
+	): Promise<boolean> => {
+		if (sessionId === undefined || !auth.sessions.isLive(sessionId)) return false;
+		if ((await auth.sessions.resolve(sessionId))?.user.id !== userId) return false;
+		let oauth = auth.oauth;
+		if (!oauth || (await oauth.current(caller.grant, oauth.resource))?.user.id !== userId) {
+			return false;
+		}
+		if (await signedOutSince(auth.storage, userId, new Date(caller.asked), caller.generation)) {
+			return false;
+		}
+		// Its browser may have signed out while the rest was read.
+		return auth.sessions.isLive(sessionId);
+	};
 }
 
 /**
@@ -185,7 +214,11 @@ export async function invokeRouted(
 				focus,
 				release,
 				input.system ? `Automatic follow-up requested by @${input.user.login}.` : undefined,
-				input.orchestrated ? { ...delivery, orchestrated: input.orchestrated } : delivery,
+				{
+					...delivery,
+					...(input.orchestrated ? { orchestrated: input.orchestrated } : {}),
+					...(input.keep ? { keep: input.keep } : {}),
+				},
 			);
 			// A server on its way out starts no turn. An automatic follow-up that any other server would
 			// have started now, for a remote Planner, is kept let through, so the server that takes over
@@ -379,7 +412,11 @@ export class IdempotentInvocations {
 		if (outcome.kind !== "invoked") return outcome;
 		let reached = await delivered ?? "reached";
 		if (reached === "unread") return { kind: "refused", code: "planner-unavailable" };
-		return this.#record(key, lease, record, reached);
+		let recorded = await this.#record(key, lease, record, reached);
+		// The call that kept it waiting for its machine says so; a repeat answers the document alone.
+		return outcome.waiting && recorded.kind === "invoked"
+			? { ...recorded, waiting: true }
+			: recorded;
 	}
 
 	/**

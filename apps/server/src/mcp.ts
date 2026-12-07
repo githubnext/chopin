@@ -267,10 +267,20 @@ export type InvokePlannerError =
 
 export type InvokePlanner<Caller> = {
 	invoke(caller: Caller, input: InvokePlannerInput): Promise<
-		| { kind: "invoked"; document: DocumentSummary & { url: string } }
+		| {
+			kind: "invoked";
+			document: DocumentSummary & { url: string };
+			/** It waits in the document's Chat for a machine starting its Planner (`INVOKE_WAITING`). */
+			waiting?: true;
+		}
 		| { kind: "refused"; code: InvokePlannerError; message?: string }
 	>;
 };
+
+/** What `invoke_planner` says with `waiting: true`: where the instruction is, and what happens next. */
+export const INVOKE_WAITING = "A machine is starting this document's Planner, so the instruction "
+	+ "waits in its Chat and runs once the Planner is ready; if the machine doesn't start within an "
+	+ "hour, Chat says why and the instruction doesn't run.";
 
 export type RecordPlanSourceInput = {
 	id: string;
@@ -1031,7 +1041,12 @@ export const TOOLS: Tool[] = [
 			+ "return its URL without waiting for the turn. The turn runs under the document's "
 			+ "Planner owner; without one, the caller's live Chopin browser login becomes the "
 			+ "owner, and otherwise the call is refused. A member's instruction can request a pool "
-			+ 'runner. With as: "system", an automatic follow-up never requests a runner. If the '
+			+ "runner. If a machine is still starting the Planner, an instruction sent with a token "
+			+ "Chopin issued, by a caller signed in to Chopin in a browser, waits in the document's Chat "
+			+ "and runs once the Planner is ready: the result adds waiting: true and a message. Before it "
+			+ "runs, Chopin checks again that the token's grant, that browser sign-in and the caller's "
+			+ "write access still stand. "
+			+ 'With as: "system", an automatic follow-up never requests a runner. If the '
 			+ "remote Planner is asleep, Chopin keeps the follow-up for up to an hour and delivers it "
 			+ "after a later request makes the Planner available. During a server restart, a follow-up "
 			+ "that would have run at once is kept, and the new server delivers it when its Planner "
@@ -1094,7 +1109,12 @@ export const TOOLS: Tool[] = [
 			oneOf: [
 				{
 					type: "object",
-					properties: { ...DOCUMENT_IDENTITY, url: { type: "string" } },
+					properties: {
+						...DOCUMENT_IDENTITY,
+						url: { type: "string" },
+						waiting: { type: "boolean", const: true },
+						message: { type: "string" },
+					},
 					required: ["id", "title", "url"],
 					additionalProperties: false,
 				},
@@ -2221,7 +2241,11 @@ export function handler<Caller>(
 					}
 					let result = await options.invoke.invoke(caller, args as InvokePlannerInput);
 					return result.kind === "invoked"
-						? respond(text(result.document))
+						? respond(text(
+							result.waiting
+								? { ...result.document, waiting: true, message: INVOKE_WAITING }
+								: result.document,
+						))
 						: respond(text({
 							code: result.code,
 							...(result.message ? { message: result.message } : {}),
