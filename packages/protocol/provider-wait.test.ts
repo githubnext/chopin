@@ -36,9 +36,10 @@ test("keeps Atomic's words for a provider's wait without its retry limit or its 
 
 test("handles long whitespace inputs without quadratic backtracking", () => {
 	let tabs = "\t".repeat(100_000);
-	let started = performance.now();
+	let started = process.cpuUsage();
 	expect(withoutRetryLimit(tabs)).toBe(tabs);
-	expect(performance.now() - started).toBeLessThan(200);
+	let cpu = process.cpuUsage(started);
+	expect((cpu.user + cpu.system) / 1_000).toBeLessThan(200);
 });
 
 test("ends a provider's wait counted from now, and only a wait", () => {

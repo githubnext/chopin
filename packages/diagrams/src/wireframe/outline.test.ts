@@ -88,7 +88,7 @@ describe("wireframe label", () => {
 
 	it("handles long tab-only labels without quadratic backtracking", () => {
 		let tabs = "\t".repeat(100_000);
-		let started = performance.now();
+		let started = process.cpuUsage();
 		expect(
 			wireframeLabel({
 				nodes: [{
@@ -102,7 +102,8 @@ describe("wireframe label", () => {
 				}],
 			}),
 		).toBe(`${tabs} wireframe`);
-		expect(performance.now() - started).toBeLessThan(200);
+		let cpu = process.cpuUsage(started);
+		expect((cpu.user + cpu.system) / 1_000).toBeLessThan(200);
 	});
 });
 
