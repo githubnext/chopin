@@ -83,11 +83,11 @@ describe("the pool's start breaker", () => {
 			retryAt: new Date(POOL_START_BREAKER_BACKOFF_MS).toISOString(),
 			probing: true,
 		});
-		// Stepped on another clock, its times are told as the wall clock reads them.
+		// Stepped on another clock, it tells the times it is given, as the wall clock reads them.
 		let wall = Date.parse("2026-12-07T00:00:00Z");
-		expect(view(trying.state, at => wall + at)).toMatchObject({
+		expect(view(trying.state, { openedAt: wall, retryAt: wall + 60_000 })).toMatchObject({
 			openedAt: new Date(wall).toISOString(),
-			retryAt: new Date(wall + POOL_START_BREAKER_BACKOFF_MS).toISOString(),
+			retryAt: new Date(wall + 60_000).toISOString(),
 		});
 		// A second Planner taking a runner then isn't a second try.
 		expect(step(trying.state, { type: "try", document: "e" }, 0).state).toBe(trying.state);

@@ -3962,24 +3962,43 @@ describe("the pool's start breaker", () => {
 	}
 
 	/**
+	 * Expects the breaker as the demand tells it (`state`) to try again `wait` after the step that set
+	 * it, which began at `from` on the monotonic clock. It tells the wait it has left from the wall
+	 * clock's now, so the time that has passed since `from` may be gone from it.
+	 */
+	function expectRetryIn(
+		env: Awaited<ReturnType<typeof poolServer>>,
+		state: { retryAt: string },
+		wait: number,
+		from: number,
+	) {
+		let left = Date.parse(state.retryAt) - env.now();
+		expect(left).toBeLessThanOrEqual(wait);
+		// Less, at most, the time since `from` and the part of a millisecond its time drops.
+		expect(left).toBeGreaterThanOrEqual(wait - (env.monotonic() - from) - 1);
+	}
+
+	/**
 	 * Three documents' Planners fail to start, each on a runner of its own, with none attaching
 	 * between, as each spare takes the one first in line: the breaker opens. Until then, it stays
-	 * closed.
+	 * closed. `opening` is the monotonic clock as the failure that opened it began.
 	 */
 	async function opened() {
 		let env = await poolServer();
 		let docs = [env.channel.id, await document(env, "Two"), await document(env, "Three")];
 		for (let doc of docs) await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 		let failed = new Set<string>();
+		let opening = 0;
 		for (let index = 1; failed.size < docs.length; index++) {
 			expect(await breaker(env)).toEqual({ state: "closed" });
 			let machine = await env.connectPool(`pool-${index}`);
 			let [doc] = (await machine.poll([])).planners!.map((planner: { id: string }) => planner.id);
+			opening = env.monotonic();
 			await startFailed(env, machine, doc!);
 			failed.add(doc!);
 		}
 		expect(await breaker(env)).toMatchObject({ state: "open" });
-		return { env, docs };
+		return { env, docs, opening };
 	}
 
 	it("opens once three Planners in a row fail to start on three runners, and then no Planner takes a runner or asks for a VM, and each says why", async () => {
@@ -4144,19 +4163,31 @@ describe("the pool's start breaker", () => {
 		}
 	});
 
-	it("waits out its time, not the wall clock: a step of the wall clock past its wait tries nothing early", async () => {
-		let { env } = await opened();
+	it("waits out its time, not the wall clock: a step of the wall clock past its wait tries nothing early, and leaves the time it opened as it was", async () => {
+		let { env, docs, opening } = await opened();
 		try {
 			let four = await document(env, "Four");
 			let first = await env.connectPool("pool-4");
 			await env.runtime.plannerAsked(four, "chat-send", "U_member");
+			let openedAt = new Date(env.now()).toISOString();
 			// The wall clock jumps past its wait, with no time passing.
 			env.stepWall(2 * POOL_START_BREAKER_BACKOFF_MS);
 			expect(await first.poll([])).toEqual({ waiting: true });
-			expect(await breaker(env)).toMatchObject({ state: "open" });
+			let open = await breaker(env);
+			expect(open).toMatchObject({ state: "open", openedAt });
+			// It tries again once its wait is up, counted from the wall clock's now: not at a time past.
+			expectRetryIn(env, open, POOL_START_BREAKER_BACKOFF_MS, opening);
 			env.advance(POOL_START_BREAKER_BACKOFF_MS);
-			expect((await first.poll([])).planners).toHaveLength(1);
-			expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+			let tried = (await first.poll([])).planners?.map((planner: { id: string }) => planner.id);
+			expect(tried).toHaveLength(1);
+			expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true, openedAt });
+			// The Planners it still holds back tell their people the same time it opened.
+			for (let doc of [...docs, four].filter(value => value !== tried![0])) {
+				expect((await env.runtime.plannerStarting(doc))?.failure).toMatchObject({
+					code: "pool-start-paused",
+					at: openedAt,
+				});
+			}
 		} finally {
 			await env.cleanup();
 		}
@@ -4239,12 +4270,13 @@ describe("the pool's start breaker", () => {
 				let spare = await env.connectPool("pool-4");
 				let [tried] = (await spare.poll([])).planners!.map((planner: { id: string }) => planner.id);
 				expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+				let from = env.monotonic();
 				await leave(env, spare, tried!);
 				await Bun.sleep(20);
 				let state = await breaker(env);
 				expect(state).toMatchObject({ state: "open" });
 				// Nothing failed, so the wait isn't doubled.
-				expect(Date.parse(state.retryAt) - env.now()).toBe(POOL_START_BREAKER_BACKOFF_MS);
+				expectRetryIn(env, state, POOL_START_BREAKER_BACKOFF_MS, from);
 				env.advance(POOL_START_BREAKER_BACKOFF_MS);
 				let next = await env.connectPool("pool-5");
 				expect((await next.poll([])).planners).toHaveLength(1);
@@ -4285,12 +4317,13 @@ describe("the pool's start breaker", () => {
 			// Its runner goes before its Planner attaches, and never comes back.
 			await spare.disconnect();
 			env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+			let from = env.monotonic();
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			await Bun.sleep(20);
 			let after = await breakers();
 			expect(after.windows).toMatchObject({ state: "open" });
 			// Nothing failed, so the wait isn't doubled.
-			expect(Date.parse(after.windows.retryAt) - env.now()).toBe(POOL_START_BREAKER_BACKOFF_MS);
+			expectRetryIn(env, after.windows, POOL_START_BREAKER_BACKOFF_MS, from);
 			expect(after.linux).toEqual({ state: "closed" });
 			env.advance(POOL_START_BREAKER_BACKOFF_MS);
 			let next = await env.connectPool("pool-win-5", "os:windows,arch:x64,size:8");
@@ -4448,10 +4481,11 @@ describe("the pool's start breaker", () => {
 			await env.runtime.plannerAsked(four, "chat-send", "U_member");
 			env.advance(POOL_START_BREAKER_BACKOFF_MS);
 			let [tried] = (await first.poll([])).planners!.map((planner: { id: string }) => planner.id);
+			let from = env.monotonic();
 			await startFailed(env, first, tried!);
 			let state = await breaker(env);
 			expect(state).toMatchObject({ state: "open" });
-			expect(Date.parse(state.retryAt) - env.now()).toBe(2 * POOL_START_BREAKER_BACKOFF_MS);
+			expectRetryIn(env, state, 2 * POOL_START_BREAKER_BACKOFF_MS, from);
 			let reset = await env.req("POST", "/api/pool/start-breaker/reset", { login: "member" });
 			expect(reset.status).toBe(200);
 			expect(await reset.json()).toEqual({
