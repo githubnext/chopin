@@ -4640,6 +4640,8 @@ async function holdRetry(
 		userId: ws.data.principalId,
 		...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
 		...(focus ? { focus } : {}),
+		// Saved with its row, for a process that takes over to resume its line by.
+		repository: context.repository,
 	};
 	// What its turn needs is saved first, so an entry that says it waits always has it; nothing starts
 	// ahead of it meanwhile.
