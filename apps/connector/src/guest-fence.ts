@@ -52,6 +52,8 @@ export async function awaitPlannerFence(options: {
 		if (deadline.aborted || now() > options.until) throw timedOut();
 		if (answer.open) return;
 		options.waiting?.(answer.waiting);
+		// Its caller may give up as it hears: its reason, not the wait's end, says why it ended.
+		options.signal.throwIfAborted();
 		let wait = Math.min(MAX_RETRY_MS, Math.max(MIN_RETRY_MS, answer.retryAfterMs));
 		if (now() + wait > options.until) throw timedOut();
 		await sleep(wait, options.signal);
