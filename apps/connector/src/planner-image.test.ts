@@ -1104,6 +1104,58 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"a refresh after settling a two-ahead rollback refuses if encryption is dropped or changed before waking again",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			await writeFile(join(f.paths.staging, "head"), "5");
+			let restoring = { ...sealed, generation: 1, turn: "turn-1", rollback: { head: 3 } };
+			let otherKey = new Uint8Array(32).map((_, i) => 200 + i);
+			for (
+				let settled of [
+					{ ...grant, generation: 5, turn: "turn-1" },
+					{
+						...sealed,
+						generation: 5,
+						turn: "turn-1",
+						encryption: { disk: { version: 2, key: KEY }, base: sealed.encryption!.base },
+					},
+					{
+						...sealed,
+						generation: 5,
+						turn: "turn-1",
+						encryption: { disk: sealed.encryption!.disk, base: { version: 1, key: otherKey } },
+					},
+				]
+			) {
+				let reports: number[] = [];
+				let machine = new PlannerImage(f.paths, DOCUMENT, NO_SWAP);
+				await rm(join(machine.cwd, "commands"), { force: true });
+				await expect(
+					machine.wake(
+						restoring,
+						signal,
+						{
+							...alias,
+							restored: async generation => {
+								reports.push(generation);
+							},
+						},
+						async () => (reports.length ? settled : restoring),
+					),
+				).rejects.toThrow("Wake the Planner again to start from it.");
+				expect(reports).toEqual([5]);
+				let commands = (await readFile(join(machine.cwd, "commands"), "utf8")).trim().split("\n");
+				expect(commands).toEqual(["fetch", "rollback"]);
+			}
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
 	"a save its image is too large for says so, and records no new generation",
 	async () => {
 		let f = await fixture();
