@@ -296,9 +296,15 @@ async function connectorStops(
 	await Bun.sleep(30);
 }
 
-/** A runner whose attached Planner ran one turn, ended and said not saved, with no settle since. */
-async function unsavedTurn(env: Awaited<ReturnType<typeof poolServer>>) {
-	let m1 = await env.connectPool("pool-1");
+/**
+ * A runner, on `machine` if given, whose attached Planner ran one turn, ended and said not saved,
+ * with no settle since.
+ */
+async function unsavedTurn(
+	env: Awaited<ReturnType<typeof poolServer>>,
+	machine?: Awaited<ReturnType<Awaited<ReturnType<typeof poolServer>>["connectPool"]>>,
+) {
+	let m1 = machine ?? await env.connectPool("pool-1");
 	await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 	expect((await m1.poll([])).planners).toHaveLength(1);
 	let link = await m1.backend(AGENT_FEATURES.portableIdle);
@@ -3399,7 +3405,16 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 
 	/** A runner whose Planner ended a turn, its files not saved. */
 	async function idleUnsaved(env: Awaited<ReturnType<typeof poolServer>>) {
-		let { m1, link, session } = await unsavedTurn(env);
+		return await idleAfterTurn(env, false);
+	}
+
+	/** A runner, on `machine` if given, whose Planner ended a turn, its files saved if `saved`. */
+	async function idleAfterTurn(
+		env: Awaited<ReturnType<typeof poolServer>>,
+		saved: boolean,
+		machine?: Parameters<typeof unsavedTurn>[1],
+	) {
+		let { m1, link, session } = await unsavedTurn(env, machine);
 		let turn = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
 		let { turn: id } = await link.next("turn");
 		link.send({ type: "turn-end", session: "s1", turn: id, status: "finished" });
@@ -3408,13 +3423,13 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			type: "flushed",
 			session: "s1",
 			turn: id,
-			flushed: false,
+			flushed: saved,
 			snapshot: null,
 			omitted: [],
 		});
 		await Bun.sleep(20);
 		await env.req("GET", "/api/pool/demand", { login: "member" });
-		expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
+		expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved });
 		return { m1, link, turn: id as string };
 	}
 
@@ -3611,6 +3626,143 @@ describe("a pool runner whose connector restarts on the same VM (`systemctl --us
 			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
 		} finally {
 			monotonic.mockRestore();
+			await env.cleanup();
+		}
+	});
+
+	it("a VM whose waiting isn't decided by the time the recovery time is up counts as lost then, though its runner heard it go only later", async () => {
+		let env = await poolServer();
+		// This process's monotonic clock, which only the test moves here.
+		let base = 9 * 24 * 60 * 60_000;
+		let elapsed = 0;
+		let monotonic = spyOn(performance, "now").mockImplementation(() => base + elapsed);
+		try {
+			let doc = env.channel.id;
+			let { m1, link } = await idleUnsaved(env);
+			let other = await env.connectPool("pool-other");
+			// The line never comes to the decision of whether it is waited for.
+			let connections = env.runtime.connections;
+			let locked = connections.locked.bind(connections);
+			let stuck = true;
+			connections.locked = ((id: string, action: () => Promise<unknown>) => {
+				if (id !== "pool" || !stuck) return locked(id, action);
+				stuck = false;
+				return new Promise(() => {});
+			}) as typeof connections.locked;
+			void m1.disconnect();
+			await Bun.sleep(30);
+			link.socket.close();
+			await Bun.sleep(30);
+			// Its runner hasn't heard yet: the line, which tells it, is busy.
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ connected: true });
+			// It hears half the recovery time later, as the other machine is heard from.
+			elapsed = POOL_RUNNER_RECOVERY_MS / 2;
+			await other.pollWork(1000);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				connected: false,
+				awaySince: base + POOL_RUNNER_RECOVERY_MS / 2,
+			});
+			// Up to the last millisecond of the recovery time since its connection ended, its Planner
+			// stays.
+			elapsed = POOL_RUNNER_RECOVERY_MS - 1;
+			await other.pollWork(1000);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle" });
+			expect(env.notices.map(([, text]) => text)).not.toContain(DROPPED);
+			// Then it is lost, though its runner was told it went later: its Planner moves, saying so.
+			elapsed = POOL_RUNNER_RECOVERY_MS;
+			await other.pollWork(1000);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "none" });
+			expect(env.notices.map(([, text]) => text)).toContain(DROPPED);
+			// Its machine back soon after is told its Planner moved, not to go on with it.
+			elapsed = POOL_RUNNER_RECOVERY_MS + 1_000;
+			await m1.reconnect();
+			expect(await m1.poll([])).toMatchObject({
+				planners: [],
+				stopped: {
+					[doc]: "Chopin moved this session off its machine. Its next reply starts on another one.",
+				},
+			});
+		} finally {
+			monotonic.mockRestore();
+			await env.cleanup();
+		}
+	});
+
+	it("a VM whose connector comes back from a restart unable to run launches apart isn't waited for, as it never went: its idle Planner moves off at once", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let { m1 } = await idleAfterTurn(env, true);
+			let other = await env.connectPool("pool-other");
+			await other.pollWork();
+			// Its connector restarts after an update whose sandbox no longer runs launches apart: its
+			// new connection opens before its old one ends, so the VM is never without one.
+			m1.setLaunchesApart(false);
+			await m1.restartConnector();
+			await Bun.sleep(30);
+			// The Planner can't run there now, so it moves as soon as the other machine is heard from,
+			// not once the recovery time is up.
+			await other.pollWork();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ connected: true, planner: "none" });
+			expect(await m1.poll([doc])).toMatchObject({
+				planners: [],
+				stopped: {
+					[doc]: "Chopin moved this session off its machine. Its next reply starts on another one.",
+				},
+			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a spare VM whose leaving couldn't be decided isn't waited for once it's back: a Planner placed on it later moves off as soon as it can't run there", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await m1.pollWork();
+			expect(env.runtime.runnerState(m1.id).vm).toBe("spare");
+			// The line fails as its connector stops, so whether it is waited for is never decided.
+			let connections = env.runtime.connections;
+			let locked = connections.locked.bind(connections);
+			let failing = true;
+			connections.locked = ((id: string, action: () => Promise<unknown>) => {
+				if (id !== "pool" || !failing) return locked(id, action);
+				failing = false;
+				return Promise.reject(new Error("the line failed"));
+			}) as typeof connections.locked;
+			let logged = spyOn(console, "error").mockImplementation(() => {});
+			try {
+				await m1.disconnect();
+				await Bun.sleep(30);
+				expect(logged).toHaveBeenCalledWith(
+					"chopin: could not tell whether a pool machine that left is waited for -",
+					expect.any(Error),
+				);
+			} finally {
+				logged.mockRestore();
+			}
+			// It had nothing to lose, so it stays spare. Its connector is back at once, and the line
+			// places a Planner there, which ends a turn and saves.
+			await m1.reconnect();
+			await m1.pollWork();
+			await idleAfterTurn(env, true, m1);
+			let other = await env.connectPool("pool-other");
+			await other.pollWork();
+			// Well within the recovery time of its first leaving, its connector restarts unable to run
+			// launches apart: the Planner moves off as soon as the other machine is heard from.
+			m1.setLaunchesApart(false);
+			await m1.restartConnector();
+			await Bun.sleep(30);
+			await other.pollWork();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ connected: true, planner: "none" });
+			expect(await m1.poll([doc])).toMatchObject({
+				planners: [],
+				stopped: {
+					[doc]: "Chopin moved this session off its machine. Its next reply starts on another one.",
+				},
+			});
+		} finally {
 			await env.cleanup();
 		}
 	});
