@@ -394,8 +394,10 @@ if (url) {
 			try {
 				let sessionId = await login(storage);
 				// As a rollback's maintenance step deletes claimed logins in one snapshot.
-				await sql.begin("isolation level repeatable read", transaction =>
-					transaction`DELETE FROM web_sessions WHERE id = ${sessionId}`);
+				await sql.begin(
+					"isolation level repeatable read",
+					transaction => transaction`DELETE FROM web_sessions WHERE id = ${sessionId}`,
+				);
 				let [owed] = await sql<{ count: number }[]>`
 					SELECT count(*)::int AS count FROM revocations_owed WHERE session_id = ${sessionId}
 				`;
