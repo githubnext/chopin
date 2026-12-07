@@ -5,10 +5,16 @@ import { dirname, win32 } from "node:path";
 import type { Duplex } from "node:stream";
 import { background, later } from "./background";
 import { type Forwarder, startForwarder } from "./guest-forwarder";
-import { guestLauncher, type LaunchPlatform } from "./guest-launcher";
+import { guestLauncher, type LaunchPlatform, Refused } from "./guest-launcher";
 import { serveLanes } from "./guest-lanes";
 import { windowsWorkPath } from "./guest-protocol";
-import { checkOwnFolder, makePrivateFolder } from "./windows-acl";
+import { checkOwnFolder, currentUserSid, makePrivateFolder } from "./windows-acl";
+import {
+	type CredentialPipe,
+	credentialPipeName,
+	credentialPipes,
+	PipeSquatted,
+} from "./windows-credential-pipe";
 import { inJob, type SessionHelper, sessionHelper } from "./windows-helper";
 import { installedWxcExec } from "./windows-mxc";
 import { openTrustedPipe, PipeStream, trustedLocalService } from "./windows-pipe";
@@ -102,8 +108,11 @@ export type WindowsPlatformOptions = {
 	work?: string;
 	/** The launches' group (`windowsGuestGroup`). */
 	group?: string;
+	log?: (line: string) => void;
 	/** Stand-ins, for tests. */
 	sessions?: WindowsSessions;
+	pipes?: Pick<ReturnType<typeof credentialPipes>, "serve">;
+	launcherSid?: string;
 	run?: WxcRun;
 	agentUsers?: () => Promise<AgentUser[]>;
 	boot?: () => string;
@@ -114,6 +123,12 @@ export type WindowsPlatformOptions = {
 /** What one launch holds while it runs, to be let go of once, however it ends. */
 type Held = {
 	session: Session;
+	/** Made for its credentials, ahead of its start, which signs it in. */
+	prepared: boolean;
+	/** Whether the helper ends it when this launcher exits (`endWithOwner`), once it started. */
+	watched?: boolean;
+	/** The Windows session the helper signed it into, its credentials' one reader's, once known. */
+	sessionId?: number;
 	/** Whether its account joined the launches' group or has a network, for the helper to take back. */
 	attached: boolean;
 	/** Settles once its session ended and what the helper gave it was taken back. */
@@ -142,6 +157,48 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 	let held = new Map<string, Held>();
 	/** The work folder, given to the launches' group once, the first time a launch joins it. */
 	let lent: Promise<void> | undefined;
+	/** Each launch's credential pipes, by name, until the launch is forgotten. */
+	let credentials = new Map<string, Map<string, CredentialPipe>>();
+	let pipes = options.pipes;
+	/** Whether the session helper ends a launch when this launcher exits, as it said at the start. */
+	let watching = false;
+	/** Each launch's session, made and joined to the launches' group, ready to sign in, once. */
+	let readying = new Map<string, Promise<Held>>();
+	let ready = (id: string) => {
+		let pending = readying.get(id);
+		if (pending) return pending;
+		let made = (async () => {
+			// A session an earlier start of this id couldn't undo is ended first, or nothing starts.
+			let leftover = held.get(id);
+			if (leftover) await end(id, leftover);
+			let session = await sessions.provision();
+			let fresh: Held = { session, prepared: true, attached: false };
+			held.set(id, fresh);
+			try {
+				// A member before it signs in: membership enters an account's token only then.
+				fresh.attached = true;
+				let sid = await helper.join({
+					agentUserName: session.agentUserName,
+					appId: sessions.appId,
+					group,
+				});
+				lent ??= folders.lend(work, sid, "change").catch(error => {
+					lent = undefined;
+					throw error;
+				});
+				await lent;
+				return fresh;
+			} catch (error) {
+				// One that couldn't be ended stays held: this id's next start, or its forget, ends it.
+				await end(id, fresh).catch(() => {});
+				throw error;
+			}
+		})();
+		readying.set(id, made);
+		// One that failed is made again for the next start or put; the caller hears why.
+		background(`forget launch ${id}'s failed session`, made.catch(() => readying.delete(id)));
+		return made;
+	};
 	/**
 	 * Ends `id`'s session, then takes back what the helper gave it, once. One that failed is tried
 	 * again every `END_RETRY_MS` until it ends, whoever asked for it, and sooner when asked again.
@@ -157,6 +214,7 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 				launch.attached = false;
 			});
 			held.delete(id);
+			readying.delete(id);
 		})().catch(error => {
 			launch.ending = undefined;
 			launch.retry ??= later(
@@ -184,35 +242,47 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 				...options.agentUsers ? { agentUsers: options.agentUsers } : {},
 			});
 			await helper.sweep();
+			watching = (await helper.endsWithOwner?.()) === true;
 		},
 		async start(request) {
-			// A session an earlier start of this id couldn't undo is ended first, or nothing starts.
-			let earlier = held.get(request.launch);
-			if (earlier) await end(request.launch, earlier);
-			let session = await sessions.provision();
-			let launch: Held = { session, attached: false };
-			held.set(request.launch, launch);
+			let launch = await ready(request.launch);
+			launch.prepared = false;
+			let { session } = launch;
 			try {
 				let agentUserName = session.agentUserName;
-				// A member before it signs in: membership enters an account's token only then.
-				launch.attached = true;
-				let sid = await helper.join({ agentUserName, appId: sessions.appId, group });
-				lent ??= folders.lend(work, sid, "change").catch(error => {
-					lent = undefined;
-					throw error;
-				});
-				await lent;
 				await sessions.start(session);
 				// Without a proxy, a secret the forwarder never holds: every connection is refused.
 				let secret = request.proxy
 					? forwarder.add(request.launch, request.proxy)
 					: randomBytes(32).toString("base64url");
+				// It ends with this launcher, as a Linux guest's launches end with theirs.
 				let attached = await helper.attach({
 					agentUserName,
 					appId: sessions.appId,
 					proxyPort: forwarder.port,
 					secret,
+					endWithOwner: true,
 				});
+				launch.watched = attached.endsWithOwner === true;
+				let mine = credentials.get(request.launch);
+				// A credential's reader must never outlive the launcher that holds the credential's name,
+				// nor read it from another session than the launch's.
+				if (mine?.size && !launch.watched) {
+					throw new Refused(
+						"not-watched",
+						`The session helper won't end launch ${request.launch} when this launcher exits, so it doesn't start with credentials.`,
+					);
+				}
+				if (mine?.size && attached.sessionId === undefined) {
+					throw new Refused(
+						"not-watched",
+						`The session helper didn't say which Windows session launch ${request.launch} runs in, so it doesn't start with credentials.`,
+					);
+				}
+				launch.sessionId = attached.sessionId;
+				if (launch.sessionId !== undefined) {
+					for (let pipe of mine?.values() ?? []) pipe.session(launch.sessionId);
+				}
 				let child = sessions.exec(session, {
 					...inJob(attached.job, request.argv, request.env),
 					cwd: request.cwd,
@@ -228,6 +298,7 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 				return child;
 			} catch (error) {
 				// One that couldn't be ended stays held: this id's next start, or its forget, ends it.
+				readying.delete(request.launch);
 				await end(request.launch, launch).catch(() => {});
 				throw error;
 			}
@@ -241,6 +312,58 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 			if (launch) await end(id, launch);
 		},
 		credentials: false,
+		keeper: {
+			async put(id, name, data) {
+				if (!watching) {
+					throw new Refused(
+						"not-tmpfs",
+						"This guest's session helper doesn't end a launch when its launcher exits, so the launcher keeps no credentials.",
+					);
+				}
+				let launch = await ready(id);
+				if (!launch.prepared && (!launch.watched || launch.sessionId === undefined)) {
+					throw new Refused(
+						"not-watched",
+						`The session helper won't end launch ${id} when this launcher exits, or didn't say which Windows session it runs in, so it gets no credentials.`,
+					);
+				}
+				let mine = credentials.get(id) ?? new Map<string, CredentialPipe>();
+				credentials.set(id, mine);
+				let pipe = mine.get(name);
+				if (pipe) {
+					pipe.set(data);
+					return pipe.path;
+				}
+				pipes ??= credentialPipes({
+					launcher: options.launcherSid ?? currentUserSid(),
+					...options.log ? { log: options.log } : {},
+				});
+				try {
+					pipe = await pipes.serve({
+						name: credentialPipeName(),
+						reader: launch.session.agentUserSid,
+						value: data,
+					});
+				} catch (error) {
+					if (error instanceof PipeSquatted) throw new Refused("pipe-squatted", error.message);
+					throw error;
+				}
+				// Started already: its readers are its session's from now on.
+				if (launch.sessionId !== undefined) pipe.session(launch.sessionId);
+				mine.set(name, pipe);
+				return pipe.path;
+			},
+			remove(id, name) {
+				let pipe = credentials.get(id)?.get(name);
+				// Its name stays the launch's while it runs: withdrawn, it serves nothing.
+				pipe?.set(Buffer.alloc(0));
+				return !!pipe;
+			},
+			async forget(id) {
+				for (let pipe of credentials.get(id)?.values() ?? []) pipe.close();
+				credentials.delete(id);
+			},
+		},
 	};
 }
 

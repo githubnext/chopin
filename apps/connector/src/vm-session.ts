@@ -46,7 +46,7 @@ export type GuestLaunches = {
 	): Promise<unknown>;
 	attach(launch: string, from: GuestOffsets, handlers: GuestOutput): Promise<unknown>;
 	signal(launch: string, signal: "SIGTERM" | "SIGKILL"): Promise<void>;
-	put(launch: string, name: string, data: Uint8Array): Promise<void>;
+	put(launch: string, name: string, data: Uint8Array): Promise<unknown>;
 	forget(launch: string): Promise<void>;
 };
 

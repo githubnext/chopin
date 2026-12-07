@@ -19,6 +19,7 @@ import { windowsBootId, windowsPlatform } from "./guest-launcher-windows";
 import type { Ended, Offsets, Stream } from "./guest-protocol";
 import { LAUNCH_LINE } from "./sandbox-proxy";
 import { HelperRefused, type SessionHelper } from "./windows-helper";
+import { PipeSquatted } from "./windows-credential-pipe";
 import type { FolderAccess } from "./windows-sandbox";
 import {
 	type AgentUser,
@@ -107,8 +108,18 @@ function fakeSessions(log: Log, fail: Failing = {}) {
 }
 
 /** A stand-in session helper that logs, and keeps each relay secret it is given by account. */
-function fakeHelper(log: Log, secrets: Map<string, string>): SessionHelper {
+/** What the stand-in helper says of ending launches with their launcher. */
+type Watch = { status: boolean; echo: boolean; session?: number };
+
+function fakeHelper(
+	log: Log,
+	secrets: Map<string, string>,
+	watch: Watch = { status: false, echo: false },
+): SessionHelper {
 	return {
+		async endsWithOwner() {
+			return watch.status;
+		},
 		async join(request) {
 			log.push(`join ${request.agentUserName} ${request.group}`);
 			// As the helper does: only a Planner group of the same Chopin.
@@ -119,9 +130,17 @@ function fakeHelper(log: Log, secrets: Map<string, string>): SessionHelper {
 			return "S-1-5-21-1-2-3-9000";
 		},
 		async attach(request) {
-			log.push(`attach ${request.agentUserName} to ${request.proxyPort}`);
+			log.push(
+				`attach ${request.agentUserName} to ${request.proxyPort}${
+					request.endWithOwner ? " ending with its owner" : ""
+				}`,
+			);
 			secrets.set(request.agentUserName, request.secret);
-			return { compartment: 2 };
+			return {
+				compartment: 2,
+				...request.endWithOwner && watch.echo ? { endsWithOwner: true } : {},
+				...watch.session === undefined ? {} : { sessionId: watch.session },
+			};
 		},
 		async detach(agentUserName) {
 			log.push(`detach ${agentUserName}`);
@@ -141,6 +160,23 @@ function fakeHelper(log: Log, secrets: Map<string, string>): SessionHelper {
 			return "test";
 		},
 		async probe() {},
+	};
+}
+
+/** Stand-in credential pipes that log what is done to them, without the value. */
+function fakePipes(log: Log, squatted?: () => boolean) {
+	return {
+		async serve(pipe: { name: string; reader: string; value: Buffer }) {
+			if (squatted?.()) throw new PipeSquatted(`The pipe ${pipe.name} was already there (5).`);
+			let short = pipe.name.slice(0, 13);
+			log.push(`pipe for ${pipe.reader} holds ${pipe.value.length} bytes`);
+			return {
+				path: `\\\\.\\pipe\\${pipe.name}`,
+				set: (value: Buffer) => log.push(`pipe ${short} holds ${value.length} bytes`),
+				session: (session: number) => log.push(`pipe ${short} serves session ${session}`),
+				close: () => log.push(`pipe ${short} closed`),
+			};
+		},
 	};
 }
 
@@ -195,6 +231,9 @@ async function windowsLauncher(
 		retryEndMs?: number;
 		/** The launches' group, where not the guest's own. */
 		group?: string;
+		watch?: Watch;
+		/** A pipe name that is already taken, as a squatter's would be. */
+		squatted?: () => boolean;
 	} = {},
 ) {
 	let folder = mkdtempSync(join(tmpdir(), "chopin-windows-launcher-"));
@@ -209,7 +248,9 @@ async function windowsLauncher(
 		platform: windowsPlatform({
 			state: options.state ?? join(folder, "state"),
 			wxcExec: "wxc-exec.exe",
-			helper: fakeHelper(log, secrets),
+			helper: fakeHelper(log, secrets, options.watch),
+			pipes: fakePipes(log, options.squatted),
+			launcherSid: "S-1-5-21-1-2-3-500",
 			forwarder,
 			folders: fakeFolders(log),
 			sessions: fakeSessions(log, options.fail),
@@ -311,7 +352,7 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 			"join A1 chopin-0123abcd-0000000000000000",
 			"lend C:\\chopin-work to S-1-5-21-1-2-3-9000 to change",
 			"start A1",
-			`attach A1 to ${forwarder.port}`,
+			`attach A1 to ${forwarder.port} ending with its owner`,
 			"exec A1 in C:\\chopin-work\\shop: /bin/sh -c echo hello; read line; echo got $line",
 			"stop A1",
 			"detach A1",
@@ -548,6 +589,123 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		await connection.closed;
 		expect(host.text()).toBe("");
 		await client.signal("build-1", "SIGKILL");
+	});
+
+	test("a launch's credentials are pipes made for its account before it starts, and its start signs in that same session", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, {
+			watch: { status: true, echo: true, session: 3 },
+		});
+		let path = await client.put("planner-1", "planner", new TextEncoder().encode("token-one"));
+		expect(path).toMatch(/^\\\\\.\\pipe\\chopin-[0-9a-f]{32}$/);
+		// Its session is made and joined to the work group, not signed in.
+		expect(log.filter(line => !line.startsWith("log: ") && !line.startsWith("sweep "))).toEqual([
+			"provision A1",
+			"join A1 chopin-0123abcd-0000000000000000",
+			"lend C:\\chopin-work to S-1-5-21-1-2-3-9000 to change",
+			"pipe for S-1-5-21-1-2-3-1001 holds 9 bytes",
+		]);
+		// Renewed, it is the same pipe; another credential is another.
+		expect(await client.put("planner-1", "planner", new TextEncoder().encode("token-two!"))).toBe(
+			path,
+		);
+		let mcp = await client.put("planner-1", "mcp", new TextEncoder().encode("m"));
+		expect(mcp).not.toBe(path);
+		// No reader is served before the launch's session is known.
+		expect(log.some(line => line.includes(" serves session "))).toBe(false);
+		log.length = 0;
+		await client.start("planner-1", sh("sleep 30"));
+		expect(log.filter(line => /^(provision|start|attach) /.test(line))).toEqual([
+			"start A1",
+			expect.stringMatching(/^attach A1 to \d+ ending with its owner$/),
+		]);
+		// Its pipes serve the session the helper signed it into, and one put after its start too.
+		expect(log.filter(line => line.endsWith(" serves session 3")).length).toBe(2);
+		await client.put("planner-1", "github", new TextEncoder().encode("g"));
+		expect(log.filter(line => line.endsWith(" serves session 3")).length).toBe(3);
+		await client.signal("planner-1", "SIGKILL");
+	});
+
+	test("a launch holding credentials doesn't start when the session helper doesn't say which Windows session it runs in", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, { watch: { status: true, echo: true } });
+		await client.put("planner-1", "planner", new TextEncoder().encode("token"));
+		let refused = await client.start("planner-1", sh("true")).catch(error => error);
+		expect(refused.refusal).toBe("not-watched");
+		expect(refused.message).toContain("which Windows session");
+		expect(log.some(line => line.includes(" serves session "))).toBe(false);
+		expect(log).toContain("deprovision A1");
+	});
+
+	test("a launch holding credentials doesn't start unless the session helper will end it with this launcher", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, {
+			watch: { status: true, echo: false, session: 3 },
+		});
+		await client.put("planner-1", "planner", new TextEncoder().encode("token"));
+		let refused = await client.start("planner-1", sh("true")).catch(error => error);
+		expect(refused.refusal).toBe("not-watched");
+		expect(refused.message).toContain("won't end launch");
+		expect(log).toContain("deprovision A1");
+		// A launch without credentials starts as ever.
+		await client.start("build-2", sh("true"));
+		expect(log.some(line => line.startsWith("attach A2"))).toBe(true);
+	});
+
+	test("a launcher whose session helper doesn't end launches with it keeps no credentials", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, { watch: { status: false, echo: false } });
+		let refused = await client.put("planner-1", "planner", new TextEncoder().encode("t")).catch(
+			error => error,
+		);
+		expect(refused.refusal).toBe("not-tmpfs");
+		expect(refused.message).toContain("doesn't end a launch when its launcher exits");
+		expect(log.some(line => line.startsWith("provision"))).toBe(false);
+	});
+
+	test("a removed credential serves nothing under the same name, and the names go only once the launch is forgotten", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, {
+			watch: { status: true, echo: true, session: 3 },
+		});
+		await client.put("planner-1", "planner", new TextEncoder().encode("token"));
+		await client.start("planner-1", sh("sleep 30"));
+		let heard = hear(client, "planner-1");
+		expect(await client.remove("planner-1", "planner")).toBe(true);
+		expect(await client.remove("planner-1", "absent")).toBe(false);
+		expect(log.filter(line => line.endsWith(" holds 0 bytes")).length).toBe(1);
+		expect(log.some(line => line.endsWith(" closed"))).toBe(false);
+		await client.signal("planner-1", "SIGKILL");
+		await heard.ended;
+		await client.forget("planner-1");
+		let closed = log.findIndex(line => line.endsWith(" closed"));
+		expect(closed).toBeGreaterThan(log.indexOf("deprovision A1"));
+	});
+
+	test("a put and then a forget, with no start, leave no session, account or pipe name", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, { watch: { status: true, echo: true } });
+		await client.put("planner-1", "planner", new TextEncoder().encode("token"));
+		await client.forget("planner-1");
+		expect(log).toContain("deprovision A1");
+		expect(log.some(line => line.endsWith(" closed"))).toBe(true);
+		expect(log.some(line => line.startsWith("start "))).toBe(false);
+		// And its id never starts or gets credentials again.
+		let late = await client.put("planner-1", "planner", new TextEncoder().encode("t")).catch(
+			error => error,
+		);
+		expect(late.refusal).toBe("ended");
+	});
+
+	test("a pipe name another account took first refuses the put as squatted", async () => {
+		let { client } = await windowsLauncher([], {
+			watch: { status: true, echo: true },
+			squatted: () => true,
+		});
+		let refused = await client.put("planner-1", "planner", new TextEncoder().encode("t")).catch(
+			error => error,
+		);
+		expect(refused.refusal).toBe("pipe-squatted");
 	});
 });
 
