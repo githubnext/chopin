@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { documentSlug } from "../../channels/slug";
 import { storageContract } from "../contract";
 import { ResearchProjectionConflict, StandingEnded } from "../model";
-import type { AiPlaceholder, JsonValue } from "../model";
+import type { AiPlaceholder, CommitChannel, JsonValue } from "../model";
 import { contractId, testLease, userAndChannel } from "../contract-support";
 import { signedOutSince } from "../../auth/session";
 import type { Investigation } from "@chopin/experiment/records";
@@ -956,7 +956,7 @@ if (shared) {
 			return { channelId, lease, anchors };
 		}
 
-		it("keeps every thread's content where an earlier release reads the sidecar", async () => {
+		it("keeps no thread in the sidecar its rows hold, and reads every one from them", async () => {
 			let storage = new PostgresStorage(url);
 			await storage.migrate();
 			let sql = new SQL(url);
@@ -965,12 +965,12 @@ if (shared) {
 				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar).toEqual(
 					sidecar(2, 9, [thread("a", 5), thread("b")]),
 				);
-				// What a release before 117 reads: the sidecar, every thread and its notes, as last written
-				// whole; where typing moved a thread, and the counters, as of then.
+				// The sidecar as last saved whole, its threads an empty list at its end.
 				let [stored] = await sql<{ text: string }[]>`
 					SELECT sidecar #>> '{}' AS text FROM channel_state WHERE channel_id = ${channelId}
 				`;
-				expect(JSON.parse(stored!.text)).toEqual(sidecar(1, 1, [thread("a"), thread("b")]));
+				expect(JSON.parse(stored!.text)).toEqual(sidecar(1, 1, []));
+				expect(stored!.text.endsWith(',"threads":[]}')).toBe(true);
 			} finally {
 				await storage.close();
 				await sql.close();
@@ -1062,22 +1062,39 @@ if (shared) {
 			}
 		});
 
-		it("rolls back past 117 as the docs say, leaving every thread in the sidecar", async () => {
+		it("rolls back past 117 as the docs say, putting every thread back in the sidecar", async () => {
 			await ownDatabase(async own => {
 				let storage = new PostgresStorage(own);
 				let sql = new SQL({ url: own, max: 1 });
 				try {
 					await storage.migrate();
 					let { channelId, lease } = await typed(storage);
+					// Saved whole once more, with a note a jsonb value can't hold, then typed into.
+					let odd = thread("b", 0, "A NUL \u0000 and a lone \ud800.");
+					let commit = (expectedRevision: number, input: Partial<CommitChannel>) =>
+						storage.collaboration.commit({
+							channelId,
+							lease,
+							expectedRevision,
+							operationId: contractId("operation"),
+							epoch: "epoch-threads",
+							update: new Uint8Array([expectedRevision + 1]),
+							events: [],
+							now: new Date("2026-01-06T03:04:05.000Z"),
+							...input,
+						});
+					await commit(3, { sidecar: sidecar(3, 10, [thread("a", 5), odd]) });
+					await commit(4, { anchors: { threads: [thread("a", 7)], revision: 4, documentSeq: 11 } });
 					await storage.leases.release(lease);
 					await storage.close();
 
 					// As for a document whose Chat is in its rows: the sidecar's core is kept beside it too.
 					await sql`UPDATE channel_state SET sidecar_core = sidecar WHERE channel_id = ${channelId}`;
-					let [raise, drop] = await rollbackPast("117");
+					let [restore, raise, drop] = await rollbackPast("117");
+					await sql.unsafe(restore!);
 					await sql.unsafe(raise!);
-					// What a release before 117 reads: the sidecar, every thread and its notes, as last saved
-					// whole, its revision one past the newest an agent read (2), and the newest sequence.
+					// What a release before 117 reads: the sidecar with every thread from its row, as written, its
+					// revision one past the newest an agent read (4), and the newest sequence.
 					let read = async (column: string) => {
 						let [row] = await sql<{ text: string }[]>`
 							SELECT ${
@@ -1086,19 +1103,20 @@ if (shared) {
 						`;
 						return JSON.parse(row!.text) as unknown;
 					};
-					expect(await read("sidecar")).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
-					expect(await read("sidecar_core")).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
+					let restored = sidecar(5, 11, [thread("a", 7), odd]);
+					expect(await read("sidecar")).toEqual(restored);
+					expect(await read("sidecar_core")).toEqual(restored);
 					// Rolled forward again before any release saved the document: the sidecar, as raised.
 					let forward = new PostgresStorage(own);
 					try {
 						let reopened = (await forward.collaboration.load(channelId, new Date()))!;
-						expect(reopened.sidecar).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
+						expect(reopened.sidecar).toEqual(restored);
 						expect(reopened.threadsCurrent).toBeUndefined();
 					} finally {
 						await forward.close();
 					}
 					await sql.unsafe(drop!);
-					expect(await read("sidecar")).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
+					expect(await read("sidecar")).toEqual(restored);
 					let [left] = await sql<{ count: number }[]>`
 						SELECT count(*)::int AS count FROM chopin_migrations WHERE id = '117_channel_threads'
 					`;
@@ -1108,7 +1126,7 @@ if (shared) {
 					storage = new PostgresStorage(own);
 					await storage.migrate();
 					let loaded = (await storage.collaboration.load(channelId, new Date()))!;
-					expect(loaded.sidecar).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
+					expect(loaded.sidecar).toEqual(restored);
 					expect(loaded.threadsCurrent).toBeUndefined();
 				} finally {
 					await storage.close();
