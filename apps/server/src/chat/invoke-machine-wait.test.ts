@@ -6,7 +6,7 @@
  * that failed, a machine that is away, an automatic follow-up, or a caller who can't be asked about
  * again is still refused, posting nothing.
  */
-import { expect, test } from "bun:test";
+import { expect, jest, setSystemTime, test } from "bun:test";
 import { refusal } from "@chopin/protocol/reasons";
 
 import * as Chat from "./service";
@@ -90,8 +90,14 @@ test("an instruction sent while its machine starts waits in line, says so, and s
 	await until(() => h.prompts.length === 1);
 	await Bun.sleep(10);
 	expect(h.prompts).toEqual(["@ana: draft it"]);
-	// Asked as the line starts it, and again just before its prompt goes out.
-	expect(asked).toEqual([["U_ana", "session", CALLER], ["U_ana", "session", CALLER]]);
+	// Asked as the line reaches it, again last before the line starts it, and again just before its
+	// prompt goes out.
+	expect(asked).toEqual([
+		["U_ana", "session", CALLER],
+		["U_ana", "session", CALLER],
+		["U_ana", "session", CALLER],
+		["U_ana", "session", CALLER],
+	]);
 	expect(entryOf(h, "e1").queued?.position).toBeUndefined();
 });
 
@@ -196,6 +202,8 @@ test("a machine that didn't start ends it as failed, and no Planner that attache
 	starting(h);
 	h.context.callerStands = async () => true;
 	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	// The line has read the start as it stood when the instruction joined it.
+	await Bun.sleep(10);
 	h.context.plannerNotAttached = async () => refusal("cant-start", "its machine didn't boot");
 	Chat.resume(h.context);
 	await until(() => h.chat.queue.length === 0);
@@ -212,10 +220,20 @@ test("a caller whose grant ended while the turn's session opened gets no prompt 
 	starting(h);
 	let asked = 0;
 	// It still stands as the line starts it, and no longer as its prompt would go out.
-	h.context.callerStands = async () => ++asked === 1;
+	let opening = false;
+	h.context.callerStands = async () => {
+		asked++;
+		return !opening;
+	};
 	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	await Bun.sleep(10);
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		opening = true;
+		return await open(...args);
+	};
 	attach(h);
-	await until(() => asked === 2);
+	await until(() => opening && asked >= 4);
 	await Bun.sleep(20);
 	expect(h.prompts).toEqual([]);
 	expect([...h.line.rows.values()]).toEqual([]);
@@ -246,4 +264,51 @@ test("before the Planner is asked for again, a kept instruction whose caller end
 	attach(h);
 	await Bun.sleep(20);
 	expect(h.prompts).toEqual([]);
+});
+
+test("after a restart, a kept instruction whose caller can't be told about yet is held, not ended; once its caller stands it asks for its machine itself, with nothing else to wake it, and starts once the Planner attaches", async () => {
+	let h = harness();
+	starting(h);
+	h.context.callerStands = async () => true;
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	await Bun.sleep(10);
+	// The next process: nothing has asked for the machine there yet, and the caller's login isn't
+	// open there yet.
+	let next = await reopened(h);
+	let asked: string[] = [];
+	let answer: boolean | undefined = undefined;
+	next.context.callerStands = async () => answer;
+	next.context.plannerNotAttached = async () =>
+		asked.length ? refusal("still-starting") : refusal("no-machine");
+	next.context.askPlanner = async userId => void asked.push(userId);
+	/** Waits for `condition` on promises alone, as the timers are fake meanwhile. */
+	let settled = async (condition: () => boolean) => {
+		for (let turn = 0; turn < 10_000 && !condition(); turn++) await Promise.resolve();
+		expect(condition()).toBe(true);
+	};
+	jest.useFakeTimers();
+	try {
+		Chat.resume(next.context);
+		// Held, and the line done with it for now.
+		await settled(() => entryOf(next, "e1").queued?.held === true && !next.chat.starting);
+		expect(next.chat.queue.map(item => item.entry)).toEqual(["e1"]);
+		expect(next.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+		expect(asked).toEqual([]);
+		// Its login opens; the hold asks again by itself.
+		answer = true;
+		setSystemTime(new Date(Date.now() + 30_000));
+		jest.advanceTimersByTime(30_000);
+		await settled(() => asked.length === 1);
+	} finally {
+		jest.useRealTimers();
+		setSystemTime();
+	}
+	expect(asked).toEqual(["U_ana"]);
+	await Bun.sleep(10);
+	expect(next.chat.queue.map(item => item.entry)).toEqual(["e1"]);
+	expect(entryOf(next, "e1").queued?.held).toBeUndefined();
+	expect(next.prompts).toEqual([]);
+	attach(next);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts).toEqual(["@ana: draft it"]);
 });
