@@ -540,6 +540,7 @@ async function coalescedMcpRefresh(
 		let work: Promise<McpRelayToken | undefined> | undefined;
 		work = (async () => {
 			try {
+				await Promise.resolve();
 				return await refresh(AbortSignal.any([held.abort.signal, signal]));
 			} catch {
 				return undefined;
@@ -684,6 +685,7 @@ async function coalescedPlannerRefresh(
 		let work: Promise<string | undefined> | undefined;
 		work = (async () => {
 			try {
+				await Promise.resolve();
 				return await refresh(AbortSignal.any([held.abort.signal, signal]));
 			} catch {
 				return undefined;
