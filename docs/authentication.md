@@ -66,7 +66,7 @@ Chopin uses this permission to verify active organization and team membership at
 
 ### Who writes to repositories
 
-Chopin's server never pushes to a repository itself. Only pool runners push branches or open PRs, acting as `APP_SLUG[bot]` with a 1-hour, single-repository installation token minted after verifying the requester's push access. See [GitHub App identity](github-app-identity.md).
+Chopin's server never pushes to a repository itself. Pool launches write to GitHub as `APP_SLUG[bot]` only after Chopin verifies the requester's push access: when `GIT_PROXY_PUSH=on` and `GITHUB_TOOLS=on` are enabled for declaring protocol-9 launches, pushes go through Chopin's separate [git proxy](git-proxy.md) and pull requests are opened and edited on `/mcp` with server-held App tokens (`CHOPIN_GITHUB_TOOLS=1`, no App token on the runner); otherwise pool runners push branches and open pull requests with a 1-hour, single-repository installation token minted for that launch. See [GitHub App identity](github-app-identity.md).
 
 Browser users act with their own GitHub App user token. Chopin also passes this token to GitHub's Copilot MCP endpoint for `/research` web search; if GitHub refuses a self-registered App, see [Troubleshooting](self-hosting.md#troubleshooting).
 
@@ -254,7 +254,7 @@ The answer is a token for one resource:
 }
 ```
 
-For `resource=APP_ORIGIN/git`, when `GITHUB_TOOLS=on`, `GIT_PROXY_SECRET` is set, the App key is configured, and the connector speaks protocol 9 or later, the answer may also include optional `identity` (the GitHub App's commit identity) and `starter` (the verified requester) objects so launches that withhold GitHub App tokens still commit and credit properly without calling `/api/connector/github-token`:
+For `resource=APP_ORIGIN/git`, when `GITHUB_TOOLS=on`, `GIT_PROXY_SECRET` and `GIT_PROXY_PUSH=on` are set, the App key is configured, and the connector speaks protocol 9 or later, the answer may also include optional `identity` (the GitHub App's commit identity) and `starter` (the verified requester) objects so launches that withhold GitHub App tokens still commit and credit properly without calling `/api/connector/github-token`:
 
 ```json
 {

@@ -12438,7 +12438,7 @@ test("a launch's credential is exchanged at /oauth/token for a git token that it
 		let secret = "g".repeat(40);
 		let { app } = fakeApp(new Set(["bob"]));
 		let { exchange, connection, runToken, request } = await buildOnRunner(
-			served ? { app, gitProxy: { secret }, githubTools: true } : { app },
+			served ? { app, gitProxy: { secret }, gitProxyPush: true, githubTools: true } : { app },
 		);
 		let answer = await exchange({
 			resource: "https://chopin.test/git",
@@ -12547,6 +12547,7 @@ test("protocol 9 refuses /api/connector/github-token only for launches that decl
 		app,
 		githubTools: true,
 		gitProxy: { secret },
+		gitProxyPush: true,
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
@@ -12566,11 +12567,19 @@ test("protocol 9 refuses /api/connector/github-token only for launches that decl
 	expect(await (await noProxy.request("/api/connector/version")).json()).not.toHaveProperty(
 		"githubTools",
 	);
-	let off = await setup(undefined, { app, gitProxy: { secret } });
+	let noProxyPush = await setup(undefined, { app, githubTools: true, gitProxy: { secret } });
+	expect(await (await noProxyPush.request("/api/connector/version")).json()).not.toHaveProperty(
+		"githubTools",
+	);
+	let off = await setup(undefined, { app, gitProxy: { secret }, gitProxyPush: true });
 	expect(await (await off.request("/api/connector/version")).json()).not.toHaveProperty(
 		"githubTools",
 	);
-	let noApp = await setup(undefined, { githubTools: true, gitProxy: { secret } });
+	let noApp = await setup(undefined, {
+		githubTools: true,
+		gitProxy: { secret },
+		gitProxyPush: true,
+	});
 	expect(await (await noApp.request("/api/connector/version")).json()).not.toHaveProperty(
 		"githubTools",
 	);
