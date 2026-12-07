@@ -2362,11 +2362,13 @@ export class AiCredentials {
 		for (let [other, refusal] of this.#refused) {
 			if (refusal.at + KEPT_AFTER_MS <= now) this.#refused.delete(other);
 		}
+		// One reading of the wall clock for both, so a step between two can't stretch the hold.
+		let counted = this.#moment();
 		let entry: HeldAnswer = {
 			answer: Promise.resolve(undefined),
-			until: now + COPILOT_ANSWER_MS,
-			from: now,
-			counted: this.#moment(),
+			until: counted.wall + COPILOT_ANSWER_MS,
+			from: counted.wall,
+			counted,
 			at: now,
 			key,
 			account,
@@ -2495,13 +2497,13 @@ export class AiCredentials {
 		err: unknown,
 		githubToken: string,
 	): Promise<CopilotToken> {
-		let now = this.#clock().getTime();
+		// Held from now, as what follows reckons it: one reading of the wall clock for both.
+		entry.counted = this.#moment();
+		let now = entry.counted.wall;
+		entry.from = now;
 		let refused = err instanceof CopilotTokenRefused;
 		let said = err instanceof CopilotUnavailable ? err.retryAt : undefined;
 		entry.failed = true;
-		// Held from now, as what follows reckons it.
-		entry.from = now;
-		entry.counted = this.#moment();
 		if (said === undefined || said <= now) {
 			entry.until = now + (refused ? REFUSED_HOLD_MS : FAILED_HOLD_MS);
 		} else {

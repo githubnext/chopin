@@ -195,11 +195,11 @@ export function managedIdentityToken(
 		let entry = held.get(resource);
 		if (entry && entry.asked.left(entry.until - entry.from) > 0) return entry.token;
 		let moment = new TwoClockMoment(clock, monotonic);
-		let from = clock();
 		let asked = ask(resource);
 		let fresh = {
 			asked: moment,
-			from,
+			// One reading of the wall clock, so a step between two can't stretch the deadline.
+			from: moment.wall,
 			until: Number.POSITIVE_INFINITY,
 			token: asked.then(answer => answer.token),
 		};

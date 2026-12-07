@@ -494,7 +494,7 @@ export class ClientDocuments {
 			if (!place) return busy;
 			// What it answers is fresh from before it was asked, on both clocks.
 			let asked = new TwoClockMoment(() => this.#clock().getTime(), this.#monotonic);
-			let sent = this.#clock().getTime();
+			let sent = asked.wall;
 			let connecting = this.#connect(url, address, signal);
 			let response: Response;
 			try {
