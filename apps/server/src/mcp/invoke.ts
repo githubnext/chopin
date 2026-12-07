@@ -110,16 +110,30 @@ export function mayInvokeSystem(
  * Whether the caller of an instruction kept while a machine started its Planner still stands as
  * it starts (`KeptCaller`): the very Chopin login it was sent from is signed in, the OAuth grant it
  * came through still names them, and nothing signed them out everywhere since the call began, by
- * the sign-out generation read then. Throws where storage can't say, which holds it.
+ * the sign-out generation read then. `undefined` where that can't be told now: storage doesn't
+ * answer, or storage still keeps that login signed in but this process hasn't opened it, as a login
+ * Key Vault couldn't open yet (`Sessions.restoreSealed`); it is asked about again later.
  */
-export function keptCallerStands(auth: Pick<HostedAuth, "sessions" | "oauth" | "storage">) {
+export function keptCallerStands(
+	auth: Pick<HostedAuth, "sessions" | "oauth" | "storage" | "clock">,
+) {
+	/** Whether that very login is signed in: open here, else as storage keeps it. */
+	let login = async (userId: string, sessionId: string | undefined) => {
+		if (sessionId === undefined) return false;
+		if (auth.sessions.isLive(sessionId)) return true;
+		let stored = await auth.storage.sessions.get(sessionId, auth.clock());
+		return !stored || stored.userId !== userId || stored.signedOutAt ? false : undefined;
+	};
 	return async (
 		userId: string,
 		sessionId: string | undefined,
 		caller: KeptCaller,
-	): Promise<boolean> => {
-		if (sessionId === undefined || !auth.sessions.isLive(sessionId)) return false;
-		if ((await auth.sessions.resolve(sessionId))?.user.id !== userId) return false;
+	): Promise<boolean | undefined> => {
+		let open = await login(userId, sessionId);
+		if (open !== true) return open;
+		if ((await auth.sessions.resolve(sessionId!))?.user.id !== userId) {
+			return await login(userId, sessionId) === false ? false : undefined;
+		}
 		let oauth = auth.oauth;
 		if (!oauth || (await oauth.current(caller.grant, oauth.resource))?.user.id !== userId) {
 			return false;
@@ -128,7 +142,7 @@ export function keptCallerStands(auth: Pick<HostedAuth, "sessions" | "oauth" | "
 			return false;
 		}
 		// Its browser may have signed out while the rest was read.
-		return auth.sessions.isLive(sessionId);
+		return await login(userId, sessionId);
 	};
 }
 

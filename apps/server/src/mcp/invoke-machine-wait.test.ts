@@ -7,6 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { refusal } from "@chopin/protocol/reasons";
 
+import { Sessions } from "../auth/session";
 import * as Chat from "../chat/service";
 import { INVOKE_WAITING } from "../mcp";
 import { rooted } from "../testing/rooted";
@@ -161,4 +162,19 @@ test("a caller without a grant, and a start that failed, are still refused plann
 	root.context.plannerNotAttached = async () => refusal("no-machine");
 	expect(await invoke(request)).toMatchObject({ kind: "refused", code: "planner-not-attached" });
 	expect(posted()).toEqual([]);
+});
+
+test("after a restart that hasn't opened the caller's stored login yet, a kept instruction's caller can't be told about, rather than ended, until storage says it signed out", async () => {
+	let { auth, invoke, root, storage, user } = await served();
+	expect(await invoke({ id: root.channel.id, instruction: INSTRUCTION }))
+		.toMatchObject({ kind: "invoked", waiting: true });
+	let [row] = await storage.chatQueue.list(root.channel.id);
+	// The next process, whose Key Vault couldn't open that login yet: storage still keeps it.
+	let restarted = keptCallerStands({ ...auth, sessions: new Sessions(storage, false) });
+	expect(await restarted(user.id, row!.sessionId, row!.caller!)).toBeUndefined();
+	// Here, where it's open, the caller stands.
+	expect(await keptCallerStands(auth)(user.id, row!.sessionId, row!.caller!)).toBe(true);
+	await auth.sessions.signOutEverywhere(user.id);
+	expect(await restarted(user.id, row!.sessionId, row!.caller!)).toBe(false);
+	expect(await keptCallerStands(auth)(user.id, row!.sessionId, row!.caller!)).toBe(false);
 });

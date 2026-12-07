@@ -1527,10 +1527,19 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 		Chat.machineDidntStart(),
 		entry => Chat.machineWaitOver(entry, at),
 	);
+	// So does an MCP caller's kept instruction whose caller ended: it asks for no machine.
+	await Chat.letGoEndedCallers(context);
 	first = waiting();
 	if (plannerAttachments && first && !plannerAttachments.attached(channelId)) {
+		// One whose caller can't be told about now waits, asking for nothing, nor letting automatic
+		// instructions through.
+		let caller = first.caller;
 		if (
 			await memberWrites(repository, first.userId, first.sessionId, first.handle)
+			&& (!caller
+				|| await context.callerStands?.(first.userId, first.sessionId, caller).catch(() =>
+						undefined
+					) === true)
 			&& waiting()?.entry === first.entry && room.plan === opened && !opened.chat.closed
 		) {
 			await experiments?.plannerAsked(channelId, "queued-message", first.userId);
