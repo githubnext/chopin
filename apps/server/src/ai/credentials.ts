@@ -2556,7 +2556,9 @@ export class AiCredentials {
 	/**
 	 * The answer storage kept for `key`, lapsed or not, and whether it is still relied on: judged in
 	 * the read, on storage's own clock where it has one, so no process's wall clock, set back, revives
-	 * an answer that has lapsed. None when storage can't be read.
+	 * an answer that has lapsed. One still relied on expires, on this process's clock, as long after
+	 * now as storage said it has left, so a slow clock doesn't keep it past its time either. None when
+	 * storage can't be read.
 	 */
 	async #kept(key: string): Promise<{ stored: CopilotAnswerRecord; lasting: boolean } | undefined> {
 		let id = storedKey(key);
@@ -2565,7 +2567,10 @@ export class AiCredentials {
 				id,
 				this.#storage.now ? undefined : this.#clock(),
 			);
-			if (lasting) return { stored: lasting, lasting: true };
+			if (lasting) {
+				let expiresAt = new Date(this.#clock().getTime() + lasting.left);
+				return { stored: { ...lasting.answer, expiresAt }, lasting: true };
+			}
 			let stored = await this.#storage.copilotAnswers.get(id);
 			return stored && { stored, lasting: false };
 		} catch {
@@ -2590,9 +2595,13 @@ export class AiCredentials {
 			answeredAt: this.#clock(),
 			expiresAt: new Date(until),
 		};
+		// Where storage keeps its own time, it is told how long the answer lasts, and dates it itself.
+		let lasts = this.#storage.now
+			? Math.max(0, until - answer.answeredAt.getTime())
+			: undefined;
 		this.#write(
 			key,
-			() => this.#storage.copilotAnswers.put(lease, answer),
+			() => this.#storage.copilotAnswers.put(lease, answer, lasts),
 			"keep Copilot's answer about a token",
 		);
 	}

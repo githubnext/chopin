@@ -1599,15 +1599,21 @@ export interface AllowedTeamStore {
  * fenced by the writer lease.
  */
 export interface CopilotAnswerStore {
-	/** Keeps `answer` in place of the one kept for its key. */
-	put(lease: Lease, answer: CopilotAnswerRecord): Promise<void>;
+	/**
+	 * Keeps `answer` in place of the one kept for its key. With `lasts`, it is relied on for that
+	 * many milliseconds from now by storage's own clock, in place of `answer.expiresAt`.
+	 */
+	put(lease: Lease, answer: CopilotAnswerRecord, lasts?: number): Promise<void>;
 	get(key: string): Promise<CopilotAnswerRecord | undefined>;
 	/**
-	 * The answer kept for `key` while it is still relied on: its `expiresAt` after `at`, or, where
-	 * `at` isn't given, after now by storage's own clock. Undefined once it has lapsed, or where none
-	 * is kept.
+	 * The answer kept for `key` while it is still relied on, with how many milliseconds of it are
+	 * `left`: its `expiresAt` after `at`, or, where `at` isn't given, after now by storage's own
+	 * clock, which `left` is then counted on too. Undefined once it has lapsed, or where none is kept.
 	 */
-	lasting(key: string, at?: Date): Promise<CopilotAnswerRecord | undefined>;
+	lasting(
+		key: string,
+		at?: Date,
+	): Promise<{ answer: CopilotAnswerRecord; left: number } | undefined>;
 	delete(lease: Lease, key: string): Promise<void>;
 	/** Deletes every answer relied on until before `before`; returns how many went. */
 	deleteExpired(before: Date): Promise<number>;
