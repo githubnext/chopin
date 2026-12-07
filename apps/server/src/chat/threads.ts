@@ -154,6 +154,9 @@ function buildManagedThread(
 		if (entry.fromThread !== record.rootId) return [entry];
 		let own = threadChat.entries.find(value => value.id === entry.id);
 		if (own) {
+			// Still the thread's in Chat, which leaves it to the thread after a restart: the thread may have
+			// saved it before it was copied, and so without saying so.
+			own.fromThread = record.rootId;
 			copied.add(entry.id);
 			return [own];
 		}
