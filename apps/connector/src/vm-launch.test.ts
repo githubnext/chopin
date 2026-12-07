@@ -406,7 +406,9 @@ describe.skipIf(!linux)("a launch in a guest", () => {
 		"its stdin fails at once when the guest's answer %s",
 		async (_name, answer, ends) => {
 			let { session } = guest({ answer });
-			let child = spawnInGuest(session, "lied-to", { ...sh("cat"), stdin: "pipe" });
+			// It outlives its stdin, which the guest does close where the answer says so, so the kill below always finds it
+			// running: `cat` alone ends on that end of input as soon as it reads it, before a kill sent a moment later.
+			let child = spawnInGuest(session, "lied-to", { ...sh("cat; exec sleep 30"), stdin: "pipe" });
 			let seen = watch(child);
 			let failed = new Promise<Error>(resolve => child.stdin!.once("error", resolve));
 			child.stdin!.write("hello");
