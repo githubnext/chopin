@@ -535,6 +535,17 @@ describe("a thread whose words stay put while their spans change", () => {
 		expect(plan.threads.get(id)!.status).toBe("resolved");
 	});
 
+	it("leaves an accepted thread's words as before when text put before them merges", async () => {
+		let { plan, id, browser, bo } = await commented(SOURCE, "The renderer");
+		plan.threads.set(id, { ...plan.threads.get(id)!, status: "accepted" });
+
+		await send(plan, bo, browser, () => prefix(browser, "The renderer", "Now "));
+
+		// Settling neither resolves nor recovers an accepted thread: its positions are left as they came.
+		expect(plan.threads.get(id)!.status).toBe("accepted");
+		expect(subjectOf(plan, id)).toEqual(expect.objectContaining({ length: 0 }));
+	});
+
 	it("is resolved, as before, where a merge leaves its words one of two the same", async () => {
 		let { plan, id, browser, bo } = await commented("# Title\n\nfoo and bar.\n", "foo", 0);
 

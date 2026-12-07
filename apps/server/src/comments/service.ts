@@ -223,7 +223,13 @@ export function rebase(
 
 		let next: Record = {
 			...record,
-			passage: room.rebasePassage(plan.document, record.passage, edit?.before),
+			// Words a batch only moved are found where it moved them for an open thread, which settling
+			// would otherwise resolve and the next edit open again where they are found.
+			passage: room.rebasePassage(
+				plan.document,
+				record.passage,
+				record.status === "open" ? edit?.before : undefined,
+			),
 		};
 
 		if (record.result) {
