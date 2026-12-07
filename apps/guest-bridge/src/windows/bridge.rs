@@ -49,9 +49,9 @@ const LANES: u32 = 4;
 const PREAMBLE_WAIT: Duration = Duration::from_secs(5);
 /// How long a host connection waits for an idle lane before it's closed; the host connects again.
 const PAIR_WAIT: Duration = Duration::from_secs(5);
-/// How long a write may go without taking a byte, to the launcher's pipe or to the host's connection, before the pair
-/// ends: the side that should read has stopped, and may have gone, which the side waiting on it can't see behind the
-/// bytes it holds.
+/// How long a write to the launcher's pipe may stay pending, or a send to the host's connection may go without taking a
+/// byte, before the pair ends: the side that should read has stopped, and may have gone, which the side waiting on it
+/// can't see behind the bytes it holds.
 const STALL: Duration = Duration::from_secs(60);
 /// What a lane's client may do: read and write the pipe's data and attributes, and wait on it. Not
 /// FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA, 0x4), so no client can make an instance of the pipe.
@@ -166,10 +166,11 @@ pub fn check_device() -> Result<(), String> {
 	}
 }
 
-/// An idle lane the host may take: the bridge hands it a host connection and sets its event.
+/// An idle lane the host may take: the bridge hands it a host connection and sets its event, the lane's own, which
+/// the lane made before the bridge reported started and keeps (shared here, so it outlives whichever lets go of it last).
 struct Idle {
 	paired: Mutex<Option<VsockSocket>>,
-	event: OwnedHandle,
+	event: Arc<OwnedHandle>,
 }
 
 /// The idle lanes, oldest first.
@@ -244,7 +245,7 @@ fn read(pipe: HANDLE, buffer: &mut [u8], io: HANDLE, wake: &[HANDLE], timeout: O
 	}
 }
 
-/// Writes all of `data` to the pipe, unless a wake comes first, or the launcher takes nothing of it for `STALL`.
+/// Writes all of `data` to the pipe, unless a wake comes first, or one write stays pending for `STALL`.
 fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, wake: &[HANDLE]) -> bool {
 	while !data.is_empty() {
 		unsafe {
@@ -594,27 +595,19 @@ fn log_refused(why: &str) {
 	}
 }
 
-/// One lane's life, again and again until stop, on the one instance of the pipe `pipe`, which the lane keeps for
-/// as long as the service runs, so the pipe's name never goes free: its client checked, offered to the host while
-/// idle, relayed once paired, then disconnected. A paired connection is never offered again.
-fn lane(
-	pool: Arc<Pool>,
-	settings: Arc<Settings>,
+/// What a lane keeps from before the bridge reports started until it stops: its instance of the pipe, and the events it
+/// waits on, so nothing it needs is made, or can fail to be made, while the bridge serves.
+struct LaneHandles {
 	pipe: OwnedHandle,
-	stop: HANDLE,
-	stopping: Arc<AtomicBool>,
-	failed: Failed,
-) {
-	// A lane that can't go on stops the service with its failure: its instance goes with it, and the pipe's name must
-	// never be free while the service still reports running. The service manager starts it again.
-	let fail = |why: &str| {
-		failed.set(why);
-		stopping.store(true, Ordering::SeqCst);
-		unsafe {
-			let _ = SetEvent(stop);
-		}
-	};
-	let Ok(io) = event() else { return fail("a lane couldn't make its event") };
+	io: OwnedHandle,
+	paired: Arc<OwnedHandle>,
+}
+
+/// One lane's life, again and again until stop, on the one instance of the pipe it holds, which the lane keeps for as
+/// long as the service runs, so the pipe's name never goes free: its client checked, offered to the host while idle,
+/// relayed once paired, then disconnected. A paired connection is never offered again.
+fn lane(pool: Arc<Pool>, settings: Arc<Settings>, handles: LaneHandles, stop: HANDLE, stopping: Arc<AtomicBool>) {
+	let LaneHandles { pipe, io, paired } = handles;
 	let disconnect = || unsafe {
 		let _ = DisconnectNamedPipe(pipe.0);
 	};
@@ -651,8 +644,10 @@ fn lane(
 			disconnect();
 			continue;
 		}
-		let Ok(paired_event) = event() else { return fail("a lane couldn't make its event") };
-		let idle = Arc::new(Idle { paired: Mutex::new(None), event: paired_event });
+		unsafe {
+			let _ = ResetEvent(paired.0);
+		}
+		let idle = Arc::new(Idle { paired: Mutex::new(None), event: paired.clone() });
 		pool.idle.lock().unwrap_or_else(|e| e.into_inner()).push_back(idle.clone());
 		pool.more.notify_one();
 		// Idle: a one-byte read notices the client leaving (or sending what it mustn't) while it waits to be paired.
@@ -695,24 +690,8 @@ fn lane(
 	}
 }
 
-/// Why the service stopped of itself, where a lane couldn't go on.
-#[derive(Clone, Default)]
-struct Failed(Arc<Mutex<Option<String>>>);
-impl Failed {
-	fn set(&self, why: &str) {
-		self.0.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| why.to_string());
-	}
-	fn get(&self) -> Option<String> {
-		self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
-	}
-}
-
 /// SECURITY_ATTRIBUTES the instances are made with; the descriptor it points to lives as long as the service.
 struct SendAttributes(SECURITY_ATTRIBUTES);
-
-/// An instance of the pipe, handed to the lane that keeps it.
-struct SendHandle(OwnedHandle);
-unsafe impl Send for SendHandle {}
 
 /// Serves until `stop` signals: checks the device, makes the lanes' pipe and the host's listener, then pairs each host
 /// connection with an idle lane. `ready` is called once both exist.
@@ -742,22 +721,24 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 	// Every instance the lanes use, made here before anything is served: the first only if the name is free, so
 	// the bridge never serves on a pipe someone else made, and all of them kept until the service stops, so the
 	// name never goes free while it runs.
-	let mut instances = Vec::new();
+	let mut lanes_handles = Vec::new();
 	for index in 0..LANES {
-		instances.push(SendHandle(instance(&attributes.0, index == 0)?));
+		lanes_handles.push(LaneHandles {
+			pipe: instance(&attributes.0, index == 0)?,
+			io: event()?,
+			paired: Arc::new(event()?),
+		});
 	}
 	if !non_blocking(listener.0) {
 		return Err(format!("vsock port {PORT}'s listener can't be made non-blocking"));
 	}
 
 	let stop_raw = stop.0 as usize;
-	let failed = Failed::default();
 	let mut lanes = Vec::new();
-	for pipe in instances {
-		let (pool, settings, stopping, failed) = (pool.clone(), settings.clone(), stopping.clone(), failed.clone());
+	for handles in lanes_handles {
+		let (pool, settings, stopping) = (pool.clone(), settings.clone(), stopping.clone());
 		lanes.push(std::thread::spawn(move || {
-			let pipe = pipe;
-			lane(pool, settings, pipe.0, HANDLE(stop_raw as *mut core::ffi::c_void), stopping, failed)
+			lane(pool, settings, handles, HANDLE(stop_raw as *mut core::ffi::c_void), stopping)
 		}));
 	}
 	ready();
@@ -809,8 +790,5 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 	unsafe {
 		let _ = LocalFree(Some(HLOCAL(descriptor.0)));
 	}
-	match failed.get() {
-		Some(why) => Err(why),
-		None => Ok(()),
-	}
+	Ok(())
 }
