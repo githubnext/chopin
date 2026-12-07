@@ -864,6 +864,9 @@ mod tests {
 		.unwrap();
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		// The client's own bytes mustn't reach the proxy either. The relay may have closed the client by now, so the
+		// write may fail.
+		let _ = client.write_all(b"hello proxy");
 		client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 		let mut buf = [0u8; 16];
 		match client.read(&mut buf) {
@@ -880,25 +883,47 @@ mod tests {
 	fn the_tcp_table_names_the_process_at_the_far_end() {
 		use std::io::{BufRead, BufReader};
 		use std::process::{Command, Stdio};
+		/// The child, ended however the test ends.
+		struct Ended(std::process::Child);
+		impl Drop for Ended {
+			fn drop(&mut self) {
+				let _ = self.0.kill();
+				let _ = self.0.wait();
+			}
+		}
 		// Another process listens, says its port, and accepts once told to.
-		let mut child = Command::new("powershell.exe")
-			.args([
-				"-NoProfile",
-				"-NonInteractive",
-				"-Command",
-				"$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); \
+		let mut child = Ended(
+			Command::new("powershell.exe")
+				.args([
+					"-NoProfile",
+					"-NonInteractive",
+					"-Command",
+					"$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); \
 				 [Console]::Out.WriteLine($l.LocalEndpoint.Port); [Console]::Out.Flush(); \
 				 $null = [Console]::In.ReadLine(); $c = $l.AcceptTcpClient(); \
 				 [Console]::Out.WriteLine('accepted'); [Console]::Out.Flush(); $null = [Console]::In.ReadLine()",
-			])
-			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.spawn()
-			.unwrap();
-		let mut said = BufReader::new(child.stdout.take().unwrap());
-		let mut line = String::new();
-		said.read_line(&mut line).unwrap();
-		let port: u16 = line.trim().parse().unwrap();
+				])
+				.stdin(Stdio::piped())
+				.stdout(Stdio::piped())
+				.spawn()
+				.unwrap(),
+		);
+		let (lines, said) = mpsc::channel();
+		let stdout = BufReader::new(child.0.stdout.take().unwrap());
+		std::thread::spawn(move || {
+			for line in stdout.lines() {
+				if lines.send(line).is_err() {
+					break;
+				}
+			}
+		});
+		let next = |what: &str| -> String {
+			match said.recv_timeout(Duration::from_secs(60)) {
+				Ok(Ok(line)) => line.trim().to_string(),
+				other => panic!("the child didn't say {what} within 60 s: {other:?}"),
+			}
+		};
+		let port: u16 = next("its port").parse().unwrap();
 		let client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
 		let (SocketAddr::V4(local), SocketAddr::V4(remote)) =
 			(client.local_addr().unwrap(), client.peer_addr().unwrap())
@@ -907,22 +932,17 @@ mod tests {
 		};
 		let peer = super::super::platform::connection_peer_pid;
 		// Not accepted yet, as the relay often finds the proxy's end: the listener's process holds it.
-		assert_eq!(peer(local, remote), Some(child.id()));
-		let mut stdin = child.stdin.take().unwrap();
+		assert_eq!(peer(local, remote), Some(child.0.id()));
+		let mut stdin = child.0.stdin.take().unwrap();
 		stdin.write_all(b"accept\n").unwrap();
-		line.clear();
-		said.read_line(&mut line).unwrap();
-		assert_eq!(line.trim(), "accepted");
-		assert_eq!(peer(local, remote), Some(child.id()));
+		assert_eq!(next("that it accepted"), "accepted");
+		assert_eq!(peer(local, remote), Some(child.0.id()));
 		// From the child's end, the far end is this process's.
 		assert_eq!(peer(remote, local), Some(std::process::id()));
 		// No connection has these ends.
 		assert_eq!(peer(std::net::SocketAddrV4::new(*local.ip(), 1), remote), None);
 		drop(client);
-		let _ = stdin.write_all(b"done\n");
 		drop(stdin);
-		let _ = child.kill();
-		let _ = child.wait();
 	}
 
 	#[test]
