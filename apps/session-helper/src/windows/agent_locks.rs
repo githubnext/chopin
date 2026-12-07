@@ -31,10 +31,11 @@ use windows::Win32::Security::Authorization::{
 	SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-	AdjustTokenPrivileges, GetAce, ImpersonateSelf, IsValidAcl, LookupAccountSidW, LookupPrivilegeValueW, RevertToSelf,
-	SecurityImpersonation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-	OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
-	SE_PRIVILEGE_ENABLED, SID_NAME_USE, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+	AclSizeInformation, AdjustTokenPrivileges, GetAce, GetAclInformation, ImpersonateSelf, IsValidAcl,
+	LookupAccountSidW, LookupPrivilegeValueW, RevertToSelf, SecurityImpersonation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+	ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
+	PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_PRIVILEGE_ENABLED, SID_NAME_USE,
+	TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
 	CreateDirectoryW, CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -145,6 +146,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 const _: () = {
 	assert!(std::mem::size_of::<ACL>() == crate::agent_locks::ACL_HEADER_SIZE);
+	assert!(std::mem::align_of::<u32>() == crate::agent_locks::ACL_ALIGN);
 	assert!(std::mem::size_of::<ACE_HEADER>() == crate::agent_locks::ACE_HEADER_SIZE);
 	assert!(std::mem::align_of::<ACE_HEADER>() == crate::agent_locks::ACE_HEADER_ALIGN);
 	assert!(std::mem::size_of::<ACCESS_ALLOWED_ACE>() == crate::agent_locks::ACCESS_ALLOWED_ACE_MIN_SIZE);
@@ -181,27 +183,39 @@ fn decode_ace_entry(dacl: &[u8], dacl_start: usize, ace: *const c_void) -> Resul
 /// Reads each allowing ACE `(trustee SID, mask)` from a non-null Windows DACL.
 ///
 /// # Safety
-/// If `dacl` is non-null and aligned to `ACL`, it must point to a readable Windows `ACL` buffer
-/// of at least `(*dacl).AclSize` bytes (or, when `(*dacl).AclSize < size_of::<ACL>()`, at least
-/// `size_of::<ACL>()` readable header bytes).
+/// If `dacl` is non-null and DWORD-aligned (`align_of::<u32>()`), it must point to a readable
+/// Windows `ACL` header of at least `size_of::<ACL>()` bytes whose initialized in-use portion
+/// (`ACL_SIZE_INFORMATION.AclBytesInUse`, up to `(*dacl).AclSize`) is readable for the duration of
+/// this call. Any trailing `AclBytesFree` capacity past `AclBytesInUse` need not be initialized.
 unsafe fn dacl_aces(dacl: *const ACL) -> Result<Vec<(String, u32)>, String> {
 	if dacl.is_null() {
 		return Err("Windows returned an empty access list for a lock folder.".into());
 	}
-	if !dacl.is_aligned() {
+	let dacl_start = dacl.addr();
+	if dacl_start % crate::agent_locks::ACL_ALIGN != 0 {
 		return Err("Windows returned a misaligned access list for a lock folder.".into());
 	}
 	if !IsValidAcl(dacl).as_bool() {
 		return Err("Windows returned an invalid access list for a lock folder.".into());
 	}
+	let mut size_info = ACL_SIZE_INFORMATION::default();
+	GetAclInformation(
+		dacl,
+		(&mut size_info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+		std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+		AclSizeInformation,
+	)
+	.map_err(|e| format!("Windows wouldn't measure a lock folder's access list ({e})."))?;
 	let header = &*dacl;
-	let acl_size = usize::from(header.AclSize);
 	let ace_count = u32::from(header.AceCount);
-	if acl_size < std::mem::size_of::<ACL>() {
-		return Err("Windows returned a truncated access list for a lock folder.".into());
-	}
-	let dacl_bytes = std::slice::from_raw_parts(dacl.cast::<u8>(), acl_size);
-	let dacl_start = dacl.addr();
+	let in_use = crate::agent_locks::dacl_in_use_len(
+		dacl_start,
+		usize::from(header.AclSize),
+		size_info.AclBytesInUse as usize,
+		ace_count,
+		size_info.AceCount,
+	)?;
+	let dacl_bytes = std::slice::from_raw_parts(dacl.cast::<u8>(), in_use);
 	let mut aces = Vec::new();
 	for index in 0..ace_count {
 		let mut ace: *mut c_void = std::ptr::null_mut();
@@ -731,12 +745,42 @@ mod tests {
 			bytes.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect()
 		}
 
-		// Null and misaligned DACL pointers are rejected.
+		// Null, 1-byte-aligned, and 2-byte-only-aligned (non-DWORD) DACL pointers are rejected.
 		assert!(unsafe { dacl_aces(std::ptr::null()) }.is_err());
 		let empty = build_aligned_dacl(0, &[]);
 		assert_eq!(unsafe { dacl_aces(empty.as_ptr().cast::<ACL>()) }, Ok(Vec::new()));
-		let misaligned_dacl = unsafe { empty.as_ptr().cast::<u8>().add(1) }.cast::<ACL>();
-		assert!(unsafe { dacl_aces(misaligned_dacl) }.is_err());
+		let misaligned_1 = unsafe { empty.as_ptr().cast::<u8>().add(1) }.cast::<ACL>();
+		assert!(unsafe { dacl_aces(misaligned_1) }.is_err());
+		let misaligned_2 = unsafe { empty.as_ptr().cast::<u8>().add(2) }.cast::<ACL>();
+		assert_eq!(misaligned_2.addr() % 4, 2);
+		assert!(unsafe { dacl_aces(misaligned_2) }.is_err());
+
+		// Sparse ACL with unused trailing capacity (AclSize = 128, AclBytesFree > 0): the tail
+		// remains uninitialized, and dacl_aces slices only AclBytesInUse.
+		{
+			use windows::Win32::Security::{AddAccessAllowedAce, InitializeAcl, ACL_REVISION};
+			let mut raw = [std::mem::MaybeUninit::<u32>::uninit(); 32];
+			let capacity = raw.len() * std::mem::size_of::<u32>();
+			let sparse_dacl = raw.as_mut_ptr().cast::<ACL>();
+			unsafe { InitializeAcl(sparse_dacl, capacity as u32, ACL_REVISION) }.unwrap();
+			let mut sys_sid = PSID::default();
+			unsafe { ConvertStringSidToSidW(&HSTRING::from("S-1-5-18"), &mut sys_sid) }.unwrap();
+			let _sys_sid = Local(sys_sid.0);
+			unsafe { AddAccessAllowedAce(sparse_dacl, ACL_REVISION, 0x001f_01ff, sys_sid) }.unwrap();
+			let mut info = ACL_SIZE_INFORMATION::default();
+			unsafe {
+				GetAclInformation(
+					sparse_dacl,
+					(&mut info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+					std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+					AclSizeInformation,
+				)
+			}
+			.unwrap();
+			assert!(info.AclBytesFree > 0);
+			assert!((info.AclBytesInUse as usize) < capacity);
+			assert_eq!(unsafe { dacl_aces(sparse_dacl) }, Ok(vec![("S-1-5-18".into(), 0x001f_01ff)]));
+		}
 
 		// Truncated AclSize (< 8) is rejected.
 		let mut truncated_acl = [0u32; 4];

@@ -4,8 +4,10 @@
 //! variable-length `SID` bounds within a DACL byte slice; `crate::windows::agent_locks` reads the
 //! security descriptor from Windows and formats validated SID bytes with `ConvertSidToStringSidW`.
 
-/// Size of a Windows `ACL` header (`AclRevision`, `Sbz1`, `AclSize`, `AceCount`, `Sbz2`).
+/// Size and required Win32 DWORD alignment of a Windows `ACL` header (`AclRevision`, `Sbz1`,
+/// `AclSize`, `AceCount`, `Sbz2`).
 pub const ACL_HEADER_SIZE: usize = 8;
+pub const ACL_ALIGN: usize = 4;
 
 /// Size and alignment of a Windows `ACE_HEADER` (`AceType`, `AceFlags`, `AceSize`).
 pub const ACE_HEADER_SIZE: usize = 4;
@@ -55,6 +57,31 @@ fn validate_sid_bytes(bytes: &[u8]) -> Result<&[u8], String> {
 	bytes
 		.get(..sid_len)
 		.ok_or_else(|| "Windows returned a trustee SID extending past its access entry for a lock folder.".into())
+}
+
+/// Validates a non-null DACL pointer's alignment and `GetAclInformation` size/count metadata,
+/// returning the exact initialized in-use byte length (`AclBytesInUse`).
+pub fn dacl_in_use_len(
+	dacl_start: usize,
+	acl_size: usize,
+	bytes_in_use: usize,
+	header_ace_count: u32,
+	info_ace_count: u32,
+) -> Result<usize, String> {
+	if dacl_start == 0 {
+		return Err("Windows returned an empty access list for a lock folder.".into());
+	}
+	if dacl_start % ACL_ALIGN != 0 {
+		return Err("Windows returned a misaligned access list for a lock folder.".into());
+	}
+	if acl_size < ACL_HEADER_SIZE || bytes_in_use < ACL_HEADER_SIZE || bytes_in_use > acl_size {
+		return Err("Windows returned a truncated access list for a lock folder.".into());
+	}
+	if header_ace_count != info_ace_count {
+		return Err("Windows returned an inconsistent access list for a lock folder.".into());
+	}
+	dacl_start.checked_add(bytes_in_use).ok_or("Windows returned an invalid access list address for a lock folder.")?;
+	Ok(bytes_in_use)
 }
 
 /// Decodes the ACE located at `ace_addr` inside `dacl` (whose base address is `dacl_start`),
@@ -141,6 +168,37 @@ mod tests {
 		out.extend_from_slice(&0u16.to_le_bytes());
 		out.extend_from_slice(body);
 		out
+	}
+
+	#[test]
+	fn dacl_in_use_len_requires_dword_alignment_consistency_and_bounds_slice_to_in_use_bytes() {
+		let base = 0x1000usize;
+		// Exact-fit and sparse ACLs both return AclBytesInUse (never full AclSize capacity).
+		assert_eq!(dacl_in_use_len(base, 28, 28, 1, 1), Ok(28));
+		assert_eq!(dacl_in_use_len(base, 128, 28, 1, 1), Ok(28));
+		assert_eq!(dacl_in_use_len(base, 128, 8, 0, 0), Ok(8));
+
+		// Null, 1-byte-aligned, and 2-byte-only-aligned (non-DWORD) pointers are rejected.
+		assert!(dacl_in_use_len(0, 28, 28, 1, 1).is_err());
+		assert!(dacl_in_use_len(base + 1, 28, 28, 1, 1).is_err());
+		assert!(dacl_in_use_len(base + 2, 28, 28, 1, 1).is_err());
+
+		// Truncated or inconsistent lengths, AceCount mismatches, and address overflow are rejected.
+		assert!(dacl_in_use_len(base, 4, 4, 0, 0).is_err());
+		assert!(dacl_in_use_len(base, 128, 4, 0, 0).is_err());
+		assert!(dacl_in_use_len(base, 28, 32, 1, 1).is_err());
+		assert!(dacl_in_use_len(base, 28, 28, 1, 2).is_err());
+		assert!(dacl_in_use_len(usize::MAX - 7, 28, 28, 1, 1).is_err());
+
+		// Limiting the slice to AclBytesInUse ensures an ACE pointer into the unused trailing
+		// capacity [AclBytesInUse, AclSize) is rejected by decode_ace_at.
+		let sid = sid_bytes(5, &[18]);
+		let ace = allowed_ace((ACCESS_ALLOWED_SID_OFFSET + sid.len()) as u16, 0x001f_01ff, &sid);
+		let mut sparse = build_dacl(1, &ace);
+		let in_use = dacl_in_use_len(base, 128, sparse.len(), 1, 1).unwrap();
+		sparse.resize(128, 0);
+		assert_eq!(in_use, 28);
+		assert!(decode_ace_at(&sparse[..in_use], base, base + in_use).is_err());
 	}
 
 	#[test]
