@@ -118,7 +118,7 @@ import {
 } from "../harness/remote/handed-turns";
 import type { JsonValue, PlannerDecidedCall } from "../storage/model";
 import type { Job, JobOutcome } from "../conversation-plan/jobs";
-export type { KeptCaller, LetGo } from "./message-queue";
+export type { KeptCaller, LetGo, Queued } from "./message-queue";
 export type { Announcer, NoticeInput } from "./notices";
 export { QUEUE_FULL } from "./steering";
 export type { MemberEntry };
@@ -2265,11 +2265,12 @@ export type Room = {
 		caller: KeptCaller,
 	) => Promise<boolean | undefined>;
 	/**
-	 * Asks for the document's Planner for a waiting message's sender, as the line does as it resumes
-	 * (`queued-message`): for an MCP caller's kept instruction that finds nothing starting its machine
-	 * once its caller is known to stand, as after a restart that held it before anything asked.
+	 * Asks for the document's Planner for a message waiting in line, as its sender's request, through
+	 * the gate the line asks through as it resumes (`queued-message`): for an MCP caller's kept
+	 * instruction that finds nothing starting its machine once its caller is known to stand, as after
+	 * a restart that held it before anything asked. Asks nothing for a message the gate refuses.
 	 */
-	askPlanner?: (userId: string) => Promise<void>;
+	askForWaiting?: (item: Queued) => Promise<void>;
 	activeOwner?: () => Promise<ActiveOwnerBinding | undefined>;
 	/** Saves the Chat. */
 	persist: (chat?: () => Pick<Chat, "entries" | "initiativePaused">) => Promise<void>;
@@ -7149,8 +7150,8 @@ async function startQueued(
 		let refused = await context.plannerNotAttached?.();
 		// Its caller stands and nothing is starting its machine, as when a restart held it before
 		// anything asked for one: it asks for its machine itself, as the line does as it resumes.
-		if (refused?.reason === "no-machine" && item.caller && context.askPlanner) {
-			await context.askPlanner(item.userId).catch(err =>
+		if (refused?.reason === "no-machine" && item.caller && context.askForWaiting) {
+			await context.askForWaiting(item).catch(err =>
 				console.error("[chat] could not ask for a waiting instruction's machine:", err)
 			);
 			if (chat.closed) return "closed";

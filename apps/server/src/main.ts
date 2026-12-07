@@ -226,6 +226,7 @@ import {
 } from "./ai/launches";
 import * as Edit from "./plan/edit";
 import * as Service from "./plan/service";
+import { askForWaiting as askThroughGate } from "./chat/line-ask";
 import * as Inject from "./questions/inject";
 import * as Marks from "./comments/inject";
 import * as Questions from "./questions/service";
@@ -1164,15 +1165,17 @@ function conversation(
 		signedIn: (userId, sessionId) => senderSignedIn(storage, userId, sessionId, new Date()),
 		// An MCP caller's instruction kept for its machine starts only while its caller still stands.
 		callerStands: keptCallerStands(hostedAuth),
-		// One whose caller is known to stand again, with nothing starting its machine, asks for it as
-		// the line does as it resumes (`resumeLine`).
+		// One whose caller is known to stand again, with nothing starting its machine, asks for it
+		// through the line's one gate (`askForWaiting`).
 		...(plannerAttachments
 			? {
-				askPlanner: async (userId: string) => {
-					let channelId = room.parentChannelId ?? room.id;
-					await experiments?.plannerAsked(channelId, "queued-message", userId);
-					void pendingSystemInstructions.requested(channelId, hostedAuth.clock()).catch(err =>
-						console.error("chopin: could not hand an automatic instruction to the Planner -", err)
+				askForWaiting: async (item: Chat.Queued) => {
+					await askForWaiting(
+						room,
+						opened,
+						repository,
+						item,
+						() => opened.chat.queue.includes(item),
 					);
 				},
 			}
@@ -1496,6 +1499,36 @@ function memberWrites(
 }
 
 /**
+ * Asks for the document's Planner for `item`, waiting in `room`'s line, through the line's one gate
+ * (`chat/line-ask.ts`): `current` says whether it still waits where it must. Once it asked, what
+ * waits for that Planner may run on it too.
+ */
+function askForWaiting(
+	room: Rooms.Room,
+	opened: Service.Plan,
+	repository: Chat.Room["repository"],
+	item: Chat.Queued,
+	current: () => boolean,
+): Promise<boolean> {
+	let channelId = room.id;
+	return askThroughGate({
+		attached: () => !plannerAttachments || plannerAttachments.attached(channelId),
+		current: () =>
+			current() && Rooms.get(channelId) === room && room.plan === opened && !opened.chat.closed,
+		entry: () => opened.chat.entries.find(value => value.id === item.entry),
+		writes: waiting => memberWrites(repository, waiting.userId, waiting.sessionId, waiting.handle),
+		stands: keptCallerStands(hostedAuth),
+		ask: async userId => {
+			await experiments?.plannerAsked(channelId, "queued-message", userId);
+			// It asks for the Planner again, for its sender: what waits for one may run on it too.
+			void pendingSystemInstructions.requested(channelId, hostedAuth.clock()).catch(err =>
+				console.error("chopin: could not hand an automatic instruction to the Planner -", err)
+			);
+		},
+	}, item);
+}
+
+/**
  * Starts the messages a document's open Chat, and its threads, keep waiting in line, if nothing
  * holds them: after the document opens again, after a restart or hand-over, or once its machine
  * attaches. Their turns run in the repository the first of them was sent for.
@@ -1543,24 +1576,9 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 	// So does an MCP caller's kept instruction whose caller ended: it asks for no machine.
 	await Chat.letGoEndedCallers(context);
 	first = waiting();
-	if (plannerAttachments && first && !plannerAttachments.attached(channelId)) {
-		// One whose caller can't be told about now waits, asking for nothing, nor letting automatic
-		// instructions through.
-		let caller = first.caller;
-		if (
-			await memberWrites(repository, first.userId, first.sessionId, first.handle)
-			&& (!caller
-				|| await context.callerStands?.(first.userId, first.sessionId, caller).catch(() =>
-						undefined
-					) === true)
-			&& waiting()?.entry === first.entry && room.plan === opened && !opened.chat.closed
-		) {
-			await experiments?.plannerAsked(channelId, "queued-message", first.userId);
-			// It asks for the Planner again, for its sender: what waits for one may run on it too.
-			void pendingSystemInstructions.requested(channelId, hostedAuth.clock()).catch(err =>
-				console.error("chopin: could not hand an automatic instruction to the Planner -", err)
-			);
-		}
+	if (first) {
+		let asking = first;
+		await askForWaiting(room, opened, repository, asking, () => waiting()?.entry === asking.entry);
 	}
 	Chat.resume(context);
 }
