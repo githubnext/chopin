@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
+import { GitHubError } from "../github/client";
 import { handler, TOOLS } from "../mcp";
-import { DOCUMENT, MONA, world } from "../github/as-app.test-fixtures";
+import { DOCUMENT, MONA, REPOSITORY, world } from "../github/as-app.test-fixtures";
 import { launchPullRequests } from "./hosted";
 import { PULL_REQUEST_TOOLS } from "./pull-requests";
 
@@ -17,12 +18,28 @@ const reader: DocumentReader<HostedCaller> = {
 	},
 };
 
-function launchCaller(github?: ReturnType<ReturnType<typeof world>["tools"]>): HostedCaller {
+type RepoAccess = Awaited<ReturnType<NonNullable<HostedCaller["launch"]>["repository"]>>;
+
+const READABLE: NonNullable<RepoAccess> = {
+	id: REPOSITORY.id,
+	owner: REPOSITORY.owner,
+	name: REPOSITORY.name,
+	fullName: `${REPOSITORY.owner}/${REPOSITORY.name}`,
+	private: true,
+	url: `https://github.com/${REPOSITORY.owner}/${REPOSITORY.name}`,
+	defaultBranch: "main",
+	permissions: { pull: true, push: false, admin: false },
+};
+
+function launchCaller(
+	github?: ReturnType<ReturnType<typeof world>["tools"]>,
+	repository: () => Promise<RepoAccess> = async () => READABLE,
+): HostedCaller {
 	return {
 		oauthToken: "",
 		user: { id: MONA.id, login: MONA.login, avatarUrl: "" },
 		launch: {
-			repository: async () => undefined,
+			repository,
 			hasCommit: async () => false,
 			allows: () => true,
 			...(github ? { github } : {}),
@@ -159,6 +176,60 @@ describe("the pull request tools on /mcp", () => {
 		expect(read.result.isError).toBeUndefined();
 		expect(read.result.structuredContent.body).toContain("Section A");
 		expect(read.result.structuredContent.body).toContain("Requested by @mona");
+	});
+
+	test("read_pull_request and read_branch_rules refuse when the requester's current repository read access cannot be confirmed", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		await rpc(endpoint(launchCaller(github.tools())), "tools/call", {
+			name: "open_pull_request",
+			arguments: { head: "chopin/fix", base: "main", title: "Fix", body: "Private PR body" },
+		});
+		let cases: Array<[string, () => Promise<RepoAccess>, string]> = [
+			["requester lost access", async () => undefined, "repository-forbidden"],
+			[
+				"pull permission absent",
+				async () => ({ ...READABLE, permissions: { pull: false, push: false, admin: false } }),
+				"repository-forbidden",
+			],
+			[
+				"repository node ID mismatch",
+				async () => ({ ...READABLE, id: "R_someone_elses" }),
+				"repository-forbidden",
+			],
+			[
+				"GitHub 403 on access check",
+				async () => {
+					throw new GitHubError("Forbidden", 403);
+				},
+				"repository-forbidden",
+			],
+			[
+				"transient failure on access check",
+				async () => {
+					throw new GitHubError("Service unavailable", 503);
+				},
+				"github-unavailable",
+			],
+		];
+		for (let [label, check, expectedCode] of cases) {
+			let mintedBefore = github.minted.length;
+			let readPr = await rpc(endpoint(launchCaller(github.tools(), check)), "tools/call", {
+				name: "read_pull_request",
+				arguments: { pullNumber: 1 },
+			});
+			expect(readPr.result.isError, label).toBe(true);
+			expect(readPr.result.structuredContent, label).toMatchObject({ code: expectedCode });
+			expect(JSON.stringify(readPr.result), label).not.toContain("Private PR body");
+
+			let readRules = await rpc(endpoint(launchCaller(github.tools(), check)), "tools/call", {
+				name: "read_branch_rules",
+				arguments: { branch: "main" },
+			});
+			expect(readRules.result.isError, label).toBe(true);
+			expect(readRules.result.structuredContent, label).toMatchObject({ code: expectedCode });
+			expect(github.minted.length, label).toBe(mintedBefore);
+		}
 	});
 
 	test("a launch without the tools is told so and how to go on", async () => {

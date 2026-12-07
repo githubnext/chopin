@@ -26,7 +26,7 @@ export type PullRequestOutcome =
 	| { kind: "done"; value: unknown }
 	| {
 		kind: "refused";
-		code: RefusalCode | "launch-required" | "tools-unavailable";
+		code: RefusalCode | "launch-required" | "tools-unavailable" | "repository-forbidden";
 		message: string;
 	};
 
