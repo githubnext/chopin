@@ -2,7 +2,7 @@
 
 This guide shows maintainers how to configure the release environment and publish a new `chopin` CLI release. For pool VM image setup and CLI usage, see [Hosted runner pool and `chopin` CLI](chopin-cli.md).
 
-The `chopin` CLI (`apps/connector`) compiles into five standalone executables: `chopin-linux-x64`, `chopin-linux-arm64`, `chopin-darwin-x64`, `chopin-darwin-arm64`, and `chopin-windows-x64.exe`. Pool VMs run `chopin-linux-x64` and `chopin-windows-x64.exe`. Pushing a `cli-vVERSION` tag triggers [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml), which builds `apps/session-helper` (bundled into `chopin-windows-x64.exe`), compiles all five binaries, scans the Windows binaries with Microsoft Defender, generates Software Bills of Materials (SBOMs), waits for human approval, and publishes the GitHub release with `checksums.txt`, `install.sh`, and `install.ps1`.
+The `chopin` CLI (`apps/connector`) compiles into five standalone executables: `chopin-linux-x64`, `chopin-linux-arm64`, `chopin-darwin-x64`, `chopin-darwin-arm64`, and `chopin-windows-x64.exe`. Pool VMs run `chopin-linux-x64` and `chopin-windows-x64.exe`. Pushing a `cli-vVERSION` tag triggers [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml), which builds `apps/session-helper` (bundled into `chopin-windows-x64.exe`) and `apps/standby-purge`, compiles all five binaries, scans the Windows binaries with Microsoft Defender, generates Software Bills of Materials (SBOMs), waits for human approval, and publishes the GitHub release with `chopin-standby-purge-windows-x64.exe`, `checksums.txt`, `install.sh`, and `install.ps1`. `chopin-standby-purge-windows-x64.exe` isn't a CLI: a Windows guest runs it from its tools disk before the host saves its memory (see [its README](../apps/standby-purge/README.md)).
 
 ## Set up the release environment
 
@@ -81,7 +81,7 @@ You need the following:
    Replace the following:
    - `VERSION`: the version string in `apps/connector/package.json`, for example `0.2.0`.
    - `COMMIT_SHA`: the merged commit on `main`.
-4. Wait for the workflow to build all five binaries, generate `checksums.txt`, scan `chopin-windows-x64.exe` and its bundled helper binaries with Microsoft Defender (any detection fails the run), and upload SPDX and CycloneDX SBOMs as `chopin-cli-sbom`.
+4. Wait for the workflow to build all five binaries, generate `checksums.txt`, scan `chopin-windows-x64.exe`, its bundled helper binaries, and `chopin-standby-purge-windows-x64.exe` with Microsoft Defender (any detection fails the run), and upload SPDX and CycloneDX SBOMs as `chopin-cli-sbom`.
 5. Wait for `preflight` to pass and have a required reviewer approve the `publish` job in GitHub **Actions**.
 6. Wait for `publish` to run `sha256sum --check --strict checksums.txt`, attest build provenance, and create the `cli-vVERSION` release with `--latest`, then confirm the release by verifying the attestation of a downloaded binary:
 
