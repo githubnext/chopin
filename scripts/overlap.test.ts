@@ -190,7 +190,7 @@ describe("the reference configuration", () => {
 	it("leaves time for readiness checks and shutdown diagnostics on both slots", async () => {
 		let caddyfile = await read("../deploy/overlap/Caddyfile");
 		let interval = Number(/health_interval (\d+)ms/.exec(caddyfile)?.[1]);
-		expect(interval).toBe(250);
+		expect(interval).toBe(100);
 		let services = (await compose()).services;
 		for (let slot of ["chopin-a", "chopin-b"]) {
 			let environment = services[slot]!.environment!;
@@ -203,7 +203,7 @@ describe("the reference configuration", () => {
 	it("holds requests for a ready upstream and retries quickly, and starts no slot with the proxy", async () => {
 		let caddyfile = await read("../deploy/overlap/Caddyfile");
 		expect(caddyfile).toContain("lb_try_duration 5s");
-		expect(caddyfile).toContain("lb_try_interval 100ms");
+		expect(caddyfile).toContain("lb_try_interval 25ms");
 		expect(caddyfile).toContain("health_uri /api/health/ready");
 		expect(caddyfile).not.toContain("lb_retry_match");
 		let { caddy } = (await compose()).services;

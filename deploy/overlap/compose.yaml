@@ -13,8 +13,8 @@ x-chopin: &chopin
   environment:
     # A slot started while the other holds the database waits for it instead of exiting.
     HANDOVER: wait
-    # The proxy's health interval (250 ms) plus a margin.
-    HANDOVER_UNREADY_MS: "300"
+    # The proxy's health interval (100 ms) plus a margin.
+    HANDOVER_UNREADY_MS: "150"
     STORAGE_DRIVER: postgres
     DATABASE_URL: postgresql://chopin:chopin@db:5432/chopin?sslmode=disable
     APP_ORIGIN: ${APP_ORIGIN:-http://127.0.0.1:8080}

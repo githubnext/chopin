@@ -190,7 +190,7 @@ describe("configuration", () => {
 		expect(configured({ BACKGROUND_JOBS: "off" }).handover).toEqual({
 			wait: false,
 			turnWaitMs: 10_000,
-			unreadyMs: 300,
+			unreadyMs: 150,
 			requestWaitMs: 1_000,
 			plannerWindowMs: 10_000,
 			holdMs: 20_000,

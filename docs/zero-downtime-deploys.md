@@ -30,7 +30,7 @@ The new slot claims the lease within about 100 ms, returns `200` from `/api/heal
 
 ## Reverse proxy requirements
 
-Your reverse proxy must actively poll `/api/health/ready` at an interval shorter than `HANDOVER_UNREADY_MS` (about 250 ms), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover. When no slot is ready within the time it holds a request, it answers `503` with `Retry-After`. On `/oauth/token` and `/oauth/revoke`, it answers the JSON error `temporarily_unavailable`, as Chopin's own `503` does. On `/mcp`, it answers a JSON-RPC error saying that nothing in the request ran and when to send it again, as Chopin's standby does, so an MCP client can show the reason. It answers this way only when it sent the request to no slot. A `502` or `504` from the proxy can come after a slot read the request, so it isn't answered as one to send again. Any status Chopin itself sends passes through unchanged.
+Your reverse proxy must actively poll `/api/health/ready` at an interval shorter than `HANDOVER_UNREADY_MS` (100 ms in the reference configuration; `/api/health/ready` reads in-memory state only and does not query PostgreSQL), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover. When no slot is ready within the time it holds a request, it answers `503` with `Retry-After`. On `/oauth/token` and `/oauth/revoke`, it answers the JSON error `temporarily_unavailable`, as Chopin's own `503` does. On `/mcp`, it answers a JSON-RPC error saying that nothing in the request ran and when to send it again, as Chopin's standby does, so an MCP client can show the reason. It answers this way only when it sent the request to no slot. A `502` or `504` from the proxy can come after a slot read the request, so it isn't answered as one to send again. Any status Chopin itself sends passes through unchanged.
 
 The following snippet from [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyfile) shows a verified Caddy 2.11 configuration:
 
@@ -38,9 +38,9 @@ The following snippet from [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyf
 reverse_proxy chopin-a:8787 chopin-b:8787 {
 	lb_policy first
 	lb_try_duration 5s
-	lb_try_interval 100ms
+	lb_try_interval 25ms
 	health_uri /api/health/ready
-	health_interval 250ms
+	health_interval 100ms
 	health_timeout 1s
 	health_status 200
 }
@@ -64,7 +64,7 @@ handle_errors 503 {
 }
 ```
 
-Each request waits up to `lb_try_duration` (5 seconds) for a ready slot. During a hand-over, that wait goes unnoticed. While no slot answers at all, each request takes about 5 seconds to get its `503`. Omit `lb_retry_match`. If you raise `health_fails` to `2`, double `HANDOVER_UNREADY_MS` plus margin.
+Each request waits up to `lb_try_duration` (5 seconds) for a ready slot, retrying every `lb_try_interval` (25 ms) while no slot is ready. During a hand-over, that wait goes unnoticed. While no slot answers at all, each request takes about 5 seconds to get its `503`. Omit `lb_retry_match`. If you raise `health_fails` to `2`, double `HANDOVER_UNREADY_MS` plus margin.
 
 ## Deploy across two slots
 
@@ -82,7 +82,7 @@ Both slots use the handover settings listed in the following table:
 | Setting                                      | Reference value            | Notes                                                                                                                         |
 | -------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | `HANDOVER`                                   | `wait`                     | Required on both slots.                                                                                                       |
-| `HANDOVER_UNREADY_MS`                        | `300`                      | Proxy `health_interval` plus 50 ms.                                                                                           |
+| `HANDOVER_UNREADY_MS`                        | `150`                      | Proxy `health_interval` plus 50 ms.                                                                                           |
 | `HANDOVER_TURN_WAIT_MS` / `_REQUEST_WAIT_MS` | `10000` / `1000`           | Defaults; ensure the sum plus 3 s fits `stop_grace_period`.                                                                   |
 | `HANDOVER_PLANNER_WINDOW_MS` / `_HOLD_MS`    | `10000` / `20000`          | Remote Planner reconnect window and standby hold cap.                                                                         |
 | `stop_grace_period` / `HEALTHCHECK`          | `60s` / `/api/health/live` | Allow time for an active experiment sweep before Docker forces a stop. Never point container `HEALTHCHECK` at `/api/session`. |
@@ -108,7 +108,7 @@ Never run bare `docker compose up --detach`, which recreates both slots at once.
 
    Replace `IDLE_SLOT` with `a` or `b`.
 4. Poll `GET /api/health/live` on the new slot until it returns `200 standby` (or `200 ready`).
-5. Wait at least `health_timeout + health_interval` (1.25 seconds in the Caddy reference; the reference script waits 1.5 seconds) so proxy DNS discovers the new slot.
+5. Wait at least `health_timeout + health_interval` (1.1 seconds in the Caddy reference; the reference script waits 1.5 seconds) so proxy DNS discovers the new slot.
 6. Stop the active slot gracefully (`SIGTERM`):
 
    ```bash
