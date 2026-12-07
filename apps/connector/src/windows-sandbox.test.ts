@@ -1529,4 +1529,18 @@ describe("session detach completes before launch stop and sandbox close return",
 		expect(log2).not.toContain("detach A1-B1");
 		expect(log2).not.toContain("deprovision A1-B1");
 	});
+
+	test("a started Windows launch exposes relocate() mapping WINDOWS_WORK to its concrete work folder", async () => {
+		let log: Log = [];
+		let { sandbox, launches } = await sandboxFor(log, { running: true });
+		let spawned = sandbox.spawn(build);
+		await new Promise(resolve => spawned.once("workload", resolve));
+		expect(typeof spawned.relocate).toBe("function");
+		let expectedWork = join(launches, "0000000000000001", "work");
+		expect(spawned.relocate!("C:\\chopin-work/Hello-World")).toBe(
+			`${expectedWork.replaceAll("/", "\\")}\\Hello-World`,
+		);
+		expect(spawned.relocate!("C:\\chopin-work")).toBe(expectedWork.replaceAll("/", "\\"));
+		await sandbox.close();
+	});
 });

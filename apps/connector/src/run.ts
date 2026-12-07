@@ -906,21 +906,27 @@ export async function runWork(
 							: options.failures?.ran(starting),
 				);
 			},
-			prompt: rebuild
-				? rebuildPrompt(worktrees, { githubTools: useGithubTools })
-				: implementation
-				? implementationPrompt(worktrees, { githubTools: useGithubTools })
-				: "Use read_investigation from the Chopin MCP server to read the authorized request. "
-					+ "Perform that investigation using your normal project instructions and tools. "
-					+ "Submit a bounded result with submit_investigation_result, then finish. "
-					+ "If screenshots are requested, install project dependencies as needed, capture "
-					+ "the real UI, upload at most three images (1 MiB each) with "
-					+ "upload_image_file({path}), and embed the returned "
-					+ "paths as Markdown images in result.report. "
-					+ "Do not commit or push unless the authorized brief specifically requests it.",
+			prompt: relocate => {
+				let guestWorktrees: RunWorktrees = {
+					root: relocate(work),
+					extras: relocate(options.sandbox.work),
+				};
+				return rebuild
+					? rebuildPrompt(guestWorktrees, { githubTools: useGithubTools })
+					: implementation
+					? implementationPrompt(guestWorktrees, { githubTools: useGithubTools })
+					: "Use read_investigation from the Chopin MCP server to read the authorized request. "
+						+ "Perform that investigation using your normal project instructions and tools. "
+						+ "Submit a bounded result with submit_investigation_result, then finish. "
+						+ "If screenshots are requested, install project dependencies as needed, capture "
+						+ "the real UI, upload at most three images (1 MiB each) with "
+						+ "upload_image_file({path}), and embed the returned "
+						+ "paths as Markdown images in result.report. "
+						+ "Do not commit or push unless the authorized brief specifically requests it.";
+			},
 			// Chopin's tools come from the bridge in the run's sandbox, through its proxy; an
 			// investigation's upload_image_file reads an image in the sandbox's repository.
-			mcpServers() {
+			mcpServers(_http, relocate) {
 				let name = implementation ? "chopin-implementation" : "chopin-investigation";
 				return [{
 					name,
@@ -930,7 +936,7 @@ export async function runWork(
 							name: "CHOPIN_BRIDGE_ORIGIN",
 							value: options.sandbox.reached?.(relayedBridge!.url) ?? relayedBridge!.url,
 						},
-						...(!implementation ? [{ name: "CHOPIN_BRIDGE_ROOT", value: work }] : []),
+						...(!implementation ? [{ name: "CHOPIN_BRIDGE_ROOT", value: relocate(work) }] : []),
 						...options.sandbox.guestEnvironment
 							? Object.entries(options.sandbox.guestEnvironment).map(([name, value]) => ({
 								name,

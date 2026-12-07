@@ -65,6 +65,11 @@ export type Spawned = ChildProcess & {
 	stdout: Readable;
 	stderr: Readable;
 	stopSession?: (graceMs: number) => Promise<void>;
+	/**
+	 * Translates a sandbox path (such as `Sandbox.work` or a repository path under it) into the
+	 * concrete path the started launch actually sees on disk (see `createWindowsSandbox`).
+	 */
+	relocate?: (path: string) => string;
 };
 
 /** Where agents are started: each in a sandbox of its own. */
@@ -207,6 +212,9 @@ export function awaitingStart(
 			if (child) return child.kill(signal);
 			stop(typeof signal === "string" ? signal : "SIGTERM");
 			return true;
+		},
+		relocate(path: string) {
+			return child?.relocate?.(path) ?? path;
 		},
 	});
 	Object.defineProperty(launch, "pid", { enumerable: true, get: () => child?.pid });

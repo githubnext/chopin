@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { PassThrough, Readable, Writable } from "node:stream";
+import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
 import {
 	chmod,
@@ -32,7 +35,7 @@ import { isFixedReason } from "@chopin/protocol/agent-failure";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
 import { ended } from "./testing/ended";
 import { githubRefusal, MACHINE_STOPPED, NO_ROOM, OUT_OF_MEMORY, STOPPED } from "./told-chopin";
-import { awaitingStart, NoRoom, OutOfMemory } from "./sandbox";
+import { awaitingStart, NoRoom, OutOfMemory, type Sandbox, type Spawned } from "./sandbox";
 import { NO_ROOM_RUN, OUT_OF_MEMORY_RUN } from "@chopin/protocol/agent-failure";
 import { reasonOf } from "@chopin/protocol/reasons";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -2718,4 +2721,139 @@ test("a build whose agent has exited renews no credential and sends no heartbeat
 	expect(log.slice(0, landed)).toContain("launch ended");
 	expect(log.slice(log.indexOf("report")).filter(item => item === "launch" || item === "heartbeat"))
 		.toEqual([]);
+});
+
+test("runWork passes relocated sandbox paths for session/new cwd, build prompt worktrees, and investigation CHOPIN_BRIDGE_ROOT", async () => {
+	let realWork = "C:\\ProgramData\\chopin\\launches\\01\\work";
+	let relocatePath = (value: string) =>
+		value.replace(/^C:[\\/]chopin-work/i, realWork).replaceAll("/", "\\");
+	let observed: { cwd?: string; prompt?: string; bridgeRoot?: string } = {};
+
+	let makeSandbox = (): Sandbox => ({
+		report: { engine: "windows" },
+		work: "C:\\chopin-work",
+		bridge: { command: "node.exe", args: ["bridge.mjs"] },
+		spawn() {
+			let stdin = new PassThrough();
+			let stdout = new PassThrough();
+			let stderr = new PassThrough();
+			let child: EventEmitter & {
+				stdin: PassThrough;
+				stdout: PassThrough;
+				stderr: PassThrough;
+				pid: number;
+				exitCode: number | null;
+				signalCode: NodeJS.Signals | null;
+				kill: () => boolean;
+				stopSession: () => Promise<void>;
+				relocate: (path: string) => string;
+			};
+			let app = new AgentApp()
+				.onRequest("initialize", () => ({
+					protocolVersion: PROTOCOL_VERSION,
+					agentInfo: { name: "win-run-check", version: "1.0.0" },
+					agentCapabilities: {},
+				}))
+				.onRequest("session/new", ({ params }) => {
+					observed.cwd = params.cwd;
+					let bridge = params.mcpServers[0];
+					if (bridge && "env" in bridge) {
+						observed.bridgeRoot = bridge.env?.find(entry => entry.name === "CHOPIN_BRIDGE_ROOT")
+							?.value;
+					}
+					return { sessionId: "win-run-session" };
+				})
+				.onRequest("session/prompt", ({ params }) => {
+					observed.prompt = params.prompt.map(block => "text" in block ? block.text : "").join(
+						"\n",
+					);
+					return { stopReason: "end_turn" as const };
+				});
+			app.connect(ndJsonStream(
+				Writable.toWeb(stdout),
+				Readable.toWeb(stdin) as unknown as ReadableStream<Uint8Array>,
+			));
+			child = Object.assign(new EventEmitter(), {
+				stdin,
+				stdout,
+				stderr,
+				pid: 9_999_994,
+				exitCode: null as number | null,
+				signalCode: null as NodeJS.Signals | null,
+				kill: () => true,
+				stopSession: async () => {
+					if (child.exitCode !== null) return;
+					child.exitCode = 0;
+					child.emit("exit", 0, null);
+					stdout.end();
+					stderr.end();
+					child.emit("close", 0, null);
+				},
+				relocate: relocatePath,
+			});
+			queueMicrotask(() => child.emit("workload"));
+			return child as unknown as Spawned;
+		},
+		close: async () => {},
+	});
+
+	// Implementation build: session/new cwd and build prompt worktree paths use concrete relocated paths.
+	await run({}, [], () => ({}), new AbortController().signal, {
+		sandbox: makeSandbox(),
+		command: ["atomic-acp"],
+	});
+	expect(observed.cwd).toBe(`${realWork}\\repo`);
+	expect(observed.prompt).toContain(`${realWork}\\repo`);
+	expect(observed.prompt).toContain(`inside ${realWork}.`);
+	expect(observed.prompt).not.toContain("C:\\chopin-work");
+	expect(observed.bridgeRoot).toBeUndefined();
+
+	// Investigation: session/new cwd and CHOPIN_BRIDGE_ROOT use concrete relocated paths.
+	observed = {};
+	let root = await mkdtemp(join(tmpdir(), "chopin-inv-relocate-"));
+	let state = await mkdtemp(join(tmpdir(), "chopin-inv-relocate-state-"));
+	try {
+		git(root, "init");
+		git(root, "config", "user.name", "Fixture");
+		git(root, "config", "user.email", "fixture@example.test");
+		git(root, "remote", "add", "origin", "git@github.com:org/repo.git");
+		await writeFile(join(root, "source.txt"), "committed");
+		git(root, "add", ".");
+		git(root, "commit", "-m", "fixture");
+		let api = {
+			call: async () => ({}),
+		} as unknown as Awaited<ReturnType<typeof remote>>;
+		await runWork(api, "experiment", {
+			generation: 1,
+			runToken: "token",
+			input: {
+				id: crypto.randomUUID(),
+				documentId: crypto.randomUUID(),
+				brief: "Relocate investigation",
+				source: {
+					repositoryId: "R_repo",
+					repository: "org/repo",
+					commit: git(root, "rev-parse", "HEAD"),
+				},
+				context: "",
+				requester: "a",
+				authorizer: "a",
+			},
+		}, {
+			sandbox: makeSandbox(),
+			checkouts: localCheckouts({ "org/repo": root }),
+			directory: state,
+			command: ["atomic-acp"],
+			url: "http://127.0.0.1:1",
+			signal: new AbortController().signal,
+			heartbeatMs: 20,
+			github: request => testGitHubToken(request.folder),
+			ai: RUN_AI,
+		});
+		expect(observed.cwd).toBe(`${realWork}\\repo`);
+		expect(observed.bridgeRoot).toBe(`${realWork}\\repo`);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+		await rm(state, { recursive: true, force: true });
+	}
 });

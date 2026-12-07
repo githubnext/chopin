@@ -695,3 +695,98 @@ test("checkAgent awaits stopSession even when a session agent exits before stop 
 	expect(finished).toBe(true);
 	expect(stopSessionDone).toBe(true);
 });
+
+test("runAgent relocates session/new cwd, MCP bridge root, and prompt paths via the started launch", async () => {
+	let seenCwd: string | undefined;
+	let seenBridgeRoot: string | undefined;
+	let seenPrompt: string | undefined;
+	let realWork = "C:\\ProgramData\\chopin\\launches\\01\\work";
+	let relocatePath = (value: string) =>
+		value.replace(/^C:[\\/]chopin-work/i, realWork).replaceAll("/", "\\");
+
+	let sandbox: Sandbox = {
+		report: { engine: "windows" },
+		work: "C:\\chopin-work",
+		bridge: { command: "node.exe", args: ["bridge.mjs"] },
+		spawn() {
+			let stdin = new PassThrough();
+			let stdout = new PassThrough();
+			let stderr = new PassThrough();
+			let child: EventEmitter & {
+				stdin: PassThrough;
+				stdout: PassThrough;
+				stderr: PassThrough;
+				pid: number;
+				exitCode: number | null;
+				signalCode: NodeJS.Signals | null;
+				kill: () => boolean;
+				stopSession: () => Promise<void>;
+				relocate: (path: string) => string;
+			};
+			let app = new AgentApp()
+				.onRequest("initialize", () => ({
+					protocolVersion: PROTOCOL_VERSION,
+					agentInfo: { name: "in-memory-win", version: "1.0.0" },
+					agentCapabilities: {},
+				}))
+				.onRequest("session/new", ({ params }) => {
+					seenCwd = params.cwd;
+					let bridge = params.mcpServers[0];
+					if (bridge && "env" in bridge) {
+						seenBridgeRoot = bridge.env?.find(entry => entry.name === "CHOPIN_BRIDGE_ROOT")?.value;
+					}
+					return { sessionId: "win-relocate-session" };
+				})
+				.onRequest("session/prompt", ({ params }) => {
+					seenPrompt = params.prompt.map(block => "text" in block ? block.text : "").join("\n");
+					return { stopReason: "end_turn" as const };
+				});
+			app.connect(ndJsonStream(
+				Writable.toWeb(stdout),
+				Readable.toWeb(stdin) as unknown as ReadableStream<Uint8Array>,
+			));
+			child = Object.assign(new EventEmitter(), {
+				stdin,
+				stdout,
+				stderr,
+				pid: 9_999_993,
+				exitCode: null as number | null,
+				signalCode: null as NodeJS.Signals | null,
+				kill: () => true,
+				stopSession: async () => {
+					if (child.exitCode !== null) return;
+					child.exitCode = 0;
+					child.emit("exit", 0, null);
+					stdout.end();
+					stderr.end();
+					child.emit("close", 0, null);
+				},
+				relocate: relocatePath,
+			});
+			queueMicrotask(() => child.emit("workload"));
+			return child as unknown as Spawned;
+		},
+		close: async () => {},
+	};
+
+	let stop = await runAgent({
+		sandbox,
+		command: ["atomic-acp"],
+		cwd: "C:\\chopin-work/Hello-World",
+		prompt: relocate =>
+			`Repo=${relocate("C:\\chopin-work/Hello-World")} Extras=${relocate("C:\\chopin-work")}`,
+		mcpServers: (_http, relocate) => [{
+			name: "chopin-investigation",
+			command: "node.exe",
+			args: ["bridge.mjs"],
+			env: [{ name: "CHOPIN_BRIDGE_ROOT", value: relocate("C:\\chopin-work/Hello-World") }],
+		}],
+		signal: new AbortController().signal,
+		onUpdate: () => {},
+		permission: async () => undefined,
+	});
+	expect(stop).toBe("end_turn");
+	expect(seenCwd).toBe(`${realWork}\\Hello-World`);
+	expect(seenBridgeRoot).toBe(`${realWork}\\Hello-World`);
+	expect(seenPrompt).toBe(`Repo=${realWork}\\Hello-World Extras=${realWork}`);
+});

@@ -1046,6 +1046,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 				return true;
 			},
 			stopSession: stop,
+			relocate: (value: string) => relocate(value, moves),
 		});
 		child.once("spawn", () => {
 			admission.booted();
