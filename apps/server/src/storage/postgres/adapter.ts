@@ -777,6 +777,21 @@ export function fenceTagged(name = `chopin fence-v1 ${PROCESS}`): Record<string,
 }
 
 /**
+ * `fenceTagged` for the connections of a pool on `url`, unless `url` names an `application_name` of
+ * its own: an operator's name stays, and only `chopin.fence` is added, so a retirement's census lists
+ * those connections as not this release's, though their claims are.
+ */
+function poolTagged(url: string): Record<string, string> {
+	let named: string | null = null;
+	try {
+		named = new URL(url).searchParams.get("application_name");
+	} catch {
+		named = null;
+	}
+	return named ? { "chopin.fence": "v1" } : fenceTagged();
+}
+
+/**
  * This process, as the `application_name` of each of its connections begins after `chopin fence-v1`:
  * its pid and random characters of its own, so a custody record it writes names it, and storage
  * sees whether it is still connected.
@@ -818,7 +833,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.#url = url;
 		let max = options.connections ?? 10;
 		let pool = recyclable(() =>
-			new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max, connection: fenceTagged() })
+			new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max, connection: poolTagged(url) })
 		);
 		this.#sql = pool.sql;
 		this.#pool = pool;
@@ -1820,7 +1835,7 @@ export class PostgresStorage implements StorageAdapter {
 				connectionTimeout: 3,
 				idleTimeout: 1,
 				max: 1,
-				connection: fenceTagged(),
+				connection: poolTagged(this.#url),
 			});
 			try {
 				await answered(
