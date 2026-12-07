@@ -25,9 +25,10 @@ export type LaunchRequest = {
 	document?: string;
 	/**
 	 * Chopin's services the launch uses: `relay-git`, where its connector's relay pushes and fetches
-	 * its repository for it, so the token for the launch itself writes no code.
+	 * its repository for it so the token for the launch itself writes no code, and `github-tools`,
+	 * where the launch uses `/mcp`'s pull request tools instead of a GitHub App token.
 	 */
-	uses?: readonly "relay-git"[];
+	uses?: readonly ("relay-git" | "github-tools")[];
 };
 
 /** A run Chopin gave a machine, as the token for it needs it. */

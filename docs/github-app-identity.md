@@ -215,14 +215,14 @@ This section is for operators who let launches open and edit pull requests. It c
 
 With `GITHUB_TOOLS=on`, Chopin's `/mcp` endpoint offers launches on pool machines four tools that act as the App, in the launch's own repository:
 
-| Tool                  | What it does                                                                                                            |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `open_pull_request`   | Opens a draft pull request from a branch the document pushed through Chopin, and asks the requester to review it.       |
-| `update_pull_request` | Changes the title or body of one of the document's own pull requests. It never changes the base, state, draft, or head. |
-| `read_pull_request`   | Reads a pull request's state, mergeability, check runs, commit statuses, and workflow runs (up to 100 each).            |
-| `read_branch_rules`   | Reads the rulesets and branch protection rules that apply to one branch.                                                |
+| Tool                  | What it does                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `open_pull_request`   | Opens a draft pull request from a branch the document pushed through Chopin, and asks the requester to review it.         |
+| `update_pull_request` | Changes the title or body of one of the document's own pull requests. It never changes the base, state, draft, or head.   |
+| `read_pull_request`   | Reads a pull request's title, body, state, mergeability, check runs, commit statuses, and workflow runs (up to 100 each). |
+| `read_branch_rules`   | Reads the rulesets and branch protection rules that apply to one branch.                                                  |
 
-The tools take the same argument names as GitHub's own MCP server. `owner` and `repo` are optional; when given, they must name the launch's repository. The tools don't remove the App token a launch gets on its machine.
+The tools take the same argument names as GitHub's own MCP server. `owner` and `repo` are optional; when given, they must name the launch's repository. When `GITHUB_TOOLS=on` and the App key is configured, `GET /api/connector/version` advertises `githubTools: true`. On `POST /api/connector/github-token`, Chopin refuses connectors speaking protocol 9 or later with `github-token-forbidden` (HTTP `403`) for launches that declare `github-tools`, while launches that don't declare `github-tools` continue to receive an App token.
 
 ### Before you begin
 
