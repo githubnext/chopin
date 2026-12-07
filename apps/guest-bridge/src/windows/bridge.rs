@@ -25,7 +25,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{
 	ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
-	PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+	PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
 	CreateEventW, GetCurrentThread, OpenThreadToken, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
@@ -49,6 +49,10 @@ const LANES: u32 = 4;
 const PREAMBLE_WAIT: Duration = Duration::from_secs(5);
 /// How long a host connection waits for an idle lane before it's closed; the host connects again.
 const PAIR_WAIT: Duration = Duration::from_secs(5);
+/// How long a write may go without taking a byte, to the launcher's pipe or to the host's connection, before the pair
+/// ends: the side that should read has stopped, and may have gone, which the side waiting on it can't see behind the
+/// bytes it holds.
+const STALL: Duration = Duration::from_secs(60);
 /// What a lane's client may do: read and write the pipe's data and attributes, and wait on it. Not
 /// FILE_CREATE_PIPE_INSTANCE (FILE_APPEND_DATA, 0x4), so no client can make an instance of the pipe.
 const CLIENT_RIGHTS: &str = "0x12018B";
@@ -240,7 +244,7 @@ fn read(pipe: HANDLE, buffer: &mut [u8], io: HANDLE, wake: &[HANDLE], timeout: O
 	}
 }
 
-/// Writes all of `data` to the pipe, unless a wake comes first.
+/// Writes all of `data` to the pipe, unless a wake comes first, or the launcher takes nothing of it for `STALL`.
 fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, wake: &[HANDLE]) -> bool {
 	while !data.is_empty() {
 		unsafe {
@@ -250,7 +254,7 @@ fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, wake: &[HANDLE]) -> bool {
 		let mut put = 0u32;
 		let wrote = match unsafe { WriteFile(pipe, Some(data), Some(&mut put), Some(&mut overlapped)) } {
 			Ok(()) => put,
-			Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => match finish(pipe, &overlapped, wake, None) {
+			Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => match finish(pipe, &overlapped, wake, Some(STALL)) {
 				Some(n) => n,
 				None => return false,
 			},
@@ -331,18 +335,21 @@ impl Ending {
 	}
 }
 
-/// Sends all of `data` to the host's connection, waiting while it can take no more, until the connection or the
-/// service ends.
-fn send_all(host: Socket, mut data: &[u8], ending: &Ending, stopping: &AtomicBool) -> bool {
+/// Sends all of `data` to the host's connection, waiting while it can take no more, until the pair or the service
+/// ends, the launcher's end of `pipe` goes, or the host takes nothing for `STALL`.
+fn send_all(host: Socket, pipe: HANDLE, mut data: &[u8], ending: &Ending, stopping: &AtomicBool) -> bool {
+	let mut moved = Instant::now();
 	while !data.is_empty() {
-		if ending.ended(stopping) {
+		if ending.ended(stopping) || moved.elapsed() >= STALL {
 			return false;
 		}
 		let sent = unsafe { send(host, data.as_ptr(), data.len() as i32, 0) };
 		if sent > 0 {
 			data = &data[sent as usize..];
+			moved = Instant::now();
 		} else if sent < 0 && unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
-			if socket_ready(host, true).is_none() {
+			// The launcher may have gone while the host isn't reading: its end of the pipe says so at once.
+			if !pipe_open(pipe) || socket_ready(host, true).is_none() {
 				return false;
 			}
 		} else {
@@ -350,6 +357,11 @@ fn send_all(host: Socket, mut data: &[u8], ending: &Ending, stopping: &AtomicBoo
 		}
 	}
 	true
+}
+
+/// Whether the launcher's end of `pipe` is still there, asked without reading anything of it.
+fn pipe_open(pipe: HANDLE) -> bool {
+	unsafe { PeekNamedPipe(pipe, None, 0, None, None, None) }.is_ok()
 }
 
 fn sid_string(sid: windows::Win32::Security::PSID) -> Option<String> {
@@ -550,7 +562,7 @@ fn relay(pipe: HANDLE, host: VsockSocket, stop: HANDLE, stopping: Arc<AtomicBool
 		let wake = [stop, ending.event.0];
 		let mut buffer = vec![0u8; 64 * 1024];
 		while let Some(n) = read(pipe, &mut buffer, io.0, &wake, None) {
-			if !send_all(host.0, &buffer[..n], &ending, &stopping) {
+			if !send_all(host.0, pipe, &buffer[..n], &ending, &stopping) {
 				break;
 			}
 		}
@@ -585,8 +597,24 @@ fn log_refused(why: &str) {
 /// One lane's life, again and again until stop, on the one instance of the pipe `pipe`, which the lane keeps for
 /// as long as the service runs, so the pipe's name never goes free: its client checked, offered to the host while
 /// idle, relayed once paired, then disconnected. A paired connection is never offered again.
-fn lane(pool: Arc<Pool>, settings: Arc<Settings>, pipe: OwnedHandle, stop: HANDLE, stopping: Arc<AtomicBool>) {
-	let Ok(io) = event() else { return };
+fn lane(
+	pool: Arc<Pool>,
+	settings: Arc<Settings>,
+	pipe: OwnedHandle,
+	stop: HANDLE,
+	stopping: Arc<AtomicBool>,
+	failed: Failed,
+) {
+	// A lane that can't go on stops the service with its failure: its instance goes with it, and the pipe's name must
+	// never be free while the service still reports running. The service manager starts it again.
+	let fail = |why: &str| {
+		failed.set(why);
+		stopping.store(true, Ordering::SeqCst);
+		unsafe {
+			let _ = SetEvent(stop);
+		}
+	};
+	let Ok(io) = event() else { return fail("a lane couldn't make its event") };
 	let disconnect = || unsafe {
 		let _ = DisconnectNamedPipe(pipe.0);
 	};
@@ -623,7 +651,7 @@ fn lane(pool: Arc<Pool>, settings: Arc<Settings>, pipe: OwnedHandle, stop: HANDL
 			disconnect();
 			continue;
 		}
-		let Ok(paired_event) = event() else { return };
+		let Ok(paired_event) = event() else { return fail("a lane couldn't make its event") };
 		let idle = Arc::new(Idle { paired: Mutex::new(None), event: paired_event });
 		pool.idle.lock().unwrap_or_else(|e| e.into_inner()).push_back(idle.clone());
 		pool.more.notify_one();
@@ -664,6 +692,18 @@ fn lane(pool: Arc<Pool>, settings: Arc<Settings>, pipe: OwnedHandle, stop: HANDL
 			drop(host);
 		}
 		disconnect();
+	}
+}
+
+/// Why the service stopped of itself, where a lane couldn't go on.
+#[derive(Clone, Default)]
+struct Failed(Arc<Mutex<Option<String>>>);
+impl Failed {
+	fn set(&self, why: &str) {
+		self.0.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| why.to_string());
+	}
+	fn get(&self) -> Option<String> {
+		self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
 	}
 }
 
@@ -711,12 +751,13 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 	}
 
 	let stop_raw = stop.0 as usize;
+	let failed = Failed::default();
 	let mut lanes = Vec::new();
 	for pipe in instances {
-		let (pool, settings, stopping) = (pool.clone(), settings.clone(), stopping.clone());
+		let (pool, settings, stopping, failed) = (pool.clone(), settings.clone(), stopping.clone(), failed.clone());
 		lanes.push(std::thread::spawn(move || {
 			let pipe = pipe;
-			lane(pool, settings, pipe.0, HANDLE(stop_raw as *mut core::ffi::c_void), stopping)
+			lane(pool, settings, pipe.0, HANDLE(stop_raw as *mut core::ffi::c_void), stopping, failed)
 		}));
 	}
 	ready();
@@ -768,5 +809,8 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 	unsafe {
 		let _ = LocalFree(Some(HLOCAL(descriptor.0)));
 	}
-	Ok(())
+	match failed.get() {
+		Some(why) => Err(why),
+		None => Ok(()),
+	}
 }
