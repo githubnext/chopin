@@ -139,7 +139,13 @@ import {
 	signBuilderLease,
 } from "./pool-bases";
 import type { BaseKey, BaseWait, RepositoryName } from "./pool-bases";
-import { checkpointFingerprint, signBaseRecord, signWakeRecord } from "./snapshot-checkpoint";
+import {
+	checkpointFingerprint,
+	GuestBaseMissing,
+	signBaseRecord,
+	signWakeRecord,
+	wakeGuestBase,
+} from "./snapshot-checkpoint";
 import { beginSnapshotAlias, canPublishAlias, finishSnapshotAlias } from "./snapshot-alias";
 import { readAliasCandidate, readAliasPreparation } from "../snapshot-store/checkpoint-head";
 import {
@@ -6716,6 +6722,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			unavailable.headers.set("retry-after", building ? "30" : "300");
 			return unavailable;
 		}
+		// A Windows base recorded without the guest base its disk came from starts no guest: nothing is
+		// granted or signed for it, and it is built again, never patched (`wakeGuestBase`).
+		try {
+			wakeGuestBase(base);
+		} catch (error) {
+			if (!(error instanceof GuestBaseMissing)) throw error;
+			return json({ error: "guest-base-missing", message: error.message }, 409);
+		}
 		// The commit the base was built from, which the connector compares with the branch's head.
 		let built = (await auth.storage.machines.builderLease(base.builderLease))?.commit;
 		let correlation = snapshotCorrelation(machine.id, channel.id);
@@ -6833,6 +6847,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				{ document: channel.id, ...wake },
 				wake.helperKeyId,
 				time,
+				base,
 			),
 			base: {
 				...baseGrant,
@@ -7642,6 +7657,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				let again = attested(report.attestation, report.setup);
 				if (
 					again.digest !== recorded.digest || again.kind !== recorded.kind
+					|| again.guestBase !== recorded.guestBase
 					|| report.contentId !== recorded.contentId || report.rawSha256 !== recorded.rawSha256
 					|| report.compactSha256 !== recorded.compactSha256
 				) return ended();
@@ -7669,7 +7685,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!failed) return ended();
 			return new Response(null, { status: 204 });
 		}
-		let { digest, kind } = attested(report.attestation, report.setup);
+		let { digest, kind, guestBase } = attested(report.attestation, report.setup);
 		let prefix = [lease.repositoryId, "_bases", lease.baseId];
 		let store = options.snapshotStore!;
 		/** Why the store doesn't hold what was reported, if it doesn't; `missing` where nothing is there. */
@@ -7711,6 +7727,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					image: lease.image,
 					kind,
 					digest,
+					...(guestBase === undefined ? {} : { guestBase }),
 					contentId: report.contentId,
 					rawSha256: report.rawSha256,
 					compactSha256: report.compactSha256,

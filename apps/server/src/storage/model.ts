@@ -603,6 +603,12 @@ export type SnapshotBase = {
 	/** The helper's digest of the base image, as it signed it. */
 	digest: string;
 	/**
+	 * The pool image digest of the guest base its builder's disk came from, as the helper signed it:
+	 * always for a Windows base, none for a Linux base made in place. Every wake record of a disk made
+	 * from this base carries it, so the helper sets the guest up only on that guest base.
+	 */
+	guestBase?: string;
+	/**
 	 * The id the snapshot engine gave the base from its content (`base-<32 hex>`), by which a wake
 	 * finds it under the base's prefix. Two builds of the same content share it.
 	 */

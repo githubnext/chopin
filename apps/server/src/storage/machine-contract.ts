@@ -1237,7 +1237,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(
 					await storage.machines.recordBase(
 						lease,
-						recordOf(newer, "blueprint"),
+						{ ...recordOf(newer, "blueprint"), guestBase: "ab".repeat(32) },
 						later,
 						tokens.get(newer.machineId)!,
 					),
@@ -1245,6 +1245,12 @@ export function machineContract(name: string, factory: StorageFactory) {
 					.toBe("recorded");
 				expect((await storage.machines.currentBase(base.repositoryId, "linux", base.image))?.id)
 					.toBe(newer.baseId);
+				// The guest base its builder's disk came from is kept with it as signed; one with none has none.
+				expect(
+					(await storage.machines.currentBase(base.repositoryId, "linux", base.image))?.guestBase,
+				)
+					.toBe("ab".repeat(32));
+				expect(await storage.machines.base(base.id)).not.toHaveProperty("guestBase");
 
 				// A spent or revoked builder records nothing.
 				let spentBuilder = builderOf((await helped()).id);

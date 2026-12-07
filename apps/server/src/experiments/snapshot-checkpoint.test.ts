@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
-import { signer } from "./pool-signed";
-import { verifyCheckpoint } from "./snapshot-checkpoint";
+import { SignedObjectRefused, signer, trustedKeys, verifySigned } from "./pool-signed";
+import { GuestBaseMissing, signWakeRecord, verifyCheckpoint } from "./snapshot-checkpoint";
 
 let key = () =>
 	signer(
@@ -68,4 +68,48 @@ test("a checkpoint signed for 400 days by a helper whose clock runs up to five m
 		expect(verifyCheckpoint(signed, holder.publicKey, expected, now), `${ahead} ms ahead`)
 			.toBeUndefined();
 	}
+});
+
+test("a wake record carries its base's guest base inside what is signed, and a Windows base without one gets none", () => {
+	let chopin = key();
+	let trusted = trustedKeys([chopin.publicKey]);
+	let wake = { document: "a-document", generation: 7, digest: "1".repeat(64) };
+	let guestBase = "ab".repeat(32);
+	let record = signWakeRecord(chopin, wake, "helper-key", now, { os: "windows", guestBase });
+	expect(verifySigned(record, trusted, "record", now).fields).toEqual({
+		...wake,
+		helperKeyId: "helper-key",
+		guestBase,
+	});
+	// Another guest base in its place breaks the signature.
+	let payload = JSON.parse(Buffer.from(record.payload, "base64url").toString("utf8"));
+	let swapped = Buffer.from(JSON.stringify({ ...payload, guestBase: "cd".repeat(32) })).toString(
+		"base64url",
+	);
+	expect(() => verifySigned({ ...record, payload: swapped }, trusted, "record", now)).toThrow(
+		SignedObjectRefused,
+	);
+	// A Linux base made in place names none, and its record has none.
+	expect(
+		verifySigned(
+			signWakeRecord(chopin, wake, "helper-key", now, { os: "linux" }),
+			trusted,
+			"record",
+			now,
+		).fields,
+	)
+		.not.toHaveProperty("guestBase");
+	expect(
+		verifySigned(
+			signWakeRecord(chopin, wake, "helper-key", now, { os: "linux", guestBase }),
+			trusted,
+			"record",
+			now,
+		)
+			.fields.guestBase,
+	).toBe(guestBase);
+	// A Windows base recorded without one is never signed for.
+	expect(() => signWakeRecord(chopin, wake, "helper-key", now, { os: "windows" })).toThrow(
+		GuestBaseMissing,
+	);
 });

@@ -205,15 +205,22 @@ function builderLease(row: BuilderLeaseRow): BuilderLeaseRecord {
 	};
 }
 
-type BaseRow = Omit<SnapshotBase, "recordedAt"> & { recordedAt: Date | string };
+type BaseRow = Omit<SnapshotBase, "recordedAt" | "guestBase"> & {
+	guestBase: string | null;
+	recordedAt: Date | string;
+};
 
 const BASE_COLUMNS = `id, builder_lease_id AS "builderLease", repository_id AS "repositoryId", os,
-	image, kind, digest, content_id AS "contentId", raw_sha256 AS "rawSha256",
-	compact_sha256 AS "compactSha256", machine_id AS "machineId", key_id AS "keyId",
-	recorded_at AS "recordedAt"`;
+	image, kind, digest, guest_base AS "guestBase", content_id AS "contentId",
+	raw_sha256 AS "rawSha256", compact_sha256 AS "compactSha256", machine_id AS "machineId",
+	key_id AS "keyId", recorded_at AS "recordedAt"`;
 
-function base(row: BaseRow): SnapshotBase {
-	return { ...row, recordedAt: new Date(row.recordedAt) };
+function base({ guestBase, ...row }: BaseRow): SnapshotBase {
+	return {
+		...row,
+		...(guestBase === null ? {} : { guestBase }),
+		recordedAt: new Date(row.recordedAt),
+	};
 }
 
 /** Whether `error` is PostgreSQL's unique violation. */
@@ -922,11 +929,13 @@ export class PostgresMachineStore implements MachineStore {
 					// judges its age (`currentBaseDue`).
 					let [inserted] = await transaction<{ id: string }[]>`
 					INSERT INTO snapshot_bases (
-						id, builder_lease_id, repository_id, os, image, kind, digest, content_id, raw_sha256,
-						compact_sha256, machine_id, key_id, recorded_at
+						id, builder_lease_id, repository_id, os, image, kind, digest, guest_base, content_id,
+						raw_sha256, compact_sha256, machine_id, key_id, recorded_at
 					)
 					SELECT b.base_id, b.id, b.repository_id, b.os, b.image, ${recorded.kind},
-						${recorded.digest}, ${recorded.contentId}, ${recorded.rawSha256},
+						${recorded.digest}, ${
+						recorded.guestBase ?? null
+					}, ${recorded.contentId}, ${recorded.rawSha256},
 						${recorded.compactSha256}, b.machine_id, b.key_id, clock_timestamp()
 					FROM builder_leases b JOIN machines m ON m.id = b.machine_id
 					WHERE b.id = ${recorded.builderLease} AND b.base_id = ${recorded.id}
