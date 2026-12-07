@@ -1,3 +1,5 @@
+import { ConnectorError } from "./mcp";
+
 const MAX_LEASE_MS = 60 * 60_000;
 const UPLOAD_RESERVE_MS = 15 * 60_000;
 const CONTENT_ID = /^base-[0-9a-f]{32}$/;
@@ -11,7 +13,7 @@ export type PublishedBase = { contentId: string; rawSha256: string; compactSha25
 
 export type BaseBuildReport =
 	| (PublishedBase & { lease: string; attestation: unknown; setup: BaseSetup })
-	| { lease: string; failed: true };
+	| { lease: string; failed: true; reason?: "too-large" };
 
 export type BaseCheckpoint = {
 	attestation: unknown;
@@ -37,6 +39,8 @@ export async function runBaseBuild(options: {
 	deadline: number;
 	runtime: BaseBuildRuntime;
 	signal: AbortSignal;
+	/** A line for this machine's own log, which Chopin is never sent. */
+	told?: (line: string) => void;
 }): Promise<BuildOutcome> {
 	let { deadline: expiresAt, leaseId: lease, runtime } = options;
 	let remaining = expiresAt - performance.now();
@@ -87,8 +91,17 @@ export async function runBaseBuild(options: {
 				await runtime.detach();
 			}
 		}
-	} catch {
+	} catch (error) {
 		report = { lease, failed: true };
+		// A base the pool image helper finds too large to check stays so, however often it is built:
+		// Chopin is told so, in its own words, and this machine's log keeps the helper's, which name the
+		// size and the limit.
+		if (error instanceof ConnectorError && error.code === "pool-image-too-large") {
+			report = { lease, failed: true, reason: "too-large" };
+			options.told?.(
+				`The pool image helper found this repository's base too large to check: ${error.message}`,
+			);
+		}
 	}
 	if (!active()) return "stopped";
 	try {

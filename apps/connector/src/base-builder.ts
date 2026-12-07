@@ -242,6 +242,7 @@ async function runPoolBase(
 		leaseId: job.leaseId,
 		deadline: job.deadline,
 		signal,
+		told: line => output.error(line),
 		runtime: {
 			async mount(signal) {
 				scratch = await mkdtemp(join(host.staging, "base-"));

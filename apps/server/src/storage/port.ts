@@ -832,9 +832,25 @@ export interface MachineStore {
 	/**
 	 * Spend the builder of builder lease `id` at `now`, written under `lease`, only while that lease is
 	 * open as `builderHolds` says, with its machine's row held so that a token replaced at the same time
-	 * is replaced before or after, never during: true only for the call that spent it.
+	 * is replaced before or after, never during: true only for the call that spent it. With `too-large`,
+	 * its build ended as its pool image helper found the base too large to check, kept with the lease
+	 * in the same write (`baseTooLarge`).
 	 */
-	endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array): Promise<boolean>;
+	endBuilder(
+		lease: Lease,
+		id: string,
+		now: Date,
+		tokenHash: Uint8Array,
+		reason?: "too-large",
+	): Promise<boolean>;
+	/**
+	 * Whether the build of `key`'s base at `commit` ended as its pool image helper found the base too
+	 * large to check (`endBuilder`), and no builder lease at that commit leased since recorded a base.
+	 */
+	baseTooLarge(
+		key: { repositoryId: string; os: PoolOs; image: string },
+		commit: string,
+	): Promise<boolean>;
 	/**
 	 * Record `base` for its builder lease, written under `lease`, only while that builder lease is
 	 * unexpired by storage's own clock as it writes (`now` only for storage with no clock of its own),

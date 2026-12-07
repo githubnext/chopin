@@ -30,6 +30,7 @@ const VALUES: Record<string, unknown[]> = {
 	"signed-out": ["mona", "https://chopin.test"],
 	"owner-cannot-push": ["octo-org/score"],
 	"agent-timed-out": ["2 hours"],
+	"base-too-large": ["ccccccc"],
 };
 
 /** Every row of every table, as people read it, with its table and code. */

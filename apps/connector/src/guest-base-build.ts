@@ -485,6 +485,7 @@ export async function runGuestBase(
 		deadline: job.deadline,
 		signal,
 		runtime,
+		told: line => output.error(line),
 	});
 	if (outcome === "failed") {
 		output.error(

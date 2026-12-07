@@ -71,7 +71,7 @@ Chopin keeps one current base per repository, OS, and pool image. It asks for a 
 
 Chopin treats these files as lockfiles, in any folder: `bun.lock`, `bun.lockb`, `Cargo.lock`, `composer.lock`, `flake.lock`, `Gemfile.lock`, `go.sum`, `npm-shrinkwrap.json`, `package-lock.json`, `packages.lock.json`, `Pipfile.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, and `yarn.lock`.
 
-The current base keeps serving while a new one builds. Chopin builds one base at a time for each repository, OS, and image, from the default branch's head as the builder takes the build. A push while a build waits changes nothing, since the build takes the latest head; a push while a build runs, or while its builder reads the head, asks for one more build after it. A build that a push asks for starts no sooner than 15 minutes after the last build of that repository, OS, and image started, by the database's clock, on any server process, and the pushes in between are built together, so one repository's pushes don't take every spare machine. Chopin keeps each push in its database once, by the commits it moved the branch from and to and GitHub's time of the push, whichever server process GitHub delivered it to: the same push delivered again builds nothing, while a push back to an earlier commit, or the same change pushed again later, builds again. The process holding the writer lease takes each push, and the base stays wanted in the database until a build that read the repository after the push ends, recorded or not. A writer that stops first, or a builder machine that is lost, leaves it to the next. If the repository can't be read, the build is tried again after the hour's wait. Chopin forgets a push it took after 7 days; delivered again after that, it builds once more. A build that leaves no base isn't asked for again for one hour, unless a new push changes the setup, and neither is one whose repository the App can't read.
+The current base keeps serving while a new one builds. Chopin builds one base at a time for each repository, OS, and image, from the default branch's head as the builder takes the build. A push while a build waits changes nothing, since the build takes the latest head; a push while a build runs, or while its builder reads the head, asks for one more build after it. A build that a push asks for starts no sooner than 15 minutes after the last build of that repository, OS, and image started, by the database's clock, on any server process, and the pushes in between are built together, so one repository's pushes don't take every spare machine. Chopin keeps each push in its database once, by the commits it moved the branch from and to and GitHub's time of the push, whichever server process GitHub delivered it to: the same push delivered again builds nothing, while a push back to an earlier commit, or the same change pushed again later, builds again. The process holding the writer lease takes each push, and the base stays wanted in the database until a build that read the repository after the push ends, recorded or not. A writer that stops first, or a builder machine that is lost, leaves it to the next. If the repository can't be read, the build is tried again after the hour's wait. Chopin forgets a push it took after 7 days; delivered again after that, it builds once more. A build that leaves no base isn't asked for again for one hour, unless a new push changes the setup, and neither is one whose repository the App can't read. A base the pool image helper finds too large to check isn't built again at that commit on that image at all, as [When a base is too large to check](#when-a-base-is-too-large-to-check) describes.
 
 ## Builders
 
@@ -109,6 +109,22 @@ When the setup didn't finish in time, the line says so instead:
 The setup's fix belongs in the repository. Chopin asks for the base again when a push to the default branch changes `.atomic/blueprint.yaml` or a lockfile, with the webhook set up, or when a Planner or the daily pass asks for it once the plain clone is 24 hours old. The build then starts as [When Chopin builds a base](#when-chopin-builds-a-base) describes: for a push, only for a repository a Planner asked for in the last 7 days, and no sooner than 15 minutes after the last build of that base started.
 
 Whether the setup did its work is still the setup's own report: a setup that reports success without doing its work produces a base without setup, for that repository only, until the next successful build replaces it.
+
+## When a base is too large to check
+
+A builder's pool image helper checks each base it saves. When the base is too large for the helper to check, the builder reports so to Chopin, and its own log keeps the helper's words, which name the base's size and the helper's limit:
+
+```text
+The pool image helper found this repository's base too large to check: <the helper's words>
+```
+
+Chopin doesn't build that base again at that commit on that image, since every build would be refused the same way. It records the refusal with the builder's lease, so the refusal holds across server restarts and on every server process. Chopin posts one line in the Chat of each document whose Planner waited for that build:
+
+> Chopin couldn't build this repository's base at commit ccccccc: its machine image found it too large to check. New sessions start from a plain clone of the repository until its default branch moves to another commit or the machine image changes. The log of the machine that built it has the size and the limit.
+
+A Planner that asks for the base within the next hour starts no build. After that, its ask starts a build as usual. If the default branch's head is still that commit, no builder is leased, and Chopin posts the same line in the Chat of each document whose Planner waited for that build.
+
+Chopin builds the base again once the repository's default branch moves to another commit, or on a pool machine of another image. To fix it, make the repository's checkout and setup smaller, or raise the helper's limit in a new pool image. The helper's words stay on the pool machine: Chopin is told only that the base was too large.
 
 ## Storage that bases take
 

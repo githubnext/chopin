@@ -370,6 +370,16 @@ export const NOTICES = {
 		"Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions start "
 		+ "from a plain clone of the repository until its setup is fixed.",
 	/**
+	 * Its repository's base at commit `commit` (shortened), on its pool image, was too large for the
+	 * pool image helper to check: none is built until the default branch or the image changes. The
+	 * helper's own words, with the size and the limit, stay on the pool machine.
+	 */
+	"base-too-large": (commit: string) =>
+		`Chopin couldn't build this repository's base at commit ${commit}: its machine image found it `
+		+ "too large to check. New sessions start from a plain clone of the repository until its "
+		+ "default branch moves to another commit or the machine image changes. The log of the machine "
+		+ "that built it has the size and the limit.",
+	/**
 	 * Its runner let it go after waiting, as for an idle one, for `login`, whose sign-in it runs on,
 	 * to sign in to Chopin again, at `origin`, the server's configured one.
 	 */

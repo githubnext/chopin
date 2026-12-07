@@ -74,6 +74,8 @@ export class MemoryMachineStore implements MachineStore {
 	#poolVmTombstones = new Set<string>();
 	#snapshotState = new Map<string, SnapshotState>();
 	#builderLeases = new Map<string, BuilderLeaseRecord>();
+	/** The builder leases whose build ended as the base was too large to check (`endBuilder`). */
+	#tooLarge = new Set<string>();
 	/** Each base recorded, by id, in the order recorded. */
 	#bases = new Map<string, SnapshotBase>();
 	#asks = new Map<string, BaseAsk>();
@@ -445,12 +447,32 @@ export class MemoryMachineStore implements MachineStore {
 		let open = this.#builderOpen(id, tokenHash, now);
 		return open ? this.#builderLeases.get(id)!.expiresAt.getTime() - now.getTime() : undefined;
 	}
-	async endBuilder(lease: Lease, id: string, now: Date, tokenHash: Uint8Array) {
+	async endBuilder(
+		lease: Lease,
+		id: string,
+		now: Date,
+		tokenHash: Uint8Array,
+		reason?: "too-large",
+	) {
 		this.assertLease(lease);
 		let machine = this.#builderOpen(id, tokenHash, now);
 		if (!machine) return false;
 		machine.spentAt = new Date(now);
+		if (reason) this.#tooLarge.add(id);
 		return true;
+	}
+	async baseTooLarge(key: { repositoryId: string; os: PoolOs; image: string }, commit: string) {
+		let at = [...this.#builderLeases.values()].filter(value =>
+			value.repositoryId === key.repositoryId && value.os === key.os && value.image === key.image
+			&& value.commit === commit
+		);
+		let large = at.filter(value => this.#tooLarge.has(value.id));
+		let recorded = at.filter(value =>
+			[...this.#bases.values()].some(base => base.builderLease === value.id)
+		);
+		return large.some(value =>
+			!recorded.some(later => later.leasedAt.getTime() > value.leasedAt.getTime())
+		);
 	}
 	/** The machine of builder lease `id`, where that lease is open as `builderHolds` says. */
 	#builderOpen(id: string, tokenHash: Uint8Array, now: Date) {
