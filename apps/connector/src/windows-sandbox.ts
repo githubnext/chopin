@@ -567,7 +567,12 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		lend: (session: Session, held: Held) => Promise<void>,
 		admission?: Admission,
 		kind?: AgentKind,
+		signal?: AbortSignal,
 	) => {
+		if (signal?.aborted) {
+			admission?.ended();
+			throw signal.reason;
+		}
 		let size = admission?.size;
 		let session = await sessions.provision(kind).catch(error => {
 			// No session was made, so nothing of it runs.
@@ -588,8 +593,11 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			...kind ? { kind } : {},
 		};
 		try {
+			signal?.throwIfAborted();
 			await lend(session, held);
+			signal?.throwIfAborted();
 			await sessions.start(session);
+			signal?.throwIfAborted();
 			held.attached = true;
 			let request = {
 				agentUserName: session.agentUserName,
@@ -795,6 +803,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		held: Held,
 		signal: AbortSignal,
 	) => {
+		signal.throwIfAborted();
 		let repository = launch.repository!;
 		let moves = movesOf(launch, held);
 		let child = execIn(held, {
@@ -1152,7 +1161,9 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 								},
 								admission,
 								launch.kind,
+								launchSignal,
 							);
+							launchSignal.throwIfAborted();
 							if (launch.repository) await prepareRepository(launch, made, held, launchSignal);
 							launchSignal.throwIfAborted();
 						} catch (error) {
