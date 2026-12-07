@@ -138,6 +138,7 @@ async function dispatchServer(
 		snapshotImages,
 		snapshotHelper = true,
 		snapshotBase = true,
+		snapshotGuestBase,
 		instructionGate = async () => {},
 		snapshotNoticeWritable = () => true,
 	}: {
@@ -166,6 +167,8 @@ async function dispatchServer(
 		snapshotImages?: AuthConfig["snapshotImages"];
 		snapshotHelper?: boolean;
 		snapshotBase?: boolean;
+		/** The guest base the seeded base's builder signed, if any. */
+		snapshotGuestBase?: string;
 		/** Awaited before an automatic instruction is kept, as a slow store or delivery would be. */
 		instructionGate?: () => Promise<void>;
 		snapshotNoticeWritable?: () => boolean;
@@ -405,7 +408,7 @@ async function dispatchServer(
 		).toBe(true);
 		return paired;
 	}
-	async function seedSnapshotBase() {
+	async function seedSnapshotBase(guestBase?: string) {
 		let key = snapshotTestKey();
 		let { machine } = await pairedSnapshotMachine("test-builder", key.publicKey);
 		let now = new Date();
@@ -433,6 +436,7 @@ async function dispatchServer(
 					builderLease: builder.id,
 					kind: "blueprint",
 					digest: BASE_DIGEST,
+					...(guestBase === undefined ? {} : { guestBase }),
 					...BASE_CONTENT,
 					recordedAt: now,
 				},
@@ -595,7 +599,7 @@ async function dispatchServer(
 		await runtime.plannerAsked(id, "chat-send");
 	};
 	let url = expect.stringContaining(`https://chopin.test/`);
-	if (snapshotImages && snapshotStore && snapshotBase) await seedSnapshotBase();
+	if (snapshotImages && snapshotStore && snapshotBase) await seedSnapshotBase(snapshotGuestBase);
 	return {
 		...linked,
 		auth,
@@ -3198,6 +3202,37 @@ describe("the pool", () => {
 		expect((await storage.machines.get(first.id))?.plannerSaved).toBe(false);
 	});
 
+	it("hands each wake of a chain, from its base on, the guest base its base's builder signed", async () => {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let guestBase = "ab".repeat(32);
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+			snapshotGuestBase: guestBase,
+		});
+		let keys = trustedKeys([signing.publicKey]);
+		let { grant, digest, record } = await savePoolImage(world, store.objects);
+		expect(verifySigned(record, keys, "record", Date.now()).fields).toEqual({
+			document: world.channel.id,
+			generation: 0,
+			digest: BASE_DIGEST,
+			helperKeyId: world.first.helper!.keyId,
+			guestBase,
+		});
+		// The next machine wakes the saved generation from the same base: the same guest base.
+		await world.second.poll([]);
+		let wake = await grant(world.second);
+		expect(wake.status).toBe(200);
+		expect(verifySigned((await wake.json()).record, keys, "record", Date.now()).fields).toEqual({
+			document: world.channel.id,
+			generation: 1,
+			digest,
+			helperKeyId: world.second.helper!.keyId,
+			guestBase,
+		});
+	});
+
 	for (let firstSave of ["late", "failed", "read slowly"] as const) {
 		it(`records the next checkpoint when the earlier upload is ${firstSave}`, async () => {
 			let signing = snapshotTestKey();
@@ -3360,7 +3395,7 @@ describe("the pool", () => {
 		await first.poll([]);
 		let initial = await grant(first);
 		expect(initial.status).toBe(200);
-		let { chain, base } = await initial.json();
+		let { chain, base, record } = await initial.json();
 		let link = await ranOneTurn(server, first, channel.id, false);
 		let turn = (await storage.machines.get(first.id))?.plannerTurnId;
 		expect(turn).toBeDefined();
@@ -3396,7 +3431,7 @@ describe("the pool", () => {
 		else await first.disconnect();
 		// Its machine is gone, or away: the document's next message asks for its Planner again.
 		await visit();
-		return { grant, digest, snapshot, attestation, base, chain, turn: turn!, source };
+		return { grant, digest, snapshot, attestation, base, chain, turn: turn!, source, record };
 	}
 
 	for (

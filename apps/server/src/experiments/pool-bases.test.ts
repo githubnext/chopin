@@ -191,6 +191,55 @@ describe("a builder's base attestation", () => {
 			"The base attestation's position isn't its lease's first or second",
 		);
 	});
+
+	test("gives the guest base its builder's disk came from, on either checkpoint, and refuses a Windows base without one", () => {
+		let guestBase = "ab".repeat(32);
+		expect(read(attest({ ...fields, guestBase }))).toEqual({
+			digest: DIGEST,
+			kind: "blueprint",
+			guestBase,
+		});
+		expect(read(attest({ ...fields, position: 1, guestBase }))).toEqual({
+			digest: DIGEST,
+			kind: "clone-only",
+			guestBase,
+		});
+		// A Linux base made in place names none.
+		expect(read(attest(fields))).not.toHaveProperty("guestBase");
+		for (let wrong of [guestBase.toUpperCase(), guestBase.slice(2), `${guestBase}0`, "", 7]) {
+			expect(read(attest({ ...fields, guestBase: wrong })), JSON.stringify(wrong)).toBe(
+				"base-refused",
+			);
+		}
+		// A Windows base's disk always comes from a guest base, so its attestation must name it.
+		let windowsLease = builderLeaseFor(
+			"machine-2",
+			helper.publicKey,
+			{ key: { ...KEY, os: "windows" }, repository: REPOSITORY },
+			COMMIT,
+			NOW,
+		);
+		let windows = { ...fields, os: "windows", baseId: windowsLease.baseId };
+		let readWindows = (values: Record<string, string | number>) => {
+			try {
+				return attestedBase(attest(values), helper.publicKey, windowsLease, NOW);
+			} catch (error) {
+				if (error instanceof BaseRefused) return error.message;
+				throw error;
+			}
+		};
+		expect(readWindows({ ...windows, guestBase })).toEqual({
+			digest: DIGEST,
+			kind: "blueprint",
+			guestBase,
+		});
+		expect(readWindows(windows)).toBe(
+			"The base attestation of a Windows base doesn't name the guest base its disk came from",
+		);
+		expect(readWindows({ ...windows, guestBase: guestBase.toUpperCase() })).toBe(
+			"The base attestation's guest base isn't a pool image digest in lowercase hex",
+		);
+	});
 });
 
 describe("the base builds Chopin wants", () => {

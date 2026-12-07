@@ -9,6 +9,8 @@ import {
 	verifySigned,
 } from "./pool-signed";
 
+import type { SnapshotBase } from "../storage/model";
+
 const CHECKPOINT_AGE_MS = 400 * 24 * 60 * 60_000;
 /** How far ahead of Chopin's clock a helper's may run when it signs a checkpoint. */
 const HELPER_CLOCK_SKEW_MS = 5 * 60_000;
@@ -83,17 +85,48 @@ export function verifyCheckpoint(
 	}
 }
 
+/** Why Chopin signs no wake record for a Windows base: it has no record of the guest base its disk came from. */
+export class GuestBaseMissing extends Error {
+	override name = "GuestBaseMissing";
+	constructor() {
+		super(
+			"Chopin has no record of the guest base this Windows base's disk came from, so it starts no guest from it. "
+				+ "The base must be built again.",
+		);
+	}
+}
+
+/**
+ * The guest base a wake record of a disk made from `base` carries: the one its builder's helper
+ * signed, copied unchanged, so the helper sets the guest up only on that guest base. None for a
+ * Linux base made in place. A Windows base recorded without one, before Chopin kept it, throws
+ * `GuestBaseMissing`: nothing is signed for it, and it is built again, never patched. Whether the
+ * base is Windows is its recorded OS, as its builder's helper signed it.
+ */
+export function wakeGuestBase(base: Pick<SnapshotBase, "os" | "guestBase">): string | undefined {
+	if (base.guestBase === undefined && base.os === "windows") throw new GuestBaseMissing();
+	return base.guestBase;
+}
+
+/**
+ * The record a wake hands the helper for the disk at `generation` of `document`'s chain, signed by
+ * Chopin for five minutes: the generation's digest, the helper key that may restore it, and the
+ * guest base of the chain's base (`wakeGuestBase`), the same for each of its generations.
+ */
 export function signWakeRecord(
 	signing: Signer,
 	{ document, generation, digest }: Pick<Checkpoint, "document" | "generation" | "digest">,
 	helperKeyId: string,
 	now: number,
+	base: Pick<SnapshotBase, "os" | "guestBase">,
 ): SignedEnvelope {
+	let guestBase = wakeGuestBase(base);
 	return signing.sign("record", now + WAKE_RECORD_MS, {
 		document,
 		generation,
 		digest,
 		helperKeyId,
+		...(guestBase === undefined ? {} : { guestBase }),
 	});
 }
 

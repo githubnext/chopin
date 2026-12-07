@@ -3477,6 +3477,36 @@ test("a builder's base is recorded once, as its own helper key signed it for wha
 		});
 	}));
 
+test("a builder's base keeps the guest base its helper signed, and the same report again must name the same one", () =>
+	withImds(async fixture => {
+		let { context, written, builder } = await builderPool(fixture);
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		let report = (attested: unknown) =>
+			ask("/api/connector/base-build/result", {
+				lease: job.leaseId,
+				attestation: attested,
+				setup: { ok: true },
+				...PUBLISHED,
+			});
+		let guestBase = "ab".repeat(32);
+		publish(written, job);
+		let recorded = await report(attestation(helper, job, { guestBase }));
+		expect(recorded.status).toBe(200);
+		expect((await context.storage.machines.base(job.baseId))?.guestBase).toBe(guestBase);
+		// Answered with what was recorded only when it names the same guest base; another, or none, isn't.
+		let again = await report(attestation(helper, job, { guestBase }));
+		expect([again.status, await again.json()]).toEqual([200, {
+			base: { id: job.baseId, kind: "blueprint", ...PUBLISHED },
+		}]);
+		expect((await report(attestation(helper, job, { guestBase: "cd".repeat(32) }))).status).toBe(
+			409,
+		);
+		expect((await report(attestation(helper, job))).status).toBe(409);
+		expect((await context.storage.machines.base(job.baseId))?.guestBase).toBe(guestBase);
+	}));
+
 test("a base is recorded only as the snapshot engine's descriptor in its prefix says: the reported id, from its image, the reported files, and what its lease builds", () =>
 	withImds(async fixture => {
 		let { context, written, builder } = await builderPool(fixture);

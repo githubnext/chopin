@@ -39,7 +39,7 @@ export const BASE_PUSH_EVERY_MS = 15 * 60_000;
 
 /** A helper's digest of an image: the lowercase hex of a SHA-256. */
 const DIGEST = /^[0-9a-f]{64}$/;
-/** What a helper's base attestation names, and nothing else. */
+/** What a helper's base attestation names, and nothing else but `guestBase` (`attestedBase`). */
 const ATTESTED = ["baseId", "digest", "environment", "os", "position", "repository"];
 /** A base's kind by the checkpoint of its builder lease the helper attests: its first, or second. */
 const KINDS = { 1: "clone-only", 2: "blueprint" } as const;
@@ -191,7 +191,9 @@ export class BaseRefused extends Error {
  * object, by the builder machine's own registered helper key (`helperPublicKey`), unexpired at
  * `now`, naming exactly the lease's repository, OS, image and base, and which of the lease's
  * checkpoints it is (`position`): its first, the clean clone before setup (`clone-only`), or its
- * second, after setup (`blueprint`). The helper counts them, never its caller. Its signature is
+ * second, after setup (`blueprint`). The helper counts them, never its caller. With them, the guest
+ * base its builder's disk came from (`guestBase`, its pool image digest), which a Windows base's
+ * always names: a Windows guest runs only on the guest base it was made from. Its signature is
  * checked before any field is read (`verifySigned`). Throws `SignedObjectRefused` or `BaseRefused`
  * otherwise.
  */
@@ -200,9 +202,10 @@ export function attestedBase(
 	helperPublicKey: string,
 	lease: BuilderLeaseRecord,
 	now: number,
-): { digest: string; kind: SnapshotBase["kind"] } {
+): Pick<SnapshotBase, "digest" | "kind" | "guestBase"> {
 	let { fields } = verifySigned(attestation, trustedKeys([helperPublicKey]), "base", now);
-	if (Object.keys(fields).toSorted().join() !== ATTESTED.join()) {
+	let { guestBase, ...named } = fields;
+	if (Object.keys(named).toSorted().join() !== ATTESTED.join()) {
 		throw new BaseRefused("The base attestation doesn't name exactly what a base's does");
 	}
 	if (
@@ -217,7 +220,21 @@ export function attestedBase(
 	if (fields.position !== 1 && fields.position !== 2) {
 		throw new BaseRefused("The base attestation's position isn't its lease's first or second");
 	}
-	return { digest: fields.digest, kind: KINDS[fields.position] };
+	if (guestBase !== undefined && (typeof guestBase !== "string" || !DIGEST.test(guestBase))) {
+		throw new BaseRefused(
+			"The base attestation's guest base isn't a pool image digest in lowercase hex",
+		);
+	}
+	if (guestBase === undefined && lease.os === "windows") {
+		throw new BaseRefused(
+			"The base attestation of a Windows base doesn't name the guest base its disk came from",
+		);
+	}
+	return {
+		digest: fields.digest,
+		kind: KINDS[fields.position],
+		...(guestBase === undefined ? {} : { guestBase }),
+	};
 }
 
 /**

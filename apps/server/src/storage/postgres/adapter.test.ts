@@ -3200,6 +3200,7 @@ if (url) {
 				"113_chat_queue_caller",
 				"115_credential_forms",
 				"117_channel_threads",
+				"118_snapshot_base_guest",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

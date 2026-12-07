@@ -173,7 +173,7 @@ The signed `builder-lease` holds these fields, besides `purpose` and `expiresAt`
 Report a base after its files are in the store under the job's prefix. The report holds these fields:
 
 - `lease`: the builder lease's ID.
-- `attestation`: the helper's signed object for the purpose `base`, signed with the machine's registered helper key. It holds exactly `repository`, `os`, `environment`, and `baseId`, as the builder lease names them; `digest`, the image's SHA-256 digest in 64 lowercase hexadecimal characters; and `position`, which of the lease's checkpoints it is: `1` for the clean clone before setup, `2` for the copy after setup. The helper counts the checkpoints itself.
+- `attestation`: the helper's signed object for the purpose `base`, signed with the machine's registered helper key. It holds exactly `repository`, `os`, `environment`, and `baseId`, as the builder lease names them; `digest`, the image's SHA-256 digest in 64 lowercase hexadecimal characters; and `position`, which of the lease's checkpoints it is: `1` for the clean clone before setup, `2` for the copy after setup. The helper counts the checkpoints itself. When the builder's disk was made from a guest base, it also holds `guestBase`: that guest base's pool image digest, in 64 lowercase hexadecimal characters. A Windows base's attestation always holds it; a Linux base made in place has none.
 - `setup`: `{ "ok": true }` when the repository's setup succeeded, reported with position `2`. Otherwise one of these, reported with position `1`:
   - `{ "ok": false, "step", "exitCode" }`, where `step` is the number of the setup step that failed, 1 to 100, and `exitCode` is its exit code, 1 to 255.
   - `{ "ok": false, "timedOut": true }`, when the setup didn't finish in time.
@@ -182,7 +182,7 @@ Report a base after its files are in the store under the job's prefix. The repor
 - `contentId`: the id the snapshot engine gave the published base, `base-` and 32 lowercase hexadecimal characters.
 - `rawSha256` and `compactSha256`: the SHA-256 of the published base's image and of its compact form, each in 64 lowercase hexadecimal characters.
 
-The `200` answer is `{ "base": { "id", "kind", "contentId", "rawSha256", "compactSha256" } }`, as Chopin recorded the base. The same report sent again after Chopin recorded the base gets the same answer, so a connector can retry a report whose answer it didn't receive.
+The `200` answer is `{ "base": { "id", "kind", "contentId", "rawSha256", "compactSha256" } }`, as Chopin recorded the base. The same report sent again after Chopin recorded the base gets the same answer, so a connector can retry a report whose answer it didn't receive. A report that differs from the recorded one, including in its attested `guestBase`, gets `409 run-unknown`.
 
 Report `{ "lease", "failed": true }` when the build made no base, for example when the helper refused to create its image.
 
@@ -194,6 +194,7 @@ Chopin records a base only when all of these hold:
 - The report comes with the machine's current token.
 - The attestation verifies with that machine's own registered helper key, and names exactly what the lease builds.
 - The report's `setup` agrees with the attestation's `position`.
+- A Windows base's attestation names its `guestBase`, and any `guestBase` is 64 lowercase hexadecimal characters.
 - The snapshot engine's descriptor of the base, `bases/CONTENT_ID.json` under the base's prefix, where `CONTENT_ID` is the report's `contentId`, says what the report says. Chopin reads it with its own identity and checks all of these:
   - `baseId` is `contentId`, which the engine derives from `imageFormat` and `rawSha256`.
   - `rawSha256` and `compactSha256` are the report's.
@@ -204,6 +205,8 @@ Chopin records a base only when all of these hold:
   When the descriptor or the compact image isn't there yet, Chopin answers `409 base-missing`. When either disagrees with the report or the lease, Chopin answers `403 attestation-invalid` and records nothing.
 
 Chopin can't compute the helper's `digest` itself: the helper computes it from the image's blocks, and Chopin never holds the image. A machine that uses the base gets a record that Chopin signs from the attested `digest` alone. Its helper checks the downloaded image against that record before it makes any image from it. So an image published in place of the attested one is never used.
+
+Chopin keeps the attested `guestBase` with the base, unchanged. Every record Chopin signs to attach a disk made from the base carries it, for each of its generations; see [Records a helper uses to restore files](pool-signed-objects.md#records-a-helper-uses-to-restore-files).
 
 Chopin records one base per builder lease, even when two server slots receive the same report. A base is never changed or deleted after Chopin records it. After Chopin records the base, or the connector reports a failed build, the builder is spent.
 

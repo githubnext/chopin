@@ -342,6 +342,9 @@ const MIGRATIONS = [{
 }, {
 	id: "117_channel_threads",
 	path: join(import.meta.dir, "migrations/117_channel_threads.sql"),
+}, {
+	id: "118_snapshot_base_guest",
+	path: join(import.meta.dir, "migrations/118_snapshot_base_guest.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */
