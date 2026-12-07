@@ -517,7 +517,10 @@ export class PlannerImage {
 				// is settled as it stands and never published again; the image is then set up from it.
 				await alias.restored(aheadAt, grant.generation, signal);
 				let next = refresh ? await refresh() : undefined;
-				if (!next || next.rollback || next.chain !== grant.chain || next.generation !== aheadAt) {
+				if (
+					!next || next.rollback || next.chain !== grant.chain || next.generation !== aheadAt
+					|| !sameEncryption(next.encryption, grant.encryption)
+				) {
 					throw new PlannerSnapshotBlocked(
 						"snapshot-conflict",
 						`Chopin recorded the restore of saved point ${grant.generation} that an earlier machine published as generation ${aheadAt}. Wake the Planner again to start from it.`,
