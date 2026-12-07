@@ -4169,7 +4169,7 @@ export class Sessions {
 		if (this.#options.writer?.() === false) return;
 		this.#refusedAlone.delete(userId);
 		let held = [...this.#sessions.values()]
-			.filter(current => current.session.userId === userId && !current.source)
+			.filter(current => current.session.userId === userId)
 			.map(current => current.session.id);
 		let fence = this.#fence();
 		// None is served from before storage may delete it until it is out of memory, or storage answers
@@ -4197,7 +4197,7 @@ export class Sessions {
 			// answer, the delete may land all the same.
 			let unanswered = this.#unanswered.get(userId);
 			let joined = [...this.#sessions.values()].some(current =>
-				current.session.userId === userId && !current.source && !held.includes(current.session.id)
+				current.session.userId === userId && !held.includes(current.session.id)
 			);
 			if (!answered) {
 				this.#unanswered.set(userId, { before, notAfter, failedAt: this.#endsBegun });
