@@ -40,17 +40,28 @@ export function plannerReturns(
 	let { from } = handOvers[position]!;
 	let released = handOvers[position]!.releasedAt ?? from;
 	let until = handOvers[position + 1]?.from ?? end;
-	let resumes = backends.flatMap(backend =>
-		backend.resumes.filter(resume => resume.at >= released && resume.at < until)
-			.map(resume => resume.at - released)
-	);
-	let missed =
-		backends.filter(backend =>
-			backend.closes.some(close =>
-				close.at >= from && close.at < until
-				&& !backend.resumes.some(resume => resume.at > close.at && resume.at < until)
-			)
-		).length;
+	let resumes: number[] = [];
+	let missed = 0;
+	for (let backend of backends) {
+		// Each close of the link in the hand-over comes back by the first resume after it that no
+		// earlier close took, before the next hand-over: a resume no close of this hand-over's
+		// precedes is not its.
+		let taken = new Set<{ at: number }>();
+		let lost = false;
+		for (let close of backend.closes) {
+			if (close.at < from || close.at >= until) continue;
+			let back = backend.resumes.find(resume =>
+				!taken.has(resume) && resume.at > close.at && resume.at < until
+			);
+			if (!back) {
+				lost = true;
+				continue;
+			}
+			taken.add(back);
+			resumes.push(back.at - released);
+		}
+		if (lost) missed++;
+	}
 	return { resumes, missed };
 }
 

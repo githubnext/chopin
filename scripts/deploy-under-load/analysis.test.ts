@@ -249,11 +249,11 @@ describe("the Planner links a hand-over brought back", () => {
 		});
 	});
 
-	it("counts a link closed in the hand-over that isn't back before the next is told as missed", () => {
-		expect(plannerReturns([link([900], [61_000])], handOvers, 0, end)).toEqual({
-			resumes: [],
-			missed: 1,
-		});
+	it("counts a link closed in the hand-over that isn't back before the next is told as missed, and gives its late resume to neither", () => {
+		let late = [link([900], [61_000])];
+		expect(plannerReturns(late, handOvers, 0, end)).toEqual({ resumes: [], missed: 1 });
+		// The next hand-over never closed it, so its resume is none of that one's either.
+		expect(plannerReturns(late, handOvers, 1, end)).toEqual({ resumes: [], missed: 0 });
 	});
 
 	it("counts a link missed when a later close in the hand-over isn't followed by a resume, though an earlier one was", () => {
