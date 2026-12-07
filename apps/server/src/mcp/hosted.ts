@@ -22,7 +22,9 @@ import { claimsAccessToken } from "../oauth/tokens";
 import { checkedNeeds, osOf, setDocumentNeeds, withOs } from "../experiments/needs";
 import { ExperimentError } from "@chopin/experiment";
 import { GitHubError } from "../github/client";
+import { knownBlocks } from "../document-reading";
 import * as Plan from "../plan/service";
+import * as Room from "../plan/room";
 import * as Questions from "../questions/service";
 import * as Rooms from "../rooms";
 import {
@@ -1062,6 +1064,9 @@ export function hosted(
 				if (live) {
 					try {
 						return await Plan.exclusive(live, async () => {
+							let source = Plan.source(live);
+							// Where its blocks are, from what its conversion parsed, so reading it parses none of it.
+							knownBlocks(source, Room.blockLines(live.document));
 							let planState = planStateView(live.planState, live.revision, false);
 							let base = {
 								...document({
@@ -1069,7 +1074,7 @@ export function hosted(
 									title: channel.title,
 									...(channel.description ? { description: channel.description.value } : {}),
 									creation: live.creation,
-									source: Plan.source(live),
+									source,
 									revision: live.revision,
 									archivedAt: channel.archivedAt,
 									url,

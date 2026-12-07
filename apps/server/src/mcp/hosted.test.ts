@@ -1,5 +1,8 @@
 import { Machines } from "../auth/machines";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as dialectParse from "@chopin/dialect/parse";
+import { $getRoot, $isParagraphNode, $isTextNode } from "lexical";
+import * as Y from "yjs";
 
 import { ulid } from "@chopin/dialect";
 
@@ -1138,6 +1141,117 @@ describe("the hosted MCP adapter", () => {
 		} finally {
 			Rooms.forget(live);
 			await Service.close(opened.plan);
+		}
+	});
+
+	it("reads a large open document's outline from its live document, parsing none of it", async () => {
+		let context = setup();
+		let source = "# Release readiness\n\n"
+			+ Array.from(
+				{ length: 60 },
+				(_, index) =>
+					`## Section ${index}\n\n${
+						"Words about the release and what it needs. ".repeat(12).trim()
+					}`,
+			).join("\n\n") + "\n";
+		await context.storage.users.put({
+			id: "U_allowed",
+			login: "allowed",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let channel = await context.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Release readiness",
+			createdBy: "U_allowed",
+			now: context.now,
+			initial: await Service.initial(source, undefined, "Release readiness"),
+		});
+		let lease = (await context.storage.leases.acquire("writer", "mcp-test", 60_000))!;
+		let server = { publish() {} } as unknown as Server<SocketData>;
+		let plan = await Service.open(channel.id, {
+			storage: context.storage,
+			lease: () => lease,
+			fatal: err => {
+				throw err;
+			},
+		}, server);
+		let live = Rooms.join({ data: { room: channel.id, client: "mcp-test" } } as unknown as Socket);
+		live.plan = plan;
+		let mcp = handler(hosted(context.auth));
+		let read = async () => {
+			let response = await call(mcp, {
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "read_document", arguments: { id: channel.id } },
+			});
+			return ((await response.json()) as { result: { content: Array<{ text: string }> } })
+				.result.content[0]!.text;
+		};
+		try {
+			// Typing in a browser: the commit converts and parses only the paragraph typed into.
+			let peer = await Room.restore(
+				plan.document.epoch,
+				Y.encodeStateAsUpdate(plan.document.doc),
+				Service.source(plan),
+				[],
+			);
+			let vector = Y.encodeStateVector(peer.doc);
+			peer.editor.update(() => {
+				let text = $getRoot().getChildren().findLast($isParagraphNode)!.getLastChild();
+				if (!$isTextNode(text)) throw new Error("expected text");
+				text.setTextContent(`${text.getTextContent()} More.`);
+			}, { discrete: true });
+			await Room.settle();
+			Service.submit(
+				plan,
+				{
+					data: { room: channel.id, handle: "allowed", client: "browser", canEdit: true },
+					send() {},
+					publish() {},
+					close() {},
+				} as unknown as Socket,
+				{
+					kind: "plan:update",
+					ts: 0,
+					rid: "typed",
+					id: "typed",
+					epoch: plan.document.epoch,
+					update: Buffer.from(Y.encodeStateAsUpdate(peer.doc, vector)).toString("base64"),
+				},
+			);
+			await Service.drain(plan);
+			let typed = Service.source(plan);
+			expect(typed).toContain("More.");
+			expect(Buffer.byteLength(typed)).toBeGreaterThan(30_000);
+
+			let parses = spyOn(dialectParse, "parse");
+			let text: string;
+			try {
+				text = await read();
+				expect(parses).not.toHaveBeenCalled();
+			} finally {
+				parses.mockRestore();
+			}
+			// The outline is every heading where parsing the source puts it.
+			let headings = dialectParse.parse(typed).children.flatMap(node =>
+				node.type === "heading"
+					? [
+						`L${node.position!.start.line} ${"#".repeat(node.depth)} ${
+							(node.children[0] as { value: string }).value
+						}`,
+					]
+					: []
+			);
+			let outline = text.split("\n\n").find(part => part.startsWith("Outline (line, heading):"));
+			expect(outline?.split("\n").slice(1)).toEqual(headings);
+		} finally {
+			Rooms.forget(live);
+			await Service.close(plan);
 		}
 	});
 

@@ -138,6 +138,51 @@ describe("the live document's outline", () => {
 		},
 		60_000,
 	);
+
+	it(
+		"puts each block on the lines parsing its MDX does, and parses nothing its commits haven't already",
+		async () => {
+			for (let seed = 1; seed <= 6; seed++) {
+				let next = random(seed);
+				let pick = <T>(items: readonly T[]) => items[Math.floor(next() * items.length)]!;
+				let source = Array.from({ length: 4 + Math.floor(next() * 6) }, () => pick(BLOCKS))
+					.join("\n\n") + "\n";
+				let { plan, type, close } = await typing(source);
+				try {
+					for (let step = 0; step < 5; step++) {
+						let parsed = dialectParse.parse(Service.source(plan)).children.map(node => ({
+							start: node.position!.start.line,
+							end: node.position!.end.line,
+							type: node.type,
+						}));
+						let counted = parses();
+						let live: Array<{ start: number; end: number; type: string }>;
+						try {
+							live = Room.blockLines(plan.document).map(({ start, end, node }) => ({
+								start,
+								end,
+								type: node.type,
+							}));
+							// Just opened, a document is parsed once when first read; after a batch, its commit
+							// has parsed it already.
+							expect({ seed, step, parses: counted.count() }).toEqual({
+								seed,
+								step,
+								parses: step === 0 ? Math.min(counted.count(), 1) : 0,
+							});
+						} finally {
+							counted.restore();
+						}
+						expect({ seed, step, live }).toEqual({ seed, step, live: parsed });
+						await type(Math.floor(next() * 10), next() < 0.3 ? `word${step}\nmore` : `word${step}`);
+					}
+				} finally {
+					await close();
+				}
+			}
+		},
+		60_000,
+	);
 });
 
 describe("the Planner's heading job", () => {
