@@ -60,9 +60,6 @@ interface ProbeBehavior {
 	socketErrno?: number;
 	bindErrno?: number;
 	bindSucceeds?: boolean;
-	connectErrnos?: Record<number, number | "ok">;
-	ioctlCid?: number;
-	ioctlErrno?: number;
 	mutateAfterOpen?: {
 		procModules?: string;
 		createSysModule?: boolean;
@@ -159,8 +156,6 @@ async function runGuard(opts: GuardRunOptions = {}): Promise<{
 	let probeConfigFile = join(dir, "probe-config.json");
 	let defaultProbe: ProbeBehavior = {
 		bindErrno: 99, // EADDRNOTAVAIL
-		connectErrnos: { 1: 101, 3: 101 }, // ENETUNREACH
-		ioctlCid: 3,
 	};
 	await writeFile(probeConfigFile, JSON.stringify({ ...defaultProbe, ...opts.probe }));
 
@@ -174,11 +169,12 @@ async function runGuard(opts: GuardRunOptions = {}): Promise<{
 		envPath = bin;
 	} else {
 		// Python3 shim verifying `-I`, preserving stdin (the real embedded Python probe), and
-		// stubbing only socket.socket + fcntl.ioctl so every branch of the real probe runs.
+		// stubbing socket.socket so every branch of the real bind probe runs and fails if connect()
+		// is ever called (which would route over virtio-vsock and time out under Cloud Hypervisor).
 		let harnessPy = join(dir, "harness.py");
 		await writeFile(
 			harnessPy,
-			`import fcntl, json, os, socket, struct, sys
+			`import json, os, socket, sys
 
 cfg = json.load(open(sys.argv[1]))
 fake_root = sys.argv[2]
@@ -188,6 +184,8 @@ assert code.strip(), "expected real probe source on stdin"
 
 class FakeSocket:
 	def __init__(self, family, stype):
+		assert family == getattr(socket, "AF_VSOCK", 40), f"unexpected family {family}"
+		assert stype == socket.SOCK_STREAM, f"unexpected stype {stype}"
 		mut = cfg.get("mutateAfterOpen")
 		if mut:
 			if "procModules" in mut:
@@ -198,33 +196,18 @@ class FakeSocket:
 		if "socketErrno" in cfg:
 			err = cfg["socketErrno"]
 			raise OSError(err, os.strerror(err))
-	def settimeout(self, t):
-		pass
 	def bind(self, addr):
+		assert addr == (1, 0xFFFFFFFF), f"expected bind((VMADDR_CID_LOCAL, VMADDR_PORT_ANY)), got {addr}"
 		if cfg.get("bindSucceeds"):
 			return
 		err = cfg.get("bindErrno", 99)
 		raise OSError(err, os.strerror(err))
 	def connect(self, addr):
-		cid = addr[0]
-		cmap = cfg.get("connectErrnos") or {}
-		outcome = cmap.get(str(cid), cmap.get(cid, 101))
-		if outcome == "ok":
-			return
-		raise OSError(int(outcome), os.strerror(int(outcome)))
+		raise AssertionError(f"must not call connect({addr}); virtio-vsock drops non-host CIDs")
 	def close(self):
 		pass
 
-def fake_ioctl(fd, req, buf, mutate_flag=False):
-	if "ioctlErrno" in cfg:
-		err = cfg["ioctlErrno"]
-		raise OSError(err, os.strerror(err))
-	cid = int(cfg.get("ioctlCid", 3))
-	struct.pack_into("=I", buf, 0, cid)
-	return 0
-
 socket.socket = FakeSocket
-fcntl.ioctl = fake_ioctl
 sys.argv = script_argv
 exec(compile(code, "chopin-check-vsock-loopback", "exec"), {"__name__": "__main__"})
 `,
@@ -296,15 +279,15 @@ describe.skipIf(process.platform === "win32")("prepare-guest.sh vsock loopback g
 		);
 	});
 
-	test("passes on safe kernels (CID 3 guest, Azure VMADDR_CID_ANY host, monolithic CONFIG_MODULES=n, and non-vsock build host)", async () => {
+	test("passes on safe kernels (standard guest, monolithic CONFIG_MODULES=n, and non-vsock build host)", async () => {
 		let guest = await runGuard();
 		expect(guest.code, guest.stderr).toBe(0);
 		expect(guest.sawIsolatedFlag).toBe(true);
 
-		let azureHost = await runGuard({
-			probe: { bindErrno: 99, connectErrnos: { 1: 101 }, ioctlCid: 0xffffffff },
+		let enodevGuest = await runGuard({
+			probe: { bindErrno: 19 }, // ENODEV
 		});
-		expect(azureHost.code, azureHost.stderr).toBe(0);
+		expect(enodevGuest.code, enodevGuest.stderr).toBe(0);
 
 		let monolithic = await runGuard({
 			procModules: null,
@@ -364,7 +347,7 @@ describe.skipIf(process.platform === "win32")("prepare-guest.sh vsock loopback g
 		expect(bootCfgModular.code, bootCfgModular.stderr).toBe(0);
 	});
 
-	test("refuses built-in CONFIG_VSOCKETS_LOOPBACK=y on a stripped custom kernel via live AF_VSOCK probe", async () => {
+	test("refuses built-in CONFIG_VSOCKETS_LOOPBACK=y on a stripped custom kernel via live AF_VSOCK bind(CID_LOCAL) probe", async () => {
 		let bindOk = await runGuard({
 			procModules: null,
 			modulesBuiltin: null,
@@ -375,26 +358,16 @@ describe.skipIf(process.platform === "win32")("prepare-guest.sh vsock loopback g
 		expect(bindOk.code).toBe(1);
 		expect(bindOk.stderr).toContain("bind(VMADDR_CID_LOCAL) succeeded");
 
-		let connectCid1Ok = await runGuard({
+		let bindWithoutDev = await runGuard({
+			devVsock: false,
 			procModules: null,
-			probe: { bindErrno: 99, connectErrnos: { 1: "ok", 3: 101 } },
+			modulesBuiltin: null,
+			bootConfig: null,
+			procConfigGz: null,
+			probe: { bindSucceeds: true },
 		});
-		expect(connectCid1Ok.code).toBe(1);
-		expect(connectCid1Ok.stderr).toContain("connect(VMADDR_CID_LOCAL=1) succeeded");
-
-		let connectCid1Refused = await runGuard({
-			procModules: null,
-			probe: { bindErrno: 99, connectErrnos: { 1: 111, 3: 101 } }, // ECONNREFUSED => transport_local active
-		});
-		expect(connectCid1Refused.code).toBe(1);
-		expect(connectCid1Refused.stderr).toContain("VMADDR_CID_LOCAL=1");
-
-		let connectGuestCidReset = await runGuard({
-			procModules: null,
-			probe: { bindErrno: 99, connectErrnos: { 1: 101, 3: 104 }, ioctlCid: 3 }, // ECONNRESET on guest CID 3
-		});
-		expect(connectGuestCidReset.code).toBe(1);
-		expect(connectGuestCidReset.stderr).toContain("local_cid=3");
+		expect(bindWithoutDev.code).toBe(1);
+		expect(bindWithoutDev.stderr).toContain("bind(VMADDR_CID_LOCAL) succeeded");
 	});
 
 	test("refuses post-probe module autoload and fails closed on missing rule, unreadable metadata, missing python3, or unexpected errors", async () => {
@@ -441,12 +414,11 @@ describe.skipIf(process.platform === "win32")("prepare-guest.sh vsock loopback g
 		expect(unexpectedBindErrno.code).toBe(1);
 		expect(unexpectedBindErrno.stderr).toContain("bind(CID_LOCAL)");
 
-		let ioctlFailed = await runGuard({
-			devVsock: true,
-			probe: { ioctlErrno: 25 }, // ENOTTY
+		let unexpectedOpenErrno = await runGuard({
+			probe: { socketErrno: 13 }, // EACCES
 		});
-		expect(ioctlFailed.code).toBe(1);
-		expect(ioctlFailed.stderr).toContain("failed to read local vsock CID");
+		expect(unexpectedOpenErrno.code).toBe(1);
+		expect(unexpectedOpenErrno.stderr).toContain("unexpected error opening AF_VSOCK socket");
 
 		let badArgs = await runGuard({ args: ["--unexpected"] });
 		expect(badArgs.code).toBe(2);
