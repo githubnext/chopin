@@ -300,6 +300,7 @@ describe("standby pre-read and takeover catch-up", () => {
 		};
 		await context.storage.chatQueue.put(context.lease, queuedRow);
 
+		let queueLists = spyOn(context.storage.chatQueue, "list");
 		let reopened = await Service.open(
 			context.channel.id,
 			context.backend,
@@ -309,7 +310,81 @@ describe("standby pre-read and takeover catch-up", () => {
 		);
 		try {
 			expect(reopened.chat.queue.map(item => item.entry)).toEqual(["m1"]);
+			expect(queueLists).toHaveBeenCalledTimes(0);
 		} finally {
+			queueLists.mockRestore();
+			await Service.close(reopened);
+		}
+	});
+
+	it("catches up via delta across two checkpoints and more edits, while cold load replays nothing before the snapshot", async () => {
+		let context = await openPlan("# Retained\n\nAlpha.\n", { transcript: notes(2) });
+		await Service.settle(context.plan);
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Checkpoint 1 after an edit.
+		await editAndCommit(context.plan, "# Retained\n\nAlpha.\n\nBeta.\n");
+		await Service.settle(context.plan);
+
+		// Checkpoint 2 after a second edit (including deletion) + Chat message.
+		await editAndCommit(context.plan, "# Retained\n\nBeta.\n\nGamma.\n");
+		context.plan.chat.entries.push({
+			id: "m-post-ckpt",
+			author: { kind: "member", handle: "ana" },
+			text: "After two checkpoints",
+			ts: 1_700_000_077,
+			seq: 3,
+		});
+		await Service.persistExclusive(context.plan);
+		await Service.settle(context.plan);
+
+		// One more edit after the second checkpoint.
+		await editAndCommit(context.plan, "# Retained\n\nBeta.\n\nGamma.\n\nDelta.\n");
+		let expectedSource = Service.source(context.plan);
+		let expectedRevision = context.plan.revision;
+		let expectedSeq = context.plan.document.seq;
+		await Service.close(context.plan);
+
+		// Cold load must replay ONLY updates > throughSequence (never pre-snapshot retained rows).
+		let coldLoaded = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		expect(coldLoaded.snapshot).toBeDefined();
+		expect(coldLoaded.updates.every(u => u.sequence > coldLoaded.snapshot!.throughSequence)).toBe(
+			true,
+		);
+		expect(coldLoaded.updates).toEqual([]);
+
+		// Standby takeover must take `delta` (not `checkpoint`) and match old writer edit for edit.
+		let catchUpKinds: string[] = [];
+		let origCatchUp = context.storage.collaboration.catchUp.bind(context.storage.collaboration);
+		let catchUpSpy = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
+			async (channelId, cursor, now) => {
+				let res = await origCatchUp(channelId, cursor, now);
+				catchUpKinds.push(res.kind);
+				return res;
+			},
+		);
+		let loads = spyOn(context.storage.collaboration, "load");
+		let transcripts = spyOn(context.storage.collaboration, "transcript");
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		try {
+			expect(catchUpKinds).toEqual(["delta"]);
+			expect(loads).toHaveBeenCalledTimes(0);
+			expect(transcripts).toHaveBeenCalledTimes(0);
+			expect(Service.source(reopened)).toBe(expectedSource);
+			expect(reopened.revision).toBe(expectedRevision);
+			expect(reopened.document.seq).toBe(expectedSeq);
+			expect(reopened.chat.entries.map(entry => entry.id)).toEqual(["m0", "m1", "m-post-ckpt"]);
+		} finally {
+			catchUpSpy.mockRestore();
+			loads.mockRestore();
+			transcripts.mockRestore();
 			await Service.close(reopened);
 		}
 	});
@@ -335,6 +410,23 @@ describe("standby pre-read and takeover catch-up", () => {
 				if (res.kind === "checkpoint") {
 					// Corrupt the checkpoint sourceHash on catchUp only, simulating a verification mismatch.
 					return { ...res, snapshot: { ...res.snapshot, sourceHash: "sha256:mismatch" } };
+				}
+				if (res.kind === "delta") {
+					let loaded = (await context.storage.collaboration.load(channelId, now, true))!;
+					return {
+						kind: "checkpoint" as const,
+						channel: res.channel,
+						latestSequence: res.latestSequence,
+						snapshot: { ...loaded.snapshot!, sourceHash: "sha256:mismatch" },
+						updates: loaded.updates,
+						sidecar: res.sidecar,
+						...(res.transcriptRows ? { transcriptRows: true as const } : {}),
+						...(res.threadsCurrent ? { threadsCurrent: true as const } : {}),
+						...(res.transcriptDelta ? { transcriptDelta: res.transcriptDelta } : {}),
+						agent: res.agent,
+						hasChatQueue: res.hasChatQueue,
+						...(res.chatQueue ? { chatQueue: res.chatQueue } : {}),
+					};
 				}
 				return res;
 			},

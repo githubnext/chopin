@@ -37,6 +37,7 @@ import { MemoryPlannerModelChoiceStore } from "./planner-model-choices";
 import { MemoryResearchWorkspaceStore } from "./research";
 import {
 	changesOs,
+	CHECKPOINT_RETAIN_UPDATES,
 	fixedOsNeeds,
 	researchProjectionAllowed,
 	ResearchProjectionConflict,
@@ -1872,19 +1873,23 @@ export class MemoryStorage implements StorageAdapter {
 				storedAgent = { ...storedAgent, ownerSessionId: undefined, status: "unavailable" };
 			}
 		}
+		let snap = this.#snapshots.get(channelId);
+		let through = snap?.throughSequence ?? 0;
 		return Promise.resolve({
 			channel: channel(found),
 			latestSequence: (this.#sequences.get(channelId) ?? 1) - 1,
-			snapshot: this.#snapshots.get(channelId)
+			snapshot: snap
 				? snapshot(
-					this.#snapshots.get(channelId)!,
+					snap,
 					lean && (this.#sidecars.get(channelId) ?? null) !== null,
 				)
 				: undefined,
-			updates: (this.#updates.get(channelId) ?? []).map(value => ({
-				...value,
-				update: bytes(value.update),
-			})),
+			updates: (this.#updates.get(channelId) ?? [])
+				.filter(value => value.sequence > through)
+				.map(value => ({
+					...value,
+					update: bytes(value.update),
+				})),
 			events: (this.#events.get(channelId) ?? []).map(value => ({
 				...value,
 				payload: json(value.payload),
@@ -1956,7 +1961,14 @@ export class MemoryStorage implements StorageAdapter {
 	async #catchUp(channelId: string, cursor: PreReadCursor, now: Date): Promise<CatchUpResult> {
 		let found = this.#channels.get(channelId);
 		if (!found) return { kind: "missing" };
-		let hasChatQueue = [...this.#chatQueue.values()].some(row => row.channelId === channelId);
+		let queued = [...this.#chatQueue.values()]
+			.filter(row => row.channelId === channelId)
+			.toSorted((a, b) =>
+				a.createdAt.getTime() - b.createdAt.getTime() || a.entryId.localeCompare(b.entryId)
+			)
+			.map(row => structuredClone(row));
+		let hasChatQueue = queued.length > 0;
+		let chatQueue = found.parentChannelId ? [] : queued;
 		let storedAgent = this.#agents.get(channelId) ? agent(this.#agents.get(channelId)!) : undefined;
 		if (storedAgent?.ownerSessionId) {
 			let owner = this.#sessions.get(storedAgent.ownerSessionId);
@@ -1969,7 +1981,7 @@ export class MemoryStorage implements StorageAdapter {
 		let fullFallback = async (): Promise<CatchUpResult> => {
 			let loaded = await this.#load(channelId, now, true);
 			if (!loaded) return { kind: "missing" };
-			return { kind: "full", loaded, hasChatQueue };
+			return { kind: "full", loaded, hasChatQueue, chatQueue };
 		};
 		if (
 			!snap || snap.epoch !== cursor.epoch
@@ -1985,6 +1997,7 @@ export class MemoryStorage implements StorageAdapter {
 				throughSequence: snap.throughSequence,
 				agent: storedAgent,
 				hasChatQueue,
+				chatQueue,
 			};
 		}
 		let rawSidecar = this.#sidecars.get(channelId) ?? null;
@@ -2003,8 +2016,11 @@ export class MemoryStorage implements StorageAdapter {
 				};
 			}
 		}
-		if (snap.throughSequence <= cursor.sequence) {
-			let updates = (this.#updates.get(channelId) ?? [])
+		let storedUpdates = this.#updates.get(channelId) ?? [];
+		let canDelta = snap.throughSequence <= cursor.sequence
+			|| storedUpdates.some(value => value.sequence <= cursor.sequence + 1);
+		if (canDelta) {
+			let updates = storedUpdates
 				.filter(value => value.sequence > cursor.sequence)
 				.map(value => ({ ...value, update: bytes(value.update) }));
 			return {
@@ -2019,9 +2035,10 @@ export class MemoryStorage implements StorageAdapter {
 				...(transcriptDelta ? { transcriptDelta } : {}),
 				agent: storedAgent,
 				hasChatQueue,
+				chatQueue,
 			};
 		}
-		let updates = (this.#updates.get(channelId) ?? [])
+		let updates = storedUpdates
 			.filter(value => value.sequence > snap.throughSequence)
 			.map(value => ({ ...value, update: bytes(value.update) }));
 		return {
@@ -2036,6 +2053,7 @@ export class MemoryStorage implements StorageAdapter {
 			...(transcriptDelta ? { transcriptDelta } : {}),
 			agent: storedAgent,
 			hasChatQueue,
+			chatQueue,
 		};
 	}
 
@@ -2211,12 +2229,15 @@ export class MemoryStorage implements StorageAdapter {
 			throw conflict(`checkpoint for channel ${input.channelId} is ahead of its journal`);
 		}
 		this.#snapshots.set(input.channelId, snapshot(input));
-		this.#updates.set(
-			input.channelId,
-			(this.#updates.get(input.channelId) ?? []).filter(
-				value => value.sequence > input.throughSequence,
-			),
-		);
+		let pruneThrough = input.throughSequence - CHECKPOINT_RETAIN_UPDATES;
+		if (pruneThrough > 0) {
+			this.#updates.set(
+				input.channelId,
+				(this.#updates.get(input.channelId) ?? []).filter(
+					value => value.sequence > pruneThrough,
+				),
+			);
+		}
 		return Promise.resolve();
 	}
 

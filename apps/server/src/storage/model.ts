@@ -1258,6 +1258,13 @@ export type TranscriptDelta = {
 	changed: TranscriptEntryRow[];
 };
 
+/**
+ * How many recent `channel_updates` rows behind a checkpoint's `throughSequence` storage retains so
+ * standby pre-reads can catch up via `delta` even after intermediate checkpoints advance past the
+ * pre-read cursor (2 × `CHECKPOINT_MAX_UPDATES`; cold loads still replay only `sequence > through`).
+ */
+export const CHECKPOINT_RETAIN_UPDATES = 200;
+
 /** Result of catching up a standby pre-read against storage in one consistent read. */
 export type CatchUpResult =
 	| { kind: "missing" }
@@ -1268,6 +1275,7 @@ export type CatchUpResult =
 		throughSequence: number;
 		agent: AgentState | undefined;
 		hasChatQueue: boolean;
+		chatQueue?: ChatQueueRow[];
 	}
 	| {
 		kind: "delta";
@@ -1281,6 +1289,7 @@ export type CatchUpResult =
 		transcriptDelta?: TranscriptDelta;
 		agent: AgentState | undefined;
 		hasChatQueue: boolean;
+		chatQueue?: ChatQueueRow[];
 	}
 	| {
 		kind: "checkpoint";
@@ -1294,11 +1303,13 @@ export type CatchUpResult =
 		transcriptDelta?: TranscriptDelta;
 		agent: AgentState | undefined;
 		hasChatQueue: boolean;
+		chatQueue?: ChatQueueRow[];
 	}
 	| {
 		kind: "full";
 		loaded: StoredChannel;
 		hasChatQueue: boolean;
+		chatQueue?: ChatQueueRow[];
 	};
 
 export type CommitChannel = {
