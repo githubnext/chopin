@@ -1,5 +1,6 @@
 import { registerImplementationRoutes } from "./tasks/routes";
-import { UNWRAPPED_FOR_MS } from "./auth/sealing";
+import { CredentialSealer, UNWRAPPED_FOR_MS } from "./auth/sealing";
+import { CredentialMoves } from "./auth/credential-moves";
 import { launchIssuers, registerIssuers } from "./machine-issuers";
 import { draftInstruction, draftRefusal } from "./tasks/draft";
 import { planningReadiness } from "./tasks/plan-graphs";
@@ -363,6 +364,8 @@ const SESSION_CLEANUP_MS = 5 * 60_000;
  * the read, no login is used after another process records its person's refusal.
  */
 const REFUSAL_RECHECK_MS = 15_000;
+/** How often the writer moves stored credentials off the forms an operator is retiring. */
+const CREDENTIAL_MOVE_EVERY_MS = 10 * 60_000;
 /** How often the writer asks GitHub again about the people whose refusal is pending. */
 const PENDING_SWEEP_MS = 5 * 60_000;
 /** How often this process looks whether the work resting on each login still runs (`sweepRests`). */
@@ -416,6 +419,8 @@ let pendingSweep: ReturnType<typeof setInterval> | undefined;
 let machineWaitSweep: ReturnType<typeof setInterval> | undefined;
 let settlingPending: Promise<void> | undefined;
 let recheckingRefusals: Promise<void> | undefined;
+let credentialMoveSweep: ReturnType<typeof setInterval> | undefined;
+let movingCredentials: Promise<unknown> | undefined;
 let restSweep: ReturnType<typeof setInterval> | undefined;
 let sweepingRests: Promise<void> | undefined;
 let cleaningSessions: Promise<void> | undefined;
@@ -3718,12 +3723,14 @@ function drain(graceful: boolean): Promise<void> {
 		if (refusalRecheck) clearInterval(refusalRecheck);
 		if (pendingSweep) clearInterval(pendingSweep);
 		if (machineWaitSweep) clearInterval(machineWaitSweep);
+		if (credentialMoveSweep) clearInterval(credentialMoveSweep);
 		if (recoveringResearch) await attempt(() => recoveringResearch!);
 		for (
 			let result of await Promise.allSettled([
 				cleaningSessions,
 				sweeping,
 				settlingPending,
+				movingCredentials,
 				// After the recheck under way, and every end it starts.
 				hostedAuth.sessions.refusalEnds(),
 			])
@@ -5971,6 +5978,42 @@ machineWaitSweep = setInterval(() => {
 		);
 	}
 }, MACHINE_WAIT_SWEEP_MS);
+/**
+ * Moves stored credentials off the forms an operator is retiring (`bun run credentials retire`), as
+ * the writer, every ten minutes: each store opens its own values for their records. A form new
+ * values are sealed under is read from one seal made ready, which is all a sealer of any kind needs.
+ */
+let credentialMoves = new CredentialMoves({
+	storage,
+	movers: {
+		"web_sessions.credential_ciphertext": value => hostedAuth.sessions.moveStored(value),
+		"web_sessions.held_ciphertext": value => hostedAuth.sessions.moveStored(value),
+		"revocations_owed.ciphertext": value => hostedAuth.sessions.moveStored(value),
+		...(repositoryStores
+			? {
+				"repository_logins.ciphertext": value => repositoryStores!.moveStored(value),
+			}
+			: {}),
+	},
+	target: async () =>
+		(await new CredentialSealer(
+			config.auth.encryptionKey,
+			"chopin:credential-form:v1",
+			config.auth.credentialVault,
+		).prepare()).form,
+	writer: () => writerLease.holds() && !draining,
+});
+credentialMoveSweep = setInterval(() => {
+	if (!writerLease.holds() || draining) return;
+	movingCredentials ??= credentialMoves.pass().catch(err => {
+		console.error(
+			"chopin: could not move stored credentials off the forms being retired -",
+			err instanceof Error ? err.message : String(err),
+		);
+	}).finally(() => {
+		movingCredentials = undefined;
+	});
+}, CREDENTIAL_MOVE_EVERY_MS);
 
 try {
 	// Before anything is served or attaches, with the lease renewing meanwhile: every login storage

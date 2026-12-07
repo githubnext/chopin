@@ -88,7 +88,6 @@ import type {
 	UserProject,
 	UserRecord,
 } from "../model";
-import type { SealedValue } from "./credential-forms";
 import type {
 	AiCredentialStore,
 	AiPlaceholderStore,
@@ -126,6 +125,7 @@ import type {
 	RepositoryLoginStore,
 	ResearchWorkspaceStore,
 	RevocationOwedStore,
+	SealedValue,
 	SessionStore,
 	StorageAdapter,
 	UserStore,
@@ -550,13 +550,40 @@ export class MemoryStorage implements StorageAdapter {
 			}
 		}
 		return found;
+	}, {
+		move: (value, bytes) => {
+			let same = (stored: Uint8Array) => Buffer.from(stored).equals(value.bytes);
+			if (value.column === "repository_logins.ciphertext") {
+				return this.#repositoryLogins.move(value.key, value.bytes, bytes);
+			}
+			if (value.column === "revocations_owed.ciphertext") {
+				let owed = this.#owed.get(value.key);
+				if (!owed || !same(owed.credentials.ciphertext)) return false;
+				owed.credentials = { ...owed.credentials, ciphertext: new Uint8Array(bytes) };
+				return true;
+			}
+			let login = this.#sessions.get(value.key);
+			let column = login?.signedOutAt
+				? "web_sessions.held_ciphertext"
+				: "web_sessions.credential_ciphertext";
+			if (!login?.credentials || column !== value.column || !same(login.credentials.ciphertext)) {
+				return false;
+			}
+			this.#sessions.set(value.key, {
+				...login,
+				credentials: { ...login.credentials, ciphertext: new Uint8Array(bytes) },
+			});
+			return true;
+		},
+		assertLease: lease => this.#assertLease(lease),
 	});
 	readonly credentialForms: CredentialFormStore = this.#forms;
-	readonly repositoryLogins: RepositoryLoginStore = new MemoryRepositoryLoginStore({
+	readonly #repositoryLogins = new MemoryRepositoryLoginStore({
 		assertLease: held => this.#assertLease(held),
 		machineExists: id => this.#machines.has(id),
 		admit: (bytes, kept) => this.#forms.admit(bytes, kept),
 	});
+	readonly repositoryLogins: RepositoryLoginStore = this.#repositoryLogins;
 	readonly #aiCredentials = new MemoryAiCredentialStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),
@@ -971,22 +998,33 @@ export class MemoryStorage implements StorageAdapter {
 	/** Revocations owed for ended logins, by login. */
 	#owed = new Map<string, OwedRevocation & { nextAt: Date; presentedAt?: Date }>();
 
+	/** `owed` as storage gives it out. */
+	#owedCopy(
+		{ nextAt: _, presentedAt: __, ...owed }: OwedRevocation & { nextAt: Date; presentedAt?: Date },
+	): OwedRevocation {
+		return {
+			...owed,
+			session: { ...owed.session },
+			credentials: {
+				...owed.credentials,
+				secretHash: bytes(owed.credentials.secretHash),
+				ciphertext: bytes(owed.credentials.ciphertext),
+			},
+			...(owed.presented ? { presented: bytes(owed.presented) } : {}),
+		};
+	}
+
 	readonly revocationsOwed: RevocationOwedStore = {
 		due: async (now, limit) =>
 			[...this.#owed.values()]
 				.filter(owed => owed.nextAt <= now)
 				.toSorted((a, b) => a.endedAt.getTime() - b.endedAt.getTime())
 				.slice(0, limit)
-				.map(({ nextAt: _, presentedAt: __, ...owed }) => ({
-					...owed,
-					session: { ...owed.session },
-					credentials: {
-						...owed.credentials,
-						secretHash: bytes(owed.credentials.secretHash),
-						ciphertext: bytes(owed.credentials.ciphertext),
-					},
-					...(owed.presented ? { presented: bytes(owed.presented) } : {}),
-				})),
+				.map(owed => this.#owedCopy(owed)),
+		get: async sessionId => {
+			let owed = this.#owed.get(sessionId);
+			return owed && this.#owedCopy(owed);
+		},
 		present: async (sessionId, revision, claim, lease, now, intent) => {
 			this.#assertLease(lease);
 			let owed = this.#owed.get(sessionId);

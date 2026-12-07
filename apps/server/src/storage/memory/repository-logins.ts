@@ -62,6 +62,16 @@ export class MemoryRepositoryLoginStore implements RepositoryLoginStore {
 		if (!kept || kept.revision !== revision) return false;
 		return this.#records.delete(role);
 	}
+	/**
+	 * Writes `bytes` in place of role `role`'s sealed login only while it is exactly `old`, changing
+	 * nothing else of it (`CredentialFormStore.move`). True where it wrote it.
+	 */
+	move(role: string, old: Uint8Array, bytes: Uint8Array): boolean {
+		let kept = this.#records.get(role);
+		if (!kept || !Buffer.from(kept.ciphertext).equals(old)) return false;
+		this.#records.set(role, { ...kept, ciphertext: new Uint8Array(bytes) });
+		return true;
+	}
 	async list() {
 		return [...this.#records.values()]
 			.sort((a, b) => a.role < b.role ? -1 : a.role > b.role ? 1 : 0)

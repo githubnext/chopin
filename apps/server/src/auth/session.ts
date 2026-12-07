@@ -17,7 +17,8 @@ import { KeyVaultHold } from "./key-vault-hold";
 import type { HoldPlace } from "./key-vault-hold";
 
 import type { GitHubTokenGrant } from "../github/client";
-import type { CustodyIntent, OwedRevocation, StorageAdapter } from "../storage/port";
+import type { CustodyIntent, OwedRevocation, SealedValue, StorageAdapter } from "../storage/port";
+import type { MoveOutcome } from "./credential-moves";
 import type { CredentialVault, PreparedSeal } from "./sealing";
 import type {
 	Lease,
@@ -4184,6 +4185,48 @@ export class Sessions {
 				held.revoking = false;
 			}
 		};
+	}
+
+	/**
+	 * Moves `value`, a login's sealed credentials as storage keeps them, or as it owes their
+	 * revocation, to the form new ones are sealed under now (`CredentialMoves`): opened for its
+	 * record, as whichever origin this deployment answers at sealed them, sealed afresh for the same,
+	 * and written in their place only while storage still holds exactly the bytes opened
+	 * (`CredentialFormStore.move`), which leaves its revision and any claim as they are. A write that
+	 * landed first stands (`lost`), and the next pass reads it again. Throws where Key Vault can't
+	 * open or seal them now.
+	 */
+	async moveStored(
+		value: SealedValue & {
+			column:
+				| "web_sessions.credential_ciphertext"
+				| "web_sessions.held_ciphertext"
+				| "revocations_owed.ciphertext";
+		},
+	): Promise<MoveOutcome> {
+		let read = value.column === "revocations_owed.ciphertext"
+			? await this.#storage.revocationsOwed.get(value.key)
+			: await this.#storage.sessions.get(value.key, this.#clock());
+		if (!read?.credentials) return "gone";
+		if (!equal(read.credentials.ciphertext, value.bytes)) return "lost";
+		let session = "session" in read ? read.session : read;
+		let { secretHash, revision } = read.credentials;
+		let scope = this.#options.persistence!;
+		for (let origin of [scope.origin, ...scope.previousOrigins ?? []]) {
+			let aad = this.#aad(session, secretHash, revision, origin);
+			let payload: unknown;
+			try {
+				payload = await this.#sealer!.open(aad, value.bytes);
+			} catch (err) {
+				if (err instanceof StorageError && err.failure === "unavailable") throw err;
+				continue;
+			}
+			let bytes = await this.#sealer!.seal(aad, payload);
+			return await this.#storage.credentialForms.move(value, bytes, this.#fence())
+				? "moved"
+				: "lost";
+		}
+		return "unopenable";
 	}
 
 	/**

@@ -277,6 +277,20 @@ export type SealedColumn =
 	| "machine_databases.ciphertext"
 	| "machine_databases.candidate_ciphertext";
 
+/**
+ * The columns whose values the job that moves stored credentials (`CredentialMoves`) writes with
+ * `CredentialFormStore.move`. AI credentials are moved by their own store, which keeps their
+ * account binding, and the machine columns, which nothing seals today, never move.
+ */
+export type MovableColumn =
+	| "web_sessions.credential_ciphertext"
+	| "web_sessions.held_ciphertext"
+	| "revocations_owed.ciphertext"
+	| "repository_logins.ciphertext";
+
+/** A sealed value storage keeps: its column, its row's key, and its bytes. */
+export type SealedValue = { column: SealedColumn; key: string; bytes: Uint8Array };
+
 /** How many of a column's values the census found, with the keys of the first of their rows. */
 export type CensusCount = { column: SealedColumn; count: number; rows: string[] };
 
@@ -372,6 +386,29 @@ export interface CredentialFormStore {
 	quiesced(): Promise<{ resolved: number } | { untagged: UntaggedConnection[] }>;
 	/** Ends `form`'s retirement, and lifts its fence: as an operator gives it up. */
 	unretire(form: CredentialForm): Promise<void>;
+	/** Every form whose retirement has begun (`retire`) and not been given up, the earliest first. */
+	retiring(): Promise<CredentialForm[]>;
+	/**
+	 * Up to `limit` values of `column` sealed under a form one of `forms` covers (`kv:*`, every Key
+	 * Vault form), with row keys after `after`, in key order: what the job that moves stored
+	 * credentials reads (`CredentialMoves`).
+	 */
+	unmoved(
+		column: SealedColumn,
+		forms: readonly CredentialForm[],
+		after: string | undefined,
+		limit: number,
+	): Promise<SealedValue[]>;
+	/**
+	 * Writes `bytes`, what `value` holds sealed again under another form, in its place, only while its
+	 * column still holds exactly `value.bytes`, and changes nothing else of its row: a write that
+	 * landed meanwhile stands. With `lease`, only while it is held. True where it wrote it.
+	 */
+	move(
+		value: SealedValue & { column: MovableColumn },
+		bytes: Uint8Array,
+		lease?: Lease,
+	): Promise<boolean>;
 }
 
 /** The revocations owed for ended logins (`OwedRevocation`), worked through by the writer. */
@@ -433,6 +470,8 @@ export interface RevocationOwedStore {
 	): Promise<boolean>;
 	/** Puts `sessionId` off until `nextAt`, counting the attempt that failed. Under the writer lease. */
 	failed(sessionId: string, nextAt: Date, lease: Lease): Promise<void>;
+	/** What is owed for `sessionId`'s ended login, if anything. */
+	get(sessionId: string): Promise<OwedRevocation | undefined>;
 	/**
 	 * What was owed for `sessionId` as `covered` describes it, the `revision` of its credentials with
 	 * `claim` (none where undefined), is revoked, or nothing is left of it to revoke: removed only

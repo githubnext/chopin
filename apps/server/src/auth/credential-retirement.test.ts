@@ -4,8 +4,10 @@ import { keyVaultKeyId } from "../azure/key-vault";
 import { GitHubTokenError } from "../github/client";
 import { credentialForm } from "../storage/credential-forms";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { CredentialMoves } from "./credential-moves";
 import { KeyVaultHold } from "./key-vault-hold";
-import { Sessions, SignInUnsettled } from "./session";
+import { CredentialSealer } from "./sealing";
+import { plannerWork, Sessions, SignInUnsettled } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { Lease } from "../storage/model";
@@ -119,6 +121,7 @@ async function world() {
 			...(lease ? { lease: () => lease } : {}),
 		});
 	return {
+		key,
 		state,
 		storage,
 		github,
@@ -571,5 +574,197 @@ describe("a sign-in's grant, while its form is retired", () => {
 		expect(github.revoked).toEqual([]);
 		let [record] = await storage.credentialForms.custody();
 		expect([record?.attempt, record?.unknownAt instanceof Date]).toEqual([unsettled.attempt, true]);
+	});
+});
+
+describe("the job that moves stored credentials off a form being retired", () => {
+	/** The job, moving a process's logins as `sessions` opens them, its log kept in `lines`. */
+	function mover(
+		storage: MemoryStorage,
+		sessions: Sessions,
+		key: CredentialVault["key"],
+		writer = () => true,
+	) {
+		let lines: string[] = [];
+		let sealer = new CredentialSealer(persistence.key, "chopin:test-target:v1", {
+			key,
+			seal: "key-vault",
+		});
+		let job = new CredentialMoves({
+			storage,
+			movers: {
+				"web_sessions.credential_ciphertext": value => sessions.moveStored(value),
+				"web_sessions.held_ciphertext": value => sessions.moveStored(value),
+				"revocations_owed.ciphertext": value => sessions.moveStored(value),
+			},
+			target: async () => (await sealer.prepare()).form,
+			writer,
+			log: line => lines.push(line),
+		});
+		return { job, lines };
+	}
+
+	/** A sign-in, one signed out while a Planner turn rests on it, and one whose revocation is owed. */
+	async function logins(storage: MemoryStorage, sessions: Sessions, github: GitHubTokens) {
+		let live = await sessions.issue("U_test", github.grant("live"));
+		let kept = await sessions.issue("U_test", github.grant("kept"));
+		let cookie = (issued: { cookie: string }) =>
+			new Request(`${persistence.origin}/api/session`, {
+				headers: { cookie: issued.cookie.split(";", 1)[0]! },
+			});
+		expect(await sessions.rest(kept.id, plannerWork("D_planning"), { session: "S_1", turn: "T_1" }))
+			.toBe(true);
+		await sessions.revoke(cookie(kept));
+		// Another process ended one, and storage owes its grant's revocation.
+		let ended = await sessions.issue("U_test", github.grant("ended"));
+		expect(await storage.sessions.delete(ended.id)).toBe(true);
+		expect(await storage.revocationsOwed.get(ended.id)).toBeDefined();
+		return { live, kept, ended };
+	}
+
+	it("moves every login's credentials, held or owed, to the newest version, so the census certifies the retired one, and each still opens", async () => {
+		let { key, state, storage, github, process } = await world();
+		let sessions = process(new KeyVaultHold());
+		let { live, ended } = await logins(storage, sessions, github);
+		let before = await storage.sessions.get(live.id, new Date("2026-08-13T12:00:00.000Z"));
+		// An operator adds a key version and retires the one these were sealed under.
+		state.current = V2;
+		await storage.credentialForms.retire(RETIRED);
+		let { job, lines } = mover(storage, sessions, key);
+		let pass = await job.pass();
+		expect(pass.columns).toEqual({
+			"web_sessions.credential_ciphertext": { moved: 1 },
+			"web_sessions.held_ciphertext": { moved: 1 },
+			"revocations_owed.ciphertext": { moved: 1 },
+		});
+		expect(pass.target).toBe(`kv:${KEY}/${V2}`);
+		expect(lines).toEqual([
+			`[credentials] moved 3 stored credentials off ${RETIRED} to kv:${KEY}/${V2}.`,
+		]);
+		let after = await storage.sessions.get(live.id, new Date("2026-08-13T12:00:00.000Z"));
+		expect(credentialForm(after!.credentials!.ciphertext)).toBe(`kv:${KEY}/${V2}`);
+		expect(after!.credentials!.revision).toBe(before!.credentials!.revision);
+		expect("fencedAt" in await storage.credentialForms.fence(RETIRED)).toBe(true);
+		let census = await storage.credentialForms.census(RETIRED);
+		expect([census.sealed, census.unknown, census.custody]).toEqual([[], [], []]);
+		// A process that takes over opens both, and the kept one still serves its turn only.
+		let lease = (await storage.leases.acquire("writer", "next", 60_000))!;
+		let next = process(new KeyVaultHold(), lease);
+		expect(await next.restoreSealed()).toBe(2);
+		expect((await next.resolve(live.id))?.access.token).toBe("ghu_live");
+		expect((await next.forWork("U_test", { document: "D_planning", session: "S_1" }))?.access.token)
+			.toBe("ghu_live");
+		// And what is owed is revoked with the grant it holds.
+		expect(await next.revokeOwed()).toBe(1);
+		expect(github.revoked).toContain("ghu_ended");
+		expect(await storage.revocationsOwed.get(ended.id)).toBeUndefined();
+	});
+
+	it("moves nothing while no form is being retired, so earlier credentials stay as they are", async () => {
+		let { key, state, storage, github, process } = await world();
+		let sessions = process(new KeyVaultHold());
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		state.current = V2;
+		let { job, lines } = mover(storage, sessions, key);
+		expect(await job.pass()).toEqual({ retiring: [], columns: {} });
+		expect(lines).toEqual([]);
+		let stored = await storage.sessions.get(issued.id, new Date("2026-08-13T12:00:00.000Z"));
+		expect(credentialForm(stored!.credentials!.ciphertext)).toBe(RETIRED);
+	});
+
+	it("leaves a renewal that lands first as it stored it, and a renewal it moves under stores its successor over the moved bytes", async () => {
+		let { key, state, storage, github, process, advance } = await world();
+		let sessions = process(new KeyVaultHold());
+		let first = await sessions.issue("U_test", github.grant("first"));
+		await sessions.issue("U_test", github.grant("second"));
+		state.current = V2;
+		await storage.credentialForms.retire(RETIRED);
+		advance(8 * 60 * 60_000 - 4 * 60_000);
+		let { job } = mover(storage, sessions, key);
+		// The first login renews while the job is about to write it: the renewal stands.
+		let move = storage.credentialForms.move.bind(storage.credentialForms);
+		storage.credentialForms.move = async (value, bytes, lease) => {
+			storage.credentialForms.move = move;
+			expect((await sessions.resolve(first.id))?.access.token).toBe("ghu_rotated_1");
+			return move(value, bytes, lease);
+		};
+		let pass = await job.pass();
+		expect(pass.columns["web_sessions.credential_ciphertext"]).toEqual({ lost: 1, moved: 1 });
+		let stored = await storage.sessions.get(first.id, new Date("2026-08-13T20:00:00.000Z"));
+		expect(stored?.credentials?.revision).toBe(2);
+		// The second renews while GitHub is asked, and a pass moves it meanwhile: its successor stores.
+		await storage.credentialForms.unretire(RETIRED);
+		state.current = V1;
+		let again = await sessions.issue("U_test", github.grant("third"));
+		state.current = V2;
+		await storage.credentialForms.retire(RETIRED);
+		advance(8 * 60 * 60_000 - 4 * 60_000);
+		github.whileAsked = async () => {
+			github.whileAsked = async () => {};
+			expect((await job.pass()).columns["web_sessions.credential_ciphertext"]).toEqual({
+				moved: 1,
+			});
+		};
+		expect((await sessions.resolve(again.id))?.access.token).toBe("ghu_rotated_2");
+		let renewed = await storage.sessions.get(again.id, new Date("2026-08-14T04:00:00.000Z"));
+		expect(renewed?.credentials?.revision).toBe(2);
+		let next = process(new KeyVaultHold());
+		expect(await next.restoreSealed()).toBe(3);
+		expect((await next.resolve(again.id))?.access.token).toBe("ghu_rotated_2");
+		expect(credentialForm(renewed!.credentials!.ciphertext)).toBe(`kv:${KEY}/${V2}`);
+	});
+
+	it("stops, having moved nothing, where Key Vault doesn't answer, where new credentials are sealed under a form being retired, or once its process isn't the writer", async () => {
+		let { key, state, storage, github, process } = await world();
+		let sessions = process(new KeyVaultHold());
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		state.current = V2;
+		await storage.credentialForms.retire(RETIRED);
+		state.up = false;
+		let { job, lines } = mover(storage, sessions, key);
+		expect((await job.pass()).stopped).toBe("key-vault");
+		state.up = true;
+		await storage.credentialForms.retire("kv:*");
+		expect((await job.pass()).stopped).toBe("target-retiring");
+		await storage.credentialForms.unretire("kv:*");
+		let writer = false;
+		expect((await mover(storage, sessions, key, () => writer).job.pass()).stopped).toBe("writer");
+		expect(lines[0]).toBe(
+			`[credentials] moved 0 stored credentials off ${RETIRED}; stopped: Key Vault didn't answer; the next pass tries again.`,
+		);
+		expect(lines[1]).toEndWith(
+			`to kv:${KEY}/${V2}; stopped: new credentials are sealed under a form being retired, so there is nowhere to move them; set CREDENTIAL_SEAL, or the key version, to a form that isn't being retired.`,
+		);
+		expect(lines).toHaveLength(2);
+		let stored = await storage.sessions.get(issued.id, new Date("2026-08-13T12:00:00.000Z"));
+		expect(credentialForm(stored!.credentials!.ciphertext)).toBe(RETIRED);
+		expect((await storage.credentialForms.census(RETIRED)).sealed).toEqual([{
+			column: "web_sessions.credential_ciphertext",
+			count: 1,
+			rows: [issued.id],
+		}]);
+	});
+
+	it("leaves a login this deployment can't open where it is, and says so, so the census still names it", async () => {
+		let { key, state, storage, github, process } = await world();
+		let theirs = new Sessions(storage, true, () => new Date("2026-08-13T12:00:00.000Z"), {
+			persistence: {
+				...persistence,
+				key: new Uint8Array(32).fill(9),
+				vault: { key, seal: "key-vault" },
+			},
+		});
+		let foreign = await theirs.issue("U_test", github.grant("theirs"));
+		let sessions = process(new KeyVaultHold());
+		state.current = V2;
+		await storage.credentialForms.retire(RETIRED);
+		let { job, lines } = mover(storage, sessions, key);
+		expect((await job.pass()).columns).toEqual({
+			"web_sessions.credential_ciphertext": { unopenable: 1 },
+		});
+		expect(lines).toEqual([
+			`[credentials] moved 0 stored credentials off ${RETIRED} to kv:${KEY}/${V2}; left 1 this deployment can't open.`,
+		]);
+		expect((await storage.credentialForms.census(RETIRED)).sealed[0]?.rows).toEqual([foreign.id]);
 	});
 });

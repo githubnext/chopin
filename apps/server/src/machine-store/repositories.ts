@@ -8,7 +8,8 @@ import type { CredentialVault } from "../auth/sealing";
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 import type { MachineMay } from "../experiments/machine-may";
 import type { Lease, RepositoryLoginSlot, StoredRepositoryLogin } from "../storage/model";
-import type { StorageAdapter } from "../storage/port";
+import type { SealedValue, StorageAdapter } from "../storage/port";
+import type { MoveOutcome } from "../auth/credential-moves";
 import type { MachineStoreServer } from "./server";
 
 const CONTEXT = "chopin:repository-login:v1";
@@ -282,6 +283,34 @@ export class RepositoryStores {
 
 	#aad(role: string) {
 		return JSON.stringify([CONTEXT, role]);
+	}
+
+	/**
+	 * Moves `value`, a launch's login as storage keeps it, to the form new ones are sealed under now
+	 * (`CredentialMoves`): opened for its role, sealed afresh for the same, and written in its place
+	 * only while storage still holds exactly the bytes opened (`CredentialFormStore.move`). A write
+	 * that landed first stands (`lost`), and the next pass reads it again. Throws where Key Vault
+	 * can't open or seal it now.
+	 */
+	async moveStored(
+		value: SealedValue & { column: "repository_logins.ciphertext" },
+	): Promise<MoveOutcome> {
+		let storage = this.#options.storage;
+		let record = await storage.repositoryLogins.get(value.key);
+		if (!record) return "gone";
+		if (!Buffer.from(record.ciphertext).equals(value.bytes)) return "lost";
+		let aad = this.#aad(record.role);
+		let payload: unknown;
+		try {
+			payload = await this.#sealer.open(aad, value.bytes);
+		} catch (err) {
+			if (err instanceof StorageError && err.failure === "unavailable") throw err;
+			return "unopenable";
+		}
+		let bytes = await this.#sealer.seal(aad, payload);
+		return await storage.credentialForms.move(value, bytes, this.#options.lease())
+			? "moved"
+			: "lost";
 	}
 
 	/** Whether storage still keeps `record`'s login live, for its machine, with its password. */

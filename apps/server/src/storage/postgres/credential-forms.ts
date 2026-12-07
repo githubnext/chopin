@@ -1,6 +1,7 @@
 import { conflict } from "../errors";
 
-import type { SQL } from "bun";
+import type { SQL, TransactionSQL } from "bun";
+import type { Lease } from "../model";
 import type {
 	CensusCount,
 	CredentialCensus,
@@ -9,7 +10,9 @@ import type {
 	CustodyIntent,
 	CustodyRecord,
 	LegacyClaim,
+	MovableColumn,
 	SealedColumn,
+	SealedValue,
 	UntaggedConnection,
 } from "../port";
 
@@ -172,6 +175,7 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 	constructor(
 		private sql: SQL,
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
+		private assertLease: (transaction: TransactionSQL, lease: Lease) => Promise<void>,
 	) {}
 
 	intend(intent: CustodyIntent) {
@@ -385,6 +389,59 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 	}
 
 	/** Every other connection to this database, as this role, that isn't this release's. */
+	retiring() {
+		return this.run("read which credential forms are being retired", async () => {
+			let rows = await this.sql<{ form: string }[]>`
+				SELECT form FROM credential_retirements ORDER BY started_at, form
+			`;
+			return rows.map(row => row.form);
+		});
+	}
+
+	unmoved(
+		column: SealedColumn,
+		forms: readonly CredentialForm[],
+		after: string | undefined,
+		limit: number,
+	) {
+		let { table, key, column: name } = COLUMNS[column];
+		return this.run("read stored credentials to move", async () => {
+			let rows = await this.sql.unsafe(
+				`SELECT ${key} AS key, ${name} AS bytes FROM ${table}
+				WHERE ${name} IS NOT NULL
+					AND (credential_form(${name}) = ANY($1::text[])
+						OR ('kv:*' = ANY($1::text[]) AND credential_form(${name}) LIKE 'kv:%'))
+					AND ($2::text IS NULL OR ${key} > $2::text)
+				ORDER BY ${key}
+				LIMIT $3`,
+				[[...forms], after ?? null, limit],
+			) as { key: string; bytes: Uint8Array }[];
+			return rows.map((row): SealedValue => ({
+				column,
+				key: row.key,
+				bytes: new Uint8Array(row.bytes),
+			}));
+		});
+	}
+
+	move(value: SealedValue & { column: MovableColumn }, bytes: Uint8Array, lease?: Lease) {
+		let { table, key, column } = COLUMNS[value.column];
+		return this.run(
+			"move a stored credential to another form",
+			() =>
+				this.sql.begin(async transaction => {
+					if (lease) await this.assertLease(transaction, lease);
+					// That column alone, and only while it holds the very bytes read: the trigger of migration
+					// 115 refuses it where its new form is fenced, and `presented` is left as it is.
+					let rows = await transaction.unsafe(
+						`UPDATE ${table} SET ${column} = $1 WHERE ${key} = $2 AND ${column} = $3 RETURNING 1`,
+						[bytes, value.key, value.bytes],
+					);
+					return rows.length > 0;
+				}),
+		);
+	}
+
 	async #untagged(sql: SQL): Promise<UntaggedConnection[]> {
 		let rows = await sql<ConnectionRow[]>`
 			SELECT pid, application_name AS "applicationName", client_addr::text AS client,

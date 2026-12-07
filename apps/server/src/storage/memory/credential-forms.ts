@@ -1,6 +1,7 @@
 import { coveredBy, credentialForm } from "../credential-forms";
 import { conflict, CredentialFormFenced } from "../errors";
 
+import type { Lease } from "../model";
 import type {
 	CensusCount,
 	CredentialCensus,
@@ -8,7 +9,9 @@ import type {
 	CredentialFormStore,
 	CustodyIntent,
 	CustodyRecord,
+	MovableColumn,
 	SealedColumn,
+	SealedValue,
 } from "../port";
 
 /** How many row keys a census names for each column, as PostgreSQL's does. */
@@ -25,9 +28,6 @@ function inUse(values: readonly SealedValue[]): { form: CredentialForm; count: n
 		.toSorted((a, b) => b.count - a.count || (a.form < b.form ? -1 : 1));
 }
 
-/** A sealed value storage keeps, where it keeps it. */
-export type SealedValue = { column: SealedColumn; key: string; bytes: Uint8Array };
-
 /**
  * Retirements, fences and custody records for storage kept in one process: every write happens
  * one at a time, so a fence orders against each write without a lock, and only this release's
@@ -38,7 +38,17 @@ export class MemoryCredentialFormStore implements CredentialFormStore {
 	readonly #retirements = new Map<CredentialForm, Date>();
 	readonly #custody = new Map<string, CustodyRecord>();
 
-	constructor(private sealed: () => Promise<Iterable<SealedValue>>) {}
+	constructor(
+		private sealed: () => Promise<Iterable<SealedValue>>,
+		private deps: {
+			/**
+			 * Writes `bytes` in place of `value` only while its column holds exactly `value.bytes`,
+			 * changing nothing else of its row (`move`). True where it wrote it.
+			 */
+			move: (value: SealedValue & { column: MovableColumn }, bytes: Uint8Array) => boolean;
+			assertLease: (lease: Lease) => void;
+		},
+	) {}
 
 	/**
 	 * Throws `CredentialFormFenced` where `bytes`, a value about to be written, is sealed under a
@@ -166,5 +176,34 @@ export class MemoryCredentialFormStore implements CredentialFormStore {
 	async unretire(form: CredentialForm) {
 		this.#fences.delete(form);
 		this.#retirements.delete(form);
+	}
+
+	async retiring() {
+		return [...this.#retirements].toSorted((a, b) =>
+			a[1].getTime() - b[1].getTime() || (a[0] < b[0] ? -1 : 1)
+		).map(([form]) => form);
+	}
+
+	async unmoved(
+		column: SealedColumn,
+		forms: readonly CredentialForm[],
+		after: string | undefined,
+		limit: number,
+	) {
+		return [...await this.sealed()]
+			.filter(value =>
+				value.column === column && (after === undefined || value.key > after)
+				&& forms.some(form => coveredBy(credentialForm(value.bytes), form))
+			)
+			.toSorted((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+			.slice(0, limit)
+			.map(value => ({ ...value, bytes: new Uint8Array(value.bytes) }));
+	}
+
+	async move(value: SealedValue & { column: MovableColumn }, bytes: Uint8Array, lease?: Lease) {
+		if (lease) this.deps.assertLease(lease);
+		// Refused where its form is fenced, as every write of a sealed value is.
+		this.#refuse(credentialForm(bytes));
+		return this.deps.move(value, bytes);
 	}
 }
