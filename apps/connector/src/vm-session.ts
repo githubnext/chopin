@@ -5,7 +5,7 @@ import { writeOwn } from "./ai-agent";
 import { GuestAgent, GuestChannelError, GuestLauncher } from "./guest-channel";
 import { credentialFolder, GUEST_AGENT_PORT, LAUNCHER_PORT } from "./guest-protocol";
 import { later } from "./background";
-import { imageHelperReply } from "./pool-image-helper";
+import { imageHelperReply, plainCode } from "./pool-image-helper";
 import { launchSecrets, type Proxy, PROXY_USER, startProxy } from "./sandbox-proxy";
 
 /**
@@ -902,6 +902,30 @@ function proxyAddress(proxy: string): { host: string; port: number } | undefined
 			&& port <= 65_535
 		? { host, port }
 		: undefined;
+}
+
+/**
+ * Has the helper replace the fence on machine `imageId`'s slot with its usual rules, so its guest may
+ * reach its own proxy and nothing else: only once Chopin said the guest may have the network
+ * (`awaitPlannerFence`). Anything but the helper's answer that it did throws `VmRefused` with the
+ * helper's code, and the machine stays fenced.
+ */
+export async function openEgress(helper: string, imageId: string, signal: AbortSignal) {
+	if (!LAUNCH_ID.test(imageId)) {
+		throw new VmRefused("malformed", "A guest machine needs a plain image id.");
+	}
+	let reply = await imageHelperReply(helper, { op: "open-egress", imageId }, signal).catch(
+		() => undefined,
+	);
+	if (reply?.ok === true && reply.op === "open-egress") return;
+	throw new VmRefused(
+		!reply
+			? "helper-unreachable"
+			: reply.ok === false && reply.op === "open-egress"
+			? plainCode(reply.code)
+			: "malformed",
+		"The pool image helper didn't let the guest machine reach its proxy, so it stays without a network.",
+	);
 }
 
 /**
