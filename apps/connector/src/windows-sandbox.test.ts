@@ -122,7 +122,7 @@ function fakeSessions(
 				stdin: null,
 				stdout: new PassThrough(),
 				stderr: new PassThrough(),
-				pid: 1,
+				pid: 9_999_999,
 				exitCode: null as number | null,
 				signalCode: null,
 				kill: () => {

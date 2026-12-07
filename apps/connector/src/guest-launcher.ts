@@ -24,6 +24,7 @@ import { createServer, type Server } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import type { Duplex } from "node:stream";
 import { background, later } from "./background";
+import { signalProcessGroup } from "./processes";
 import {
 	BadRequest,
 	credentialFolder,
@@ -272,11 +273,7 @@ export const linuxPlatform: LaunchPlatform = {
 		return child;
 	},
 	signal(_id, child, signal) {
-		try {
-			process.kill(-child.pid!, signal);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-		}
+		signalProcessGroup(child.pid, signal);
 	},
 	release: async () => {},
 	credentials: true,

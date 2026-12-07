@@ -11,6 +11,7 @@ import { retryAtAfter } from "@chopin/protocol/provider-wait";
 import type { FailureFacts } from "@chopin/protocol/agent-failure";
 import { buildLevel, buildModel, modelWords } from "./build-model";
 import { PROCESSES, stopBackend } from "./planner";
+import { signalProcessGroup } from "./processes";
 import type { GuestRepository } from "./launch-spec";
 import { type NoRoom, type OutOfMemory, type Sandbox, spawnIn } from "./sandbox";
 import { type LaunchLines, launchLines } from "./launch-lines";
@@ -207,8 +208,9 @@ function startAgent(
 	});
 	let kill = (signal: NodeJS.Signals = "SIGTERM") => {
 		try {
-			if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signal);
-			// A launch in a Windows session ends with its session.
+			if (process.platform !== "win32" && child.pid !== undefined) {
+				signalProcessGroup(child.pid, signal);
+			} // A launch in a Windows session ends with its session.
 			else if (child.stopSession) {
 				background(
 					"stop an agent's session",
