@@ -162,11 +162,20 @@ export function readSnapshotSecret(path: string, setting: string): Uint8Array {
  * The key that wraps documents' snapshot data keys, whose setting turns snapshot encryption on:
  * SNAPSHOT_KEY_VAULT_KEY's Key Vault key, or the secret in SNAPSHOT_KEY_FILE (and
  * SNAPSHOT_PREVIOUS_KEY_FILE's, while a rotation rewraps), exactly one of the two. None, and
- * encryption off, where neither is set.
+ * encryption off, where neither is set. One set but blank is refused, never read as unset: the key is
+ * the only thing that turns encryption on, so a deployment that rendered it empty would otherwise
+ * start without encryption.
  */
 export function snapshotKeyWrapper(
 	env: Record<string, string | undefined>,
 ): SnapshotKeyWrapper | undefined {
+	for (let name of ["SNAPSHOT_KEY_VAULT_KEY", "SNAPSHOT_KEY_FILE"]) {
+		if (env[name] !== undefined && !env[name]!.trim()) {
+			throw new Error(
+				`${name} is set but empty. Unset it to leave snapshot encryption off, or set it to the wrapping key`,
+			);
+		}
+	}
 	let vault = env.SNAPSHOT_KEY_VAULT_KEY?.trim();
 	let file = env.SNAPSHOT_KEY_FILE?.trim();
 	let previous = env.SNAPSHOT_PREVIOUS_KEY_FILE?.trim();

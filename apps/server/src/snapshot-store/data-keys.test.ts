@@ -122,6 +122,14 @@ describe("the settings", () => {
 			let vault = "https://v.vault.azure.net/keys/k";
 			// No wrapping key: encryption is off.
 			expect(snapshotKeyWrapper({})).toBeUndefined();
+			// One set but blank, as a deployment that rendered it empty would: refused, never off.
+			for (let name of ["SNAPSHOT_KEY_VAULT_KEY", "SNAPSHOT_KEY_FILE"]) {
+				for (let blank of ["", "  \t"]) {
+					expect(() => snapshotKeyWrapper({ [name]: blank })).toThrow(
+						`${name} is set but empty. Unset it to leave snapshot encryption off, or set it to the wrapping key`,
+					);
+				}
+			}
 			// A wrapping key alone turns it on.
 			expect(snapshotKeyWrapper({ SNAPSHOT_KEY_FILE: file })).toBeDefined();
 			expect(snapshotKeyWrapper({ SNAPSHOT_KEY_VAULT_KEY: vault })).toBeDefined();
