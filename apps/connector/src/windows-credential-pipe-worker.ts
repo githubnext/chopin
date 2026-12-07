@@ -530,7 +530,12 @@ async function run(wake: number) {
 		// Answering makes replacements, which a reader may reach at once too.
 		for (let instance = serveNow.shift(); instance; instance = serveNow.shift()) answer(instance);
 		for (let pipe of pipes.values()) fill(pipe);
-		if (serveNow.length) continue;
+		// Readers that came at once are served first, but never ahead of the launcher's work: the
+		// thread's event loop takes a remove or close in between.
+		if (serveNow.length) {
+			await Bun.sleep(0);
+			continue;
+		}
 		// A pipe whose last instance held its name too long: its launch ends, its name still held.
 		let kept = [...pipes.values()].filter(pipe => pipe.kept.length);
 		for (let pipe of kept) {

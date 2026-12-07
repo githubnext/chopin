@@ -823,6 +823,29 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		expect(log.some(line => line.endsWith(" closed"))).toBe(true);
 	});
 
+	test("a launch whose start failed, letting its account go, gets no credentials for the account its next start makes", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, {
+			watch: { status: true, echo: true, session: 3 },
+			fail: { step: "start" },
+		});
+		await client.put("planner-1", "planner", data("token"));
+		expect((await client.start("planner-1", sh("true")).catch(error => error)).refusal).toBe(
+			"spawn-failed",
+		);
+		// Its pipes were made for the account that start let go: neither a start nor a put of it
+		// goes on with another account.
+		let started = await client.start("planner-1", sh("true")).catch(error => error);
+		expect(started.refusal).toBe("ended");
+		expect(started.message).toContain("forget it and launch it anew");
+		let put = await client.put("planner-1", "github", data("g")).catch(error => error);
+		expect(put.refusal).toBe("ended");
+		expect(log.some(line => line.startsWith("exec "))).toBe(false);
+		// Forgotten, its id is done; a new launch gets credentials of its own.
+		await client.forget("planner-1");
+		await client.put("planner-2", "planner", data("token"));
+	});
+
 	test("a launch's credentials serve its session before its process runs", async () => {
 		let log: Log = [];
 		let { client } = await windowsLauncher(log, {
