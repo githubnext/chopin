@@ -196,6 +196,51 @@ describe("an unused document's Planner stop, racing a turn", () => {
 		60_000,
 	);
 
+	it(
+		"doesn't offer the Planner whose stop completed while the poll read the channels it may offer",
+		async () => {
+			let env = await poolServer({ snapshotImages: true });
+			try {
+				let { machine } = await plannerAndBuild(env);
+				// The poll reads the channels it may offer together, and that read is slow.
+				let channels = env.storage.channels;
+				let getMany = channels.getMany.bind(channels);
+				let reached!: () => void;
+				let held = new Promise<void>(resolve => {
+					reached = resolve;
+				});
+				let release!: () => void;
+				let gate = new Promise<void>(resolve => {
+					release = resolve;
+				});
+				let armed = true;
+				channels.getMany = (async (ids: readonly string[]) => {
+					if (
+						armed && ids.includes(env.channel.id)
+						&& (new Error().stack ?? "").includes("plannerDocuments")
+					) {
+						armed = false;
+						reached();
+						await gate;
+					}
+					return getMany(ids);
+				}) as never;
+				let polled = machine.poll([], 5_000);
+				await held;
+				// Meanwhile the document goes unused, and its stop withdraws the Planner's copy and ends.
+				env.advance(IDLE_MS + 1_000);
+				await env.runtime.sweep();
+				release();
+				let answer = await polled;
+				expect(answer.planners ?? []).toEqual([]);
+				expect(answer.stopped?.[env.channel.id]).toEqual(expect.any(String));
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
 	for (let timing of ["during-withdrawal", "after-withdrawal"] as const) {
 		it(
 			`doesn't offer the Planner in a poll whose answer was being read (${timing}), and says why it stopped`,

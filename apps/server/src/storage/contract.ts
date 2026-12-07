@@ -1,4 +1,5 @@
 import { researchWorkspace } from "./research-inline-contract-fixtures";
+import { channelBatchContract } from "./channel-batch-contract";
 import { childChannelContract } from "./child-channel-contract";
 import { createdFromContract } from "./created-from-contract";
 import { experimentContract } from "./experiment-contract";
@@ -81,6 +82,7 @@ export function storageContract(name: string, factory: Factory): void {
 	machineContract(name, factory);
 	poolWorkContract(name, factory);
 	snapshotCollectionContract(name, factory);
+	channelBatchContract(name, factory);
 	childChannelContract(name, factory);
 	createdFromContract(name, factory);
 	plannerAttachmentContract(name, factory);
