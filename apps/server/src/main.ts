@@ -461,7 +461,7 @@ let machineStores = config.machineStore && machineStoreServer
 	: undefined;
 /** Where pool Planners save their files (`SNAPSHOT_STORE_URL`). */
 let snapshotStore = config.snapshotStore ? new SnapshotStore(config.snapshotStore) : undefined;
-/** Documents' snapshot data keys, wrapped in storage (SNAPSHOT_ENCRYPTION=on). */
+/** Documents' snapshot data keys, wrapped in storage, while a wrapping key turns encryption on. */
 let snapshotKeys = config.snapshotKeys
 	? new SnapshotKeys(config.snapshotKeys, storage.machines)
 	: undefined;

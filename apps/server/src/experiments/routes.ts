@@ -333,7 +333,7 @@ type Options = {
 	/** Where pool Planners keep their saved files (`SNAPSHOT_STORE_URL`). */
 	snapshotStore?: SnapshotStore;
 	/**
-	 * Documents' snapshot data keys, with SNAPSHOT_ENCRYPTION=on: a wake hands its document's disk key
+	 * Documents' snapshot data keys, while snapshot encryption is on: a wake hands its document's disk key
 	 * to the machine that runs its Planner, which its snapshot engine encrypts the saved files under.
 	 */
 	snapshotKeys?: SnapshotKeys;

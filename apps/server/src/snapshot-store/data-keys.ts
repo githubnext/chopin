@@ -159,19 +159,25 @@ export function readSnapshotSecret(path: string, setting: string): Uint8Array {
 }
 
 /**
- * The wrapper SNAPSHOT_ENCRYPTION=on uses: SNAPSHOT_KEY_VAULT_KEY's Key Vault key, or the secret
- * in SNAPSHOT_KEY_FILE (and SNAPSHOT_PREVIOUS_KEY_FILE's, while a rotation rewraps), exactly one of
- * the two. None while it is off.
+ * The key that wraps documents' snapshot data keys, whose setting turns snapshot encryption on:
+ * SNAPSHOT_KEY_VAULT_KEY's Key Vault key, or the secret in SNAPSHOT_KEY_FILE (and
+ * SNAPSHOT_PREVIOUS_KEY_FILE's, while a rotation rewraps), exactly one of the two. None, and
+ * encryption off, where neither is set.
  */
 export function snapshotKeyWrapper(
 	env: Record<string, string | undefined>,
 ): SnapshotKeyWrapper | undefined {
-	let on = env.SNAPSHOT_ENCRYPTION?.trim() || "off";
-	if (on !== "on" && on !== "off") throw new Error("SNAPSHOT_ENCRYPTION must be on or off");
 	let vault = env.SNAPSHOT_KEY_VAULT_KEY?.trim();
 	let file = env.SNAPSHOT_KEY_FILE?.trim();
 	let previous = env.SNAPSHOT_PREVIOUS_KEY_FILE?.trim();
-	if (on === "off") return undefined;
+	if (!vault && !file) {
+		if (previous) {
+			throw new Error(
+				"SNAPSHOT_PREVIOUS_KEY_FILE rotates SNAPSHOT_KEY_FILE away from that secret: set SNAPSHOT_KEY_FILE to the new secret too, or unset SNAPSHOT_PREVIOUS_KEY_FILE",
+			);
+		}
+		return undefined;
+	}
 	if (vault && file) {
 		throw new Error(
 			"Set only one of SNAPSHOT_KEY_VAULT_KEY and SNAPSHOT_KEY_FILE: snapshot data keys are wrapped under one key",
@@ -191,12 +197,7 @@ export function snapshotKeyWrapper(
 			),
 		);
 	}
-	if (!file) {
-		throw new Error(
-			"SNAPSHOT_ENCRYPTION=on needs the key that wraps documents' snapshot keys: set SNAPSHOT_KEY_VAULT_KEY to a Key Vault RSA key, or SNAPSHOT_KEY_FILE to a file holding a 32-byte secret",
-		);
-	}
-	let secret = readSnapshotSecret(file, "SNAPSHOT_KEY_FILE");
+	let secret = readSnapshotSecret(file!, "SNAPSHOT_KEY_FILE");
 	let replaced = previous ? readSnapshotSecret(previous, "SNAPSHOT_PREVIOUS_KEY_FILE") : undefined;
 	// Both naming one secret is a rotation that overwrote the secret it rotates away from: no key
 	// wrapped under that one would open again.

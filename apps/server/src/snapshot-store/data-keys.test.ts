@@ -114,46 +114,33 @@ describe("the settings", () => {
 		}
 	});
 
-	test("need exactly one wrapping key while encryption is on, and none while it is off", async () => {
+	test("turn encryption on with exactly one wrapping key, and leave it off with none", async () => {
 		let folder = await mkdtemp(join(tmpdir(), "snapshot-secret-"));
 		try {
 			let file = join(folder, "key");
 			await writeFile(file, Buffer.from(SECRET).toString("hex"));
 			let vault = "https://v.vault.azure.net/keys/k";
+			// No wrapping key: encryption is off.
 			expect(snapshotKeyWrapper({})).toBeUndefined();
-			expect(snapshotKeyWrapper({ SNAPSHOT_KEY_FILE: file })).toBeUndefined();
-			expect(() => snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "yes" })).toThrow(
-				"SNAPSHOT_ENCRYPTION must be on or off",
-			);
-			expect(() => snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on" })).toThrow(
-				"set SNAPSHOT_KEY_VAULT_KEY to a Key Vault RSA key, or SNAPSHOT_KEY_FILE",
-			);
+			// A wrapping key alone turns it on.
+			expect(snapshotKeyWrapper({ SNAPSHOT_KEY_FILE: file })).toBeDefined();
+			expect(snapshotKeyWrapper({ SNAPSHOT_KEY_VAULT_KEY: vault })).toBeDefined();
+			expect(() => snapshotKeyWrapper({ SNAPSHOT_KEY_FILE: file, SNAPSHOT_KEY_VAULT_KEY: vault }))
+				.toThrow("Set only one of SNAPSHOT_KEY_VAULT_KEY and SNAPSHOT_KEY_FILE");
 			expect(() =>
-				snapshotKeyWrapper({
-					SNAPSHOT_ENCRYPTION: "on",
-					SNAPSHOT_KEY_FILE: file,
-					SNAPSHOT_KEY_VAULT_KEY: vault,
-				})
-			).toThrow("Set only one of SNAPSHOT_KEY_VAULT_KEY and SNAPSHOT_KEY_FILE");
-			expect(() =>
-				snapshotKeyWrapper({
-					SNAPSHOT_ENCRYPTION: "on",
-					SNAPSHOT_KEY_VAULT_KEY: vault,
-					SNAPSHOT_PREVIOUS_KEY_FILE: file,
-				})
+				snapshotKeyWrapper({ SNAPSHOT_KEY_VAULT_KEY: vault, SNAPSHOT_PREVIOUS_KEY_FILE: file })
 			).toThrow("a Key Vault key rotates by its versions");
-			expect(snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_FILE: file }))
-				.toBeDefined();
-			expect(snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_VAULT_KEY: vault }))
-				.toBeDefined();
+			// A rotation's previous secret with no current one: nothing to rotate to.
+			expect(() => snapshotKeyWrapper({ SNAPSHOT_PREVIOUS_KEY_FILE: file })).toThrow(
+				"SNAPSHOT_PREVIOUS_KEY_FILE rotates SNAPSHOT_KEY_FILE away from that secret: set SNAPSHOT_KEY_FILE to the new secret too, or unset SNAPSHOT_PREVIOUS_KEY_FILE",
+			);
 		} finally {
 			await rm(folder, { recursive: true, force: true });
 		}
 	});
 
 	test("refuse a Key Vault key pinned to one version, which a new version would never rotate", () => {
-		let on = (key: string) => () =>
-			snapshotKeyWrapper({ SNAPSHOT_ENCRYPTION: "on", SNAPSHOT_KEY_VAULT_KEY: key });
+		let on = (key: string) => () => snapshotKeyWrapper({ SNAPSHOT_KEY_VAULT_KEY: key });
 		expect(on(`https://v.vault.azure.net/keys/k/${"a".repeat(32)}`)).toThrow(
 			"SNAPSHOT_KEY_VAULT_KEY names a version of its key: drop the /VERSION part, as in https://VAULT.vault.azure.net/keys/NAME.",
 		);
@@ -172,7 +159,6 @@ describe("the settings", () => {
 			for (let previous of [file, copy]) {
 				expect(() =>
 					snapshotKeyWrapper({
-						SNAPSHOT_ENCRYPTION: "on",
 						SNAPSHOT_KEY_FILE: file,
 						SNAPSHOT_PREVIOUS_KEY_FILE: previous,
 					})
@@ -183,7 +169,6 @@ describe("the settings", () => {
 			await writeFile(copy, Buffer.alloc(32, 9).toString("hex"));
 			expect(
 				snapshotKeyWrapper({
-					SNAPSHOT_ENCRYPTION: "on",
 					SNAPSHOT_KEY_FILE: file,
 					SNAPSHOT_PREVIOUS_KEY_FILE: copy,
 				}),

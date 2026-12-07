@@ -153,8 +153,8 @@ export type Config = {
 	/** Where pool Planners keep their saved files (`SNAPSHOT_STORE_URL`). */
 	snapshotStore?: SnapshotStoreConfig;
 	/**
-	 * What wraps documents' snapshot data keys, with SNAPSHOT_ENCRYPTION=on: SNAPSHOT_KEY_VAULT_KEY's
-	 * Key Vault key, or SNAPSHOT_KEY_FILE's secret.
+	 * What wraps documents' snapshot data keys, and turns snapshot encryption on where set:
+	 * SNAPSHOT_KEY_VAULT_KEY's Key Vault key, or SNAPSHOT_KEY_FILE's secret.
 	 */
 	snapshotKeys?: SnapshotKeyWrapper;
 	/** GitHub identity and short-lived OAuth attempt encryption. */
@@ -444,7 +444,7 @@ function snapshotStore(): { snapshotStore?: SnapshotStoreConfig } {
 }
 
 /**
- * What wraps documents' snapshot data keys (`snapshotKeyWrapper`), with SNAPSHOT_ENCRYPTION=on: a
+ * What wraps documents' snapshot data keys (`snapshotKeyWrapper`), which turns snapshot encryption on: a
  * setting Chopin can't use stops it starting, as Planners' saved files would otherwise be kept
  * without the encryption it was asked for.
  */
@@ -453,7 +453,7 @@ function snapshotKeys(): { snapshotKeys?: SnapshotKeyWrapper } {
 	if (!wrapper) return {};
 	if (process.env.SNAPSHOT_IMAGES !== "on") {
 		throw new Error(
-			"SNAPSHOT_ENCRYPTION=on encrypts snapshot images: it needs SNAPSHOT_IMAGES=on and SNAPSHOT_STORE_URL",
+			"SNAPSHOT_KEY_VAULT_KEY or SNAPSHOT_KEY_FILE turns snapshot encryption on, which needs SNAPSHOT_IMAGES=on and SNAPSHOT_STORE_URL: set them, or unset the key",
 		);
 	}
 	return { snapshotKeys: wrapper };

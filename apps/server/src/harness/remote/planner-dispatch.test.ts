@@ -174,7 +174,7 @@ async function dispatchServer(
 		encryptionKey?: Uint8Array;
 		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
 		snapshotStore?: SnapshotStore;
-		/** What wraps documents' snapshot data keys (SNAPSHOT_ENCRYPTION=on). */
+		/** What wraps documents' snapshot data keys, turning snapshot encryption on. */
 		snapshotKeyWrapper?: SnapshotKeyWrapper;
 		snapshotImages?: AuthConfig["snapshotImages"];
 		snapshotHelper?: boolean;
@@ -4057,7 +4057,7 @@ describe("the pool", () => {
 		expect((await blocked.json()).error).toBe("snapshot-signer-revoked");
 	});
 
-	it("hands a wake its document's disk key with SNAPSHOT_ENCRYPTION=on, the same key each wake, and no other document's", async () => {
+	it("hands a wake its document's disk key while snapshot encryption is on, the same key each wake, and no other document's", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {
 			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
