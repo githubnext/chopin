@@ -202,6 +202,13 @@ test("the proxy refuses to start with any of the server's secrets, or without it
 			`must not be given ${name}`,
 		);
 	}
+	// GIT_PROXY is removed: any value but empty is refused, an old off included, so it never runs unsaid.
+	for (let flag of ["off", "on"]) {
+		expect(() => proxySettings({ ...base, GIT_PROXY: flag }), flag).toThrow(
+			"GIT_PROXY is removed: give the git proxy GIT_PROXY_SECRET and start it, or don't start it. Remove GIT_PROXY.",
+		);
+	}
+	expect(() => proxySettings({ ...base, GIT_PROXY: "" })).not.toThrow();
 	expect(() => proxySettings({ ...base, GIT_PROXY_SECRET: "short" })).toThrow("at least 32");
 	expect(() => proxySettings({ ...base, GIT_PROXY_SERVER: "chopin:8787" })).toThrow(
 		"GIT_PROXY_SERVER",
