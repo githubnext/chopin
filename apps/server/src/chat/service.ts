@@ -2641,6 +2641,11 @@ const WAITS_FOR_MACHINE: JobOutcome = {
 	reason: chopinWords("The Planner's machine was away, so the job waits for it."),
 };
 
+/** Whether a job's turn ended because its Planner's machine was away before its prompt went out. */
+export function waitsForMachine(outcome: JobOutcome): boolean {
+	return outcome === WAITS_FOR_MACHINE;
+}
+
 /**
  * Whether what holds the Chat is a background job, running or being handed the Chat, which a
  * person's message to the Planner goes ahead of. A turn a person started, or one Chopin started
@@ -7274,8 +7279,12 @@ async function startNext(
 	chat.actingChannel = undefined;
 	(ended.job ? jobState : state)(chat, server, room);
 	unhold(chat);
-	// A pre-start availability deferral must wait for a real owner or queue change.
-	if (context.ownerAvailable && !chat.closed && ended.outcome?.status !== "deferred") {
+	// A pre-start availability deferral must wait for a real owner or queue change, and so must a job
+	// that found its machine away: its own end is neither.
+	if (
+		context.ownerAvailable && !chat.closed && ended.outcome?.status !== "deferred"
+		&& ended.outcome !== WAITS_FOR_MACHINE
+	) {
 		void context.ownerAvailable().catch(() => {});
 	}
 }
