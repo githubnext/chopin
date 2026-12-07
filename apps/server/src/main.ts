@@ -151,6 +151,7 @@ import { type Stopper, stopper } from "./handover/stop";
 import { finishTurns } from "./handover/turns";
 import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
+import { TwoClockMoment } from "./two-clocks";
 import { Router } from "./http/router";
 import { applyRequestTimeout, serverIdleTimeoutSeconds } from "./http/timeout";
 import { JobExecutionError, JobRegistry } from "./jobs/registry";
@@ -362,6 +363,10 @@ const REFUSAL_RECHECK_MS = 15_000;
 const PENDING_SWEEP_MS = 5 * 60_000;
 /** How often this process looks whether the work resting on each login still runs (`sweepRests`). */
 const REST_SWEEP_MS = 15_000;
+/**
+ * How long what GitHub said a socket's person may do in its repository is relied on, by both the wall
+ * and the monotonic clock (`SocketData.accessChecked`), and how often a socket asks GitHub again.
+ */
 const ACCESS_RECHECK_MS = 60_000;
 const RESEARCH_RECOVERY_RETRY_MS = 10_000;
 
@@ -3200,7 +3205,7 @@ async function checkAccess(ws: Socket, forceGitHub: boolean): Promise<Authorizat
 		if (deletingChannels.has(data.room)) return "unavailable";
 		let channel = await storage.channels.get(data.room);
 		if (!channel || channel.repositoryId !== data.repositoryId) return "denied";
-		if (!forceGitHub && Date.now() - (data.accessCheckedAt ?? 0) < ACCESS_RECHECK_MS) {
+		if (!forceGitHub && data.accessChecked.left(ACCESS_RECHECK_MS) > 0) {
 			applyChannelAccess(ws, channel, data.canManage);
 			return "allowed";
 		}
@@ -3220,7 +3225,7 @@ async function checkAccess(ws: Socket, forceGitHub: boolean): Promise<Authorizat
 		if (channel.repositoryId !== repository.id) return "denied";
 		let canManage = repository.permissions.push || repository.permissions.admin;
 		applyChannelAccess(ws, channel, canManage);
-		data.accessCheckedAt = Date.now();
+		data.accessChecked = new TwoClockMoment();
 		data.authorizedUntil = access.authenticated.session.expiresAt.getTime();
 		data.repositoryDefaultBranch = repository.defaultBranch;
 		return "allowed";

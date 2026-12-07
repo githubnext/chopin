@@ -12,17 +12,22 @@ export class TwoClockMoment {
 	readonly steady: number;
 	readonly #wall: number;
 	readonly #clock: () => number;
+	readonly #monotonic: () => number;
 
-	/** Now, by `clock` and by the monotonic clock. */
-	constructor(clock: () => number = Date.now) {
+	/**
+	 * Now, by `clock` and by `monotonic`, this process's monotonic clock in milliseconds:
+	 * `performance.now()` unless a test gives another.
+	 */
+	constructor(clock: () => number = Date.now, monotonic: () => number = () => performance.now()) {
 		this.#clock = clock;
+		this.#monotonic = monotonic;
 		this.#wall = clock();
-		this.steady = performance.now();
+		this.steady = monotonic();
 	}
 
 	/** How much of `ms` from this moment is left, by whichever clock has less: zero or less once past. */
 	left(ms: number): number {
-		let steady = this.steady + ms - performance.now();
+		let steady = this.steady + ms - this.#monotonic();
 		return Math.min(this.#wall + ms - this.#clock(), steady);
 	}
 }

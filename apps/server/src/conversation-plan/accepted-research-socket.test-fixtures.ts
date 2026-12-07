@@ -1,3 +1,5 @@
+import { TwoClockMoment } from "../two-clocks";
+
 import type { Socket, SocketData } from "../wire";
 import type { headingMemory } from "../chat/job-heading-memory.test-fixtures";
 
@@ -25,7 +27,7 @@ export function researchSocket(
 		repositoryOwner: "owner",
 		repositoryName: "repository",
 		repositoryDefaultBranch: "main",
-		accessCheckedAt: Date.now(),
+		accessChecked: new TwoClockMoment(),
 	};
 	let ws = {
 		data,

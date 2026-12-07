@@ -5,6 +5,8 @@ import type {
 	GitHubReferenceLabel,
 } from "@chopin/protocol/github-reference";
 
+import { TwoClockMoment } from "../two-clocks";
+
 export type GitHubUser = {
 	id: string;
 	login: string;
@@ -245,16 +247,18 @@ type Endpoints = {
 type Options = {
 	fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	endpoints?: Partial<Endpoints>;
+	/** The wall clock, in milliseconds; `Date.now` unless a test gives another. */
+	clock?: () => number;
 	/**
-	 * This process's monotonic clock, in milliseconds, for how long a token's installations and
-	 * repositories are relied on (`ACCESS_CACHE_MS`); `performance.now()` unless a test gives another.
+	 * This process's monotonic clock, in milliseconds, which with `clock` bounds how long a token's
+	 * installations and repositories are relied on (`ACCESS_CACHE_MS`); `performance.now()` unless a
+	 * test gives another.
 	 */
 	monotonic?: () => number;
 };
 
 type CachedAccess = {
-	/** When it is asked again, on the monotonic clock. */
-	expiresAt: number;
+	asked: TwoClockMoment;
 	installations: Promise<GitHubInstallation[]>;
 	repositories: Map<string, RepositoryListing>;
 };
@@ -275,8 +279,9 @@ const DEFAULTS: Endpoints = {
 
 const REQUEST_TIMEOUT_MS = 15_000;
 /**
- * How long a token's installations and repositories are relied on, on this process's monotonic
- * clock, so a step of the wall clock neither keeps a revoked access longer nor drops it early.
+ * How long a token's installations and repositories are relied on, by both the wall clock and this
+ * process's monotonic clock (`TwoClockMoment`): setting the wall clock back doesn't keep a revoked
+ * access longer, nor does a suspend.
  */
 const ACCESS_CACHE_MS = 30_000;
 const MAX_LIST_PAGES = 100;
@@ -566,12 +571,14 @@ function nextPage(link: string | null, api: string, path: string): number | unde
 export class GitHubClient implements GitHub, GitHubReferenceSource {
 	readonly #fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	readonly #endpoints: Endpoints;
+	readonly #clock: () => number;
 	readonly #monotonic: () => number;
 	readonly #access = new Map<string, CachedAccess>();
 
 	constructor(options: Options = {}) {
 		this.#fetch = options.fetch ?? fetch;
 		this.#endpoints = { ...DEFAULTS, ...options.endpoints };
+		this.#clock = options.clock ?? Date.now;
 		this.#monotonic = options.monotonic ?? (() => performance.now());
 	}
 
@@ -959,15 +966,14 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		name: string,
 	): Promise<InstalledRepository | undefined> {
 		let fullName = `${owner}/${name}`.toLowerCase();
-		let now = this.#monotonic();
 		for (let [key, entry] of this.#access) {
-			if (entry.expiresAt <= now) this.#access.delete(key);
+			if (entry.asked.left(ACCESS_CACHE_MS) <= 0) this.#access.delete(key);
 		}
 		let key = tokenKey(token);
 		let cached = this.#access.get(key);
-		if (!cached || cached.expiresAt <= now) {
+		if (!cached || cached.asked.left(ACCESS_CACHE_MS) <= 0) {
 			cached = {
-				expiresAt: now + ACCESS_CACHE_MS,
+				asked: new TwoClockMoment(this.#clock, this.#monotonic),
 				installations: this.#installationIndex(token),
 				repositories: new Map(),
 			};

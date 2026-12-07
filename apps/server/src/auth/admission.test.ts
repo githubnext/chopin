@@ -85,7 +85,7 @@ const NAMED: Record<string, GitHubTeamIds> = {
 async function admitting(
 	config: AuthConfig,
 	boundary: GitHubBoundary,
-	options: { named?: Record<string, GitHubTeamIds | null>; monotonic?: () => number } = {},
+	options: { named?: Record<string, GitHubTeamIds | null>; clock?: () => number } = {},
 ) {
 	let storage = new MemoryStorage();
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
@@ -96,7 +96,7 @@ async function admitting(
 		lease: () => lease,
 		log: { info() {}, warn() {}, error() {} },
 	});
-	return new Admission(config, github(boundary), options.monotonic, teams);
+	return new Admission(config, github(boundary), options.clock, teams);
 }
 
 describe("instance admission", () => {
@@ -271,7 +271,7 @@ describe("team admission", () => {
 		let admission = new Admission(
 			{ ...BASE, allowedTeams: [CORE] },
 			github(boundary),
-			undefined,
+			Date.now,
 			teams,
 		);
 		await expect(admission.user("squatter")).rejects.toBeInstanceOf(AdmissionDenied);
@@ -310,7 +310,7 @@ describe("team admission", () => {
 			log: { info() {}, warn() {}, error() {} },
 		});
 		let config = { ...BASE, allowedOrganizations: new Set(["octo-org"]), allowedTeams: [CORE] };
-		let unsure = new Admission(config, github(boundary), undefined, teams);
+		let unsure = new Admission(config, github(boundary), Date.now, teams);
 		await expect(unsure.user("unsure")).rejects.toMatchObject({ status: 503 });
 		boundary.memberships.set("octo-org", { state: "active", role: "member" });
 		expect(await unsure.user("member")).toEqual(boundary.userValue);
@@ -382,7 +382,7 @@ describe("team admission", () => {
 		let boundary = new GitHubBoundary();
 		boundary.teams.set("1001/2001/OctoCat", { state: "active", role: "member" });
 		let admission = await admitting({ ...BASE, allowedTeams: [CORE] }, boundary, {
-			monotonic: () => now,
+			clock: () => now,
 		});
 		expect(await admission.allowed("token", "U_octocat")).toBe(true);
 
@@ -482,7 +482,7 @@ describe("the shared admission cases", () => {
 				log: { info() {}, warn() {}, error() {} },
 			});
 			let client = new GitHubClient({ endpoints: { api: "https://api.test" }, fetch });
-			let outcome = await new Admission(config, client, undefined, teams).user("ghu_case").then(
+			let outcome = await new Admission(config, client, Date.now, teams).user("ghu_case").then(
 				() => "allowed",
 				(err: unknown) =>
 					err instanceof AdmissionDenied

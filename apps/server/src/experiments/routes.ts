@@ -224,6 +224,7 @@ import { AppInstallationTokens, gitAccess, type GitAccessSources, ROLE_MS } from
 import { registerGitProxyRoutes } from "./git-routes";
 import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import { AppSigner, SignerRefusal } from "../github/app-signer";
+import { TwoClockMoment } from "../two-clocks";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
 import { runnerFence } from "./runner-fence";
@@ -302,7 +303,7 @@ type Options = {
 	/**
 	 * This process's monotonic clock, in milliseconds, for when base builds may start or be asked
 	 * again (`BaseBuilds`), for each pool runner's waits (`runner-machine.ts`), and, with the wall
-	 * clock, for how long GitHub's answers are relied on (`reach`, `roles`, `admittedUntil`);
+	 * clock, for how long GitHub's answers are relied on (`reach`, `roles`, `admittedByApp`);
 	 * `performance.now()` unless a test gives another.
 	 */
 	monotonic?: () => number;
@@ -1045,6 +1046,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * times every runner's waits (`step`'s `mono`).
 	 */
 	let monotonic = options.monotonic ?? (() => performance.now());
+	/**
+	 * Now, on the wall clock and this process's monotonic clock at once: how long a GitHub answer is
+	 * relied on is counted from it on both (`TwoClockMoment`), so neither setting the wall clock back
+	 * nor a suspend, which the monotonic clock doesn't count, keeps an answer past its time.
+	 */
+	let moment = () => new TwoClockMoment(() => auth.clock().getTime(), monotonic);
 	/**
 	 * The base builds this process wants (`pool-bases.ts`), with snapshot images on and a snapshot
 	 * store to keep bases in: none otherwise, and no machine is leased as a builder.
@@ -2531,17 +2538,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether the App reads a repository for a person (`appReader`), by the repository id, as GitHub
-	 * last said, and until when on this process's monotonic clock, so a step of the wall clock
-	 * neither keeps an answer longer nor drops it early.
+	 * last said: when it was asked, and for how long it is relied on (`ms`).
 	 */
-	let reach = new Map<string, { ok: boolean; until: number; repository?: ReachRepository }>();
+	let reach = new Map<
+		string,
+		{ ok: boolean; asked: TwoClockMoment; ms: number; repository?: ReachRepository }
+	>();
 	/**
 	 * Whether GitHub last said yes to a held check that still holds: an answer past its time is no
 	 * answer until it is asked again (`knowReach`, before each admission and each Planner poll).
 	 */
 	function reaches(key: string) {
 		let known = reach.get(key);
-		return !!known?.ok && known.until > monotonic();
+		return !!known?.ok && known.asked.left(known.ms) > 0;
 	}
 	let reaching = new Map<string, Promise<ReachRepository | undefined>>();
 	/**
@@ -2913,14 +2922,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		ask: () => Promise<ReachRepository | undefined>,
 	): Promise<ReachRepository | undefined> {
 		let known = reach.get(key);
-		let now = monotonic();
-		if (known && known.until > now) return known.repository;
+		if (known && known.asked.left(known.ms) > 0) return known.repository;
+		let now = moment();
 		let pending = reaching.get(key);
 		if (pending) return pending;
 		let asked = ask().then(repository => {
 			reach.set(key, {
 				ok: !!repository,
-				until: now + (repository ? SHARED_REACH_MS : SHARED_RETRY_MS),
+				asked: now,
+				ms: repository ? SHARED_REACH_MS : SHARED_RETRY_MS,
 				...repository ? { repository } : {},
 			});
 			return repository;
@@ -5623,19 +5633,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	if (auth.config.gitProxy) {
 		/**
 		 * Each person's push access to a repository as GitHub last said it, by user and node ID, and
-		 * until when on this process's monotonic clock.
+		 * when it was asked.
 		 */
 		let roles = new Map<
 			string,
-			{ until: number; role: Promise<"push" | "no-push" | "missing"> }
+			{ asked: TwoClockMoment; role: Promise<"push" | "no-push" | "missing"> }
 		>();
 		let gitRole: GitAccessSources["role"] = (user, repository) => {
 			let app = options.app;
 			if (!app) return Promise.resolve("missing");
 			let key = `${user.id}\n${repository.id}`;
-			let now = monotonic();
 			let kept = roles.get(key);
-			if (kept && kept.until > now) return kept.role;
+			if (kept && kept.asked.left(ROLE_MS) > 0) return kept.role;
+			let asked = moment();
 			let role = (async () => {
 				let found = await withRepositoryReader(
 					app,
@@ -5650,7 +5660,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (!found || found.id !== repository.id) return "missing" as const;
 				return found.permissions.push ? "push" as const : "no-push" as const;
 			})();
-			roles.set(key, { until: now + ROLE_MS, role });
+			roles.set(key, { asked, role });
 			if (roles.size > 4096) roles.delete(roles.keys().next().value!);
 			// GitHub not answering is asked again next time, never kept as an answer.
 			role.catch(() => {
@@ -6206,11 +6216,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		userEnded(user.id);
 		return { admitted: "removed" };
 	}
-	/**
-	 * Who only the App said is admitted, by user ID, and until when on this process's monotonic
-	 * clock: each MCP call asks.
-	 */
-	let admittedUntil = new Map<string, number>();
+	/** Who only the App said is admitted, by user ID, and when it was asked: each MCP call asks. */
+	let admittedByApp = new Map<string, TwoClockMoment>();
 	/** How often each person was ended, so an answer asked for before an end isn't kept after it. */
 	let endings = new Map<string, number>();
 	/**
@@ -6218,13 +6225,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * relied on for the sign-in's own 30 seconds, never for both, and any other answer is asked again.
 	 */
 	async function vouched(user: { id: string; login: string }): Promise<Admitted> {
-		let now = monotonic();
-		if ((admittedUntil.get(user.id) ?? 0) > now) return "admitted";
-		admittedUntil.delete(user.id);
+		if ((admittedByApp.get(user.id)?.left(VOUCHED_MS) ?? 0) > 0) return "admitted";
+		admittedByApp.delete(user.id);
+		let asked = moment();
 		let ended = endings.get(user.id) ?? 0;
 		let { admitted, byApp } = await standing(user);
 		if (byApp && (endings.get(user.id) ?? 0) === ended) {
-			admittedUntil.set(user.id, now + VOUCHED_MS);
+			admittedByApp.set(user.id, asked);
 		}
 		return admitted;
 	}
@@ -6235,7 +6242,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function userEnded(userId: string, before?: Date) {
 		endings.set(userId, (endings.get(userId) ?? 0) + 1);
-		admittedUntil.delete(userId);
+		admittedByApp.delete(userId);
 		appTokens?.userEnded(userId, before);
 	}
 	/**

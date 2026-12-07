@@ -14,6 +14,7 @@ import type { Server, ServerWebSocket } from "bun";
 import type { Frame, Outgoing, Session } from "@chopin/protocol";
 import type { DemoActor } from "./demo/roster";
 import type { DecisionWatch } from "./socket/decision-watch";
+import type { TwoClockMoment } from "./two-clocks";
 
 export type Identity = {
 	/** Verified GitHub login. */
@@ -48,7 +49,12 @@ export type SocketData = Identity & {
 	repositoryOwner: string;
 	repositoryName: string;
 	repositoryDefaultBranch: string;
-	accessCheckedAt: number;
+	/**
+	 * When GitHub last said what this socket's person may do in the repository: relied on for
+	 * `ACCESS_RECHECK_MS` by both the wall and the monotonic clock, so neither setting the wall clock
+	 * back nor a suspend stretches it.
+	 */
+	accessChecked: TwoClockMoment;
 	authorizationTimer?: ReturnType<typeof setTimeout>;
 	authorizationRefresh?: Promise<AuthorizationResult>;
 	/** Settles once the last frame this socket sent has started being handled (`receive`). */

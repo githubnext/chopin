@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { GitHubError } from "../github/client";
+import { TwoClockMoment } from "../two-clocks";
 
 import type { AuthConfig } from "./config";
 import type { AllowedTeams } from "./teams";
@@ -9,11 +10,11 @@ import type { GitHub, GitHubUser } from "../github/client";
 type Decision = { kind: "allowed"; user: GitHubUser } | { kind: "denied" };
 
 type CachedDecision = {
-	expiresAt: number;
+	asked: TwoClockMoment;
 	decision: Promise<Decision>;
 };
 
-/** How long a decision is relied on, on this process's monotonic clock, before it is asked again. */
+/** How long a decision is relied on before it is asked again, by the wall and monotonic clocks. */
 const CACHE_MS = 30_000;
 
 function tokenKey(token: string): string {
@@ -32,23 +33,27 @@ export class AdmissionDenied extends Error {
 export class Admission {
 	readonly #config: AuthConfig;
 	readonly #github: GitHub;
+	readonly #clock: () => number;
 	readonly #monotonic: () => number;
 	readonly #teams: AllowedTeams | undefined;
 	readonly #cache = new Map<string, CachedDecision>();
 
 	/**
-	 * `monotonic` is this process's monotonic clock, in milliseconds, so a step of the wall clock
-	 * neither keeps a decision longer than `CACHE_MS` nor drops it early; `performance.now()` unless
-	 * a test gives another.
+	 * A decision is relied on for `CACHE_MS` by both `clock`, the wall clock, and `monotonic`, this
+	 * process's monotonic clock in milliseconds (`TwoClockMoment`): setting the wall clock back
+	 * doesn't stretch it, nor does a suspend. `monotonic` is `performance.now()` unless a test gives
+	 * another.
 	 */
 	constructor(
 		config: AuthConfig,
 		github: GitHub,
-		monotonic: () => number = () => performance.now(),
+		clock: () => number = Date.now,
 		teams?: AllowedTeams,
+		monotonic: () => number = () => performance.now(),
 	) {
 		this.#config = config;
 		this.#github = github;
+		this.#clock = clock;
 		this.#monotonic = monotonic;
 		this.#teams = teams;
 	}
@@ -77,14 +82,16 @@ export class Admission {
 	}
 
 	async #decision(token: string): Promise<Decision> {
-		let now = this.#monotonic();
 		for (let [key, value] of this.#cache) {
-			if (value.expiresAt <= now) this.#cache.delete(key);
+			if (value.asked.left(CACHE_MS) <= 0) this.#cache.delete(key);
 		}
 		let key = tokenKey(token);
 		let cached = this.#cache.get(key);
 		if (!cached) {
-			cached = { expiresAt: now + CACHE_MS, decision: this.#resolve(token) };
+			cached = {
+				asked: new TwoClockMoment(this.#clock, this.#monotonic),
+				decision: this.#resolve(token),
+			};
 			this.#cache.set(key, cached);
 		}
 		try {
