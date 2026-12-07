@@ -1011,6 +1011,8 @@ ws.addEventListener("error", () => process.exit(1));
 	test("Planner relay keeps slot until upstream TCP closes, enforces forced-close deadline, destroys immediately on launch close, and bounds slow-peer buffering in both directions", async () => {
 		let pauseUpstream = false;
 		let floodClient = false;
+		let floodFramesSent = 0;
+		let floodUpstreamClosed = false;
 		let upstreamClosed = 0;
 		let openSockets: Array<import("node:stream").Duplex> = [];
 		let server = createHttpServer();
@@ -1020,11 +1022,17 @@ ws.addEventListener("error", () => process.exit(1));
 				.update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
 				.digest("base64");
 			openSockets.push(socket);
+			let isFlood = floodClient;
+			if (isFlood) {
+				floodFramesSent = 0;
+				floodUpstreamClosed = false;
+			}
 			let counted = false;
 			let markClosed = () => {
 				if (counted) return;
 				counted = true;
 				upstreamClosed++;
+				if (isFlood) floodUpstreamClosed = true;
 				socket.destroy();
 			};
 			socket.once("end", markClosed);
@@ -1036,15 +1044,14 @@ ws.addEventListener("error", () => process.exit(1));
 			// Intentionally ignore client close frames so TCP stays open until relay forces destroy!
 			if (pauseUpstream) {
 				socket.pause();
-			} else if (floodClient) {
+			} else if (isFlood) {
 				socket.on("data", () => {});
 				// Send individually permitted 4 KiB text frames (well below 16 KiB maxQueueBytes)
 				// until the stalled client triggers cumulative slow-consumer backpressure!
 				let frame = encodeServerTextFrame(Buffer.alloc(4 * 1024, 0x79));
-				let sent = 0;
 				let pump = () => {
-					while (!socket.destroyed && sent < 4096) {
-						sent++;
+					while (!socket.destroyed && floodFramesSent < 4096) {
+						floodFramesSent++;
 						if (!socket.write(frame)) {
 							socket.once("drain", pump);
 							return;
@@ -1121,6 +1128,7 @@ ws.addEventListener("error", () => process.exit(1));
 				maxSockets: 1,
 				maxQueueBytes: 16 * 1024,
 			});
+			let clientFramesSent = 0;
 			let closeCode = await new Promise<number>((resolve, reject) => {
 				let ws = connectWs(pBounded.hostUrl.replace(/^http:/, "ws:"), {
 					protocols: ["chopin.agent.v1"],
@@ -1135,6 +1143,7 @@ ws.addEventListener("error", () => process.exit(1));
 				ws.addEventListener("open", () => {
 					timer = setInterval(() => {
 						for (let i = 0; i < 64 && ws.readyState === 1; i++) {
+							clientFramesSent++;
 							ws.send(chunk);
 						}
 					}, 2);
@@ -1147,6 +1156,7 @@ ws.addEventListener("error", () => process.exit(1));
 				}, 5_000);
 			});
 			expect(closeCode).toBe(1011);
+			expect(clientFramesSent).toBeGreaterThanOrEqual(5);
 			await Bun.sleep(50);
 			pauseUpstream = false;
 			let afterClientBackpressure = await rawUpgrade(pBounded.hostUrl, {
@@ -1154,65 +1164,91 @@ ws.addEventListener("error", () => process.exit(1));
 				"Sec-WebSocket-Protocol": "chopin.agent.v1",
 			});
 			expect(afterClientBackpressure.status).toBe(101);
-			await Bun.sleep(150);
+			pBounded.close();
 
 			// 3b. Upstream -> client cumulative backpressure with individually permitted messages (4 KiB < 16 KiB)
+			// Use a fresh Planner relay with a long closeTimeoutMs so only slow-consumer backpressure can destroy
+			// this client's paired upstream socket within the test window.
 			floodClient = true;
-			let beforeSlowClient = upstreamClosed;
-			let slowTarget = new URL(pBounded.hostUrl);
-			let slowClosed = await new Promise<boolean>((resolve, reject) => {
-				let sock = tcpConnect(Number(slowTarget.port), slowTarget.hostname, () => {
-					openSockets.push(sock);
-					let key = Buffer.from("slow-client-key!").toString("base64");
-					sock.write(
-						`GET ${slowTarget.pathname} HTTP/1.1\r\n`
-							+ `Host: ${slowTarget.host}\r\n`
-							+ `Upgrade: websocket\r\n`
-							+ `Connection: Upgrade\r\n`
-							+ `Sec-WebSocket-Version: 13\r\n`
-							+ `Sec-WebSocket-Key: ${key}\r\n`
-							+ `Sec-WebSocket-Protocol: chopin.agent.v1\r\n`
-							+ `Authorization: Bearer ${pBounded.standIn}\r\n\r\n`,
-					);
-				});
-				let headerBuf = "";
-				let upgraded = false;
-				sock.on("data", chunk => {
-					if (upgraded) return;
-					headerBuf += chunk.toString("latin1");
-					if (headerBuf.includes("\r\n\r\n")) {
+			let pDownstream = relay.openPlanner!({
+				origin: `http://127.0.0.1:${port}`,
+				token: () => "chopin_p_real",
+				maxSockets: 1,
+				maxQueueBytes: 16 * 1024,
+				closeTimeoutMs: 5_000,
+			});
+			let slowTarget = new URL(pDownstream.hostUrl);
+			let slowResult = await new Promise<{ statusLine: string; framesSent: number }>(
+				(resolve, reject) => {
+					let sock = tcpConnect(Number(slowTarget.port), slowTarget.hostname, () => {
+						openSockets.push(sock);
+						let key = Buffer.from("slow-client-key!").toString("base64");
+						sock.write(
+							`GET ${slowTarget.pathname} HTTP/1.1\r\n`
+								+ `Host: ${slowTarget.host}\r\n`
+								+ `Upgrade: websocket\r\n`
+								+ `Connection: Upgrade\r\n`
+								+ `Sec-WebSocket-Version: 13\r\n`
+								+ `Sec-WebSocket-Key: ${key}\r\n`
+								+ `Sec-WebSocket-Protocol: chopin.agent.v1\r\n`
+								+ `Authorization: Bearer ${pDownstream.standIn}\r\n\r\n`,
+						);
+					});
+					let headerBuf = "";
+					let statusLine = "";
+					let upgraded = false;
+					let settled = false;
+					let finish = (err?: Error) => {
+						if (settled) return;
+						settled = true;
+						clearInterval(poll);
+						clearTimeout(deadline);
+						sock.destroy();
+						if (err) reject(err);
+						else resolve({ statusLine, framesSent: floodFramesSent });
+					};
+					sock.on("data", chunk => {
+						if (upgraded) return;
+						headerBuf += chunk.toString("latin1");
+						let headerEnd = headerBuf.indexOf("\r\n\r\n");
+						if (headerEnd === -1) return;
+						statusLine = headerBuf.slice(0, headerBuf.indexOf("\r\n"));
+						if (!statusLine.startsWith("HTTP/1.1 101 ")) {
+							finish(new Error(`expected HTTP 101 upgrade, got "${statusLine}"`));
+							return;
+						}
 						upgraded = true;
 						// Stop draining the TCP socket so relay's outbound buffer accumulates past maxQueueBytes!
 						sock.pause();
-					}
-				});
-				sock.once("close", () => resolve(true));
-				sock.once("error", () => resolve(true));
-				// Poll for upstream destruction (the relay destroys upstream immediately when slow-consumer trips,
-				// even while the paused client socket hasn't read the close frame yet).
-				let poll = setInterval(() => {
-					if (upstreamClosed > beforeSlowClient) {
-						clearInterval(poll);
-						sock.destroy();
-						resolve(true);
-					}
-				}, 15);
-				setTimeout(() => {
-					clearInterval(poll);
-					sock.destroy();
-					reject(new Error("expected upstream->client cumulative backpressure close"));
-				}, 5_000);
-			});
-			expect(slowClosed).toBe(true);
+					});
+					sock.once("close", () => {
+						if (!upgraded) finish(new Error("downstream socket closed before HTTP 101 upgrade"));
+					});
+					sock.once("error", err => {
+						if (!upgraded) finish(err);
+					});
+					// Wait specifically for THIS upgraded client's paired upstream socket to be destroyed by slow-consumer!
+					let poll = setInterval(() => {
+						if (upgraded && floodUpstreamClosed) finish();
+					}, 15);
+					let deadline = setTimeout(
+						() => finish(new Error("expected upstream->client cumulative backpressure close")),
+						4_000,
+					);
+				},
+			);
+			expect(slowResult.statusLine).toMatch(/^HTTP\/1\.1 101 /);
+			expect(slowResult.framesSent).toBeGreaterThanOrEqual(5);
+			expect(floodUpstreamClosed).toBe(true);
 			floodClient = false;
 			await Bun.sleep(50);
-			let afterUpstreamBackpressure = await rawUpgrade(pBounded.hostUrl, {
-				Authorization: `Bearer ${pBounded.standIn}`,
+			let afterUpstreamBackpressure = await rawUpgrade(pDownstream.hostUrl, {
+				Authorization: `Bearer ${pDownstream.standIn}`,
 				"Sec-WebSocket-Protocol": "chopin.agent.v1",
 			});
 			expect(afterUpstreamBackpressure.status).toBe(101);
 			p.close();
-			pBounded.close();
+			pDownstream.close();
 		} finally {
 			for (let s of openSockets) s.destroy();
 			await relay.close();
