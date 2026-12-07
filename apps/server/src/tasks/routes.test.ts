@@ -148,33 +148,41 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 		changed: () => {},
 	});
 	let channelId = context.plan.id;
-	return {
-		press: async (cookie = context.cookie) => {
-			let session = await context.auth.sessions.authenticate(
-				new Request(`${context.auth.config.origin}/`, {
-					headers: { cookie: cookie.split(";")[0]! },
-				}),
-			);
-			return holds.admit({
-				press: {
-					channelId,
-					id: crypto.randomUUID(),
-					userId: "U_test",
-					handle: "test",
-					repository: {
-						id: "R_test",
-						owner: "owner",
-						name: "repository",
-						defaultBranch: "main",
-					},
-					planRevision: context.plan.revision,
+	/**
+	 * Keeps a press as the server does: made as of now (`pressedAt`), then its browser's sign-in is
+	 * checked, then `between` runs, then it is admitted under that sign-in.
+	 */
+	let press = async (cookie = context.cookie, between?: () => Promise<void>) => {
+		let pressed = await holds.pressedAt("U_test");
+		let session = await context.auth.sessions.authenticate(
+			new Request(`${context.auth.config.origin}/`, {
+				headers: { cookie: cookie.split(";")[0]! },
+			}),
+		);
+		await between?.();
+		return holds.admit({
+			press: {
+				channelId,
+				id: crypto.randomUUID(),
+				userId: "U_test",
+				handle: "test",
+				repository: {
+					id: "R_test",
+					owner: "owner",
+					name: "repository",
+					defaultBranch: "main",
 				},
-				current: () => context.plan.revision,
-				ask: async () => {},
-				refusal: async () => ({ reason: "waiting", message: "Waiting for a machine." }),
-				sessionId: session!.session.id,
-			});
-		},
+				planRevision: context.plan.revision,
+				options: { retry: true, ...pressed },
+			},
+			current: () => context.plan.revision,
+			ask: async () => {},
+			refusal: async () => ({ reason: "waiting", message: "Waiting for a machine." }),
+			sessionId: session!.session.id,
+		});
+	};
+	return {
+		press,
 		attach: async () => {
 			attached = true;
 			await holds.run(channelId);
@@ -190,6 +198,23 @@ async function keptPresses(context: Awaited<ReturnType<typeof setup>>, ahead: nu
 		},
 	};
 }
+
+test("a Build plan press whose presser is signed out everywhere between the press and its admission is never kept, and builds nothing", async () => {
+	let context = await setup();
+	try {
+		await paired(context);
+		let kept = await keptPresses(context, 0);
+		// Its time is read, then its browser's sign-in checked, then the sign-out everywhere lands.
+		let admitted = await kept.press(context.cookie, async () => {
+			await context.auth.sessions.signOutEverywhere("U_test");
+		});
+		expect(admitted).toEqual({ kind: "signed-out" });
+		expect(await kept.attach()).toBeUndefined();
+		expect(context.plan.builds).toEqual([]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
 
 test("a Build plan press kept while the Planner slept, whose presser was then signed out everywhere, starts no build once its Planner attaches, and Chat says why", async () => {
 	let context = await setup();
