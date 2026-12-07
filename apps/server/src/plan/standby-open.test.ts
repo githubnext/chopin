@@ -626,4 +626,134 @@ describe("standby pre-read and takeover catch-up", () => {
 			await Service.close(reopened);
 		}
 	});
+
+	it("merges multi-item journal updates in catchUpProjected into one Yjs apply and matches one-by-one replay", async () => {
+		let source = await room.create("# Plan\n\nAlpha.\n", true);
+		let cloneOneByOne: room.Document | undefined;
+		let cloneMerged: room.Document | undefined;
+		let cloneWithCheckpoint: room.Document | undefined;
+		let cloneBadEpoch: room.Document | undefined;
+		try {
+			let baseState = Y.encodeStateAsUpdate(source.doc);
+			let baseSource = room.project(source);
+			let epoch = source.epoch;
+
+			// Record 25 sequential updates where later updates edit and delete text added by earlier ones.
+			let journal: room.RestoredUpdate[] = [];
+			let steps: string[] = [];
+			for (let i = 1; i <= 10; i++) {
+				steps.push(`# Plan\n\nAlpha.\n\nDraft ${i}.\n`);
+			}
+			// Dependent mutations on content inserted by earlier journal updates:
+			steps.push("# Plan\n\nAlpha.\n\nDraft 10 revised.\n\n## Details\n\nItem one.\n");
+			for (let i = 2; i <= 10; i++) {
+				steps.push(
+					`# Plan\n\nAlpha.\n\nDraft 10 revised (${i}).\n\n## Details\n\nItem one.\n\nItem ${i}.\n`,
+				);
+			}
+			// Delete an earlier inserted section and retitle:
+			steps.push("# Renamed Plan\n\nAlpha.\n\n## Details\n\nItem one updated.\n\nItem 10.\n");
+			steps.push("# Renamed Plan\n\nAlpha.\n\n## Details\n\nItem one final.\n\nItem 10.\n");
+			steps.push("# Renamed Plan\n\nAlpha.\n\n## Details\n\nItem one final.\n\nItem 10 final.\n");
+			steps.push(
+				"# Renamed Plan\n\nAlpha.\n\n## Details\n\nItem one final.\n\nItem 10 final.\n\nDone.\n",
+			);
+			steps.push(
+				"# Renamed Plan\n\nAlpha updated.\n\n## Details\n\nItem one final.\n\nItem 10 final.\n\nDone.\n",
+			);
+			steps.push(
+				"# Renamed Plan\n\nAlpha final.\n\n## Details\n\nItem one final.\n\nItem 10 final.\n\nDone.\n",
+			);
+			expect(steps.length).toBe(26);
+
+			let checkpointMidState: Uint8Array | undefined;
+			let checkpointMidSource: string | undefined;
+			for (let index = 0; index < steps.length; index++) {
+				let vector = Y.encodeStateVector(source.doc);
+				let before = room.parsedBlocks(source);
+				let nextDoc = await room.create(steps[index]!, true);
+				let after = room.parsedBlocks(nextDoc);
+				nextDoc.doc.destroy();
+				let mutation = room.reconcile(source, [...before], [...after]);
+				expect(mutation).toBeDefined();
+				await room.settle();
+				let update = Y.encodeStateAsUpdate(source.doc, vector);
+				journal.push({ epoch, update });
+				if (index === 9) {
+					checkpointMidState = Y.encodeStateAsUpdate(source.doc);
+					checkpointMidSource = room.project(source);
+				}
+			}
+
+			// Reference: apply all 25 updates one by one with settle() after each.
+			cloneOneByOne = await room.restore(epoch, baseState, baseSource, []);
+			for (let item of journal) {
+				Y.applyUpdate(cloneOneByOne.doc, item.update);
+				await room.settle();
+			}
+			let expectedSource = room.project(cloneOneByOne);
+			let expectedState = Y.encodeStateAsUpdate(cloneOneByOne.doc);
+			let expectedVector = Y.encodeStateVector(cloneOneByOne.doc);
+
+			// Merged catchUpProjected on all 25 journal items: must call Y.applyUpdate once and match state.
+			cloneMerged = await room.restore(epoch, baseState, baseSource, []);
+			let lexicalUpdates = 0;
+			let unregister = cloneMerged.editor.registerUpdateListener(() => {
+				lexicalUpdates++;
+			});
+			let applyCalls = 0;
+			let origApply = Y.applyUpdate;
+			let applySpy = spyOn(Y, "applyUpdate").mockImplementation((...args) => {
+				applyCalls++;
+				return origApply(...args);
+			});
+			try {
+				let caught = await room.catchUpProjected(cloneMerged, { journal });
+				expect(caught.source).toBe(expectedSource);
+				expect(room.project(cloneMerged)).toBe(expectedSource);
+				expect(Y.encodeStateVector(cloneMerged.doc)).toEqual(expectedVector);
+				expect(Y.encodeStateAsUpdate(cloneMerged.doc)).toEqual(expectedState);
+				expect(applyCalls).toBe(1);
+				expect(lexicalUpdates).toBeLessThanOrEqual(2);
+			} finally {
+				applySpy.mockRestore();
+				unregister();
+			}
+
+			// Checkpoint + trailing 15-item journal: 1 checkpoint delta apply + 1 merged journal apply.
+			cloneWithCheckpoint = await room.restore(epoch, baseState, baseSource, []);
+			let cpApplyCalls = 0;
+			let cpSpy = spyOn(Y, "applyUpdate").mockImplementation((...args) => {
+				cpApplyCalls++;
+				return origApply(...args);
+			});
+			try {
+				let caught = await room.catchUpProjected(cloneWithCheckpoint, {
+					checkpoint: checkpointMidState!,
+					checkpointSource: checkpointMidSource!,
+					journal: journal.slice(10),
+				});
+				expect(caught.source).toBe(expectedSource);
+				expect(Y.encodeStateVector(cloneWithCheckpoint.doc)).toEqual(expectedVector);
+				expect(cpApplyCalls).toBe(2);
+			} finally {
+				cpSpy.mockRestore();
+			}
+
+			// Epoch mismatch still rejects without mutating the target document.
+			cloneBadEpoch = await room.restore(epoch, baseState, baseSource, []);
+			await expect(
+				room.catchUpProjected(cloneBadEpoch, {
+					journal: [journal[0]!, { epoch: "wrong-epoch", update: journal[1]!.update }],
+				}),
+			).rejects.toThrow("stored plan journal changes epoch without a checkpoint");
+			expect(room.project(cloneBadEpoch)).toBe(baseSource);
+		} finally {
+			source.doc.destroy();
+			cloneOneByOne?.doc.destroy();
+			cloneMerged?.doc.destroy();
+			cloneWithCheckpoint?.doc.destroy();
+			cloneBadEpoch?.doc.destroy();
+		}
+	});
 });
