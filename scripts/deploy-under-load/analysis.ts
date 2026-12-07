@@ -58,7 +58,9 @@ export function plannerReturns(
 				continue;
 			}
 			taken.add(back);
-			resumes.push(back.at - released);
+			// One back before the release came back to the old process: it was not lost, but how long the
+			// hand-over took to bring it back says nothing of it.
+			if (back.at >= released) resumes.push(back.at - released);
 		}
 		if (lost) missed++;
 	}
