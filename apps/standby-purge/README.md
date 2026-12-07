@@ -10,7 +10,7 @@ Nothing in this repository runs it. The host that saves a guest's memory has to 
 
 - **Checks the lists.** It turns on `SeProfileSingleProcessPrivilege`, which `SYSTEM` holds, and reads the memory lists (`NtQuerySystemInformation`, `SystemMemoryListInformation`).
 - **Skips a small cache.** While the standby list holds less than 1.5 GiB, it does nothing.
-- **Purges.** Otherwise it purges the standby list (`NtSetSystemInformation`, `MemoryPurgeStandbyList`). It then waits 100 ms and reads the lists, again and again, until two readings in a row show no rise in free and zeroed memory. It starts no new round of waiting and reading once 5 seconds have passed since it started, so the last reading can end a little later. That budget bounds its polling only: the purge call itself has no time limit, so give the program a deadline of your own.
+- **Purges.** Otherwise it purges the standby list (`NtSetSystemInformation`, `MemoryPurgeStandbyList`). It then waits 100 ms and reads the lists repeatedly until two readings in a row show no rise in free and zeroed memory. It starts no new round of waiting and reading after 5 seconds pass since startup, so the last reading can end slightly later. That budget bounds polling only: the purge call itself has no time limit, so give the program a deadline of your own.
 - **Reports.** Run with no arguments, it prints one JSON line on standard output, for example:
 
   ```text
@@ -22,6 +22,8 @@ Nothing in this repository runs it. The host that saves a guest's memory has to 
 It takes no arguments and refuses any, reads and writes no files, and opens no network connection.
 
 ## Exit codes
+
+The following table lists the exit codes returned by `chopin-standby-purge`:
 
 | Code | Meaning                                                                                                                                                                          |
 | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
