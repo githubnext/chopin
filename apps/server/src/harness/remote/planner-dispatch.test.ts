@@ -4063,7 +4063,7 @@ describe("the pool", () => {
 			404,
 			"fork-source-not-found",
 		]);
-		expect(await runtime.startFork(fork, channel.id, 1, "member")).toBeUndefined();
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
 		// The fork's first wake names saved point 1's disk at the new chain's generation 0.
 		await visit(fork);
 		// The source's own Planner, asked for again, goes to the other machine.
@@ -4088,6 +4088,34 @@ describe("the pool", () => {
 		expect(new URLSearchParams(woken.credential.sas).get("sp")).toBe("rcw");
 		// A fork's first wake never carries a memory record or memory key: memory never crosses documents.
 		expect(JSON.stringify(woken)).not.toMatch(/memory/i);
+	});
+
+	it("names the guest base of the source's base in a fork's first wake record, as in every wake of a chain", async () => {
+		let guestBase = "cd".repeat(32);
+		let world = await forkable({ snapshotGuestBase: guestBase });
+		let { runtime, channel, fork, grant, digest, signing, visit, second } = world;
+		let forker = await world.forker("forker");
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
+		await visit(fork);
+		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
+		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
+		let answer = await grant(forker, fork);
+		expect(answer.status).toBe(200);
+		expect(
+			verifySigned(
+				(await answer.json()).record,
+				trustedKeys([signing.publicKey]),
+				"record",
+				Date.now(),
+			)
+				.fields,
+		).toEqual({
+			document: fork,
+			generation: 0,
+			digest,
+			helperKeyId: forker.helper!.keyId,
+			guestBase,
+		});
 	});
 
 	/** POOL_COPIER_SCALE_SET in these tests, and a VM of it as a copier pairs. */
@@ -4832,7 +4860,7 @@ describe("the pool", () => {
 		let world = await forkable();
 		let { runtime, channel, fork, grant, visit, second, send, first } = world;
 		let forker = await world.forker("forker");
-		expect(await runtime.startFork(fork, channel.id, 1, "member")).toBeUndefined();
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
 		expect(
 			(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
 		).toBe(200);
@@ -4850,7 +4878,7 @@ describe("the pool", () => {
 		let world = await forkable();
 		let { runtime, channel, fork, grant, visit, second, send, first, storage } = world;
 		let forker = await world.forker("forker");
-		expect(await runtime.startFork(fork, channel.id, 1, "member")).toBeUndefined();
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
 		await visit(fork);
 		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
 		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
@@ -4878,7 +4906,7 @@ describe("the pool", () => {
 		let world = await forkable();
 		let { runtime, channel, fork, grant, visit, second } = world;
 		let forker = await world.forker("forker");
-		expect(await runtime.startFork(fork, channel.id, 1, "member")).toBeUndefined();
+		expect(await runtime.startFork(fork, channel.id, 1, "U_member")).toBeUndefined();
 		await visit(fork);
 		expect((await forker.poll([])).planners).toEqual([expect.objectContaining({ id: channel.id })]);
 		expect((await second.poll([])).planners).toEqual([expect.objectContaining({ id: fork })]);
