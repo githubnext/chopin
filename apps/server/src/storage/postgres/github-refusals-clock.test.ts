@@ -157,4 +157,34 @@ describe.skipIf(!url)("GitHub refusals kept on the database's clock", () => {
 			await storage.close();
 		}
 	});
+
+	it("keeps the cutoff of a row refused before last_refused_at existed, which a sign-in or refusal copies there", async () => {
+		let storage = new PostgresStorage(url!);
+		let sql = new SQL(url!);
+		await storage.migrate();
+		try {
+			let refusals = storage.githubRefusals;
+			let [signedIn, refused] = [await person(storage), await person(storage)];
+			// Refused before last_refused_at existed, at a time a database clock set back since reads as
+			// ahead: the cutoff is in refused_at alone.
+			let cutoff = new Date(Date.now() + HOUR_MS);
+			await sql.begin(async transaction => {
+				await transaction`ALTER TABLE github_refusals DISABLE TRIGGER github_refusals_database_clock`;
+				await transaction`
+					INSERT INTO github_refusals (user_id, refused_at, last_refused_at)
+					VALUES (${signedIn}, ${cutoff}, NULL), (${refused}, ${cutoff}, NULL)
+				`;
+				await transaction`ALTER TABLE github_refusals ENABLE TRIGGER github_refusals_database_clock`;
+			});
+			expect(await refusals.lastRefusedAt(signedIn)).toEqual(cutoff);
+			await refusals.signedIn(signedIn, await storage.now());
+			expect(await refusals.lastRefusedAt(signedIn)).toEqual(cutoff);
+			let now = await nowAfterWrites(storage);
+			await refusals.refuse(refused, now, now);
+			expect(await refusals.lastRefusedAt(refused)).toEqual(cutoff);
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
 });

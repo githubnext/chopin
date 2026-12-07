@@ -3,7 +3,9 @@
 -- already kept, if that is later still. A time the write leaves as it was is left alone, and a time
 -- at or before the database's clock is kept as given. So no write moves a kept time back: a cutoff
 -- such as last_refused_at, left ahead by a database clock set back, stands until `clampFuture`, the
--- one repair that moves kept times back, runs as the next writer takes over.
+-- one repair that moves kept times back, runs as the next writer takes over. A row refused before
+-- last_refused_at existed keeps that cutoff in refused_at alone, which readers fall back to, so it
+-- counts as the last_refused_at already kept.
 --
 -- A release from before refusals were ordered on the database's clock stamps a sign-in and a
 -- confirmation on its own process's clock, which can run ahead. During a hand-over its process may
@@ -33,7 +35,9 @@ BEGIN
 		NEW.signed_in_at := github_refusals_time(NEW.signed_in_at, OLD.signed_in_at, database_now);
 		NEW.confirmed_at := github_refusals_time(NEW.confirmed_at, OLD.confirmed_at, database_now);
 		NEW.refused_at := github_refusals_time(NEW.refused_at, OLD.refused_at, database_now);
-		NEW.last_refused_at := github_refusals_time(NEW.last_refused_at, OLD.last_refused_at, database_now);
+		NEW.last_refused_at := github_refusals_time(
+			NEW.last_refused_at, COALESCE(OLD.last_refused_at, OLD.refused_at), database_now
+		);
 		NEW.pending_since := github_refusals_time(NEW.pending_since, OLD.pending_since, database_now);
 	END IF;
 	RETURN NEW;
