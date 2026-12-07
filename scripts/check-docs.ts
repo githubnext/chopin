@@ -2,8 +2,9 @@
 /**
  * Fails when a doc names something the code doesn't have: a link or anchor, a repository path, a
  * `bun run` script, a `chopin` command or option, an MCP tool, an environment variable, quoted
- * interface copy, or a pinned version. Each problem names the doc line, what is stale, the code it
- * was compared with, and the fix. It reads files only, so it needs no network.
+ * interface copy, a pinned version, or a live PostgreSQL migration table missing from
+ * `docs/storage.md`. Each problem names the doc line, what is stale, the code it was compared with,
+ * and the fix. It reads files only, so it needs no network.
  *
  * An exception goes in `EXCEPTIONS`, with the reason it is true.
  */
@@ -35,6 +36,8 @@ export type Facts = {
 	copy: string;
 	/** Pinned versions by name, with the file that pins each. */
 	pins: Map<string, { version: string; source: string }>;
+	/** Live PostgreSQL tables from migrations, with the migration file that creates each. */
+	storageTables: Map<string, string>;
 	/** A file's text, for the anchors of a page the docs link to. */
 	read(path: string): string;
 };
@@ -95,6 +98,7 @@ export const EXCEPTIONS = {
 	},
 	mcpNames: {} as Record<string, string>,
 	quotedCopy: {} as Record<string, string>,
+	storageTablesUndocumented: {} as Record<string, string>,
 } as const;
 
 const USED = new Set<string>();
@@ -648,6 +652,27 @@ export function checkPins(docs: Map<string, string>, facts: Facts): Problem[] {
 	return problems;
 }
 
+/** Rule 9: every live PostgreSQL migration table is documented in docs/storage.md. */
+export function checkStorageTables(docs: Map<string, string>, facts: Facts): Problem[] {
+	let problems: Problem[] = [];
+	let page = docs.get("docs/storage.md");
+	if (page === undefined) return problems;
+	for (let [table, migration] of facts.storageTables) {
+		if (
+			new RegExp(`(?<![a-z0-9_])${escaped(table)}(?![a-z0-9_])`).test(page)
+			|| allowed("storageTablesUndocumented", table)
+		) continue;
+		problems.push({
+			file: "docs/storage.md",
+			line: 1,
+			message:
+				`never names \`${table}\`, a live PostgreSQL table created by ${migration}. Document it in `
+				+ "the schema tables, or add it to EXCEPTIONS.storageTablesUndocumented with the reason.",
+		});
+	}
+	return problems;
+}
+
 export const RULES = [
 	checkLinks,
 	checkPaths,
@@ -657,6 +682,7 @@ export const RULES = [
 	checkEnvironment,
 	checkQuotedCopy,
 	checkPins,
+	checkStorageTables,
 ];
 
 export function checkDocs(docs: Map<string, string>, facts: Facts): Problem[] {
@@ -804,6 +830,26 @@ function pinFacts(): Facts["pins"] {
 	return pins;
 }
 
+function storageTableFacts(files: Set<string>): Map<string, string> {
+	let migrations = [...files]
+		.filter(file => /^apps\/server\/src\/storage\/postgres\/migrations\/[^/]+\.sql$/.test(file))
+		.sort();
+	let live = new Map<string, string>();
+	for (let file of migrations) {
+		let sql = read(file);
+		for (
+			let match of sql.matchAll(/\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)/gi)
+		) {
+			let name = match[1]!.toLowerCase();
+			if (!live.has(name)) live.set(name, file);
+		}
+		for (let match of sql.matchAll(/\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-z_][a-z0-9_]*)/gi)) {
+			live.delete(match[1]!.toLowerCase());
+		}
+	}
+	return live;
+}
+
 export async function readFacts(): Promise<Facts & { read(path: string): string }> {
 	let files = new Set<string>();
 	let dirs = new Set<string>();
@@ -836,6 +882,7 @@ export async function readFacts(): Promise<Facts & { read(path: string): string 
 		connectorEnv: environmentReads(sourceFiles(files, ["apps/connector/src/"]), false),
 		copy,
 		pins: pinFacts(),
+		storageTables: storageTableFacts(files),
 		read,
 	};
 }
