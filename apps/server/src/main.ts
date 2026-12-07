@@ -3747,6 +3747,7 @@ function drain(graceful: boolean): Promise<void> {
 		) {
 			if (result.status === "rejected") record(result.reason);
 		}
+		let settledRooms = new Set<Service.Plan>();
 		if (serving) {
 			// Still serving, so no one notices: turns finish, and every document is committed and
 			// checkpointed while edits go on arriving, which leaves the cut little to write.
@@ -3760,8 +3761,13 @@ function drain(graceful: boolean): Promise<void> {
 					handOver: handOverTurn,
 				}, { waitMs: handover.turnWaitMs })
 			);
+			let toSettle = Rooms.all().flatMap(room => room.plan ? [room.plan] : []);
 			let settling = await Promise.allSettled(
-				Rooms.all().flatMap(room => room.plan ? [Service.settle(room.plan)] : []),
+				toSettle.map(opened =>
+					Service.settle(opened).then(() => {
+						settledRooms.add(opened);
+					})
+				),
 			);
 			for (let result of settling) {
 				if (result.status === "rejected") record(result.reason);
@@ -3794,7 +3800,9 @@ function drain(graceful: boolean): Promise<void> {
 						await Service.drain(opened);
 						let stopped = conversationRuntime.stop(opened);
 						await stopped;
-						await Service.close(opened);
+						await Service.close(opened, {
+							checkpoint: !(config.handover.wait && settledRooms.has(opened)),
+						});
 					}),
 				);
 				for (let result of rooms) {
