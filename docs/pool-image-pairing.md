@@ -15,7 +15,8 @@ Complete these prerequisites before enabling snapshot pairing:
 - Deploy a scaler that registers Linux VM identities from Azure inventory.
 - Pass each Linux connector its expected Azure Resource Manager (ARM) resource ID during provisioning.
 - Synchronize server clocks so Azure documents arrive within the allowed time difference.
-- Restrict Instance Metadata Service (IMDS) access and helper invocation to the privileged helper and its authorized callers.
+- Restrict Instance Metadata Service (IMDS) access so only the privileged helper can reach IMDS directly.
+- Restrict who can invoke the helper to authorized callers.
 - Install OpenSSL and the operating system's certificate authority (CA) certificates on the server (included in the runtime image). Azure document verification uses its own bundled trust, not the operating system's CA list.
 
 ## Enable pairing

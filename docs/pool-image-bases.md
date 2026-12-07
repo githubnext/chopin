@@ -143,7 +143,7 @@ Chopin builds the base again after the default branch moves to a new commit or t
 
 ## Storage that bases take
 
-Recorded bases are immutable. Each rebuild adds one base (at most once per day per active repository, OS, and pool image) taking roughly `compactBytes` from the base descriptor.
+Recorded bases are immutable. Each rebuild adds one base — scheduled at most once per day per active repository, OS, and pool image, plus rebuilds triggered by setup-changing pushes spaced at least 15 minutes apart — taking roughly `compactBytes` from the base descriptor.
 
 The snapshot store's hourly cleanup removes `REPOSITORY/_bases/BASE_ID/` after no Planner needs it. Cleanup retains every base matching any of the following conditions:
 
