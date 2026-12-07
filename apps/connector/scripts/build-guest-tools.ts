@@ -309,11 +309,11 @@ const DEVICE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 /**
  * Refuses a path a Windows guest's FAT32 disk can't hold as it is named, or that `zip -@` couldn't
  * be given whole: each name 1 to 255 characters of printable ASCII but `<>:"\\|?*`, not ending in a
- * space or a dot, and not a device's name (`CON`, `aux.js`); and no two paths the same but for case,
- * as Windows reads them.
+ * space or a dot, and not a device's name (`CON`, `aux.js`); and no file or folder on the way the same
+ * as another but for case, nor both a file and a folder, as Windows reads them.
  */
 export function checkFatPaths(paths: readonly string[]) {
-	let seen = new Map<string, string>();
+	let seen = new Map<string, { spelled: string; kind: "file" | "folder" }>();
 	for (let path of paths) {
 		for (let name of path.split("/")) {
 			if (
@@ -325,12 +325,23 @@ export function checkFatPaths(paths: readonly string[]) {
 				);
 			}
 		}
-		let folded = path.toLowerCase();
-		let other = seen.get(folded);
-		if (other !== undefined) {
-			throw new Error(`${JSON.stringify(path)} and ${JSON.stringify(other)} differ only in case.`);
+		// Each folder on the way and the file itself, as Windows reads them: one spelling and one kind
+		// each, whichever path names them.
+		let parts = path.split("/");
+		for (let index = 0; index < parts.length; index++) {
+			let spelled = parts.slice(0, index + 1).join("/");
+			let kind: "file" | "folder" = index === parts.length - 1 ? "file" : "folder";
+			let other = seen.get(spelled.toLowerCase());
+			if (other && other.spelled !== spelled) {
+				throw new Error(
+					`${JSON.stringify(spelled)} and ${JSON.stringify(other.spelled)} differ only in case.`,
+				);
+			}
+			if (other && (other.kind !== kind || kind === "file")) {
+				throw new Error(`${JSON.stringify(spelled)} is both a file and a folder, or named twice.`);
+			}
+			seen.set(spelled.toLowerCase(), { spelled, kind });
 		}
-		seen.set(folded, path);
 	}
 }
 
