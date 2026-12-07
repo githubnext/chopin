@@ -154,6 +154,9 @@ export async function askImageHelper(
 		if (request.op === "detach" && reply.code === "not-attached") {
 			throw helperError("The pool image is already detached.", "pool-image-not-attached");
 		}
+		if (request.op === "attach-disk" && reply.code === "attached") {
+			throw helperError("The pool image is already attached.", "pool-image-attached");
+		}
 		if (reply.code === "paired") throw new PoolImageReplacement("paired");
 		if (reply.code === "imds-unavailable") {
 			throw helperError(

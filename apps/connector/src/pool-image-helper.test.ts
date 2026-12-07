@@ -26,6 +26,20 @@ async function refusingHelper(code: unknown, ...said: [unknown?]) {
 }
 
 test.skipIf(process.platform === "win32")(
+	"attach-disk refusal with attached reports pool-image-attached",
+	async () => {
+		let helper = await refusingHelper("attached");
+		try {
+			await expect(
+				askImageHelper(helper.path, { op: "attach-disk" }, new AbortController().signal),
+			).rejects.toMatchObject({ code: "pool-image-attached" });
+		} finally {
+			await helper.close();
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32")(
 	"a helper's refusal names the request and the helper's code, for the machine log and Chopin",
 	async () => {
 		let helper = await refusingHelper("digest-mismatch");
