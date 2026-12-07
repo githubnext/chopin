@@ -621,6 +621,12 @@ const MAX_BODY_BYTES = limits.resultBytes + 64 * 1024;
 export const SPIKE_DEADLINE_MS = 20 * 60_000;
 /** Screenshots an investigation may upload; distinct images, so a repeated upload is free. */
 export const MAX_INVESTIGATION_IMAGES = 3;
+/**
+ * Most due documents whose OS idle time `plannersIdle` reads from storage in one 15-second sweep
+ * when snapshot images are on without an operator override: keeps recovery and cleanup in the same
+ * sweep responsive under a large burst, draining remaining due documents on subsequent sweeps.
+ */
+const MAX_IDLE_OS_READS_PER_SWEEP = 32;
 /** How often a running builder's lease is read from storage at the least, on the monotonic clock. */
 const BUILDER_RECHECK_MS = 5 * 60_000;
 /**
@@ -2614,6 +2620,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let idleChecking = new Set<string>();
 	/**
+	 * Monotonic order in which `plannersIdle` last read a due document's OS from storage, so a large
+	 * batch of long-timeout (Windows) documents never starves newer short-timeout (Linux) documents
+	 * under `MAX_IDLE_OS_READS_PER_SWEEP`. Cleared when the document leaves `inUse`.
+	 */
+	let idleCheckSeq = 0;
+	let idleCheckedOrder = new Map<string, number>();
+	/**
 	 * Monotonic stop counter per `(machineId, documentId)`: incremented whenever a Planner on
 	 * `machineId` is stopped or yielded (`stopPlanners`, `endRunnerPlanner`, `endPoolCopy`). A poll
 	 * records each offer's epoch before its awaits and drops any offer whose epoch moved or whose
@@ -3139,18 +3152,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	): Promise<Array<PlannerAssignment & { epoch: number }>> {
 		if (!isPool(connection) || !runsPlanners(connection) || !connection.about?.guests) return [];
 		let documents: Array<
-			PlannerAssignment & { repositoryId: string; requester: string; epoch: number }
+			PlannerAssignment & {
+				repositoryId: string;
+				requester: string;
+				epoch: number;
+				verify?: () => boolean;
+			}
 		> = [];
 		let seen = new Set<string>();
 		/** Ask for a document's Planner, placed here for `requester`. */
-		let add = async (channel: ChannelRecord, requester: string) => {
+		let add = async (
+			channel: ChannelRecord,
+			requester: string,
+			epoch = stopEpochOf(connection.machineId, channel.id),
+			verify?: () => boolean,
+		) => {
 			// Never one whose stop or yield began here: its link is closed and its copy ends next.
-			if (seen.has(channel.id) || !offerable(connection.machineId, channel.id)) return;
-			let epoch = stopEpochOf(connection.machineId, channel.id);
+			if (
+				seen.has(channel.id) || !offerable(connection.machineId, channel.id)
+				|| stopEpochOf(connection.machineId, channel.id) !== epoch
+				|| (verify && !verify())
+			) return;
 			let url = new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href;
 			if (
 				seen.has(channel.id) || !offerable(connection.machineId, channel.id)
 				|| stopEpochOf(connection.machineId, channel.id) !== epoch
+				|| (verify && !verify())
 			) return;
 			seen.add(channel.id);
 			documents.push({
@@ -3160,9 +3187,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// Whose it is here, as its credentials will say.
 				requester: plannerRequester(connection.machineId, channel) ?? requester,
 				epoch,
+				...(verify ? { verify } : {}),
 			});
 		};
+		let stillHeldOrPlaced = (channel: ChannelRecord): string | undefined => {
+			let holder = options.attachments?.()?.holding(channel.id);
+			if (holder) return holder.machineId === connection.machineId ? holder.userId : undefined;
+			if (defaultMachine(channel) !== connection.machineId) return undefined;
+			return plannerRequester(connection.machineId, channel);
+		};
 		for (let documentId of inUse.keys()) {
+			let epoch = stopEpochOf(connection.machineId, documentId);
 			let channel = await auth.storage.channels.get(documentId);
 			if (
 				!channel || !serves(connection, channel.repositoryId)
@@ -3177,15 +3212,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				holder && (holder.userId !== requester
 					|| (holder.attached || holder.disconnected) && holder.machineId !== connection.machineId)
 			) continue;
-			await add(channel, requester);
+			await add(channel, requester, epoch);
 		}
 		for (let documentId of options.attachments?.()?.parkedForMachine(connection.machineId) ?? []) {
 			if (seen.has(documentId)) continue;
+			let epoch = stopEpochOf(connection.machineId, documentId);
 			let channel = await auth.storage.channels.get(documentId);
 			if (!channel || channel.archivedAt || !serves(connection, channel.repositoryId)) continue;
-			let holder = options.attachments?.()?.holding(documentId);
-			if (holder && holder.machineId !== connection.machineId) continue;
-			await add(channel, holder?.userId ?? channel.createdBy);
+			let requester = stillHeldOrPlaced(channel);
+			if (requester === undefined || stopEpochOf(connection.machineId, documentId) !== epoch) {
+				continue;
+			}
+			await add(channel, requester, epoch, () => stillHeldOrPlaced(channel) !== undefined);
 		}
 		// A machine that drains starts no Planner, and keeps one only while it is busy there, or, as a
 		// runner, while the runner keeps its own (`readyFor`).
@@ -3201,6 +3239,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			documents.filter(document =>
 				offerable(connection.machineId, document.id)
 				&& stopEpochOf(connection.machineId, document.id) === document.epoch
+				&& (!document.verify || document.verify())
 			);
 		documents = live();
 		let snapshot = Array.from(dispatched.get(connection.machineId) ?? []);
@@ -3517,7 +3556,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			?? (auth.config.snapshotImages ? undefined : POOL_RUNNER_RELEASE_MS.windows);
 		let minIdleMs = fixedIdleMs
 			?? Math.min(POOL_RUNNER_RELEASE_MS.linux, POOL_RUNNER_RELEASE_MS.windows);
-		let due: string[] = [];
+		let dueEntries: Array<[string, number]> = [];
 		for (let documentId of Array.from(inUse.keys())) {
 			if (idleChecking.has(documentId)) continue;
 			let seen = inUse.get(documentId);
@@ -3532,15 +3571,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				continue;
 			}
 			if (now - seen < minIdleMs || unsavedOnRunner(documentId)) continue;
-			due.push(documentId);
+			dueEntries.push([documentId, seen]);
 		}
 		// How long each due document may go unused is read first: from here to its Planner's stop, each
 		// is judged on what holds now, with no wait between its checks and its stop.
+		let due: string[];
 		let idleTimes = new Map<string, number>();
 		if (fixedIdleMs !== undefined) {
+			due = dueEntries.map(([documentId]) => documentId);
 			for (let documentId of due) idleTimes.set(documentId, fixedIdleMs);
 		} else {
+			// Least-recently-checked first, oldest-seen first within ties, capped per sweep so a burst of
+			// due documents neither delays recovery/cleanup nor starves short-timeout documents.
+			dueEntries.sort(([aId, aSeen], [bId, bSeen]) =>
+				(idleCheckedOrder.get(aId) ?? 0) - (idleCheckedOrder.get(bId) ?? 0) || aSeen - bSeen
+			);
+			due = dueEntries.slice(0, MAX_IDLE_OS_READS_PER_SWEEP).map(([documentId]) => documentId);
 			for (let documentId of due) {
+				idleCheckedOrder.set(documentId, ++idleCheckSeq);
 				// One whose idle time storage can't say now is judged at the next sweep; the others are judged now.
 				let idleMs = await plannerIdleMs(documentId).catch((error: unknown) => {
 					console.error("chopin: could not read how long a document may go unused -", error);
@@ -3617,7 +3665,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (!unused) continue;
 				let machineId = defaults.get(documentId);
 				if (!machineId) {
-					if (inUse.get(documentId) === seen) inUse.delete(documentId);
+					if (inUse.get(documentId) === seen) {
+						inUse.delete(documentId);
+						idleCheckedOrder.delete(documentId);
+					}
 					defaults.delete(documentId);
 					continue;
 				}
@@ -3640,6 +3691,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								return false;
 							}
 							inUse.delete(documentId);
+							idleCheckedOrder.delete(documentId);
 							defaults.delete(documentId);
 							idleStopping.add(documentId);
 							return true;
@@ -11479,6 +11531,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function documentsDeleted(deleted: ChannelRecord[], login: string) {
 		for (let channel of deleted) {
 			inUse.delete(channel.id);
+			idleCheckedOrder.delete(channel.id);
 			forgetPlannerRequest(channel.id);
 			defaults.delete(channel.id);
 			for (let asked of retryAsked.values()) asked.delete(channel.id);
