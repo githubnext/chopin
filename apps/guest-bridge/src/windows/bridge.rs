@@ -1,8 +1,7 @@
 //! The device check, the host's vsock listener, the launcher's lanes on the pipe, and the relay.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -34,7 +33,7 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::{log, OwnedHandle, Settings};
 use crate::gate::{device_shut, is_launcher, is_preamble, PREAMBLE, SERVICE_SID};
-use crate::offer::Offer;
+use crate::offer::{Offer, Pool};
 
 /// The pipe the launcher's lanes connect to.
 pub const PIPE: &str = r"\\.\pipe\chopin-guest-launcher";
@@ -173,39 +172,6 @@ pub fn check_device() -> Result<(), String> {
 struct Idle {
 	offer: Offer<VsockSocket>,
 	event: Arc<OwnedHandle>,
-}
-
-/// The idle lanes, oldest first.
-struct Pool {
-	idle: Mutex<VecDeque<Arc<Idle>>>,
-	more: Condvar,
-}
-
-impl Pool {
-	/// Takes an idle lane, waiting until one is there, `wait` has passed or the service is stopping. The host's
-	/// connections wait their turn behind it, which at 4 lanes is at most 5 s each.
-	fn take(&self, wait: Duration, stopping: &AtomicBool) -> Option<Arc<Idle>> {
-		let deadline = Instant::now() + wait;
-		let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-		loop {
-			if let Some(lane) = idle.pop_front() {
-				return Some(lane);
-			}
-			let left = deadline.saturating_duration_since(Instant::now());
-			if left.is_zero() || stopping.load(Ordering::SeqCst) {
-				return None;
-			}
-			idle = self.more.wait_timeout(idle, left).unwrap_or_else(|e| e.into_inner()).0;
-		}
-	}
-
-	/// Takes `lane` out of the pool, answering whether it was still there, so the host can no longer take it.
-	fn withdraw(&self, lane: &Arc<Idle>) -> bool {
-		let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-		let before = idle.len();
-		idle.retain(|other| !Arc::ptr_eq(other, lane));
-		idle.len() != before
-	}
 }
 
 fn event() -> Result<OwnedHandle, String> {
@@ -608,7 +574,7 @@ struct LaneHandles {
 /// One lane's life, again and again until stop, on the one instance of the pipe it holds, which the lane keeps for as
 /// long as the service runs, so the pipe's name never goes free: its client checked, offered to the host while idle,
 /// relayed once paired, then disconnected. A paired connection is never offered again.
-fn lane(pool: Arc<Pool>, settings: Arc<Settings>, handles: LaneHandles, stop: HANDLE, stopping: Arc<AtomicBool>) {
+fn lane(pool: Arc<Pool<Idle>>, settings: Arc<Settings>, handles: LaneHandles, stop: HANDLE, stopping: Arc<AtomicBool>) {
 	let LaneHandles { pipe, io, paired } = handles;
 	let disconnect = || unsafe {
 		let _ = DisconnectNamedPipe(pipe.0);
@@ -652,8 +618,7 @@ fn lane(pool: Arc<Pool>, settings: Arc<Settings>, handles: LaneHandles, stop: HA
 			let _ = ResetEvent(paired.0);
 		}
 		let idle = Arc::new(Idle { offer: Offer::new(), event: paired.clone() });
-		pool.idle.lock().unwrap_or_else(|e| e.into_inner()).push_back(idle.clone());
-		pool.more.notify_one();
+		pool.offer(idle.clone());
 		// Idle: a one-byte read notices the client leaving (or sending what it mustn't) while it waits to be paired.
 		unsafe {
 			let _ = ResetEvent(io.0);
@@ -704,7 +669,7 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 	let settings = Arc::new(settings);
 	let (descriptor, attributes) = pipe_security(&settings.owner)?;
 	let attributes = SendAttributes(attributes);
-	let pool = Arc::new(Pool { idle: Mutex::new(VecDeque::new()), more: Condvar::new() });
+	let pool = Arc::new(Pool::new());
 
 	let mut data = vec![0u8; 512];
 	if unsafe { WSAStartup(0x0202, data.as_mut_ptr()) } != 0 {
@@ -770,7 +735,7 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 				}
 				let deadline = Instant::now() + PAIR_WAIT;
 				loop {
-					let Some(lane) = pool.take(deadline.saturating_duration_since(Instant::now()), &stopping) else {
+					let Some(lane) = pool.take(deadline, &stopping) else {
 						log("no lane for a host connection within 5 s; closed");
 						break;
 					};
@@ -790,7 +755,7 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 		WaitForMultipleObjects(&[stop], false, INFINITE);
 	}
 	stopping.store(true, Ordering::SeqCst);
-	pool.more.notify_all();
+	pool.wake_all();
 	let _ = accepter.join();
 	drop(listener);
 	for lane in lanes {
