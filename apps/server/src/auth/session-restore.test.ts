@@ -1,8 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 
 import { keyVaultKeyId } from "../azure/key-vault";
 import { GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { CredentialSealer } from "./sealing";
 import { Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
@@ -222,6 +223,24 @@ describe("the next writer's restore of every stored login", () => {
 		let at = new Date(login.clock().getTime() + 1);
 		expect(await login.storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
 		await login.next.revokedAtGitHub("U_test", at);
+		expect(await login.storage.sessions.get(login.id, login.clock())).toBeUndefined();
+		login.refusals.open();
+		expect(await login.restoring).toBe(0);
+		expect(login.next.held(login.id)).toBe(false);
+		expect(await login.next.resolve(login.id)).toBeUndefined();
+	});
+
+	it("doesn't hold a login its browser signed out of after the restore read it, where this process couldn't open it for that browser", async () => {
+		let login = await takingOver();
+		// The browser's sign-out can't open the login here: it is deleted in storage all the same.
+		let opening = spyOn(CredentialSealer.prototype, "open").mockImplementation(() => {
+			throw new Error("can't open");
+		});
+		try {
+			expect(await login.next.revoke(login.request)).toBe(login.id);
+		} finally {
+			opening.mockRestore();
+		}
 		expect(await login.storage.sessions.get(login.id, login.clock())).toBeUndefined();
 		login.refusals.open();
 		expect(await login.restoring).toBe(0);
