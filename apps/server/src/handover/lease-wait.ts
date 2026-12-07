@@ -16,6 +16,8 @@ export type LeaseWait = {
 	waiting?: (holder: Lease) => void;
 	/** Called with each failed read; the wait goes on. */
 	failed?: (error: unknown) => void;
+	/** Called once if the optional release watcher fails or drops; polling continues either way. */
+	watchFailed?: (error: unknown) => void;
 };
 
 /**
@@ -32,21 +34,42 @@ export async function acquireWhenFree(
 ): Promise<Lease | undefined> {
 	let announced = false;
 	let woken = false;
+	let finished = false;
+	let watchFailureReported = false;
 	let wakeSleep: (() => void) | undefined;
+	let unwatch: (() => Promise<void>) | undefined;
 	let wake = () => {
+		if (finished) return;
 		woken = true;
 		let resolve = wakeSleep;
 		wakeSleep = undefined;
 		resolve?.();
 	};
-	let unwatch: (() => Promise<void>) | undefined;
+	let reportWatchFailure = (error: unknown) => {
+		if (finished || watchFailureReported) return;
+		watchFailureReported = true;
+		wait.watchFailed?.(error);
+	};
+	// Start the optional release watcher asynchronously so neither the initial `peek` nor returning
+	// a newly acquired lease ever waits on LISTEN setup or teardown.
+	let watchController = new AbortController();
+	let onWaitAbort = () => watchController.abort();
+	wait.signal.addEventListener("abort", onWaitAbort, { once: true });
 	if (store.watch && !wait.signal.aborted) {
-		try {
-			unwatch = await store.watch(wait.name, wake, wait.signal);
-		} catch {
-			// Advisory only: fall back cleanly to plain polling if LISTEN is unavailable.
-		}
+		void store.watch(wait.name, wake, watchController.signal, reportWatchFailure).then(
+			stop => {
+				if (finished || watchController.signal.aborted) {
+					void stop().catch(() => {});
+					return;
+				}
+				unwatch = stop;
+			},
+			error => {
+				reportWatchFailure(error);
+			},
+		);
 	}
+	let acquired: Lease | undefined;
 	try {
 		while (!wait.signal.aborted) {
 			woken = false;
@@ -56,7 +79,10 @@ export async function acquireWhenFree(
 				if (wait.signal.aborted) break;
 				if (!found || found.free) {
 					let lease = await store.acquire(wait.name, wait.owner, wait.ttlMs);
-					if (lease) return lease;
+					if (lease) {
+						acquired = lease;
+						return lease;
+					}
 				} else if (!announced) {
 					announced = true;
 					wait.waiting?.(found.lease);
@@ -73,8 +99,18 @@ export async function acquireWhenFree(
 		}
 		return undefined;
 	} finally {
+		finished = true;
 		wakeSleep = undefined;
-		if (unwatch) await unwatch().catch(() => {});
+		wait.signal.removeEventListener("abort", onWaitAbort);
+		watchController.abort();
+		let stop = unwatch;
+		unwatch = undefined;
+		if (stop) {
+			// Detach teardown when returning an owned lease so a stalled listener connection can never
+			// strand a newly acquired lease before its caller tracks, renews, or releases it.
+			if (acquired) void stop().catch(() => {});
+			else await stop().catch(() => {});
+		}
 	}
 }
 

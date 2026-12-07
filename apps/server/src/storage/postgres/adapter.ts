@@ -1894,7 +1894,7 @@ export class PostgresStorage implements StorageAdapter {
 		acquire: (name, owner, ttlMs) => this.#acquire(name, owner, ttlMs),
 		renew: (held, ttlMs) => this.#renew(held, ttlMs),
 		release: held => this.#release(held),
-		watch: (name, onRelease, signal) => this.#watchLease(name, onRelease, signal),
+		watch: (name, onRelease, signal, onDrop) => this.#watchLease(name, onRelease, signal, onDrop),
 	};
 
 	async migrate(): Promise<void> {
@@ -3776,17 +3776,17 @@ export class PostgresStorage implements StorageAdapter {
 
 	#release(held: Lease): Promise<boolean> {
 		return this.#run("release storage lease", async () => {
-			// Signal waiting standbys strictly on commit of a matching release; advisory only.
 			let released = await this.#sql<{ name: string }[]>`
-				WITH released AS (
-					UPDATE storage_leases
-					SET expires_at = to_timestamp(0)
-					WHERE name = ${held.name} AND owner = ${held.owner} AND fencing = ${held.fencing}
-					RETURNING name
-				)
-				SELECT name, pg_notify(${LEASE_NOTIFY_CHANNEL}, name) FROM released
+				UPDATE storage_leases
+				SET expires_at = to_timestamp(0)
+				WHERE name = ${held.name} AND owner = ${held.owner} AND fencing = ${held.fencing}
+				RETURNING name
 			`;
-			return released.length > 0;
+			if (released.length === 0) return false;
+			// Best-effort advisory wakeup strictly AFTER the release commits, in a separate statement,
+			// so a notification-queue error can never roll back or fail the writer lease release.
+			await this.#sql`SELECT pg_notify(${LEASE_NOTIFY_CHANNEL}, ${held.name})`.catch(() => {});
+			return true;
 		});
 	}
 
@@ -3794,35 +3794,43 @@ export class PostgresStorage implements StorageAdapter {
 		name: string,
 		onRelease: () => void,
 		signal?: AbortSignal,
+		onDrop?: (error: unknown) => void,
 	): Promise<() => Promise<void>> {
 		if (signal?.aborted) return async () => {};
 		let tag = `chopin fence-v1 ${PROCESS} watch ${crypto.randomUUID().slice(0, 8)}`;
-		let listener = new SQL(this.#url, {
-			connectionTimeout: 5,
-			idleTimeout: 0,
-			max: 1,
-			connection: fenceTagged(tag),
-		});
 		let closed = false;
-		let sub: { unlisten(): Promise<void> } | undefined;
+		let listener!: SQL;
 		let stop = async () => {
 			if (closed) return;
 			closed = true;
 			this.#leaseWatchers.delete(stop);
 			signal?.removeEventListener("abort", onAbort);
-			await sub?.unlisten().catch(() => {});
-			await listener.close({ timeout: 1 }).catch(() => {});
+			// Closing the dedicated session drops LISTEN server-side immediately without waiting on an
+			// UNLISTEN round-trip on the takeover critical path.
+			await listener.close({ timeout: 0 }).catch(() => {});
 		};
 		let onAbort = () => void stop();
+		listener = new SQL(this.#url, {
+			connectionTimeout: 5,
+			idleTimeout: 0,
+			max: 1,
+			connection: fenceTagged(tag),
+			onclose: error => {
+				if (closed) return;
+				closed = true;
+				this.#leaseWatchers.delete(stop);
+				signal?.removeEventListener("abort", onAbort);
+				onDrop?.(error ?? new Error("lease listener connection closed"));
+			},
+		});
 		this.#leaseWatchers.add(stop);
 		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			sub = await listener.listen(LEASE_NOTIFY_CHANNEL, payload => {
+			await listener.listen(LEASE_NOTIFY_CHANNEL, payload => {
 				if (!closed && payload === name) onRelease();
 			});
 			if (closed) {
-				await sub.unlisten().catch(() => {});
-				await listener.close({ timeout: 1 }).catch(() => {});
+				await listener.close({ timeout: 0 }).catch(() => {});
 				return async () => {};
 			}
 			return stop;

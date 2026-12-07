@@ -486,5 +486,27 @@ if (database) {
 			},
 			20_000,
 		);
+
+		it(
+			"PostgreSQL lease release still commits and frees the lease if pg_notify fails",
+			async () => {
+				await migrate();
+				// Valid text primary key exceeding PostgreSQL's 8000-byte pg_notify payload limit so
+				// pg_notify fails while the lease UPDATE itself is completely valid.
+				let oversizedName = `chopin:notify-overflow-${"x".repeat(8_001)}`;
+				let holder = new PostgresStorage(database!);
+				try {
+					let held = (await holder.leases.acquire(oversizedName, "holder-1", 30_000))!;
+					expect(held).toBeDefined();
+					expect(await holder.leases.release(held)).toBe(true);
+					let peeked = await holder.leases.peek(oversizedName);
+					expect(peeked?.free).toBe(true);
+				} finally {
+					await sql`DELETE FROM storage_leases WHERE name = ${oversizedName}`.catch(() => {});
+					await holder.close();
+				}
+			},
+			20_000,
+		);
 	});
 }

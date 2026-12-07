@@ -2663,6 +2663,13 @@ describe("the hosted MCP adapter", () => {
 		await call(restarted, start, session);
 		expect((await context.storage.mcpSessions.find(session))!.lastSeenAt).toEqual(context.now);
 
+		// Even before deleteIdle runs, a session idle for MCP_SESSION_IDLE_MS is rejected on read
+		// and its lastSeenAt is never revived by touch.
+		let beforeIdle = new Date(context.now.getTime());
+		context.now.setTime(context.now.getTime() + 30 * 24 * 60 * 60_000);
+		expect(await code(await call(restarted, start, session))).toBe("session-required");
+		expect((await context.storage.mcpSessions.find(session))!.lastSeenAt).toEqual(beforeIdle);
+
 		// An idle one is forgotten, and its id is unknown again.
 		await context.storage.mcpSessions.deleteIdle(new Date(context.now.getTime() + 1));
 		expect(await code(await call(restarted, start, session))).toBe("session-required");

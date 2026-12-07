@@ -1,4 +1,4 @@
-import { conflict, corrupt } from "../errors";
+import { conflict, corrupt, missing } from "../errors";
 
 import type { SQL, TransactionSQL } from "bun";
 import type { Lease, PlannerHeldSession, PlannerLinkHold, StoredPlannerLinkHold } from "../model";
@@ -99,18 +99,18 @@ export class PostgresPlannerLinkHoldStore implements PlannerLinkHoldStore {
 		if (holds.length === 0) return;
 		if (holds.length === 1) return this.put(lease, holds[0]!);
 		let byChannel = new Map<string, PlannerLinkHold>();
+		let allMachineIds = new Set<string>();
 		for (let input of holds) {
 			if ((input.ownerSessionId === undefined) !== (input.machineId !== undefined)) {
 				throw conflict("a Planner hold names a browser login or a paired machine, never both");
 			}
+			if (input.machineId !== undefined) allMachineIds.add(input.machineId);
 			byChannel.set(input.channelId, input);
 		}
 		let unique = [...byChannel.values()].sort((a, b) =>
 			a.channelId < b.channelId ? -1 : a.channelId > b.channelId ? 1 : 0
 		);
-		let machineIds = [
-			...new Set(unique.flatMap(item => item.machineId !== undefined ? [item.machineId] : [])),
-		].sort();
+		let machineIds = [...allMachineIds].sort();
 		let payload = unique.map(item => ({
 			channel_id: item.channelId,
 			user_id: item.userId,
@@ -136,8 +136,11 @@ export class PostgresPlannerLinkHoldStore implements PlannerLinkHoldStore {
 						ORDER BY id
 						FOR SHARE
 					`;
-					for (let machine of machines) {
-						if (!machine.live) throw conflict(`machine ${machine.id} is revoked`);
+					let byId = new Map(machines.map(row => [row.id, row.live]));
+					for (let id of machineIds) {
+						let live = byId.get(id);
+						if (live === undefined) throw missing(`machine ${id} does not exist`);
+						if (!live) throw conflict(`machine ${id} is revoked`);
 					}
 				}
 				await sql`

@@ -159,6 +159,7 @@ import {
 	writerRefusal,
 } from "./handover/lease-wait";
 import { abandonable, Requests } from "./handover/requests";
+import { restoreHeldChannels } from "./handover/startup-holds";
 import { type Stopper, stopper } from "./handover/stop";
 import { StandbyWarmup } from "./handover/standby-warmup";
 import { finishTurns } from "./handover/turns";
@@ -367,8 +368,8 @@ const LEASE_TTL_MS = 30_000;
 const LEASE_RENEW_MS = 10_000;
 const LEASE_SAFETY_MS = 5_000;
 const LEASE_RETRY_MS = 1_000;
-/** How often a process waiting for the writer lease reads it when LISTEN is unavailable. */
-const LEASE_POLL_MS = 25;
+/** How often a process waiting for the writer lease reads it (covering expiry or a lost LISTEN). */
+const LEASE_POLL_MS = 100;
 /**
  * How long a process that took over from a running writer delays non-urgent startup maintenance
  * so background sweeps do not compete with the reconnect burst on the database pool.
@@ -6041,6 +6042,12 @@ try {
 				console.warn(
 					`chopin: could not read the writer lease; trying again - ${leaseReadFailure(err)}`,
 				),
+			watchFailed: err =>
+				console.warn(
+					`chopin: lease release listener unavailable; falling back to polling every ${LEASE_POLL_MS} ms - ${
+						leaseReadFailure(err)
+					}`,
+				),
 		});
 		if (!acquired && draining) {
 			// A stop arrived in standby: its drain ends the process, with nothing here to undo.
@@ -6236,14 +6243,14 @@ try {
 		? timed("holds", async () => {
 			let rows = await storage.plannerHolds.list();
 			let heldMachineRows = rows.filter(row => row.machineId);
-			let heldChannelsPromise = heldMachineRows.length > 0
-				? storage.channels.getMany(heldMachineRows.map(row => row.channelId))
-				: Promise.resolve(new Map<string, ChannelRecord>());
-			await loginsStep;
-			let [heldChannels] = await Promise.all([
-				heldChannelsPromise,
-				plannerAttachments!.restore(rows),
-			]);
+			let heldChannels = await restoreHeldChannels({
+				logins: loginsStep,
+				channels: () =>
+					heldMachineRows.length > 0
+						? storage.channels.getMany(heldMachineRows.map(row => row.channelId))
+						: Promise.resolve(new Map<string, ChannelRecord>()),
+				restore: () => plannerAttachments!.restore(rows),
+			});
 			// A document already open has had its chance to ask the rebuilt holds' questions again.
 			for (let row of rows) {
 				let opened = Rooms.get(row.channelId)?.plan;
@@ -6294,6 +6301,8 @@ try {
 		console.error(`chopin: ${index} does not exist, so this process stays not ready`);
 	} else {
 		readiness.started();
+		// Each allowed team is bound now, not at its first use, and entries no longer listed forgotten.
+		void hostedAuth.teams?.sync();
 		// Turns an earlier process handed over are held open first, so nothing waiting in their
 		// Chats' lines starts beside them; then the messages an earlier process kept waiting in line,
 		// through a restart or a hand-over.
@@ -6340,8 +6349,6 @@ try {
 			void fillDecisionHistory().catch(err =>
 				console.error("chopin: could not fill settled decisions for search -", err)
 			);
-			// Each allowed team is bound now, not at its first use, and entries no longer listed forgotten.
-			void hostedAuth.teams?.sync();
 			// After readiness, because it grows with the work a document left unfinished and a
 			// proxy must not wait for that. A failure stops the process, as it did before readiness,
 			// unless the database could not be reached.
