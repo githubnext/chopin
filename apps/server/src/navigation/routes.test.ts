@@ -4,6 +4,7 @@ import { describe, expect, it } from "bun:test";
 import { Admission } from "../auth/admission";
 import { Sessions } from "../auth/session";
 import { Router } from "../http/router";
+import { StorageUnreachable } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerNavigationRoutes } from "./routes";
 
@@ -144,6 +145,16 @@ describe("navigation routes", () => {
 		let { router } = await setup();
 		let response = await router.handle(request("/api/navigation"));
 		expect(response!.status).toBe(401);
+	});
+
+	it("answers 503 to ask again in 5 s while storage can't answer", async () => {
+		let { router, storage, cookie } = await setup();
+		storage.navigation.snapshot = () => {
+			throw new StorageUnreachable("cannot reach storage", "connection refused", undefined);
+		};
+		let response = (await router.handle(request("/api/navigation", cookie)))!;
+		expect([response.status, response.headers.get("retry-after")]).toEqual([503, "5"]);
+		expect(await response.json()).toEqual({ error: "storage is unavailable" });
 	});
 
 	it("lists ordered available and unavailable projects", async () => {

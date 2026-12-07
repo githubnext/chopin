@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import { GitHubError } from "../github/client";
+import { StorageUnreachable } from "../storage/errors";
 import { NOW, nulAnswers, ORIGIN, repository, setup } from "./inbox-routes.test-fixtures";
 
 import type {
@@ -49,6 +50,16 @@ async function page(response: Response | undefined): Promise<DecisionInboxPage> 
 }
 
 describe("decisions inbox routes", () => {
+	it("answers 503 to ask again in 5 s while storage can't answer", async () => {
+		let context = await sidebar();
+		context.storage.channels.get = () => {
+			throw new StorageUnreachable("cannot reach storage", "connection refused", undefined);
+		};
+		let response = (await context.send(`/api/decisions?channel=${context.root.id}`))!;
+		expect([response.status, response.headers.get("retry-after")]).toEqual([503, "5"]);
+		expect(await response.json()).toEqual({ error: "storage is unavailable" });
+	});
+
 	it("requires a signed-in person", async () => {
 		let context = await setup();
 		for (

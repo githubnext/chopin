@@ -4,6 +4,7 @@ import { GitHubError } from "../github/client";
 import { JobServiceError } from "../jobs/service";
 import { StorageError } from "../storage/errors";
 import { ResearchWorkspaceError } from "./service";
+import { retryLater } from "../http/unavailable";
 
 import type { HostedAuth } from "../auth/routes";
 import type { AuthenticatedSession } from "../auth/session";
@@ -167,7 +168,7 @@ function failure(err: unknown, auth: HostedAuth): Response {
 			: status === 503
 			? "storage is unavailable"
 			: "research workspace storage failed";
-		return json({ error }, status);
+		return status === 503 ? retryLater(json({ error }, status)) : json({ error }, status);
 	}
 	if (err instanceof GitHubError) {
 		if (err.status === 401) {

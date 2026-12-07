@@ -1,6 +1,7 @@
 import { ownOrigin } from "../auth/config";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
+import { retryLater } from "../http/unavailable";
 
 import type { HostedAuth } from "../auth/routes";
 import type { AuthenticatedSession } from "../auth/session";
@@ -64,10 +65,11 @@ function failure(err: unknown): Response {
 			: err.failure === "unavailable"
 			? 503
 			: 500;
-		return json(
+		let response = json(
 			{ error: status === 503 ? "storage is unavailable" : "navigation storage failed" },
 			status,
 		);
+		return status === 503 ? retryLater(response) : response;
 	}
 	return json({ error: "request failed" }, 500);
 }

@@ -15,6 +15,7 @@ import { documentTitles } from "./document-title";
 import { isChannelId, newChannelId } from "./id";
 import { documentSlug } from "./slug";
 import { normalizedTitle } from "./title";
+import { retryLater } from "../http/unavailable";
 
 import type { HostedAuth } from "../auth/routes";
 import type { DeleteOutcome, Deleter } from "./deletion";
@@ -212,10 +213,11 @@ async function failure(err: unknown, _request: Request, auth: HostedAuth): Promi
 			: err.failure === "unavailable"
 			? 503
 			: 500;
-		return json(
+		let response = json(
 			{ error: status === 503 ? "storage is unavailable" : "channel storage failed" },
 			status,
 		);
+		return status === 503 ? retryLater(response) : response;
 	}
 	return json({ error: "request failed" }, 500);
 }

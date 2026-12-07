@@ -5,9 +5,9 @@ import {
 } from "@chopin/protocol/ai-credentials";
 
 import { ownOrigin } from "../auth/config";
-import { StorageError } from "../storage/errors";
 import { CredentialKeyUnavailable } from "../auth/sealing";
 import { AiCredentialError } from "./credentials";
+import { retryLater, storageUnavailable } from "../http/unavailable";
 
 import type {
 	AiCredentialList,
@@ -48,9 +48,7 @@ function failed(err: unknown): Response {
 			error: "Chopin can't open this account's stored credentials now. Try again in a moment.",
 		}, 503);
 	}
-	if (err instanceof StorageError && err.failure === "unavailable") {
-		return json({ error: "storage is unavailable" }, 503);
-	}
+	if (storageUnavailable(err)) return retryLater(json({ error: "storage is unavailable" }, 503));
 	return json({ error: "request failed" }, 500);
 }
 

@@ -8,6 +8,7 @@ import { JobRegistry } from "../jobs/registry";
 import { researchAnswerDefinition, researchEvidenceDefinition } from "../jobs/research-workspace";
 import { JobService } from "../jobs/service";
 import { Router } from "../http/router";
+import { StorageUnreachable } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerResearchWorkspaceRoutes } from "./routes";
 import { ResearchWorkspaceService } from "./service";
@@ -263,6 +264,19 @@ describe("research workspace routes", () => {
 		expect(await context.storage.research.get(child.id, legacy.workspace.id))
 			.toMatchObject({ turns: [{ evidenceJobId: expect.any(String), answerJobId: undefined }] });
 		expect((await context.jobs.list(child.id, 100))!.jobs).toHaveLength(1);
+	});
+
+	it("answers 503 to ask again in 5 s while storage can't answer", async () => {
+		let context = await setup();
+		context.storage.channels.get = () => {
+			throw new StorageUnreachable("cannot reach storage", "connection refused", undefined);
+		};
+		let response = (await context.router.handle(request(
+			`/api/channels/${context.channel.id}/research-workspaces`,
+			context.cookie,
+		)))!;
+		expect([response.status, response.headers.get("retry-after")]).toEqual([503, "5"]);
+		expect(await response.json()).toEqual({ error: "storage is unavailable" });
 	});
 
 	it("enforces authentication, exact origin, write access, and owner timing", async () => {

@@ -10,6 +10,7 @@ import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
 import { Router } from "../http/router";
 import { testLease } from "../storage/contract-support";
+import { StorageUnreachable } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { AiCredentials } from "./credentials";
 import { aiProxy, claudeSignInBody } from "./proxy";
@@ -1254,6 +1255,16 @@ describe("a subscription's stand-ins", () => {
 		expect(answer.status).not.toBe(200);
 		expect(world.chatgptAuth.seen).toHaveLength(1);
 		expect(world.upstreams.chatgpt.seen).toHaveLength(0);
+	});
+
+	it("answer a request storage can't serve with 503, to ask again in 5 s", async () => {
+		let world = await setup();
+		world.credentials.list = () => {
+			throw new StorageUnreachable("cannot reach storage", "connection refused", undefined);
+		};
+		let answer = await world.api("/api/ai/credentials");
+		expect([answer.status, answer.headers.get("retry-after")]).toEqual([503, "5"]);
+		expect(await answer.json()).toEqual({ error: "storage is unavailable" });
 	});
 
 	it("answer a request whose account Key Vault can't open now with 503, sending nothing", async () => {

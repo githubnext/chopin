@@ -10,6 +10,7 @@ import { Admission } from "../auth/admission";
 import { GitHubError } from "../github/client";
 import { GitHubReferences } from "../github/references";
 import { Router } from "../http/router";
+import { StorageUnreachable } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerChannelRoutes } from "./routes";
 import * as WebApi from "../../../web/src/api";
@@ -343,6 +344,17 @@ function createChannel(storage: MemoryStorage, now: Date, title: string) {
 }
 
 describe("channel routes", () => {
+	it("answers 503 to ask again in 5 s while storage can't answer", async () => {
+		let { router, storage, cookie } = await setup();
+		storage.channels.list = () => {
+			throw new StorageUnreachable("cannot reach storage", "connection refused", undefined);
+		};
+		let response =
+			(await router.handle(request("/api/repositories/octo-org/score/channels", cookie)))!;
+		expect([response.status, response.headers.get("retry-after")]).toEqual([503, "5"]);
+		expect(await response.json()).toEqual({ error: "storage is unavailable" });
+	});
+
 	it("requires authentication and current repository access", async () => {
 		let { router, github, cookie } = await setup();
 		let anonymous = await router.handle(request("/api/repositories/octo-org/score/channels"));

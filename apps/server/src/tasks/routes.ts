@@ -2,6 +2,7 @@ import { STOPPED_IN_CHOPIN } from "./build-reasons";
 import { documentPath } from "@chopin/protocol/document-url";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { POOL_OWNER } from "../experiments/connections";
+import { retryLater, storageUnavailable } from "../http/unavailable";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { z } from "zod";
 import { liveSnapshot, reportBuild, requestBuild, runner } from "./builds";
@@ -243,6 +244,9 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			}
 			if (error instanceof GitHubError) return json({ error: error.message }, error.status);
 			if (error instanceof AdmissionDenied) return json({ error: error.message }, 403);
+			if (storageUnavailable(error)) {
+				return retryLater(json({ error: "storage is unavailable" }, 503));
+			}
 			console.error("chopin: implementation request failed", error);
 			return json({ error: "implementation request failed" }, 500);
 		}
