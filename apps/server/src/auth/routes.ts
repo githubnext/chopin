@@ -35,8 +35,8 @@ type Dependencies = {
 	github?: GitHub;
 	clock?: Clock;
 	/**
-	 * This process's monotonic clock, in milliseconds, for how long a sign-in's admission is relied
-	 * on (`Admission`); `performance.now()` unless a test gives another.
+	 * This process's monotonic clock, in milliseconds, which with `clock` bounds how long a sign-in's
+	 * admission is relied on (`Admission`); `performance.now()` unless a test gives another.
 	 */
 	monotonic?: () => number;
 	agent?: boolean;
@@ -239,7 +239,13 @@ export function registerAuthRoutes(
 		...(dependencies.lease ? { lease: dependencies.lease } : {}),
 		clock: () => clock().getTime(),
 	});
-	let admission = new Admission(config, github, dependencies.monotonic, teams);
+	let admission = new Admission(
+		config,
+		github,
+		() => clock().getTime(),
+		teams,
+		dependencies.monotonic,
+	);
 	let secure = new URL(config.origin).protocol === "https:";
 	let local: LocalAuth | undefined;
 	let sessions = new Sessions(storage, secure, clock, {

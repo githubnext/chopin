@@ -5,6 +5,7 @@ import { isChannelId } from "../channels/id";
 import { GitHubError } from "../github/client";
 import { uid } from "../ids";
 import { StorageError } from "../storage/errors";
+import { TwoClockMoment } from "../two-clocks";
 import { demoRoster } from "../demo/roster";
 import { decisionWatch } from "./decision-watch";
 
@@ -132,7 +133,7 @@ export async function admit(
 				repositoryOwner: repository.owner,
 				repositoryName: repository.name,
 				repositoryDefaultBranch: repository.defaultBranch,
-				accessCheckedAt: Date.now(),
+				accessChecked: new TwoClockMoment(),
 			},
 		};
 	} catch (err) {

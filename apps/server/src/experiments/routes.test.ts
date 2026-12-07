@@ -8255,8 +8255,29 @@ test("an MCP call relies on the App's yes for 30 seconds, never on one asked for
 	expect(await world.runtime.mcpCaller(token)).toBeUndefined();
 });
 
-for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minutes on"]] as const) {
-	test(`an MCP call relies on the App's yes for 30 seconds of this process's time when the wall clock steps ${way}`, async () => {
+/**
+ * Time passing as a test's clocks see it: `ms` on both after the wall clock was set back an hour,
+ * or `ms` of a suspend, which the monotonic clock doesn't count and the wall clock does. Real time
+ * passes too as a test runs, so a test leaves a second before a limit, then passes it.
+ */
+const PASSES = [
+	[
+		"when the wall clock is set back an hour",
+		(clock: { offset: number; stepped: number }, ms: number) => {
+			clock.stepped = -60 * 60_000;
+			clock.offset += ms;
+		},
+	],
+	[
+		"across a suspend, which only the wall clock counts",
+		(clock: { offset: number; stepped: number }, ms: number) => {
+			clock.stepped += ms;
+		},
+	],
+] as const;
+
+for (let [how, pass] of PASSES) {
+	test(`an MCP call relies on the App's yes for no more than 30 seconds ${how}`, async () => {
 		let member = true;
 		let asked = 0;
 		let { app } = fakeApp(new Set(["bob"]));
@@ -8275,11 +8296,10 @@ for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minut
 
 		asked = 0;
 		member = false;
-		world.clock.stepped = step;
-		world.clock.offset += 29_999;
+		pass(world.clock, 29_000);
 		expect(await world.runtime.mcpCaller(token)).toBeDefined();
 		expect(asked).toBe(0);
-		world.clock.offset += 1;
+		pass(world.clock, 1_000);
 		expect(await world.runtime.mcpCaller(token)).toBeUndefined();
 		expect(asked).toBe(1);
 	});
@@ -8970,8 +8990,8 @@ test("an ask for a GitHub token that doesn't say what it is for gets none; witho
 	});
 });
 
-for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minutes on"]] as const) {
-	test(`the pool's line relies on the App reading a repository for a person for 10 minutes of this process's time when the wall clock steps ${way}`, async () => {
+for (let [how, pass] of PASSES) {
+	test(`the pool's line relies on the App reading a repository for a person for no more than 10 minutes ${how}`, async () => {
 		let { app } = fakeApp(new Set(["bob"]));
 		let asked = 0;
 		let repositoryFor = app.repositoryFor;
@@ -8988,11 +9008,10 @@ for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minut
 		let before = asked;
 		expect(before).toBeGreaterThan(0);
 
-		clock.stepped = step;
-		clock.offset += 10 * 60_000 - 1;
+		pass(clock, 10 * 60_000 - 1_000);
 		await runtime.pool.admitNow();
 		expect(asked).toBe(before);
-		clock.offset += 1;
+		pass(clock, 1_000);
 		await runtime.pool.admitNow();
 		expect(asked).toBe(before + 1);
 	});
@@ -9861,8 +9880,8 @@ test("a launch's token reaches Chopin's tools until its machine token is replace
 	expect(await caller(mcp)).toBeUndefined();
 });
 
-for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minutes on"]] as const) {
-	test(`git relies on GitHub's word that a person may push for 30 seconds of this process's time when the wall clock steps ${way}`, async () => {
+for (let [how, pass] of PASSES) {
+	test(`git relies on GitHub's word that a person may push for no more than 30 seconds ${how}`, async () => {
 		let pushers = new Set(["bob"]);
 		let { app } = fakeApp(pushers);
 		let asked = 0;
@@ -9915,11 +9934,10 @@ for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minut
 		expect(asked).toBe(1);
 
 		pushers.delete("bob");
-		clock.stepped = step;
-		clock.offset += 29_999;
+		pass(clock, 29_000);
 		expect(await access()).toBe("push");
 		expect(asked).toBe(1);
-		clock.offset += 1;
+		pass(clock, 1_000);
 		expect(await access()).not.toBe("push");
 		expect(asked).toBe(2);
 	});

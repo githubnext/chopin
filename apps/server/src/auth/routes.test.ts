@@ -1013,6 +1013,52 @@ describe("hosted authentication routes", () => {
 		expect(await storage.users.get("U_octocat")).toBeUndefined();
 	});
 
+	/**
+	 * A member of an allowed organization, signed in, on a wall clock and a monotonic clock the test
+	 * moves; `user` is who the session says is signed in.
+	 */
+	async function memberSignedIn() {
+		let clocks = { wall: Date.parse("2026-08-13T12:00:00.000Z"), monotonic: 0 };
+		let github = new FakeGitHub();
+		github.membership = { state: "active", role: "member" };
+		let router = new Router();
+		registerAuthRoutes(router, {
+			config: { ...CONFIG, allowedOrganizations: new Set(["githubnext"]) },
+			storage: new MemoryStorage(),
+			github,
+			clock: () => new Date(clocks.wall),
+			monotonic: () => clocks.monotonic,
+		});
+		let signedIn = await callback(router);
+		let cookie = pair(
+			cookies(signedIn).find(value => value.startsWith("__Host-chopin_session="))!,
+		);
+		let user = async () =>
+			(await (await router.handle(
+				new Request("https://chopin.test/api/session", { headers: { cookie } }),
+			))!.json()).user;
+		return { clocks, github, user };
+	}
+
+	it("relies on a sign-in's admission for no more than 30 seconds when the wall clock is set back an hour", async () => {
+		let { clocks, github, user } = await memberSignedIn();
+		github.membership = undefined;
+		clocks.wall -= 60 * 60_000;
+		clocks.monotonic += 29_999;
+		expect(await user()).toMatchObject({ login: "octocat" });
+		clocks.monotonic += 1;
+		expect(await user()).toBeNull();
+	});
+
+	it("relies on a sign-in's admission for no more than 30 seconds across a suspend, which only the wall clock counts", async () => {
+		let { clocks, github, user } = await memberSignedIn();
+		github.membership = undefined;
+		clocks.wall += 29_999;
+		expect(await user()).toMatchObject({ login: "octocat" });
+		clocks.wall += 1;
+		expect(await user()).toBeNull();
+	});
+
 	it("revokes an active browser session after organization membership is removed", async () => {
 		let now = new Date("2026-08-13T12:00:00.000Z");
 		let storage = new MemoryStorage();
@@ -1025,7 +1071,6 @@ describe("hosted authentication routes", () => {
 			storage,
 			github,
 			clock: () => now,
-			monotonic: () => now.getTime(),
 			onSessionRevoked: async id => {
 				revoked.push(id);
 			},
@@ -1049,39 +1094,6 @@ describe("hosted authentication routes", () => {
 		expect(revoked).toEqual([sessionId]);
 	});
 
-	for (let [step, way] of [[-60 * 60_000, "an hour back"], [60 * 60_000, "an hour on"]] as const) {
-		it(`relies on a sign-in's admission for 30 seconds of this process's time when the wall clock steps ${way}`, async () => {
-			let now = new Date("2026-08-13T12:00:00.000Z");
-			let elapsed = 0;
-			let storage = new MemoryStorage();
-			let github = new FakeGitHub();
-			github.membership = { state: "active", role: "member" };
-			let router = new Router();
-			registerAuthRoutes(router, {
-				config: { ...CONFIG, allowedOrganizations: new Set(["githubnext"]) },
-				storage,
-				github,
-				clock: () => now,
-				monotonic: () => elapsed,
-			});
-			let signedIn = await callback(router);
-			let sessionCookie = pair(
-				cookies(signedIn).find(value => value.startsWith("__Host-chopin_session="))!,
-			);
-			let user = async () =>
-				(await (await router.handle(
-					new Request("https://chopin.test/api/session", { headers: { cookie: sessionCookie } }),
-				))!.json()).user;
-
-			github.membership = undefined;
-			now = new Date(now.getTime() + step);
-			elapsed = 29_999;
-			expect(await user()).toMatchObject({ login: "octocat" });
-			elapsed = 30_000;
-			expect(await user()).toBeNull();
-		});
-	}
-
 	it("signs in an allowed team's member, and signs them out within 30 seconds of leaving it", async () => {
 		let now = new Date("2026-08-13T12:00:00.000Z");
 		let storage = new MemoryStorage();
@@ -1096,7 +1108,6 @@ describe("hosted authentication routes", () => {
 			github,
 			...await teamReader(storage),
 			clock: () => now,
-			monotonic: () => now.getTime(),
 			onSessionRevoked: async id => {
 				revoked.push(id);
 			},
