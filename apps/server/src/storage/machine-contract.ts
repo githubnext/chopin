@@ -1746,34 +1746,79 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		it("reads snapshotAttachState matching editSnapshots across leased, unleased, reset, and archived documents", async () => {
+		it("reads snapshotAttachState matching editSnapshots across leased, unleased, other-document, reset, and archived documents", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { userId, channelId, lease } = await userAndChannel(storage);
+				let { userId, channelId, repositoryId, lease } = await userAndChannel(storage);
+				let otherChannel = await storage.channels.create({
+					id: id("other-channel"),
+					repositoryId,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "Other doc",
+					createdBy: userId,
+					now: new Date("2026-01-03T00:00:00.000Z"),
+				});
 				let pooled = machine(userId, {
 					owner: { kind: "pool" },
 					repositories: [],
 					autoRun: false,
 					credentials: undefined,
 				});
+				let otherMachine = machine(userId, {
+					owner: { kind: "pool" },
+					repositories: [],
+					autoRun: false,
+					credentials: undefined,
+				});
 				await storage.machines.create(pooled);
+				await storage.machines.create(otherMachine);
 				let now = new Date("2026-01-03T00:00:00.000Z");
 
-				// Missing document -> undefined; unleased pool machine -> machine undefined.
-				expect(await storage.machines.snapshotAttachState("missing-doc", pooled.id))
-					.toBeUndefined();
-				expect(await storage.machines.snapshotAttachState(channelId, pooled.id)).toEqual({
+				// Direct view comparison helper: snapshotAttachState must equal the fields editSnapshots
+				// hands its callback for every stored state (including undefined for missing/archived).
+				let compareWithFenced = async (docId: string, machineId: string) => {
+					let fast = await storage.machines.snapshotAttachState(docId, machineId);
+					let fenced = await storage.machines.editSnapshots(lease, docId, machineId, view => ({
+						result: {
+							chain: view.chain,
+							state: view.state,
+							machine: view.machine && {
+								id: view.machine.id,
+								owner: view.machine.owner,
+								...(view.machine.revokedAt ? { revokedAt: view.machine.revokedAt } : {}),
+								...(view.machine.spentAt ? { spentAt: view.machine.spentAt } : {}),
+								...(view.machine.lease ? { lease: view.machine.lease } : {}),
+								...(view.machine.snapshotMode ? { snapshotMode: view.machine.snapshotMode } : {}),
+							},
+						},
+					}));
+					expect(fast).toEqual(fenced);
+					return fast;
+				};
+
+				// Missing document -> undefined on both; unleased pool machine -> machine undefined on both.
+				expect(await compareWithFenced("missing-doc", pooled.id)).toBeUndefined();
+				expect(await compareWithFenced(channelId, pooled.id)).toEqual({
 					chain: "planner-0",
 					state: undefined,
 					machine: undefined,
 				});
 
-				// Lease the machine, set snapshot state + legacy mode via editSnapshots, then read lock-free.
+				// Lease `pooled` to `channelId` and `otherMachine` to `otherChannel`.
 				expect(
 					await storage.machines.lease(
 						lease,
 						pooled.id,
 						{ key: runnerKey(channelId, userId), document: channelId, userId },
+						now,
+					),
+				).toBe(true);
+				expect(
+					await storage.machines.lease(
+						lease,
+						otherMachine.id,
+						{ key: runnerKey(otherChannel.id, userId), document: otherChannel.id, userId },
 						now,
 					),
 				).toBe(true);
@@ -1787,8 +1832,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 					state: saved,
 					mode: "legacy",
 				}));
-				let read = await storage.machines.snapshotAttachState(channelId, pooled.id);
-				expect(read).toMatchObject({
+				expect(await compareWithFenced(channelId, pooled.id)).toMatchObject({
 					chain: "planner-0",
 					state: saved,
 					machine: {
@@ -1799,20 +1843,27 @@ export function machineContract(name: string, factory: StorageFactory) {
 					},
 				});
 
-				// Reset advances chain, leaving previous chain's snapshotMode mismatched.
+				// Machine leased to another document -> machine undefined on both paths.
+				expect(await compareWithFenced(channelId, otherMachine.id)).toEqual({
+					chain: "planner-0",
+					state: saved,
+					machine: undefined,
+				});
+
+				// Reset advances chain, leaving previous chain's snapshotMode mismatched on both paths.
 				let resetAt = new Date("2026-01-04T00:00:00.000Z");
 				await storage.channels.markPlannerReset(channelId, resetAt);
-				let afterReset = await storage.machines.snapshotAttachState(channelId, pooled.id);
+				let afterReset = await compareWithFenced(channelId, pooled.id);
 				expect(afterReset?.chain).toBe(`planner-${resetAt.getTime()}`);
 				expect(afterReset?.machine?.snapshotMode).toEqual({ chain: "planner-0", kind: "legacy" });
 
-				// Archived document -> undefined.
+				// Archived document -> undefined on both paths.
 				await storage.channels.archive({
 					id: channelId,
 					now: new Date("2026-01-05T00:00:00.000Z"),
 					lease,
 				});
-				expect(await storage.machines.snapshotAttachState(channelId, pooled.id)).toBeUndefined();
+				expect(await compareWithFenced(channelId, pooled.id)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}
