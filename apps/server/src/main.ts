@@ -4307,7 +4307,7 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 			}
 			return storage.channels.archive({ id: channelId, now, lease: heldLease() });
 		});
-		experiments?.forgetPlannerRequest(channelId);
+		experiments?.documentArchived(channelId);
 		// An archived document keeps no Planner, not even one whose connection dropped.
 		await plannerAttachments?.documentEnded(channelId);
 		announceChannel(result.channel);
