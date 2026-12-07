@@ -43,12 +43,18 @@ function versionedKeys() {
 /** Claude's token endpoint: each answer a new pair, after `beforeAnswer` runs. */
 function claudeTokens() {
 	let issued = 0;
-	let control = { beforeAnswer: async () => {} };
+	let control = {
+		beforeAnswer: async () => {},
+		status: 200,
+	};
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch() {
 			await control.beforeAnswer();
+			if (control.status !== 200) {
+				return Response.json({ error: "invalid_grant" }, { status: control.status });
+			}
 			issued++;
 			return Response.json({
 				access_token: `claude-access-${issued}`,
@@ -126,4 +132,44 @@ it("an AI sign-in renewed while its form is retired and Key Vault doesn't answer
 	expect(census.custody).toEqual([]);
 	// What the sign-in connected with stays sealed as it was until it is moved.
 	expect(census.sealed.map(count => count.column)).toEqual(["ai_credentials.ciphertext"]);
+});
+
+it("an AI sign-in's custody record goes where the provider refuses its code, and stands as unknown where the provider failed", async () => {
+	let now = new Date("2026-10-09T12:00:00.000Z");
+	let storage = new MemoryStorage();
+	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "avatar", now });
+	let lease = await testLease(storage);
+	let { key } = versionedKeys();
+	let claude = claudeTokens();
+	let credentials = new AiCredentials({
+		storage,
+		machineMay: storedMachineMay(storage.machines),
+		key: new Uint8Array(32).fill(5),
+		vault: { key, seal: "key-vault" },
+		origin: "https://chopin.test",
+		clock: () => now,
+		githubToken: async () => undefined,
+		copilotToken: async () => undefined,
+		signIns: { claude: { token: claude.url } },
+		lease: () => lease,
+	});
+	let finish = async () => {
+		let started = new URL(credentials.startSignIn("U_mona", "claude").url);
+		return credentials.completeSignIn(
+			"U_mona",
+			"claude",
+			`claude-code#${started.searchParams.get("state")}`,
+		).catch(err => err);
+	};
+	claude.control.status = 400;
+	await finish();
+	await Bun.sleep(5);
+	expect(await storage.credentialForms.custody()).toEqual([]);
+	claude.control.status = 503;
+	await finish();
+	await Bun.sleep(5);
+	let custody = await storage.credentialForms.custody();
+	expect(custody.map(record => [record.kind, record.unknownAt instanceof Date])).toEqual([
+		["ai-sign-in", true],
+	]);
 });

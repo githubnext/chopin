@@ -16,6 +16,8 @@ import type {
 /** The keys of the advisory locks migration 111's triggers take: each form's, and admission's. */
 const FORM_LOCK = 2_043_237_440;
 const ADMISSION_LOCK = 2_043_237_441;
+/** Taken by each step an operator makes (`retire`, `fence`, `unretire`), so no two interleave. */
+const STEPS_LOCK = 2_043_237_442;
 /** How many row keys a census names for each column. */
 const NAMED_ROWS = 20;
 
@@ -91,13 +93,22 @@ type ConnectionRow = {
 	lastQueryAt: Date | string | null;
 };
 
-/** SQL that is true while `custody`'s process has a connection open to this database. */
-const RUNNING = `EXISTS (
+/**
+ * SQL that is true while `custody`'s process may still act: it has a connection open to this
+ * database, or still holds the writer lease it held as it wrote the record, by the database's clock.
+ * A process that loses its lease exits within seconds, so one whose connections dropped for a while
+ * still counts as running until its lease runs out.
+ */
+const RUNNING = `(EXISTS (
 	SELECT 1 FROM pg_stat_activity connection
 	WHERE connection.datname = current_database()
 		AND (connection.application_name = custody.process
 			OR starts_with(connection.application_name, custody.process || ' '))
-)`;
+) OR EXISTS (
+	SELECT 1 FROM storage_leases lease
+	WHERE lease.name = custody.lease_name AND lease.fencing = custody.lease_fencing
+		AND lease.expires_at > clock_timestamp()
+))`;
 
 const CUSTODY = `attempt::text AS attempt, kind, target_table AS "table", target_row AS "row", form,
 	created_at AS "createdAt", unknown_at AS "unknownAt", process, ${RUNNING} AS running`;
@@ -135,6 +146,23 @@ function connection(row: ConnectionRow): UntaggedConnection {
 	};
 }
 
+/**
+ * Writes `intent`'s custody record, with the writer lease its attempt holds, in the transaction or
+ * pool `sql` is: refused by the database (CF001) where its form is fenced.
+ */
+export async function intended(sql: SQL, intent: CustodyIntent | undefined): Promise<void> {
+	if (!intent) return;
+	await sql`
+		INSERT INTO credential_custody (
+			attempt, kind, target_table, target_row, form, lease_name, lease_fencing
+		)
+		VALUES (
+			${intent.attempt}::uuid, ${intent.kind}, ${intent.table}, ${intent.row}, ${intent.form},
+			${intent.lease?.name ?? null}, ${intent.lease?.fencing ?? null}
+		)
+	`;
+}
+
 /** SQL that is true where `value`, a form, is one `form` covers (`coveredBy`). */
 function covering(value: string): string {
 	return `(${value} = $1 OR ($1 = 'kv:*' AND ${value} LIKE 'kv:%'))`;
@@ -147,11 +175,13 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 	) {}
 
 	intend(intent: CustodyIntent) {
-		return this.run("record what an attempt asks a provider for", async () => {
-			await this.sql`
-				INSERT INTO credential_custody (attempt, kind, target_table, target_row, form)
-				VALUES (${intent.attempt}::uuid, ${intent.kind}, ${intent.table}, ${intent.row}, ${intent.form})
-			`;
+		return this.run("record what an attempt asks a provider for", () => intended(this.sql, intent));
+	}
+
+	standing(attempt: string) {
+		return this.run("read whether an attempt's custody record stands", async () => {
+			let rows = await this.sql`SELECT 1 FROM credential_custody WHERE attempt = ${attempt}::uuid`;
+			return rows.length > 0;
 		});
 	}
 
@@ -186,6 +216,7 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 	retire(form: CredentialForm) {
 		return this.run("begin retiring a credential form", () =>
 			this.sql.begin(async transaction => {
+				await transaction`SELECT pg_advisory_xact_lock(${STEPS_LOCK}, 0)`;
 				// Once every claim under way has committed or failed: each holds this lock shared.
 				await transaction`SELECT pg_advisory_xact_lock(${ADMISSION_LOCK}, 0)`;
 				await transaction`
@@ -202,6 +233,8 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 	fence(form: CredentialForm) {
 		return this.run("fence a credential form", () =>
 			this.sql.begin(async transaction => {
+				// No retirement is given up while this fences its form.
+				await transaction`SELECT pg_advisory_xact_lock(${STEPS_LOCK}, 0)`;
 				let fenced = async () => {
 					let [row] = await transaction<{ fencedAt: Date | string }[]>`
 						SELECT fenced_at AS "fencedAt" FROM credential_forms WHERE form = ${form}
@@ -295,20 +328,25 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 		);
 	}
 
-	acknowledge(attempt: string) {
+	acknowledge(attempt: string, stopped = false) {
 		return this.run("acknowledge an attempt's unknown outcome", async () => {
-			// One write decides: a record whose process is still connected may yet be settled by it.
+			// One write decides: a record whose process may still act may yet be settled by it.
 			let [row] = await this.sql.unsafe(
 				`WITH gone AS (
 					DELETE FROM credential_custody custody
-					WHERE attempt = $1::uuid AND (unknown_at IS NOT NULL OR NOT ${RUNNING})
+					WHERE attempt = $1::uuid AND (unknown_at IS NOT NULL OR ($2::boolean AND NOT ${RUNNING}))
 					RETURNING attempt
 				)
 				SELECT EXISTS (SELECT 1 FROM gone) AS acknowledged,
-					EXISTS (SELECT 1 FROM credential_custody WHERE attempt = $1::uuid) AS found`,
-				[attempt],
-			) as { acknowledged: boolean; found: boolean }[];
-			return row!.acknowledged ? "acknowledged" : row!.found ? "running" : "none";
+					EXISTS (SELECT 1 FROM credential_custody WHERE attempt = $1::uuid) AS found,
+					EXISTS (
+						SELECT 1 FROM credential_custody custody WHERE attempt = $1::uuid AND ${RUNNING}
+					) AS running`,
+				[attempt, stopped],
+			) as { acknowledged: boolean; found: boolean; running: boolean }[];
+			if (row!.acknowledged) return "acknowledged" as const;
+			if (!row!.found) return "none" as const;
+			return row!.running ? "running" as const : "unconfirmed" as const;
 		});
 	}
 
@@ -336,6 +374,7 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 			"give up retiring a credential form",
 			() =>
 				this.sql.begin(async transaction => {
+					await transaction`SELECT pg_advisory_xact_lock(${STEPS_LOCK}, 0)`;
 					await transaction`DELETE FROM credential_forms WHERE form = ${form}`;
 					await transaction`DELETE FROM credential_retirements WHERE form = ${form}`;
 				}),

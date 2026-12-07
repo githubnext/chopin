@@ -476,10 +476,12 @@ export class MemoryStorage implements StorageAdapter {
 		},
 	});
 	readonly plannerCredentials: PlannerCredentialStore = this.#plannerCredentials;
-	readonly machineDatabases: MachineDatabaseStore = new MemoryMachineDatabaseStore({
+	readonly #machineDatabases = new MemoryMachineDatabaseStore({
 		machineExists: id => this.#machines.has(id),
 		machineRevoked: id => this.#machines.isRevoked(id),
+		admit: (bytes, kept) => this.#forms.admit(bytes, kept),
 	});
+	readonly machineDatabases: MachineDatabaseStore = this.#machineDatabases;
 	readonly #forms: MemoryCredentialFormStore = new MemoryCredentialFormStore(async () => {
 		let found: SealedValue[] = [];
 		for (let [id, value] of this.#sessions) {
@@ -512,6 +514,20 @@ export class MemoryStorage implements StorageAdapter {
 				found.push({ column: "ai_credentials.ciphertext", key, bytes: record.ciphertext });
 			}
 			if (record.tokens) found.push({ column: "ai_credentials.tokens", key, bytes: record.tokens });
+		}
+		for (let login of this.#machineDatabases.all()) {
+			found.push({
+				column: "machine_databases.ciphertext",
+				key: login.machineId,
+				bytes: login.ciphertext,
+			});
+			if (login.candidate) {
+				found.push({
+					column: "machine_databases.candidate_ciphertext",
+					key: login.machineId,
+					bytes: login.candidate.ciphertext,
+				});
+			}
 		}
 		return found;
 	});

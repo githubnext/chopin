@@ -68,12 +68,15 @@ CREATE TABLE credential_custody (
 	-- Set once its attempt can't tell what the provider did: its answer was lost.
 	unknown_at timestamptz,
 	-- The process that wrote it, as the start of its connections' `application_name`
-	-- (`chopin fence-v1 <pid>.<random>`): while one of them is open, its attempt may still store
-	-- what it got, so only a record whose process is gone, or whose outcome is unknown, is
-	-- acknowledged.
+	-- (`chopin fence-v1 <pid>.<random>`), and the writer lease it held then: while one of its
+	-- connections is open, or that lease is still held, its attempt may still store what it got, so
+	-- only a record whose process is gone, or whose outcome is unknown, is acknowledged.
 	process text NOT NULL DEFAULT array_to_string(
 		(string_to_array(current_setting('application_name'), ' '))[1:3], ' '
-	)
+	),
+	lease_name text,
+	lease_fencing bigint,
+	CHECK ((lease_name IS NULL) = (lease_fencing IS NULL))
 );
 CREATE INDEX credential_custody_form ON credential_custody (form, created_at);
 
@@ -193,6 +196,41 @@ CREATE TRIGGER ai_credentials_credential_forms
 	BEFORE INSERT OR UPDATE OF ciphertext, tokens ON ai_credentials
 	FOR EACH ROW EXECUTE FUNCTION ai_credentials_credential_forms();
 
+-- Paired machines' credentials and machines' database logins: no release seals a new one today, and
+-- every write keeps the value it read, but every column the census counts is fenced all the same.
+CREATE FUNCTION machines_credential_forms() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF TG_OP = 'INSERT' OR NEW.credential_ciphertext IS DISTINCT FROM OLD.credential_ciphertext THEN
+		PERFORM credential_written(
+			NEW.credential_ciphertext,
+			CASE WHEN TG_OP = 'UPDATE' THEN ARRAY[OLD.credential_ciphertext] END
+		);
+	END IF;
+	RETURN NEW;
+END
+$$;
+CREATE TRIGGER machines_credential_forms
+	BEFORE INSERT OR UPDATE OF credential_ciphertext ON machines
+	FOR EACH ROW EXECUTE FUNCTION machines_credential_forms();
+
+CREATE FUNCTION machine_databases_credential_forms() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+	kept bytea[] := CASE WHEN TG_OP = 'UPDATE'
+		THEN ARRAY[OLD.ciphertext, OLD.candidate_ciphertext] END;
+BEGIN
+	IF TG_OP = 'INSERT' OR NEW.ciphertext IS DISTINCT FROM OLD.ciphertext THEN
+		PERFORM credential_written(NEW.ciphertext, kept);
+	END IF;
+	IF TG_OP = 'INSERT' OR NEW.candidate_ciphertext IS DISTINCT FROM OLD.candidate_ciphertext THEN
+		PERFORM credential_written(NEW.candidate_ciphertext, kept);
+	END IF;
+	RETURN NEW;
+END
+$$;
+CREATE TRIGGER machine_databases_credential_forms
+	BEFORE INSERT OR UPDATE OF ciphertext, candidate_ciphertext ON machine_databases
+	FOR EACH ROW EXECUTE FUNCTION machine_databases_credential_forms();
+
 -- A custody record is written only while its form may be: one written after its form was fenced
 -- is refused, before anything is asked of the provider.
 CREATE FUNCTION credential_custody_form() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -209,6 +247,10 @@ CREATE TRIGGER credential_custody_form BEFORE INSERT ON credential_custody
 -- isn't this release's is refused during one (SQLSTATE CF002), and otherwise recorded.
 CREATE FUNCTION credential_claimed(login text, claimed bytea) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
+	-- A snapshot taken before the wait below could miss a retirement committed during it.
+	IF current_setting('transaction_isolation') <> 'read committed' THEN
+		RAISE EXCEPTION 'a refresh token is claimed only at READ COMMITTED' USING ERRCODE = 'CF003';
+	END IF;
 	PERFORM pg_advisory_xact_lock_shared(2043237441, 0);
 	IF current_setting('chopin.fence', true) IS NOT DISTINCT FROM 'v1' THEN
 		RETURN;

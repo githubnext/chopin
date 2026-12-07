@@ -324,15 +324,112 @@ if (url) {
 				);
 				expect([record?.process, record?.running]).toEqual(["chopin fence-v1 4242.0badcafe", true]);
 				expect(await storage.credentialForms.acknowledge(attempt)).toBe("running");
+				// Its pool's connections closed as they idled, but it still renews its writer lease on a
+				// connection of its own: still running.
 				await other.close();
+				let lease = new SQL(address, {
+					max: 1,
+					connection: fenceTagged("chopin fence-v1 4242.0badcafe lease 1234abcd"),
+				});
+				await lease`SELECT 1`;
+				expect(await storage.credentialForms.acknowledge(attempt)).toBe("running");
+				await lease.close();
 				let [gone] = (await storage.credentialForms.custody()).filter(found =>
 					found.attempt === attempt
 				);
 				expect(gone?.running).toBe(false);
-				expect(await storage.credentialForms.acknowledge(attempt)).toBe("acknowledged");
-				expect(await storage.credentialForms.acknowledge(attempt)).toBe("none");
+				// Not connected doesn't show it stopped: only an operator who confirms it can say so.
+				expect(await storage.credentialForms.acknowledge(attempt)).toBe("unconfirmed");
+				expect(await storage.credentialForms.acknowledge(attempt, true)).toBe("acknowledged");
+				expect(await storage.credentialForms.acknowledge(attempt, true)).toBe("none");
 			} finally {
 				await other.close();
+				await storage.close();
+			}
+		});
+
+		test("a custody record whose process holds its writer lease still runs, though none of its connections is open", async () => {
+			let address = await database();
+			let storage = new PostgresStorage(address);
+			await storage.migrate();
+			let other = new SQL(address, {
+				max: 1,
+				connection: fenceTagged("chopin fence-v1 4343.0badf00d"),
+			});
+			try {
+				let lease = (await storage.leases.acquire(id("writer"), "other", 60_000))!;
+				let attempt = crypto.randomUUID();
+				await other`
+					INSERT INTO credential_custody (
+						attempt, kind, target_table, target_row, form, lease_name, lease_fencing
+					)
+					VALUES (
+						${attempt}::uuid, 'login-renewal', 'web_sessions', ${id("session")}, 'local',
+						${lease.name}, ${lease.fencing}
+					)
+				`;
+				// Its connection dropped for a while; its lease hasn't run out.
+				await other.close();
+				expect(await storage.credentialForms.acknowledge(attempt, true)).toBe("running");
+				// Its lease ended: it no longer acts, and its process exits.
+				await storage.leases.release(lease);
+				expect(await storage.credentialForms.acknowledge(attempt, true)).toBe("acknowledged");
+			} finally {
+				await other.close();
+				await storage.close();
+			}
+		});
+
+		test("a claim is made only at READ COMMITTED, whose statements see a retirement begun meanwhile", async () => {
+			let address = await database();
+			let storage = new PostgresStorage(address);
+			await storage.migrate();
+			let sql = new SQL(address, { max: 1, connection: fenceTagged() });
+			try {
+				let sessionId = await login(storage);
+				expect(
+					await code(
+						sql.begin("isolation level repeatable read", transaction =>
+							transaction`
+								UPDATE web_sessions SET presented = ${new Uint8Array(40).fill(1)}
+								WHERE id = ${sessionId}
+							`),
+					),
+				).toBe("CF003");
+			} finally {
+				await sql.close();
+				await storage.close();
+			}
+		});
+
+		test("giving a retirement up waits for a step under way, so a fence never lands without its retirement", async () => {
+			let address = await database();
+			let storage = new PostgresStorage(address);
+			await storage.migrate();
+			let stepping = new SQL(address, { max: 1, connection: fenceTagged() });
+			let watcher = new SQL(address, { max: 1, connection: fenceTagged() });
+			let form = version();
+			try {
+				await storage.credentialForms.retire(form);
+				// A step under way (a fence, here as its lock alone) holds the operator's steps.
+				let release = Promise.withResolvers<void>();
+				let locked = Promise.withResolvers<void>();
+				let step = stepping.begin(async transaction => {
+					await transaction`SELECT pg_advisory_xact_lock(2043237442, 0)`;
+					locked.resolve();
+					await release.promise;
+				});
+				await locked.promise;
+				let giving = storage.credentialForms.unretire(form);
+				await waiting(watcher);
+				expect(await within(giving, 100)).toBe("still waiting");
+				release.resolve();
+				await step;
+				await giving;
+				expect((await storage.credentialForms.census(form)).retiringSince).toBeUndefined();
+			} finally {
+				await stepping.close();
+				await watcher.close();
 				await storage.close();
 			}
 		});

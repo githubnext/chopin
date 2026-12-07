@@ -83,7 +83,11 @@ export type SignInEndpoints = Partial<
 /** Why a sign-in could not finish, in words for the person; `status` 502 when it may pass. */
 export class SignInFailed extends Error {
 	override name = "SignInFailed";
-	constructor(message: string, readonly status = 422) {
+	/**
+	 * `refused` where the provider answered that it took nothing: it gave no tokens. Otherwise, as
+	 * where it couldn't be reached or failed, it may have.
+	 */
+	constructor(message: string, readonly status = 422, readonly refused = false) {
 		super(message);
 	}
 }
@@ -358,9 +362,10 @@ export async function finishSignIn(
 			502,
 		);
 	}
-	if (reply.status < 200 || reply.status >= 300 || !reply.body) {
-		throw new SignInFailed(`${name} didn't accept this sign-in. Start again.`);
+	if (reply.status < 200 || reply.status >= 300) {
+		throw new SignInFailed(`${name} didn't accept this sign-in. Start again.`, 422, true);
 	}
+	if (!reply.body) throw new SignInFailed(`${name} didn't accept this sign-in. Start again.`);
 	let tokens = pending.provider === "chatgpt"
 		? chatgptTokens(reply.body, answer.clientId!, options.now)
 		: claudeTokens(reply.body, options.now);

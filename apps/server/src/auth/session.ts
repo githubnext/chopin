@@ -14,6 +14,7 @@ import {
 import { REVOCATION_LOGINS } from "../storage/port";
 import { SUPERSEDED, whileStill } from "../external-calls";
 import { KeyVaultHold } from "./key-vault-hold";
+import type { HoldPlace } from "./key-vault-hold";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { CustodyIntent, OwedRevocation, StorageAdapter } from "../storage/port";
@@ -390,7 +391,7 @@ type SessionOptions = {
 
 /**
  * How long a GitHub App's user access token lives: what a renewal asked for now would bring, so no
- * renewal is asked for once Key Vault has gone unanswered longer than that (`KeyVaultHold.admits`).
+ * renewal is asked for once Key Vault has gone unanswered longer than that (`KeyVaultHold.admit`).
  */
 const ACCESS_LIFETIME_MS = 8 * 60 * 60_000;
 
@@ -780,6 +781,7 @@ export class Sessions {
 			table: "web_sessions",
 			row: signIn.id,
 			form: sealing.form,
+			...this.#leaseHeld(),
 		});
 		return signIn;
 	}
@@ -796,10 +798,22 @@ export class Sessions {
 	): Promise<void> {
 		if (!signIn) return;
 		if ("error" in outcome) {
-			if (outcome.error instanceof GitHubTokenError) this.#settleAttempt(signIn.attempt);
-			else this.#unknownAttempt(signIn.attempt);
+			if (outcome.error instanceof GitHubTokenError && outcome.error.refused) {
+				this.#settleAttempt(signIn.attempt);
+			} else this.#unknownAttempt(signIn.attempt);
 			return;
 		}
+		// A store whose answer was lost may have gone through: its login then holds the grant, and only
+		// that store removed the record. Where storage can't say, nothing is revoked.
+		let stored: boolean;
+		try {
+			stored = !await this.#storage.credentialForms.standing(signIn.attempt)
+				|| !!await this.#storage.sessions.get(signIn.id, this.#clock());
+		} catch {
+			this.#unknownAttempt(signIn.attempt);
+			return;
+		}
+		if (stored) return;
 		let revoked = this.#options.revokeToken
 			? await this.#revoked(outcome.grant.accessToken).catch(() => false)
 			: false;
@@ -2244,7 +2258,8 @@ export class Sessions {
 		// Nothing this process might have to hold is asked for while it holds as many as it may, or once
 		// Key Vault has gone unanswered longer than the token GitHub would give lives (`KeyVaultHold`):
 		// the login keeps the token it has.
-		if (this.#key && !this.#hold.admits(ACCESS_LIFETIME_MS)) {
+		let place = this.#key ? this.#hold.admit(ACCESS_LIFETIME_MS) : undefined;
+		if (this.#key && !place) {
 			if (current.accessExpiresAt > now && rejectedRevision === undefined) return current;
 			throw new GitHubTokenError("GitHub token renewal waits for Key Vault to answer", 503);
 		}
@@ -2299,6 +2314,7 @@ export class Sessions {
 					table: "web_sessions",
 					row: id,
 					form: sealing!.form,
+					...this.#leaseHeld(),
 				};
 				try {
 					marked = await sessions.present(
@@ -2382,19 +2398,29 @@ export class Sessions {
 						attempt,
 					);
 				} catch (err) {
+					// Its answer lost, the store may have gone through: only it removes the attempt's record.
 					// Its form was fenced after it was prepared, as an operator retires that form: sealed
 					// again under the form new ones are sealed under, or held here until Key Vault answers.
-					saved = err instanceof CredentialFormFenced
-						? await this.#rotateAgain(current, replacement, {
-							session: current.session,
-							secretHash: current.secretHash,
-							revision: current.revision,
-							claim: claim!,
-							grant,
-							askedAt,
-							authorizedAt: current.authorizedAt,
-							attempt: attempt!,
-						}, sealing!.form)
+					saved = !(err instanceof CredentialFormFenced) && attempt
+							&& !await this.#storage.credentialForms.standing(attempt).catch(() => true)
+						? true
+						: err instanceof CredentialFormFenced
+						? await this.#rotateAgain(
+							current,
+							replacement,
+							{
+								session: current.session,
+								secretHash: current.secretHash,
+								revision: current.revision,
+								claim: claim!,
+								grant,
+								askedAt,
+								authorizedAt: current.authorizedAt,
+								attempt: attempt!,
+							},
+							sealing!.form,
+							place,
+						)
 						: "failed";
 				}
 				if (saved === "failed") {
@@ -2446,6 +2472,8 @@ export class Sessions {
 			throw err;
 		} finally {
 			if (this.#renewals.get(id) === renewal.promise) this.#renewals.delete(id);
+			// Stored, let go of, or held, which took its place over: its place is free.
+			place?.release();
 			// GitHub asked nothing, or refusing the token outright: its claim goes, and the token may be
 			// presented again. A token GitHub was asked about and whose answer didn't come may be
 			// spent: its claim stays, so no process presents it again.
@@ -2521,6 +2549,7 @@ export class Sessions {
 		replacement: MemorySession,
 		owed: OwedGrant,
 		form: string,
+		place: HoldPlace | undefined,
 	): Promise<boolean | "held" | "failed"> {
 		let id = current.session.id;
 		let store = async () =>
@@ -2541,6 +2570,8 @@ export class Sessions {
 		}
 		void this.#hold.hold({ table: "web_sessions", row: id, form }, async () => {
 			if (await store()) return "stored";
+			// A store before this one whose answer was lost went through: it removed the record.
+			if (!await this.#storage.credentialForms.standing(owed.attempt!)) return "stored";
 			// The login ended while held: what GitHub gave is kept where its revocation is owed, or,
 			// where nothing is owed under this attempt's claim, ended from here.
 			let kept = await this.#keepOwed(owed, undefined);
@@ -2548,8 +2579,18 @@ export class Sessions {
 			if (kept === "not owed") void this.#endOrphan(owed);
 			if (this.#sessions.get(id) === replacement) this.#sessions.delete(id);
 			return "gone";
-		});
+		}, place);
 		return "held";
+	}
+
+	/** The writer lease this process holds now, as a custody record names it; none where it holds none. */
+	#leaseHeld(): { lease?: { name: string; fencing: number } } {
+		try {
+			let held = this.#options.lease?.();
+			return held ? { lease: { name: held.name, fencing: held.fencing } } : {};
+		} catch {
+			return {};
+		}
 	}
 
 	/** Settles `attempt`'s custody record, where there is one: its outcome is known. */
@@ -3563,6 +3604,7 @@ export class Sessions {
 			table: "web_sessions",
 			row: id,
 			form: sealing.form,
+			...this.#leaseHeld(),
 		};
 		// A claim taken over only once storage's clock says it has had its time.
 		let claimed = takeover
