@@ -231,13 +231,14 @@ The connector renews the credential 5 minutes before it expires, naming the docu
 
 Each Planner launch receives operator `--env` values plus the following environment variables:
 
-| Variable                                                                              | Value                                                                                                          |
-| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `CHOPIN_URL` / `CHOPIN_DOCUMENT`                                                      | Server origin and assigned document locator.                                                                   |
-| `CHOPIN_PLANNER_TOKEN` / `CHOPIN_PLANNER_TOKEN_FILE`                                  | Initial 15-minute `chopin_p_` token and mode-`0600` file refreshed 5 minutes early (re-read before reconnect). |
-| `CHOPIN_CHECKOUT` / `CHOPIN_WORKTREE`                                                 | Read-only clone source and writable persistent clone inside the sandbox.                                       |
-| `CHOPIN_GITHUB_TOKEN` / `CHOPIN_GITHUB_TOKEN_EXPIRES_AT` / `CHOPIN_GITHUB_TOKEN_FILE` | 1-hour GitHub App token and mode-`0600` file refreshed 25 minutes early.                                       |
-| `CHOPIN_MCP_TOKEN_FILE`                                                               | Mode-`0600` scoped `/mcp` token renewed with the Planner credential.                                           |
+| Variable                                                                              | Value                                                                                                                 |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `CHOPIN_URL` / `CHOPIN_DOCUMENT`                                                      | Server origin and assigned document locator.                                                                          |
+| `CHOPIN_PLANNER_TOKEN` / `CHOPIN_PLANNER_TOKEN_FILE`                                  | Initial 15-minute `chopin_p_` token and mode-`0600` file refreshed 5 minutes early (re-read before reconnect).        |
+| `CHOPIN_CHECKOUT` / `CHOPIN_WORKTREE`                                                 | Read-only clone source and writable persistent clone inside the sandbox.                                              |
+| `CHOPIN_GITHUB_TOKEN` / `CHOPIN_GITHUB_TOKEN_EXPIRES_AT` / `CHOPIN_GITHUB_TOKEN_FILE` | 1-hour GitHub App token and mode-`0600` file refreshed 25 minutes early; omitted when `CHOPIN_GITHUB_TOOLS=1`.        |
+| `CHOPIN_GITHUB_TOOLS`                                                                 | Set to `1` when `github-tools` and `relay-git` are declared and the server advertises `githubTools`; unset otherwise. |
+| `CHOPIN_MCP_TOKEN_FILE`                                                               | Mode-`0600` scoped `/mcp` token renewed with the Planner credential.                                                  |
 
 The backend connects to `/api/v1/agent` (advertising `ai-credentials` and `turn-launches` when `CHOPIN_AI=chopin`), works inside `CHOPIN_WORKTREE`, closes sessions cleanly on a final `refused`, and keeps nothing critical solely in memory (stopping sends no grace signal on Linux and gives 5 seconds on Windows). When a document is archived or deleted, the connector removes its Planner slot, including the disk, tokens, and agent state.
 

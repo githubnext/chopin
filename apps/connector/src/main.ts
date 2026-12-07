@@ -6,7 +6,7 @@ import { hostname } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
 import { checkAgent, failureWords } from "./acp";
-import { HOSTED_SERVICES } from "./hosted-services";
+import { GITHUB_TOOLS, HOSTED_SERVICES, RELAY_GIT } from "./hosted-services";
 import { sweepGitFolders } from "./git-host";
 import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
@@ -459,6 +459,11 @@ export function parsePlannerUses(
 		}
 		seen.add(raw);
 	}
+	if (seen.has(GITHUB_TOOLS) && !seen.has(RELAY_GIT)) {
+		throw new UsageError(
+			`${SELF} ${mode} --planner-uses ${GITHUB_TOOLS} requires --planner-uses ${RELAY_GIT}.`,
+		);
+	}
 	return [...seen].sort();
 }
 
@@ -475,7 +480,9 @@ export function agentBinaryFingerprint(command: string[], sandbox: Sandbox): str
 			} catch {}
 		}
 	}
-	return parts.length ? parts.join("|") : undefined;
+	if (!parts.length) return undefined;
+	parts.push(`services:${[...HOSTED_SERVICES].sort().join(",")}`);
+	return parts.join("|");
 }
 
 type ProbeOutcome =
@@ -605,7 +612,9 @@ export function createAgentUsesTracker(options: {
 				if (
 					cached && cached.binary === binary
 					&& (cached.uses === undefined
-						|| (Array.isArray(cached.uses) && cached.uses.every(item => typeof item === "string")))
+						|| (Array.isArray(cached.uses)
+							&& cached.uses.every(item => typeof item === "string")
+							&& !(cached.uses.includes(GITHUB_TOOLS) && !cached.uses.includes(RELAY_GIT))))
 				) {
 					return cached.uses ?? [];
 				}
@@ -969,6 +978,7 @@ export async function connect(
 	if (
 		!Array.isArray(plannerUses)
 		|| plannerUses.some(item => typeof item !== "string" || !HOSTED_SERVICES.has(item))
+		|| (plannerUses.includes(GITHUB_TOOLS) && !plannerUses.includes(RELAY_GIT))
 	) {
 		throw unusable("Planner services");
 	}
@@ -1795,7 +1805,8 @@ const HELP = [
 	"                                refuses os:* or arch:* here.",
 	"  --planner-command COMMAND     Command that runs document Planners here.",
 	"  --planner-uses SERVICE        Repeatable. A hosted service the Planner",
-	"                                command uses: relay-git. Requires",
+	"                                command uses: relay-git, github-tools.",
+	"                                github-tools requires relay-git. Requires",
 	"                                --planner-command.",
 	"  --env KEY=VALUE               Repeatable. Saves a non-secret environment",
 	"                                variable in config.json for every launch's",

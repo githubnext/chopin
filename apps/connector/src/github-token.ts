@@ -140,6 +140,10 @@ const GH_CONFIG = ['version: "1"', "git_protocol: https", "prompt: disabled", ""
 export type MemoryGitHubToken = {
 	/** The current full token and its expiry while valid and live; undefined once stopped or expired. */
 	current(): { token: string; expiresAt: number } | undefined;
+	/** The account commits are made as: Chopin's GitHub App. */
+	identity: GitHubAccount;
+	/** The person the work is for, when Chopin names one. */
+	starter?: GitHubAccount;
 	/** Aborted once the token can no longer be renewed (refusal or expiry without keepTrying). */
 	expired: AbortSignal;
 	/** Every token handed out so far, to mask wherever they might be printed. */
@@ -276,6 +280,8 @@ export async function memoryGitHubToken(
 	schedule(first.expiresAt);
 	return {
 		current: () => stopped ? undefined : active,
+		identity: first.identity,
+		...(first.starter ? { starter: first.starter } : {}),
 		expired: lapsed.signal,
 		secrets: () => [...seen],
 		async stop() {
@@ -515,6 +521,7 @@ export function inheritsGitHub(name: string) {
 			"GIT_AUTHOR_EMAIL",
 			"GIT_COMMITTER_NAME",
 			"GIT_COMMITTER_EMAIL",
+			"CHOPIN_GITHUB_TOOLS",
 		].includes(key);
 }
 
@@ -551,6 +558,31 @@ export function githubEnvironment(
 	return {
 		...githubPaths(github.file, github.config, repository, options),
 		...githubIdentity(github),
+	};
+}
+
+/**
+ * Environment for a launch that declared `github-tools` against a server that advertises
+ * `githubTools`: sets `CHOPIN_GITHUB_TOOLS=1`, commit identity, and git relay URL rewrite rules,
+ * while withholding every GitHub App token, token file, and `gh` configuration.
+ */
+export function githubToolsEnvironment(
+	identity: Pick<GitHubToken, "identity" | "starter">,
+	repository: string,
+	gitRelayBaseUrl: string,
+): Record<string, string> {
+	let common: Array<[string, string]> = [
+		["user.useConfigOnly", "true"],
+		["commit.gpgsign", "false"],
+		["tag.gpgsign", "false"],
+	];
+	return {
+		CHOPIN_GITHUB_TOOLS: "1",
+		GH_PROMPT_DISABLED: "1",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_SSH_COMMAND: "false",
+		...gitRelayCredentials(gitRelayBaseUrl, repository, common),
+		...githubIdentity(identity),
 	};
 }
 

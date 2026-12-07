@@ -21,9 +21,15 @@ import { checkedHow } from "@chopin/protocol/planner-start";
 import { VERSION } from "./version";
 import { timedOut } from "./told-chopin";
 import { atMost, background, later } from "./background";
-import { CHOPIN_USES_META, HOSTED_SERVICES, parseHostedUses, RELAY_GIT } from "./hosted-services";
+import {
+	CHOPIN_USES_META,
+	GITHUB_TOOLS,
+	HOSTED_SERVICES,
+	parseHostedUses,
+	RELAY_GIT,
+} from "./hosted-services";
 
-export { CHOPIN_USES_META, HOSTED_SERVICES, parseHostedUses, RELAY_GIT };
+export { CHOPIN_USES_META, GITHUB_TOOLS, HOSTED_SERVICES, parseHostedUses, RELAY_GIT };
 
 /** How long a stopped agent's process group has to exit before it is killed. */
 const AGENT_STOP = { ...PROCESSES, graceMs: 1000 };

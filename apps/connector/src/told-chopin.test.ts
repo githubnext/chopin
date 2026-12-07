@@ -26,6 +26,7 @@ const WORDS: Record<string, unknown[][]> = {
 		"starter-cannot-push",
 		"run-unknown",
 		"no-grant",
+		"github-token-forbidden",
 		"another-code",
 	].map(code => [code, "octo-org/score.app"]),
 	githubExpired: [["octo-org/.github"], ["a_b/c-d"]],

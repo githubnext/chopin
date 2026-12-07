@@ -8,9 +8,11 @@ declare const CHOPIN_CLI_VERSION: string | undefined;
  * launch's GitHub token with what it is for (`purpose`, `run`, `document`), gives the launch only
  * that token and the identity Chopin names, and starts nothing Chopin refuses one: the machine's own
  * GitHub login is never used. Protocol 8 runs every agent in a sandbox of its own and says so as it
- * connects; a machine that can't run them says why (`/api/connector/capability`).
+ * connects; a machine that can't run them says why (`/api/connector/capability`). Protocol 9
+ * withholds GitHub App tokens from launches that declare `github-tools` when the server advertises
+ * `githubTools`, and sets `CHOPIN_GITHUB_TOOLS=1` so they use `/mcp`'s pull request tools instead.
  */
-export const CONNECTOR_PROTOCOL = 8;
+export const CONNECTOR_PROTOCOL = 9;
 
 /** Embedded by the binary build with `--define`; a source or `/connector.js` run has none. */
 export const VERSION = typeof CHOPIN_CLI_VERSION === "string" ? CHOPIN_CLI_VERSION : "dev";
