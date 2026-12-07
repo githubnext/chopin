@@ -412,6 +412,7 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 				baseUrl,
 				hostUrl: `${hostBaseUrl}/${repository}`,
 				hostBaseUrl,
+				key,
 				close() {
 					closeHeldGit(held);
 					gitLaunches.delete(key);

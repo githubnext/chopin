@@ -84,6 +84,17 @@ export async function memoryPlannerToken(options: {
 	let ending = new AbortController();
 	let guest = options.first.guest === true;
 	let currentExpiresAt = options.first.expiresAt;
+	let pendingRemoval: Promise<unknown> = Promise.resolve();
+	let terminate = async (reason?: Error) => {
+		stopped = true;
+		active = undefined;
+		clearTimeout(timer);
+		asking.abort();
+		options.onEnded?.();
+		if (reason) ending.abort(reason);
+		pendingRemoval = removeQuietly(file);
+		await pendingRemoval;
+	};
 	let schedule = (expiresAt: number, delay?: number, floor = options.floorMs ?? FLOOR_MS) => {
 		if (stopped) return;
 		clearTimeout(timer);
@@ -111,12 +122,7 @@ export async function memoryPlannerToken(options: {
 			);
 			if (stopped) return;
 			if ((next.guest === true) !== guest) {
-				stopped = true;
-				active = undefined;
-				clearTimeout(timer);
-				await removeQuietly(file);
-				options.onEnded?.();
-				ending.abort(
+				await terminate(
 					new Error(
 						guest
 							? "Chopin no longer runs this Planner here for whoever it started for, so it stopped."
@@ -137,21 +143,18 @@ export async function memoryPlannerToken(options: {
 			if (transient(classifyConnectorError(error))) {
 				schedule(expiresAt, options.retryMs ?? RETRY_MS);
 			} else {
-				stopped = true;
-				active = undefined;
-				clearTimeout(timer);
-				await removeQuietly(file);
-				options.onEnded?.();
-				if (guest) {
-					let why = error instanceof ConnectorError
-						? error.said ?? error.code
-						: error instanceof Error
-						? error.message
-						: String(error);
-					ending.abort(
-						new Error(`Chopin refused this Planner's new credential (${why}), so it stopped.`),
-					);
-				}
+				let reason = guest
+					? new Error(
+						`Chopin refused this Planner's new credential (${
+							error instanceof ConnectorError
+								? error.said ?? error.code
+								: error instanceof Error
+								? error.message
+								: String(error)
+						}), so it stopped.`,
+					)
+					: undefined;
+				await terminate(reason);
 			}
 		}
 	};
@@ -186,6 +189,7 @@ export async function memoryPlannerToken(options: {
 			clearTimeout(timer);
 			asking.abort();
 			await renewing;
+			await pendingRemoval;
 			await removeQuietly(file);
 		},
 	};

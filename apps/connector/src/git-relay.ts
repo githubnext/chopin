@@ -33,6 +33,7 @@ export type RelayedGit = {
 	baseUrl: string;
 	hostUrl: string;
 	hostBaseUrl: string;
+	key: string;
 	close(): void;
 };
 
