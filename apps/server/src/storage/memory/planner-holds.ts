@@ -29,8 +29,7 @@ export class MemoryPlannerLinkHoldStore implements PlannerLinkHoldStore {
 			assertLease: (lease: Lease) => void;
 		},
 	) {}
-	async put(lease: Lease, input: PlannerLinkHold) {
-		this.deps.assertLease(lease);
+	#validate(input: PlannerLinkHold): void {
 		if ((input.ownerSessionId === undefined) !== (input.machineId !== undefined)) {
 			throw conflict("a Planner hold names a browser login or a paired machine, never both");
 		}
@@ -47,7 +46,23 @@ export class MemoryPlannerLinkHoldStore implements PlannerLinkHoldStore {
 		if (input.machineId !== undefined && this.deps.machineRevoked(input.machineId)) {
 			throw conflict(`machine ${input.machineId} is revoked`);
 		}
+	}
+	async put(lease: Lease, input: PlannerLinkHold) {
+		this.deps.assertLease(lease);
+		this.#validate(input);
 		this.#holds.set(input.channelId, copy({ ...input, fencing: lease.fencing }));
+	}
+	async putMany(lease: Lease, holds: readonly PlannerLinkHold[]) {
+		if (holds.length === 0) return;
+		this.deps.assertLease(lease);
+		let byChannel = new Map<string, PlannerLinkHold>();
+		for (let input of holds) {
+			this.#validate(input);
+			byChannel.set(input.channelId, input);
+		}
+		for (let [channelId, input] of byChannel) {
+			this.#holds.set(channelId, copy({ ...input, fencing: lease.fencing }));
+		}
 	}
 	async delete(lease: Lease, channelId: string) {
 		this.deps.assertLease(lease);

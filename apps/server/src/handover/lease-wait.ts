@@ -31,33 +31,68 @@ export async function acquireWhenFree(
 	wait: LeaseWait,
 ): Promise<Lease | undefined> {
 	let announced = false;
-	while (!wait.signal.aborted) {
+	let woken = false;
+	let wakeSleep: (() => void) | undefined;
+	let wake = () => {
+		woken = true;
+		let resolve = wakeSleep;
+		wakeSleep = undefined;
+		resolve?.();
+	};
+	let unwatch: (() => Promise<void>) | undefined;
+	if (store.watch && !wait.signal.aborted) {
 		try {
-			let found = await store.peek(wait.name);
-			// A wait that ended while the read was out takes nothing, whatever it found.
-			if (wait.signal.aborted) break;
-			if (!found || found.free) {
-				let lease = await store.acquire(wait.name, wait.owner, wait.ttlMs);
-				if (lease) return lease;
-			} else if (!announced) {
-				announced = true;
-				wait.waiting?.(found.lease);
-			}
-		} catch (error) {
-			wait.failed?.(error);
+			unwatch = await store.watch(wait.name, wake, wait.signal);
+		} catch {
+			// Advisory only: fall back cleanly to plain polling if LISTEN is unavailable.
 		}
-		await pause(wait.pollMs, wait.signal);
 	}
-	return undefined;
+	try {
+		while (!wait.signal.aborted) {
+			woken = false;
+			try {
+				let found = await store.peek(wait.name);
+				// A wait that ended while the read was out takes nothing, whatever it found.
+				if (wait.signal.aborted) break;
+				if (!found || found.free) {
+					let lease = await store.acquire(wait.name, wait.owner, wait.ttlMs);
+					if (lease) return lease;
+				} else if (!announced) {
+					announced = true;
+					wait.waiting?.(found.lease);
+				}
+			} catch (error) {
+				wait.failed?.(error);
+			}
+			// A notification that arrived while peek/acquire was in flight triggers an immediate re-check.
+			if (woken || wait.signal.aborted) continue;
+			await pause(wait.pollMs, wait.signal, resolve => {
+				wakeSleep = resolve;
+			});
+			wakeSleep = undefined;
+		}
+		return undefined;
+	} finally {
+		wakeSleep = undefined;
+		if (unwatch) await unwatch().catch(() => {});
+	}
 }
 
-function pause(ms: number, signal: AbortSignal): Promise<void> {
+function pause(
+	ms: number,
+	signal: AbortSignal,
+	registerWake?: (resolve: () => void) => void,
+): Promise<void> {
 	return new Promise(resolve => {
+		let settled = false;
 		let done = () => {
+			if (settled) return;
+			settled = true;
 			clearTimeout(timer);
 			signal.removeEventListener("abort", done);
 			resolve();
 		};
+		registerWake?.(done);
 		let timer = setTimeout(done, ms);
 		signal.addEventListener("abort", done, { once: true });
 	});

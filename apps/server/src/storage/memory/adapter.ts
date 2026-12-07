@@ -264,6 +264,7 @@ export class MemoryStorage implements StorageAdapter {
 	#operations = new Map<string, Map<string, Operation>>();
 	#agents = new Map<string, AgentState>();
 	#leases = new Map<string, Lease>();
+	#leaseWatchers = new Map<string, Set<() => void>>();
 	/** How many times each document has been archived, which a restore never takes back. */
 	#archiveGenerations = new Map<string, number>();
 	readonly #images = new MemoryImageStore({
@@ -1323,6 +1324,7 @@ export class MemoryStorage implements StorageAdapter {
 		acquire: (name, owner, ttlMs) => this.#acquire(name, owner, ttlMs),
 		renew: (held, ttlMs) => this.#renew(held, ttlMs),
 		release: held => this.#release(held),
+		watch: (name, onRelease, signal) => this.#watchLease(name, onRelease, signal),
 	};
 
 	async migrate(): Promise<void> {}
@@ -2348,7 +2350,36 @@ export class MemoryStorage implements StorageAdapter {
 			return Promise.resolve(false);
 		}
 		this.#leases.set(held.name, { ...existing, expiresAt: new Date(0) });
+		let watchers = this.#leaseWatchers.get(held.name);
+		if (watchers) {
+			for (let notify of Array.from(watchers)) notify();
+		}
 		return Promise.resolve(true);
+	}
+
+	async #watchLease(
+		name: string,
+		onRelease: () => void,
+		signal?: AbortSignal,
+	): Promise<() => Promise<void>> {
+		if (signal?.aborted) return async () => {};
+		let watchers = this.#leaseWatchers.get(name);
+		if (!watchers) {
+			watchers = new Set();
+			this.#leaseWatchers.set(name, watchers);
+		}
+		watchers.add(onRelease);
+		let active = true;
+		let stop = async () => {
+			if (!active) return;
+			active = false;
+			signal?.removeEventListener("abort", onAbort);
+			watchers.delete(onRelease);
+			if (watchers.size === 0) this.#leaseWatchers.delete(name);
+		};
+		let onAbort = () => void stop();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		return stop;
 	}
 
 	async #dropChildConversations(lease: Lease): Promise<{ cleared: string[]; kept: string[] }> {

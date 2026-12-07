@@ -113,6 +113,8 @@ export type AttachGrant = {
  */
 export type HoldStore = {
 	put(hold: PlannerLinkHold): Promise<void>;
+	/** Optional fenced batch replacement; callers fall back per-row on error to isolate failures. */
+	putMany?(holds: readonly PlannerLinkHold[]): Promise<void>;
 	delete(channelId: string): Promise<void>;
 };
 
@@ -944,7 +946,44 @@ export class PlannerAttachments {
 		// process that won't serve. Rebuilding does take them back, so a failure there is heard only
 		// once every hold's rebuilding has ended.
 		let stale = await Promise.all(rows.map(row => this.#stale(row, now)));
-		await settled(rows.map((row, index) => this.#restoreRow(row, stale[index]!, now)));
+		let toConsume: Array<{ index: number; cleaned: PlannerLinkHold }> = [];
+		for (let index = 0; index < rows.length; index++) {
+			if (stale[index]) continue;
+			let row = rows[index]!;
+			let sessions = row.sessions.filter(session =>
+				session.waiting.length > 0 || session.owed.length > 0 || session.turn !== undefined
+			);
+			let length = row.handoverUntil
+					&& now.getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
+				? row.handoverUntil.getTime() - row.suspendedAt.getTime()
+				: undefined;
+			let hasTurns = sessions.some(session => session.turn !== undefined);
+			if ((length !== undefined || hasTurns) && this.#options.store) {
+				toConsume.push({
+					index,
+					cleaned: {
+						...row,
+						sessions: sessions.map(({ turn: _turn, ...session }) => session),
+						handoverUntil: undefined,
+					},
+				});
+			}
+		}
+		let preConsumed: Set<number> | undefined;
+		if (toConsume.length > 1 && this.#options.store?.putMany) {
+			try {
+				await this.#options.store.putMany(toConsume.map(item => item.cleaned));
+				preConsumed = new Set(toConsume.map(item => item.index));
+			} catch {
+				// One row failed (e.g. concurrent machine revocation): fall back to per-row puts so
+				// every healthy hold still consumes its window and turns independently.
+			}
+		}
+		await settled(
+			rows.map((row, index) =>
+				this.#restoreRow(row, stale[index]!, now, preConsumed?.has(index) ?? false)
+			),
+		);
 	}
 
 	/** Whether a hold the cut kept is no longer its client's: its document, machine or owner is gone. */
@@ -966,7 +1005,12 @@ export class PlannerAttachments {
 	}
 
 	/** One document's hold, as `restore` rebuilds it once every hold is judged (`stale`). */
-	async #restoreRow(row: StoredPlannerLinkHold, stale: boolean, now: Date): Promise<void> {
+	async #restoreRow(
+		row: StoredPlannerLinkHold,
+		stale: boolean,
+		now: Date,
+		alreadyConsumed = false,
+	): Promise<void> {
 		let hold: Hold = {
 			channelId: row.channelId,
 			userId: row.userId,
@@ -999,7 +1043,7 @@ export class PlannerAttachments {
 			if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
 		}
 		let length = row.handoverUntil
-				&& this.#auth.clock().getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
+				&& now.getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
 			? row.handoverUntil.getTime() - row.suspendedAt.getTime()
 			: undefined;
 		let turns = sessions.filter(session => session.turn !== undefined);
@@ -1007,8 +1051,8 @@ export class PlannerAttachments {
 		// turn to take back: a turn handed over is taken back once, by this process, or by none. A
 		// write that fails leaves the row as it was: the window the client was told is still given,
 		// but a turn whose row still holds it is only ended, never taken back.
-		let consumed = false;
-		if ((length !== undefined || turns.length > 0) && this.#options.store) {
+		let consumed = alreadyConsumed;
+		if (!consumed && (length !== undefined || turns.length > 0) && this.#options.store) {
 			try {
 				await this.#options.store.put({
 					...row,
@@ -1157,20 +1201,31 @@ export class PlannerAttachments {
 		let store = this.#options.store;
 		if (!store) return;
 		await Promise.all(this.#rows.values());
+		if (rows.length === 0) return;
 		let written = this.#auth.clock();
-		await Promise.all(rows.map(async row => {
+		let dated = rows.map(row =>
+			row.handoverUntil
+				? {
+					...row,
+					suspendedAt: written,
+					handoverUntil: new Date(
+						written.getTime() + row.handoverUntil.getTime() - row.suspendedAt.getTime(),
+					),
+				}
+				: row
+		);
+		if (dated.length > 1 && store.putMany) {
 			try {
-				await store.put(
-					row.handoverUntil
-						? {
-							...row,
-							suspendedAt: written,
-							handoverUntil: new Date(
-								written.getTime() + row.handoverUntil.getTime() - row.suspendedAt.getTime(),
-							),
-						}
-						: row,
-				);
+				await store.putMany(dated);
+				return;
+			} catch {
+				// Preserve per-row isolation if one hold fails (e.g. a concurrently revoked machine):
+				// retry row by row so healthy holds still persist while the refused hold is dropped.
+			}
+		}
+		await Promise.all(dated.map(async row => {
+			try {
+				await store.put(row);
 			} catch (error) {
 				console.error("[agent] keeping a remote Planner's link state failed:", error);
 			}

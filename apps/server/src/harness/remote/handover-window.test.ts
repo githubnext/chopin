@@ -992,6 +992,94 @@ describe("the holds a cut left, as the next process restores them", () => {
 		expect(written).toEqual([]);
 		expect(attachments.reconnecting(gated.channelId)).toBe(false);
 	});
+
+	it("consumes multiple rebuilt holds' windows in one putMany call, falling back per-row if the batch rejects", async () => {
+		let { auth } = await linkAuth();
+		let now = new Date();
+		let lease = (await auth.storage.leases.acquire("chopin:writer", "test", 60_000))!;
+		let sessionId = crypto.randomUUID();
+		await auth.storage.sessions.create({
+			id: sessionId,
+			userId: "U_member",
+			createdAt: now,
+			expiresAt: new Date(now.getTime() + 3_600_000),
+			credentials: {
+				secretHash: new Uint8Array(32).fill(1),
+				ciphertext: new Uint8Array(64).fill(2),
+				revision: 1,
+			},
+		});
+		let rows: StoredPlannerLinkHold[] = [];
+		for (let i = 0; i < 2; i++) {
+			let id = crypto.randomUUID();
+			await auth.storage.channels.create({
+				id,
+				repositoryId: "R_score",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: `Doc ${i}`,
+				createdBy: "U_member",
+				now,
+			});
+			let claimed = await auth.storage.channels.claimAgentOwner(id, sessionId, now);
+			rows.push({
+				channelId: id,
+				userId: "U_member",
+				login: "member",
+				ownerSessionId: sessionId,
+				generation: claimed.generation,
+				sessions: [{ id: `s-${i}`, waiting: ["r-1"], owed: [], stops: [] }],
+				suspendedAt: now,
+				handoverUntil: new Date(now.getTime() + 60_000),
+				fencing: lease.fencing,
+			});
+		}
+
+		// Clean batch consumes both windows in a single putMany call without individual puts.
+		let putManyCalls = 0;
+		let putCalls = 0;
+		let batched = new PlannerAttachments(auth as never, 60_000, {
+			machineMay: holdsMachineMay(auth.storage),
+			store: {
+				put: async hold => {
+					putCalls++;
+					await auth.storage.plannerHolds.put(lease, hold);
+				},
+				putMany: async holds => {
+					putManyCalls++;
+					await auth.storage.plannerHolds.putMany(lease, holds);
+				},
+				delete: async id => void await auth.storage.plannerHolds.delete(lease, id),
+			},
+		});
+		cleanups.push(() => batched.close());
+		await batched.restore(rows);
+		expect(putManyCalls).toBe(1);
+		expect(putCalls).toBe(0);
+		for (let row of rows) {
+			expect((await auth.storage.plannerHolds.get(row.channelId))?.handoverUntil).toBeUndefined();
+		}
+
+		// When putMany rejects, restore falls back per-row so healthy rows still consume their window.
+		let fallbackPuts: string[] = [];
+		let isolated = new PlannerAttachments(auth as never, 60_000, {
+			machineMay: holdsMachineMay(auth.storage),
+			store: {
+				put: async hold => {
+					if (hold.channelId === rows[1]!.channelId) throw new Error("row failed");
+					fallbackPuts.push(hold.channelId);
+					await auth.storage.plannerHolds.put(lease, hold);
+				},
+				putMany: async () => {
+					throw new Error("batch rejected");
+				},
+				delete: async id => void await auth.storage.plannerHolds.delete(lease, id),
+			},
+		});
+		cleanups.push(() => isolated.close());
+		await isolated.restore(rows);
+		expect(fallbackPuts).toEqual([rows[0]!.channelId]);
+	});
 });
 
 describe("a hold an earlier release wrote with a session it kept only for a workflow run", () => {

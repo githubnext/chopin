@@ -276,3 +276,113 @@ test("a failed read of the lease is told in storage's own words, never the drive
 	);
 	expect(leaseReadFailure(driver)).toBe("Error");
 });
+
+test("wakes immediately on a release notification without waiting out a long poll interval, and tears down the watcher", async () => {
+	let leases = store();
+	let listeners = new Set<() => void>();
+	let unwatched = 0;
+	leases.value.watch = async (_name, onRelease) => {
+		listeners.add(onRelease);
+		return async () => {
+			unwatched++;
+			listeners.delete(onRelease);
+		};
+	};
+	let acquiring = acquireWhenFree(leases.value, {
+		...WAIT,
+		pollMs: 5_000,
+		signal: new AbortController().signal,
+	});
+	await Bun.sleep(30);
+	let released = performance.now();
+	leases.free();
+	for (let notify of listeners) notify();
+	let taken = await acquiring;
+	expect(taken).toMatchObject({ owner: "new", fencing: 2 });
+	expect(performance.now() - released).toBeLessThan(200);
+	expect(unwatched).toBe(1);
+	expect(listeners.size).toBe(0);
+});
+
+test("a wakeup while a writer still owns the lease never calls acquire or takes over", async () => {
+	let leases = store();
+	let listeners = new Set<() => void>();
+	leases.value.watch = async (_name, onRelease) => {
+		listeners.add(onRelease);
+		return async () => {
+			listeners.delete(onRelease);
+		};
+	};
+	let controller = new AbortController();
+	let acquiring = acquireWhenFree(leases.value, {
+		...WAIT,
+		pollMs: 5_000,
+		signal: controller.signal,
+	});
+	await Bun.sleep(30);
+	let peeksBefore = leases.calls.peek;
+	// Spurious notification while the current writer still holds the lease.
+	for (let notify of listeners) notify();
+	await Bun.sleep(40);
+	expect(leases.calls.peek).toBeGreaterThan(peeksBefore);
+	expect(leases.calls.acquire).toBe(0);
+	controller.abort();
+	expect(await acquiring).toBeUndefined();
+	expect(listeners.size).toBe(0);
+});
+
+test("a notification arriving while peek is in flight is not missed and triggers an immediate re-check", async () => {
+	let leases = store();
+	let listeners = new Set<() => void>();
+	leases.value.watch = async (_name, onRelease) => {
+		listeners.add(onRelease);
+		return async () => {
+			listeners.delete(onRelease);
+		};
+	};
+	let releasePeek!: () => void;
+	let firstPeekStarted = Promise.withResolvers<void>();
+	let peekGate = new Promise<void>(resolve => {
+		releasePeek = resolve;
+	});
+	let first = true;
+	let origPeek = leases.value.peek.bind(leases.value);
+	leases.value.peek = async name => {
+		if (first) {
+			first = false;
+			firstPeekStarted.resolve();
+			await peekGate;
+			return { lease: lease("old"), free: false, leftMs: 30_000 };
+		}
+		return origPeek(name);
+	};
+	let acquiring = acquireWhenFree(leases.value, {
+		...WAIT,
+		pollMs: 5_000,
+		signal: new AbortController().signal,
+	});
+	await firstPeekStarted.promise;
+	// Lease is freed and notification fires BEFORE the stale first peek resolves!
+	leases.free();
+	for (let notify of listeners) notify();
+	let started = performance.now();
+	releasePeek();
+	let taken = await acquiring;
+	expect(taken).toMatchObject({ owner: "new", fencing: 2 });
+	expect(performance.now() - started).toBeLessThan(200);
+});
+
+test("falls back to polling when setting up the release watcher fails", async () => {
+	let leases = store();
+	leases.value.watch = async () => {
+		throw new Error("listen unavailable");
+	};
+	let acquiring = acquireWhenFree(leases.value, {
+		...WAIT,
+		pollMs: 15,
+		signal: new AbortController().signal,
+	});
+	await Bun.sleep(40);
+	leases.free();
+	expect(await acquiring).toMatchObject({ owner: "new", fencing: 2 });
+});

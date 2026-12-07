@@ -367,8 +367,13 @@ const LEASE_TTL_MS = 30_000;
 const LEASE_RENEW_MS = 10_000;
 const LEASE_SAFETY_MS = 5_000;
 const LEASE_RETRY_MS = 1_000;
-/** How often a process waiting for the writer lease reads it. */
-const LEASE_POLL_MS = 100;
+/** How often a process waiting for the writer lease reads it when LISTEN is unavailable. */
+const LEASE_POLL_MS = 25;
+/**
+ * How long a process that took over from a running writer delays non-urgent startup maintenance
+ * so background sweeps do not compete with the reconnect burst on the database pool.
+ */
+const HANDOVER_MAINTENANCE_DELAY_MS = 3_000;
 /** How long past a stopped server's lease's end a server started after it still waits for it. */
 const LEASE_GRACE_MS = 5_000;
 const SESSION_CLEANUP_MS = 5 * 60_000;
@@ -537,6 +542,7 @@ const openSockets = new OpenSockets({ reconnectSpreadMs: config.handover.wait ? 
 let jobRunner: JobRunner | undefined;
 let researchService: ResearchWorkspaceService | undefined;
 let researchRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+let maintenanceTimer: ReturnType<typeof setTimeout> | undefined;
 let recoveringResearch: Promise<void> | undefined;
 let referenceService: ReferenceService | undefined;
 /**
@@ -3824,6 +3830,7 @@ function drain(graceful: boolean): Promise<void> {
 		let refreshesSettled = hostedAuth.sessions.settled(REFRESHES_SETTLE_MS);
 		Chat.holdStarts();
 		if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
+		if (maintenanceTimer) clearTimeout(maintenanceTimer);
 		let expiring = experiments?.connections.stopExpiring();
 		let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
 		if (restSweep) clearInterval(restSweep);
@@ -5216,6 +5223,7 @@ if (config.agent && config.harness === "remote") {
 		...(config.auth.local ? {} : {
 			store: {
 				put: hold => storage.plannerHolds.put(heldLease(), hold),
+				putMany: holds => storage.plannerHolds.putMany(heldLease(), holds),
 				delete: async channelId => {
 					await storage.plannerHolds.delete(heldLease(), channelId);
 				},
@@ -6010,6 +6018,8 @@ if (config.handover.wait) {
 }
 
 let acquiredAt = 0;
+let waitedForLease = false;
+let resetLease!: Lease;
 try {
 	let owner = crypto.randomUUID();
 	let acquired: Lease | undefined;
@@ -6021,10 +6031,12 @@ try {
 			ttlMs: LEASE_TTL_MS,
 			pollMs: LEASE_POLL_MS,
 			signal: leaseWait.signal,
-			waiting: holder =>
+			waiting: holder => {
+				waitedForLease = true;
 				console.log(
 					`chopin: the writer lease is held until ${holder.expiresAt.toISOString()}; waiting for its release`,
-				),
+				);
+			},
 			failed: err =>
 				console.warn(
 					`chopin: could not read the writer lease; trying again - ${leaseReadFailure(err)}`,
@@ -6089,22 +6101,7 @@ try {
 	});
 	resettingLease = resetting;
 	let reset = await resetting;
-	// Before any room opens, so no child Conversation is ever loaded or served.
-	let children = await timed(
-		"children",
-		() => storage.collaboration.dropChildConversations(reset.lease),
-	);
-	if (children.cleared.length) {
-		for (let id of children.cleared) standbyWarmup?.evict(id);
-		console.info(`chopin: cleared ${children.cleared.length} child conversation(s)`);
-	}
-	if (children.kept.length) {
-		console.warn(
-			`chopin: kept ${children.kept.length} child conversation(s) cited by decisions: ${
-				children.kept.join(", ")
-			}`,
-		);
-	}
+	resetLease = reset.lease;
 } catch (err) {
 	await shutdownHarnesses();
 	standbyWarmup?.stop();
@@ -6116,7 +6113,6 @@ try {
 	process.exit(1);
 }
 writerLease.start();
-cleanSessions();
 sessionCleanup = setInterval(cleanSessions, SESSION_CLEANUP_MS);
 refusalRecheck = setInterval(() => {
 	recheckingRefusals ??= hostedAuth.sessions.recheckRefusals().catch(err => {
@@ -6205,11 +6201,29 @@ credentialMoveSweep = setInterval(() => {
 }, CREDENTIAL_MOVE_EVERY_MS);
 
 try {
+	// Independent pre-ready steps overlap while keeping every security and ownership dependency
+	// intact: all four branches join strictly before readiness and request release, and `holds`
+	// waits for `logins` before rebuilding Planner holds so session callbacks observe every login.
+	let childrenStep = timed("children", async () => {
+		// Before any room opens, so no child Conversation is ever loaded or served.
+		let children = await storage.collaboration.dropChildConversations(resetLease);
+		if (children.cleared.length) {
+			for (let id of children.cleared) standbyWarmup?.evict(id);
+			console.info(`chopin: cleared ${children.cleared.length} child conversation(s)`);
+		}
+		if (children.kept.length) {
+			console.warn(
+				`chopin: kept ${children.kept.length} child conversation(s) cited by decisions: ${
+					children.kept.join(", ")
+				}`,
+			);
+		}
+	});
 	// Before anything is served or attaches, with the lease renewing meanwhile: every login storage
 	// keeps sealed works again for its person's Planners and background work, whether or not their
 	// browser is open, once their admission is checked again, and each is told in the log. A browser
 	// request still needs its own cookie.
-	await timed("logins", () =>
+	let loginsStep = timed("logins", () =>
 		hostedAuth.sessions.restoreSealed().catch(error => {
 			console.error(
 				"chopin: could not restore stored sign-ins; each comes back as its browser calls -",
@@ -6218,10 +6232,18 @@ try {
 			return 0;
 		}));
 	// Before anything attaches or is served, so a client that returns finds its hold.
-	if (plannerAttachments && !config.auth.local) {
-		await timed("holds", async () => {
+	let holdsStep = plannerAttachments && !config.auth.local
+		? timed("holds", async () => {
 			let rows = await storage.plannerHolds.list();
-			await plannerAttachments!.restore(rows);
+			let heldMachineRows = rows.filter(row => row.machineId);
+			let heldChannelsPromise = heldMachineRows.length > 0
+				? storage.channels.getMany(heldMachineRows.map(row => row.channelId))
+				: Promise.resolve(new Map<string, ChannelRecord>());
+			await loginsStep;
+			let [heldChannels] = await Promise.all([
+				heldChannelsPromise,
+				plannerAttachments!.restore(rows),
+			]);
 			// A document already open has had its chance to ask the rebuilt holds' questions again.
 			for (let row of rows) {
 				let opened = Rooms.get(row.channelId)?.plan;
@@ -6232,18 +6254,22 @@ try {
 			// Which documents are in use lived in the process that has gone, and a machine is asked to
 			// run only the Planners of documents in use: one told it runs none stops its backend. Read
 			// their channels in one batch so startup holds never stall behind N channel reads.
-			let heldMachineRows = rows.filter(row => row.machineId);
-			let heldChannels = heldMachineRows.length > 0
-				? await storage.channels.getMany(heldMachineRows.map(row => row.channelId))
-				: new Map<string, ChannelRecord>();
 			await Promise.all(
 				heldMachineRows.map(row =>
 					experiments!.plannerSeen(row.channelId, heldChannels.get(row.channelId))
 				),
 			);
-		});
-	}
-	await timed("experiments", () => experiments!.restoreInvestigations());
+		})
+		: Promise.resolve();
+	let experimentsStep = timed("experiments", () => experiments!.restoreInvestigations());
+	let settledStartup = await Promise.allSettled([
+		childrenStep,
+		loginsStep,
+		holdsStep,
+		experimentsStep,
+	]);
+	let startupFailure = settledStartup.find(result => result.status === "rejected");
+	if (startupFailure && startupFailure.status === "rejected") throw startupFailure.reason;
 	// Until the builds an earlier process left are found, nothing starts on any machine: what is
 	// asked for meanwhile waits in line, and those found join it by when they were asked for.
 	experiments!.connections.recovering();
@@ -6268,21 +6294,6 @@ try {
 		console.error(`chopin: ${index} does not exist, so this process stays not ready`);
 	} else {
 		readiness.started();
-		// Off the readiness path: a message an earlier release held is left as an ordinary one.
-		void retireHeldMessages().catch(err =>
-			console.error("chopin: could not close the messages an earlier release held -", err)
-		);
-		void retireAiRequests().catch(err =>
-			console.error("chopin: could not mark an earlier release's unfinished AI requests -", err)
-		);
-		void fillOpenCardSummaries().catch(err =>
-			console.error("chopin: could not fill open decision summaries -", err)
-		);
-		void fillDecisionHistory().catch(err =>
-			console.error("chopin: could not fill settled decisions for search -", err)
-		);
-		// Each allowed team is bound now, not at its first use, and entries no longer listed forgotten.
-		void hostedAuth.teams?.sync();
 		// Turns an earlier process handed over are held open first, so nothing waiting in their
 		// Chats' lines starts beside them; then the messages an earlier process kept waiting in line,
 		// through a restart or a hand-over.
@@ -6311,16 +6322,47 @@ try {
 					: ""
 			}`,
 		);
-		// After readiness, because it grows with the work a document left unfinished and a
-		// proxy must not wait for that. A failure stops the process, as it did before readiness,
-		// unless the database could not be reached.
-		recoverResearch();
+		// Non-urgent maintenance sweeps stay off the handover reconnect burst for a few seconds when
+		// taking over from a live writer so they never starve client opens and edits on the DB pool.
+		let runStartupMaintenance = () => {
+			if (draining || !writerLease.holds()) return;
+			cleanSessions();
+			// Off the readiness path: a message an earlier release held is left as an ordinary one.
+			void retireHeldMessages().catch(err =>
+				console.error("chopin: could not close the messages an earlier release held -", err)
+			);
+			void retireAiRequests().catch(err =>
+				console.error("chopin: could not mark an earlier release's unfinished AI requests -", err)
+			);
+			void fillOpenCardSummaries().catch(err =>
+				console.error("chopin: could not fill open decision summaries -", err)
+			);
+			void fillDecisionHistory().catch(err =>
+				console.error("chopin: could not fill settled decisions for search -", err)
+			);
+			// Each allowed team is bound now, not at its first use, and entries no longer listed forgotten.
+			void hostedAuth.teams?.sync();
+			// After readiness, because it grows with the work a document left unfinished and a
+			// proxy must not wait for that. A failure stops the process, as it did before readiness,
+			// unless the database could not be reached.
+			recoverResearch();
+		};
+		if (waitedForLease) {
+			maintenanceTimer = setTimeout(() => {
+				maintenanceTimer = undefined;
+				runStartupMaintenance();
+			}, HANDOVER_MAINTENANCE_DELAY_MS);
+			maintenanceTimer.unref();
+		} else {
+			runStartupMaintenance();
+		}
 	}
 } catch (err) {
 	let expiring = experiments?.connections.stopExpiring();
 	let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
 	if (listening) await listening.stop(true).catch(() => {});
 	if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
+	if (maintenanceTimer) clearTimeout(maintenanceTimer);
 	if (sessionCleanup) clearInterval(sessionCleanup);
 	if (refusalRecheck) clearInterval(refusalRecheck);
 	if (pendingSweep) clearInterval(pendingSweep);
