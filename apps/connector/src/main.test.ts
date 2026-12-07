@@ -110,6 +110,12 @@ async function connect(
 					),
 				));
 			}
+			if (path === "/api/connector/version") {
+				return Response.json({
+					snapshotImages: true,
+					snapshotImagesOs: [process.platform === "win32" ? "windows" : "linux"],
+				});
+			}
 			// A pool machine pairs at once with its pool pairing key.
 			if (path === "/api/connector/pairings") {
 				return (await request.clone().json() as { pool?: unknown }).pool === true
@@ -902,7 +908,8 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	);
 	expect(given.requests).toEqual([]);
 	// A helper socket saved in config.json, which the pool user can change, that isn't one root could
-	// have placed, or isn't there: nothing is asked of Chopin or of what answers there.
+	// have placed, or isn't there: when Chopin has snapshot images on for this OS, nothing is paired
+	// and nothing is asked of what answers at that path.
 	for (let untrusted of [join(scratch, "not-a-socket"), `${socket}.gone`]) {
 		await writeFile(join(scratch, "not-a-socket"), "");
 		helper = untrusted;
@@ -917,7 +924,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 		expect(refused.stderr, untrusted).toContain(
 			`The image helper's socket ${untrusted} isn't there, or isn't one only root could have placed, so nothing was paired or started.`,
 		);
-		expect(refused.requests, untrusted).toEqual([]);
+		expect(refused.requests.map(([path]) => path), untrusted).toEqual(["/api/connector/version"]);
 	}
 	helper = socket;
 	// Another chopin, or a folder its tools were built from that changed since: nothing starts.
@@ -2387,6 +2394,133 @@ test(
 		}
 	},
 	60_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"connect --install-service on a prepared image with an absent helper omits OOM pinning when snapshot images are off",
+	async () => {
+		let directory = await mkdtemp(join(scratch, "state-off-"));
+		let home = await realpath(await mkdtemp(join(scratch, "home-off-")));
+		let missingHelper = join(directory, "images.sock.stopped");
+		let versionCalls = 0;
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/version") {
+					versionCalls++;
+					return Response.json({ snapshotImages: false });
+				}
+				if (path === "/api/connector/pairings") {
+					return Response.json({ token: `chopin_m_${"P".repeat(43)}` });
+				}
+				if (path === "/api/connector/connections") return Response.json({ token: "conn" });
+				if (path === "/connector/mcp") {
+					let server = new Server({ name: "fake-chopin", version: "1" }, {
+						capabilities: { tools: {} },
+					});
+					server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+					server.setRequestHandler(CallToolRequestSchema, () => ({
+						content: [{ type: "text", text: "{}" }],
+					}));
+					let transport = new WebStandardStreamableHTTPServerTransport({
+						sessionIdGenerator: undefined,
+						enableJsonResponse: true,
+					});
+					await server.connect(transport);
+					return transport.handleRequest(request);
+				}
+				return new Response(null, { status: 404 });
+			},
+		});
+		let url = `http://127.0.0.1:${chopin.port}`;
+		let before = {
+			state: process.env.CHOPIN_HOME,
+			url: process.env.CHOPIN_URL,
+			key: process.env.CHOPIN_POOL_KEY,
+		};
+		process.env.CHOPIN_HOME = directory;
+		process.env.CHOPIN_URL = url;
+		process.env.CHOPIN_POOL_KEY = POOL_KEY;
+		await writeFile(
+			join(directory, "config.json"),
+			JSON.stringify({
+				connect: {
+					server: url,
+					command: [process.execPath, join(import.meta.dir, "testing", "fake-agent.ts")],
+					install: ["true"],
+					planners: [],
+					plannerCommand: [process.execPath, "--version"],
+					pool: true,
+					capabilities: ["image:v1"],
+					env: {},
+					image: {
+						imageHelper: missingHelper,
+						snapshotRoot: join(directory, "missing-snapshot-root"),
+						snapshotImageBytes: 64 * 1024 ** 3,
+					},
+					prepared: { version: VERSION, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
+				},
+			}),
+		);
+		let { host } = recordingHost(home, {
+			answer: line =>
+				line === "systemctl --user show --property=Version"
+					? { stdout: "Version=255\n" }
+					: line.startsWith("loginctl show-user")
+					? { stdout: "yes\n" }
+					: line.startsWith("systemctl --user is-active")
+					? { code: 3, stdout: "inactive\n" }
+					: undefined,
+		});
+		let pinsPassed: boolean[] = [];
+		let stdout = process.stdout.write.bind(process.stdout);
+		let stderr = process.stderr.write.bind(process.stderr);
+		let said = "";
+		let hear = ((chunk: string | Uint8Array) => {
+			said += String(chunk);
+			return true;
+		}) as typeof process.stderr.write;
+		process.stdout.write = hear;
+		process.stderr.write = hear;
+		try {
+			await runCli(["connect", "--install-service", "--capability", "size:8"], {
+				host,
+				executable: process.execPath,
+				cap: (_service, _appId, options) => {
+					pinsPassed.push(options?.pin !== undefined);
+					return { reason: "not-service" };
+				},
+				support: { ...SUPPORTED_HOST, platform: "linux" },
+				recipes: hostRecipes,
+				openSandbox: async options => hostSandbox({ work: join(options.directory, "work") }),
+			});
+			expect(process.exitCode, said).toBe(0);
+			expect(versionCalls).toBe(1);
+			expect(pinsPassed).toEqual([false]);
+			let machine = JSON.parse(await readFile(join(directory, "machine.json"), "utf8"));
+			expect(machine.servers[url].withoutHelper).toBe(true);
+			let config = JSON.parse(await readFile(join(directory, "config.json"), "utf8"));
+			expect(config.connect.image.imageHelper).toBe(missingHelper);
+			expect(config.service.settings.image.imageHelper).toBe(missingHelper);
+		} finally {
+			process.stdout.write = stdout;
+			process.stderr.write = stderr;
+			process.exitCode = 0;
+			await chopin.stop(true);
+			for (
+				let [name, value] of [
+					["CHOPIN_HOME", before.state],
+					["CHOPIN_URL", before.url],
+					["CHOPIN_POOL_KEY", before.key],
+				]
+			) {
+				if (value === undefined) delete process.env[name!];
+				else process.env[name!] = value;
+			}
+		}
+	},
 );
 
 test("a connect whose agent fails its start check lets go of its sandbox and the base dir", async () => {
