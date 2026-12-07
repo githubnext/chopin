@@ -136,6 +136,7 @@ import type {
 	SettleBackgroundJob,
 	SignedOut,
 	SnapshotAccess,
+	SnapshotAttachState,
 	SnapshotBase,
 	SnapshotChange,
 	SnapshotGeneration,
@@ -1008,6 +1009,15 @@ export interface MachineStore {
 		record: PlannerRecord,
 		ifTurn: number | undefined,
 	): Promise<boolean>;
+	/**
+	 * Reads a document's current snapshot chain, saved snapshot state, and a pool runner's snapshot
+	 * eligibility in one lock-free read, for attach preflight and reconnect checks that need not
+	 * take the writer lease's exclusive lock.
+	 */
+	snapshotAttachState(
+		document: string,
+		machineId: string,
+	): Promise<SnapshotAttachState | undefined>;
 	editSnapshots<T>(
 		lease: Lease,
 		document: string,

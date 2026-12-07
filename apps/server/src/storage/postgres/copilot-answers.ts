@@ -20,7 +20,9 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 		let models = answer.models === undefined ? null : JSON.stringify(answer.models);
 		return this.run("keep Copilot's answer about a token", () =>
 			this.sql.begin(async sql => {
+				// Beside other keys' and documents' writes: serialized per key under the lease's shared lock.
 				await this.fence(sql, lease);
+				await sql`SELECT pg_advisory_xact_lock(hashtext('copilot_answers'), hashtext(${answer.key}))`;
 				await sql`
 					INSERT INTO copilot_answers (key, access, models, answered_at, expires_at, fencing)
 					VALUES (
@@ -61,6 +63,7 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 		return this.run("forget Copilot's answer about a token", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
+				await sql`SELECT pg_advisory_xact_lock(hashtext('copilot_answers'), hashtext(${key}))`;
 				await sql`DELETE FROM copilot_answers WHERE key = ${key}`;
 			}));
 	}

@@ -4090,8 +4090,47 @@ describe("the pool", () => {
 		expect(await storage.machines.startFork(lease, fork, channel.id, 1)).toBe("forked");
 		let said =
 			"This document starts from another document's saved point, which needs snapshot images, and they are off on this server. Its Planner starts once they are back on; to start it from the repository's base instead, reset the Planner.";
-		expect(await runtime.runnerSnapshotStart(fork, first.id)).toBe(said);
+		let edits = spyOn(storage.machines, "editSnapshots");
+		try {
+			expect(await runtime.runnerSnapshotStart(fork, first.id)).toBe(said);
+			expect(await runtime.runnerSnapshotStart(channel.id, first.id)).toBeUndefined();
+			expect(edits).toHaveBeenCalledTimes(0);
+		} finally {
+			edits.mockRestore();
+		}
 		expect(notices).toContainEqual([fork, said]);
+	});
+
+	it("records legacy mode once via editSnapshots on first attach with snapshot images on, then reconnects and runnerSaving skip editSnapshots", async () => {
+		let { runtime, channel, machine, storage } = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+		});
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let runner = await machine("pool-legacy");
+		await storage.machines.lease(lease, runner.id, {
+			key: runnerKey(channel.id, "U_member"),
+			document: channel.id,
+			userId: "U_member",
+		}, new Date());
+		let edits = spyOn(storage.machines, "editSnapshots");
+		try {
+			// First attach with snapshotImages on and unset mode falls through to fenced editSnapshots once.
+			expect(await runtime.runnerSnapshotStart(channel.id, runner.id)).toBeUndefined();
+			expect(edits).toHaveBeenCalledTimes(1);
+			expect((await storage.machines.get(runner.id))?.snapshotMode).toEqual({
+				chain: "planner-0",
+				kind: "legacy",
+			});
+			// Subsequent reconnects and runnerSaving read snapshotAttachState without calling editSnapshots.
+			edits.mockClear();
+			expect(await runtime.runnerSnapshotStart(channel.id, runner.id)).toBeUndefined();
+			expect(await runtime.runnerSaving(channel.id, runner.id)).toEqual({
+				snapshotChain: "planner-0",
+			});
+			expect(edits).toHaveBeenCalledTimes(0);
+		} finally {
+			edits.mockRestore();
+		}
 	});
 
 	it("refuses a fork's first wake once an operator revokes the machine that signed the saved point it starts from", async () => {

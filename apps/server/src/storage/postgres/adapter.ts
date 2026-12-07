@@ -966,7 +966,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.copilotAnswers = new PostgresCopilotAnswerStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
-			(transaction, lease) => this.#assertLease(transaction, lease),
+			(transaction, lease) => this.#assertLease(transaction, lease, "shared"),
 		);
 		this.allowedTeams = new PostgresAllowedTeamStore(
 			this.#sql,
@@ -1004,7 +1004,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.systemInstructions = new PostgresSystemInstructionStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
-			(transaction, lease) => this.#assertLease(transaction, lease),
+			(transaction, lease, mode) => this.#assertLease(transaction, lease, mode),
 		);
 		this.deferredTurns = new PostgresDeferredTurnStore(
 			this.#sql,

@@ -19,6 +19,63 @@ import { type DiskBootReason, memoryResume, PLANNER_CREDENTIAL_SET } from "./mem
 import { trustedKeys } from "./pool-signed";
 import { type Checkpoint, verifyCheckpoint } from "./snapshot-checkpoint";
 
+export type SnapshotStartDecision = {
+	startup:
+		| {
+			chain: string;
+			blocked: boolean | undefined;
+			alias: boolean;
+			image: boolean;
+			saved: boolean;
+			fork: boolean;
+		}
+		| undefined;
+	writeLegacy: boolean;
+};
+
+/**
+ * Pure attach-preflight decision shared by the lock-free `snapshotAttachState` fast path and the
+ * fenced `editSnapshots` fallback: returns the exact startup verdict when saved/fork/unsettled
+ * state blocks or guides attach, and `writeLegacy: true` only for a brand-new legacy attach when
+ * snapshot images are enabled.
+ */
+export function decideSnapshotStart(
+	view: {
+		chain: string;
+		state: SnapshotState | undefined;
+		machine:
+			| Pick<StoredMachine, "owner" | "revokedAt" | "spentAt" | "lease" | "snapshotMode">
+			| undefined;
+	},
+	documentId: string,
+	enabled: boolean,
+): SnapshotStartDecision {
+	let { chain, state, machine } = view;
+	let mode = machine?.snapshotMode?.chain === chain ? machine.snapshotMode.kind : undefined;
+	// A Planner with saved files, or one a fork starts from another document's, waits for a
+	// machine that can restore them.
+	if (
+		state?.chain === chain
+		&& (state.head || state.fork || (state.loss && !state.loss.settled))
+	) {
+		return {
+			startup: {
+				chain,
+				blocked: state.aliasBlocked,
+				alias: !!state.alias,
+				image: mode === "image",
+				saved: !!state.head,
+				fork: !state.head && !!state.fork,
+			},
+			writeLegacy: false,
+		};
+	}
+	return {
+		startup: undefined,
+		writeLegacy: enabled && !mode && machineMayOf(machine, documentId),
+	};
+}
+
 export type CheckpointReport = {
 	generation?: number;
 	attestation?: unknown;

@@ -163,6 +163,7 @@ import { finishRollback, requestRollback } from "./snapshot-rollback";
 import type { MemoryWriteKey, SnapshotDataKey, SnapshotKeys } from "../snapshot-store/data-keys";
 import {
 	acknowledgeSnapshot,
+	decideSnapshotStart,
 	markSnapshotLoss,
 	prepareSnapshotWake,
 	resolveSnapshotLoss,
@@ -3009,36 +3010,27 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		machineId: string,
 	): Promise<string | undefined> {
 		let enabled = !!auth.config.snapshotImages;
-		let preflight = () =>
-			auth.storage.machines.editSnapshots(
+		// Lock-free preflight first: once `snapshotMode` is set for `chain` (never cleared except when
+		// `planner_reset_at` advances `chain`), or when snapshot images are off, attach preflight writes
+		// nothing and a single-statement MVCC read equals the read-only serial order. Only a brand-new
+		// legacy attach with snapshot images on falls through to fenced `editSnapshots` and re-checks.
+		let preflight = async () => {
+			let read = await auth.storage.machines.snapshotAttachState(documentId, machineId);
+			if (!read) return undefined;
+			let decision = decideSnapshotStart(read, documentId, enabled);
+			if (!decision.writeLegacy) return decision.startup;
+			return auth.storage.machines.editSnapshots(
 				options.lease(),
 				documentId,
 				machineId,
 				({ chain, state, machine }) => {
-					let mode = machine?.snapshotMode?.chain === chain ? machine.snapshotMode.kind : undefined;
-					// A Planner with saved files, or one a fork starts from another document's, waits for a
-					// machine that can restore them.
-					if (
-						state?.chain === chain
-						&& (state.head || state.fork || state.loss && !state.loss.settled)
-					) {
-						return {
-							result: {
-								chain,
-								blocked: state.aliasBlocked,
-								alias: !!state.alias,
-								image: mode === "image",
-								saved: !!state.head,
-								fork: !state.head && !!state.fork,
-							},
-						};
-					}
-					return {
-						result: undefined,
-						...(enabled && !mode && machineMayOf(machine, documentId) ? { mode: "legacy" } : {}),
-					};
+					let locked = decideSnapshotStart({ chain, state, machine }, documentId, enabled);
+					return locked.writeLegacy
+						? { result: undefined, mode: "legacy" }
+						: { result: locked.startup };
 				},
 			);
+		};
 		let startup = await preflight();
 		if (!startup) return undefined;
 		// A fork starts only from the saved point it was made from: with images off, it waits, and says so.
@@ -10567,13 +10559,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return undefined;
 		}
 		let snapshotChain = auth.config.snapshotImages
-			? await auth.storage.machines.editSnapshots(
-				options.lease(),
-				documentId,
-				machineId,
-				({ chain, machine }) => ({
-					result: machine?.snapshotMode?.chain === chain ? chain : undefined,
-				}),
+			? await auth.storage.machines.snapshotAttachState(documentId, machineId).then(found =>
+				found && found.machine?.snapshotMode?.chain === found.chain ? found.chain : undefined
 			)
 			: undefined;
 		let last = plannerTurns.get(machineId);

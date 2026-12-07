@@ -5,6 +5,7 @@ import { signer } from "./pool-signed";
 import { runnerKey } from "./runner-key";
 import {
 	acknowledgeSnapshot,
+	decideSnapshotStart,
 	prepareSnapshotWake,
 	resolveSnapshotLoss,
 } from "./snapshot-generations";
@@ -734,4 +735,154 @@ test("a wake on a new machine keeps every chain-level SnapshotState field and re
 		if (key === "machineId") continue;
 		expect(woken.state![key], `machine field ${key}`).toBeUndefined();
 	}
+});
+
+/** Reference implementation: the pre-fast-path fenced editSnapshots callback in runnerSnapshotStart. */
+function fencedSnapshotStartReference(
+	input: { chain: string; state: SnapshotState | undefined; machine: StoredMachine | undefined },
+	documentId: string,
+	enabled: boolean,
+) {
+	let { chain, state, machine } = input;
+	let mode = machine?.snapshotMode?.chain === chain ? machine.snapshotMode.kind : undefined;
+	if (
+		state?.chain === chain
+		&& (state.head || state.fork || (state.loss && !state.loss.settled))
+	) {
+		return {
+			result: {
+				chain,
+				blocked: state.aliasBlocked,
+				alias: !!state.alias,
+				image: mode === "image",
+				saved: !!state.head,
+				fork: !state.head && !!state.fork,
+			},
+			mode: undefined as "legacy" | undefined,
+		};
+	}
+	let may = !!machine && !machine.revokedAt && machine.owner.kind === "pool" && !machine.spentAt
+		&& machine.lease?.document === documentId;
+	return {
+		result: undefined,
+		mode: enabled && !mode && may ? ("legacy" as const) : undefined,
+	};
+}
+
+test("decideSnapshotStart matches the fenced editSnapshots callback across all attach combinations", () => {
+	let chain = "planner-0";
+	let headRecord = {
+		generation: 1,
+		baseId: "base",
+		digest: "1".repeat(64),
+		turn: "t1",
+		signerKeyId: "k1",
+		signerMachineId: "current",
+		attestationFingerprint: "f".repeat(64),
+		snapshotId: `snap-${"1".repeat(32)}`,
+		manifestSha256: "2".repeat(64),
+		recordedAt: now,
+	};
+	let modes: Array<{ name: string; snapshotMode: StoredMachine["snapshotMode"] }> = [
+		{ name: "unset", snapshotMode: undefined },
+		{ name: "image", snapshotMode: { chain, kind: "image" } },
+		{ name: "legacy", snapshotMode: { chain, kind: "legacy" } },
+		{ name: "other-chain", snapshotMode: { chain: "planner-99", kind: "image" } },
+	];
+	let machines: Array<
+		{ name: string; build: (mode: StoredMachine["snapshotMode"]) => StoredMachine | undefined }
+	> = [
+		{ name: "may", build: snapshotMode => ({ ...vm, snapshotMode }) },
+		{ name: "revoked", build: snapshotMode => ({ ...vm, snapshotMode, revokedAt: new Date(now) }) },
+		{ name: "spent", build: snapshotMode => ({ ...vm, snapshotMode, spentAt: new Date(now) }) },
+		{
+			name: "wrong-doc",
+			build: snapshotMode => ({
+				...vm,
+				snapshotMode,
+				lease: {
+					key: runnerKey("other-doc", "alice"),
+					document: "other-doc",
+					userId: "alice",
+					at: new Date(now),
+				},
+			}),
+		},
+		{ name: "missing", build: () => undefined },
+	];
+	let states: Array<{ name: string; value: SnapshotState | undefined }> = [
+		{ name: "none", value: undefined },
+		{
+			name: "other-chain",
+			value: { chain: "planner-99", machineId: "current", baseId: "base", head: headRecord },
+		},
+		{ name: "head", value: { chain, machineId: "current", baseId: "base", head: headRecord } },
+		{
+			name: "fork",
+			value: {
+				chain,
+				machineId: "current",
+				baseId: "base",
+				fork: { document: "parent", chain: "planner-0", record: headRecord },
+			},
+		},
+		{
+			name: "unsettled-loss",
+			value: { chain, machineId: "current", baseId: "base", loss: { at: now, turn: "t1" } },
+		},
+		{
+			name: "settled-loss",
+			value: {
+				chain,
+				machineId: "current",
+				baseId: "base",
+				loss: { at: now, turn: "t1", settled: true },
+			},
+		},
+		{
+			name: "alias",
+			value: {
+				chain,
+				machineId: "current",
+				baseId: "base",
+				head: headRecord,
+				alias: {
+					fromGeneration: 1,
+					generation: 2,
+					machineId: "current",
+					contentHash: "3".repeat(64),
+				},
+			},
+		},
+		{
+			name: "alias-blocked",
+			value: { chain, machineId: "current", baseId: "base", head: headRecord, aliasBlocked: true },
+		},
+	];
+
+	let cases = 0;
+	for (let enabled of [false, true]) {
+		for (let m of modes) {
+			for (let who of machines) {
+				let currentMachine = who.build(m.snapshotMode);
+				for (let st of states) {
+					cases++;
+					let label = `enabled=${enabled} mode=${m.name} machine=${who.name} state=${st.name}`;
+					let expected = fencedSnapshotStartReference(
+						{ chain, state: st.value, machine: currentMachine },
+						"doc",
+						enabled,
+					);
+					let actual = decideSnapshotStart(
+						{ chain, state: st.value, machine: currentMachine },
+						"doc",
+						enabled,
+					);
+					expect(actual.startup, label).toEqual(expected.result);
+					expect(actual.writeLegacy, label).toBe(expected.mode === "legacy");
+				}
+			}
+		}
+	}
+	expect(cases).toBe(320);
 });
