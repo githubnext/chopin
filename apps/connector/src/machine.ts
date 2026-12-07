@@ -1404,8 +1404,8 @@ export type PlannerFence =
 /**
  * Asks Chopin, as this machine, whether the guest machine of `document`'s Planner may have the
  * network: only once every earlier runner of its key is spent and every GitHub token it was handed is
- * known ended. Only the runner leased for the document may ask; anything but one of the two answers
- * refuses, and the guest stays fenced.
+ * known ended. Only the runner leased for the document may ask. Only Chopin's own answer, in exactly
+ * one of its two shapes, counts: a redirect, or any other shape, refuses, and the guest stays fenced.
  */
 export async function askPlannerFence(
 	url: string,
@@ -1413,19 +1413,40 @@ export async function askPlannerFence(
 	document: string,
 	signal: AbortSignal,
 ): Promise<PlannerFence> {
-	let value = await post(url + "/api/connector/planner/fence", { document }, machine, signal);
-	if (value.open === true) return { open: true };
-	let { waiting, retryAfterMs } = value;
+	let invalid = () =>
+		new ConnectorError(
+			"planner-fence-invalid",
+			"Chopin answered whether the Planner's machine may reach the network with something this connector doesn't read. Check the server and connector releases.",
+		);
+	let response = await postResponse(
+		url + "/api/connector/planner/fence",
+		JSON.stringify({ document }),
+		machine,
+		signal,
+		undefined,
+		"manual",
+	);
+	// Another address answering for Chopin authorizes nothing.
+	if (response.status >= 300 && response.status < 400) {
+		await response.body?.cancel().catch(() => {});
+		throw invalid();
+	}
+	let refused = await refusal(response);
+	if (refused) throw refused;
+	let value = await jsonObject(response);
+	if (!response.ok) throw chopinRefusal(response, value);
+	let keys = Object.keys(value).sort().join(",");
+	if (value.open === true && keys === "open") return { open: true };
+	let { waiting, retryAfterMs, runner } = value;
 	if (
 		value.open === false && typeof waiting === "string" && typeof retryAfterMs === "number"
 		&& Number.isSafeInteger(retryAfterMs) && retryAfterMs >= 0
+		&& (runner === undefined || typeof runner === "string")
+		&& (keys === "open,retryAfterMs,waiting" || keys === "open,retryAfterMs,runner,waiting")
 	) {
 		return { open: false, waiting: plainCode(waiting), retryAfterMs };
 	}
-	throw new ConnectorError(
-		"planner-fence-invalid",
-		"Chopin answered whether the Planner's machine may reach the network with something this connector doesn't read. Check the server and connector releases.",
-	);
+	throw invalid();
 }
 
 /** Why a document's Planner backend keeps failing to start, as the connector tells Chopin. */
