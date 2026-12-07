@@ -1211,13 +1211,19 @@ export class Sessions {
 		}
 	}
 
-	async #restore(id: string, proof: Uint8Array, retry = true): Promise<MemorySession | undefined> {
+	/** With `clampTo`, as `#unseal` takes it: the restore before this one lost a race to store it. */
+	async #restore(
+		id: string,
+		proof: Uint8Array,
+		retry = true,
+		clampTo?: Date,
+	): Promise<MemorySession | undefined> {
 		let read = this.#everywhereCount;
 		let stored = await this.#storage.sessions.get(id, this.#clock());
 		if (!stored?.credentials || !equal(proof, stored.credentials.secretHash)) return undefined;
 		// Its browser signed out of it: only the work resting on it uses it, never a cookie.
 		if (stored.signedOutAt) return undefined;
-		return this.#unseal(stored, proof, retry, undefined, true, undefined, read);
+		return this.#unseal(stored, proof, retry, undefined, true, undefined, read, clampTo);
 	}
 
 	/**
@@ -1594,22 +1600,33 @@ export class Sessions {
 		if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
 		if (moved || ahead) {
 			// Stored again under the current origin, and as made when it now is, as the next revision:
-			// one concurrent write wins, and a loser reads whatever the winner stored.
+			// one concurrent write wins, and a loser reads whatever the winner stored. Moved alone, not
+			// while a renewal has claimed this revision's refresh token: it stores the next revision itself,
+			// which a write here would refuse, leaving the token GitHub spent unclaimed, so the login is
+			// served as stored. Made ahead, it is stored all the same: the time it is moved back to is what
+			// every process compares a refusal recorded since with, and the seal names it (`#aad`), so a
+			// renewal sealed with the time it ran ahead to can't land after it. That renewal's grant is let
+			// go of, and the login ends as its spent refresh token is refused. A login runs ahead where an
+			// earlier release sealed it on a process clock that ran ahead, or where the database's clock was
+			// set back after it was made, as on a failover to a primary whose clock is behind.
 			let next = { ...current, revision: current.revision + 1 };
-			if (
-				!await this.#storage.sessions.rotate(
+			let sealed = await this.#encrypt(next);
+			let resealed = ahead
+				? await this.#storage.sessions.rotate(
 					id,
 					current.revision,
-					await this.#encrypt(next),
+					sealed,
 					undefined,
-					ahead ? next.session.createdAt : undefined,
+					next.session.createdAt,
 				)
-			) {
+				: await this.#storage.sessions.reseal(id, current.revision, sealed);
+			if (!resealed) {
+				// A loser takes what the winner stored as made no later than `clampTo` too.
 				return retry && !this.#endedSince(session.userId, read)
-					? this.#restore(id, proof, false)
+					? this.#restore(id, proof, false, clampTo)
 					: undefined;
 			}
-			if (moved && !this.#migrated) {
+			if (resealed === true && moved && !this.#migrated) {
 				this.#migrated = true;
 				console.info("[sessions] moved a browser session's stored credentials to APP_ORIGIN");
 			}
@@ -1618,7 +1635,7 @@ export class Sessions {
 			let since = await this.#storage.githubRefusals.lastRefusedAt(session.userId);
 			if (since && since >= current.authorizedAt) return undefined;
 			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) return undefined;
-			current = next;
+			if (resealed === true) current = next;
 		}
 		if (this.#endedSince(session.userId, read)) return undefined;
 		if (keep) {

@@ -263,6 +263,42 @@ if (url) {
 			}
 		});
 
+		test("an earlier release's claim refuses a re-seal, which leaves that claim and its record as they were", async () => {
+			let address = await database();
+			let storage = new PostgresStorage(address);
+			await storage.migrate();
+			// An earlier release's connection: not tagged.
+			let earlier = new SQL(address, { max: 1 });
+			try {
+				let sessionId = await login(storage);
+				let claim = new Uint8Array(40).fill(8);
+				await earlier`
+					UPDATE web_sessions SET presented = ${claim}, presented_at = clock_timestamp()
+					WHERE id = ${sessionId} AND presented IS NULL
+				`;
+				let record = async () =>
+					(await storage.credentialForms.census("local")).legacyClaims.filter(legacy =>
+						legacy.sessionId === sessionId
+					);
+				let before = await record();
+				expect(before.map(legacy => Buffer.from(legacy.claim).equals(claim))).toEqual([true]);
+				expect(
+					await storage.sessions.reseal(sessionId, 1, {
+						secretHash: new Uint8Array(32).fill(1),
+						ciphertext: local(),
+						revision: 2,
+					}),
+				).toBe("claimed");
+				let kept = await storage.sessions.get(sessionId, NOW);
+				expect(kept?.credentials?.revision).toBe(1);
+				expect(kept?.presented).toEqual(claim);
+				expect(await record()).toEqual(before);
+			} finally {
+				await earlier.close();
+				await storage.close();
+			}
+		});
+
 		test("the retirement's first step waits for an earlier release's claim under way, and the fence then sees it", async () => {
 			let address = await database();
 			let storage = new PostgresStorage(address);

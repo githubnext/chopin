@@ -2175,13 +2175,13 @@ describe("encrypted hosted sessions", () => {
 		advance(1_000);
 		// As the login is stored again under the new origin, GitHub's refusal of mona is recorded, and
 		// her newer sign-in lifts it.
-		let rotate = storage.sessions.rotate.bind(storage.sessions);
-		storage.sessions.rotate = async (...args) => {
-			let rotated = await rotate(...args);
+		let reseal = storage.sessions.reseal.bind(storage.sessions);
+		storage.sessions.reseal = async (...args) => {
+			let resealed = await reseal(...args);
 			expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
 			advance(1_000);
 			await sessions.issue("U_test", { ...grant, accessToken: "ghu_newer" });
-			return rotated;
+			return resealed;
 		};
 		expect(await new Sessions(storage, true, clock, { persistence: moved }).authenticate(request))
 			.toBeUndefined();

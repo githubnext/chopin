@@ -383,6 +383,46 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("seals a login again only while no renewal claims its refresh token, leaving a claimed one as the renewal found it", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId } = await userAndChannel(storage);
+				let now = new Date("2026-01-03T03:04:05.000Z");
+				let sessionId = id("resealed-session");
+				let credentials = {
+					secretHash: new Uint8Array(32).fill(1),
+					ciphertext: new Uint8Array(64).fill(2),
+					revision: 1,
+				};
+				await storage.sessions.create({
+					id: sessionId,
+					userId,
+					createdAt: now,
+					expiresAt: new Date(now.getTime() + 60_000),
+					credentials,
+				});
+				let claim = new Uint8Array(48).fill(9);
+				expect(await storage.sessions.present(sessionId, 1, claim, undefined, now)).toBe(true);
+				// A renewal presents revision 1's refresh token: sealing it again changes nothing.
+				let again = { ...credentials, ciphertext: new Uint8Array(64).fill(3), revision: 2 };
+				expect(await storage.sessions.reseal(sessionId, 1, again)).toBe("claimed");
+				let kept = await storage.sessions.get(sessionId, now);
+				expect(kept?.credentials).toEqual(credentials);
+				expect(kept?.presented).toEqual(claim);
+				// So the renewal stores what GitHub gave it.
+				let renewed = { ...credentials, ciphertext: new Uint8Array(64).fill(4), revision: 2 };
+				expect(await storage.sessions.rotate(sessionId, 1, renewed)).toBe(true);
+				// A revision storage keeps no more is sealed again nowhere.
+				expect(await storage.sessions.reseal(sessionId, 1, again)).toBe(false);
+				// Unclaimed, it is sealed again as the next revision.
+				let moved = { ...renewed, ciphertext: new Uint8Array(64).fill(5), revision: 3 };
+				expect(await storage.sessions.reseal(sessionId, 2, moved)).toBe(true);
+				expect((await storage.sessions.get(sessionId, now))?.credentials).toEqual(moved);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("deletes a login under a lease only while that lease is held, so the process that took it over keeps what it restored", async () => {
 			let storage = await opened(factory);
 			try {

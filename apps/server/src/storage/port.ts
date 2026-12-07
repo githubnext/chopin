@@ -493,6 +493,19 @@ export interface SessionStore {
 		attempt?: string,
 	): Promise<boolean>;
 	/**
+	 * Stores a login's credentials sealed again, the same tokens as the next revision, as `rotate`
+	 * does, but only while no renewal has claimed `expectedRevision`'s refresh token (`present`): a
+	 * claim stands until that renewal stores what GitHub gave it, which a write here would refuse, so
+	 * the token GitHub spent would stay stored with nothing to stop it being presented again. True
+	 * where it stored them; "claimed" where storage keeps `expectedRevision` with a claim, and nothing
+	 * changed; false where it keeps that revision no more.
+	 */
+	reseal(
+		id: string,
+		expectedRevision: number,
+		credentials: SessionCredentials,
+	): Promise<boolean | "claimed">;
+	/**
 	 * Deletes a login as it ends. Unless it has expired by `now` (when given), which isn't its
 	 * person's doing, every OAuth grant it approved ends at `now` and it approves none again, in
 	 * the same write; `deleteExpired` ends no grant either. With `lease`, it deletes only while that

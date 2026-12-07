@@ -733,6 +733,13 @@ export class MemoryStorage implements StorageAdapter {
 			this.#forms.settled(attempt);
 			return true;
 		},
+		reseal: async (id, expectedRevision, credentials) => {
+			let current = this.#sessions.get(id);
+			if (current?.credentials?.revision === expectedRevision && current.presented) {
+				return "claimed";
+			}
+			return this.sessions.rotate(id, expectedRevision, credentials);
+		},
 		present: async (id, revision, claim, lease, now, intent) => {
 			if (lease) {
 				try {
