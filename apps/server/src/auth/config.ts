@@ -82,6 +82,12 @@ export type AuthConfig = {
 	 * `read_pull_request` and `read_branch_rules`, acting as the GitHub App. Off by default.
 	 */
 	githubTools?: true;
+	/**
+	 * GIT_RELAY=off: `GET /api/connector/version` stops advertising `gitRelay`, and with it
+	 * `githubTools`, so connectors take the direct path, as before the relay, on each launch from
+	 * then on. On by default.
+	 */
+	gitRelayOff?: true;
 };
 
 const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
@@ -387,6 +393,10 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	let previousOrigins = previous(process.env.PREVIOUS_ORIGINS, appOrigin);
 	let app = appCredentials(process.env);
 	let vault = credentialVault(process.env);
+	let gitRelay = process.env.GIT_RELAY || "on";
+	if (gitRelay !== "on" && gitRelay !== "off") {
+		throw new Error("GIT_RELAY must be on or off");
+	}
 	let githubTools = process.env.GITHUB_TOOLS || "off";
 	if (githubTools !== "on" && githubTools !== "off") {
 		throw new Error("GITHUB_TOOLS must be on or off");
@@ -456,6 +466,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		...(webhookSecret ? { webhookSecret } : {}),
 		...gitProxy(process.env),
 		...(githubTools === "on" ? { githubTools: true as const } : {}),
+		...(gitRelay === "off" ? { gitRelayOff: true as const } : {}),
 	};
 }
 

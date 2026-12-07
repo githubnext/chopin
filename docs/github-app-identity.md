@@ -244,6 +244,8 @@ Confirm that Chopin started. A value other than `on` or `off`, or `on` without t
 
 To turn the tools off, set `GITHUB_TOOLS=off`, or remove the line, and restart Chopin. `/mcp` then stops listing the pull request tools and `GET /api/connector/version` stops advertising `githubTools: true`, so connectors stop acting on a launch's `github-tools` declaration and launches continue receiving an App token. Independently of that switch, a protocol-9 or later `POST /api/connector/github-token` request whose `uses` field includes `"github-tools"` still receives `github-token-forbidden`.
 
+`GIT_RELAY=off` also stops the version answer advertising `githubTools: true`, since the tools ride on pushes through the relay ([Settings](self-hosting.md)). `/mcp` still lists the tools, and launches receive an App token as above.
+
 ### Which branches and pull requests are the document's
 
 - **Opening:** `open_pull_request` opens a pull request only from a branch the document pushed through Chopin and whose tip is still the document's last push there. A branch with a commit pushed outside Chopin, or deleted and created again at another commit, is refused with `branch-moved`. Chopin can't tell a branch deleted and created again outside Chopin at the same commit from the document's own branch; its content is then still the document's push.

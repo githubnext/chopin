@@ -167,6 +167,8 @@ async function setup(
 		operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
 		/** Whether `/mcp` offers launches the pull request tools (GITHUB_TOOLS=on). */
 		githubTools?: true;
+		/** GIT_RELAY=off: the version answer advertises no relay. */
+		gitRelayOff?: true;
 		/** GitHub's pull request endpoints for those tools; GitHub's own unless said. */
 		pullRequestApi?: PullRequestApi;
 		/** Where the server's attached Planners are held; none unless said. */
@@ -279,6 +281,7 @@ async function setup(
 		oauth,
 		snapshotImages,
 		githubTools,
+		gitRelayOff,
 		gitProxy,
 		snapshotKeyWrapper,
 		...rest
@@ -296,6 +299,7 @@ async function setup(
 		...(attestation ? { poolAttestation: attestation } : {}),
 		...(snapshotImages ? { snapshotImages } : {}),
 		...(githubTools ? { githubTools } : {}),
+		...(gitRelayOff ? { gitRelayOff } : {}),
 		...(gitProxy ? { gitProxy } : {}),
 	};
 	/** Time moved on (`offset`), and a step of the wall clock alone (`stepped`). */
@@ -12596,4 +12600,42 @@ test("protocol 9 refuses /api/connector/github-token only for launches that decl
 	// Duplicate or unknown uses entries still return 400.
 	expect((await ask({ ...runBase, uses: ["github-tools", "github-tools"] }, 9)).status).toBe(400);
 	expect((await ask({ ...runBase, uses: ["unknown-service"] }, 9)).status).toBe(400);
+});
+
+test("GIT_RELAY=off stops /api/connector/version advertising the relay and what rides on it, so a launch asks for today's token", async () => {
+	let { app } = fakeApp(new Set(["bob"]));
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let implementations = () =>
+		({
+			build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+			going: async () => [],
+			place: async () => {},
+			connected: async () => {},
+		}) as unknown as ImplementationConnector;
+	let on = await setup(undefined, { app, githubTools: true, implementations });
+	expect(await (await on.request("/api/connector/version")).json()).toMatchObject({
+		gitRelay: true,
+		githubTools: true,
+	});
+	let off = await setup(undefined, { app, githubTools: true, gitRelayOff: true, implementations });
+	let version = await (await off.request("/api/connector/version")).json();
+	expect(version).not.toHaveProperty("gitRelay");
+	expect(version).not.toHaveProperty("githubTools");
+	expect(version).not.toHaveProperty("gitPush");
+	// Seeing no relay, a connector asks as before the relay, with no `uses`: today's token.
+	let connection = await off.pairRunner(off.documentId, "bob");
+	let id = crypto.randomUUID();
+	builds.set(`${off.documentId} ${id}`, {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let token = await off.request(
+		"/api/connector/github-token",
+		{ repository: "org/repo", purpose: "run", run: id, document: off.documentId },
+		undefined,
+		connection.machineToken,
+	);
+	expect(token.status).toBe(200);
+	expect((await token.json()).permissions).toMatchObject({ contents: "write" });
 });
