@@ -123,6 +123,52 @@ describe("a document typed into on PostgreSQL", () => {
 				seq: next.plan.document.seq,
 				source: Service.source(next.plan),
 			}).toEqual(acknowledged);
+
+			// Very first typing edit after reopen on PostgreSQL also uses anchor-only commit
+			// without a prior full-sidecar persist, and reloads equal to memory.
+			let reopenPeer = await Room.restore(
+				next.plan.document.epoch,
+				Y.encodeStateAsUpdate(next.plan.document.doc),
+				Service.source(next.plan),
+				[],
+			);
+			let reopenCommits = spyOn(next.storage.collaboration, "commit");
+			try {
+				let updates: Uint8Array[] = [];
+				let take = (update: Uint8Array) => updates.push(update);
+				reopenPeer.doc.on("update", take);
+				try {
+					reopenPeer.editor.update(() => {
+						let text = $getRoot().getChildren().filter($isParagraphNode)[1]!.getFirstChild();
+						if (!$isTextNode(text)) throw new Error("expected a paragraph of words");
+						text.spliceText(0, 0, "Reopened ");
+					}, { discrete: true });
+					await Room.settle();
+				} finally {
+					reopenPeer.doc.off("update", take);
+				}
+				Service.submit(next.plan, ws, {
+					kind: "plan:update",
+					ts: 0,
+					rid: "request-reopen-1",
+					id: "update-reopen-1",
+					epoch: next.plan.document.epoch,
+					update: Buffer.from(Y.mergeUpdates(updates)).toString("base64"),
+				});
+				await Service.drain(next.plan);
+				expect(reopenCommits.mock.calls.map(([input]: [CommitChannel]) => !!input.anchors))
+					.toEqual([true]);
+				expect(reopenCommits.mock.calls[0]?.[0]?.sidecar).toBeUndefined();
+			} finally {
+				reopenCommits.mockRestore();
+				reopenPeer.doc.destroy();
+			}
+			let afterReopen = (await next.storage.collaboration.load(channelId, new Date()))!;
+			expect(afterReopen.sidecar).toEqual(expect.objectContaining({
+				revision: next.plan.revision,
+				documentSeq: next.plan.document.seq,
+				threads: JSON.parse(JSON.stringify([...next.plan.threads.values()])),
+			}));
 		} finally {
 			if (next?.plan) await Service.close(next.plan);
 			await next?.storage.close();

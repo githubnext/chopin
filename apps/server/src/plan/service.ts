@@ -2303,6 +2303,7 @@ export type StandbyPreRead = {
 	persistedSidecar: JsonValue;
 	storedChat: ChatPart | undefined;
 	interruptedJobs: boolean;
+	threadsCurrent?: true;
 	transcriptMap?: Map<string, TranscriptEntryRow>;
 	cursor: PreReadCursor;
 	agent: AgentState | undefined;
@@ -2373,6 +2374,7 @@ async function buildStandbyFromLoaded(
 		persistedSidecar,
 		storedChat,
 		interruptedJobs,
+		...(loaded.threadsCurrent ? { threadsCurrent: true as const } : {}),
 		...(transcriptMap ? { transcriptMap } : {}),
 		cursor: {
 			revision: loaded.channel.revision,
@@ -2533,6 +2535,7 @@ async function applyCatchUpToStandby(
 		persistedSidecar,
 		storedChat,
 		interruptedJobs: hasInterruptedJobs(persistedSidecar),
+		...(caught.threadsCurrent ? { threadsCurrent: true as const } : {}),
 		...(transcriptMap ? { transcriptMap } : {}),
 		cursor: {
 			revision: caught.channel.revision,
@@ -2574,6 +2577,7 @@ export async function open(
 		persistedSidecar: JsonValue;
 		storedChat: ChatPart | undefined;
 		transcriptRows: boolean;
+		threadsCurrent: boolean;
 		reading: Promise<JsonValue[] | undefined> | undefined;
 		lineReading: Promise<ChatQueueRow[]> | undefined;
 	};
@@ -2609,6 +2613,7 @@ export async function open(
 			persistedSidecar: restored.persistedSidecar,
 			storedChat: restored.storedChat,
 			transcriptRows: !!loaded.transcriptRows,
+			threadsCurrent: !!loaded.threadsCurrent,
 			reading,
 			lineReading,
 		};
@@ -2659,6 +2664,7 @@ export async function open(
 				persistedSidecar: preRead.persistedSidecar,
 				storedChat: preRead.storedChat,
 				transcriptRows: false,
+				threadsCurrent: !!preRead.threadsCurrent,
 				reading: undefined,
 				lineReading,
 			};
@@ -2686,6 +2692,7 @@ export async function open(
 				persistedSidecar: updated.persistedSidecar,
 				storedChat: updated.storedChat,
 				transcriptRows: false,
+				threadsCurrent: !!updated.threadsCurrent,
 				reading: undefined,
 				lineReading,
 			};
@@ -2696,7 +2703,7 @@ export async function open(
 
 	let resolved = await resolveOpen();
 	let { loadedChannel, latestSequence, journalFrom, document, source } = resolved;
-	let { needsInitialCheckpoint, interruptedJobs, transcriptRows } = resolved;
+	let { needsInitialCheckpoint, interruptedJobs, transcriptRows, threadsCurrent } = resolved;
 	let { sidecar, persistedSidecar, storedChat, reading, lineReading } = resolved;
 
 	let chat = (line: ChatQueueRow[]) => {
@@ -2811,12 +2818,27 @@ export async function open(
 	let persisted = (projected: string) => {
 		// Chat as storage holds it: what restoring it changed is saved by Chat's next save.
 		let committed = capture(plan, undefined, projected, true, storedChat, true);
+		let liveChat = storedChat
+			? chatPart(
+				entriesForStorage(Chat.storedChatEntries(plan.chat.entries)) as unknown as JsonValue,
+				transcriptSeqOf(plan.chat, plan.chat.lastSeq).transcriptSeq,
+				storedChat,
+			)
+			: undefined;
+		// Typing may commit anchors alone from the very first edit only when storage's thread rows are
+		// current AND the stored sidecar + Chat bytes exactly match the in-memory projection.
+		let storedMatchesMemory = threadsCurrent
+			&& !interruptedJobs
+			&& !needsInitialCheckpoint
+			&& committed.sidecarText === keyOf(persistedSidecar)
+			&& (storedChat === undefined || liveChat === storedChat);
 		plan.persistence = {
 			...stored,
 			committedUnanswered: sidecarUnansweredDecisions(committed.sidecar),
 			committedOpenCards: JSON.stringify(sidecarOpenCards(persistedSidecar)),
 			lastSidecar: committed.sidecarText,
 			...(storedChat ? { storedChat } : {}),
+			...(storedMatchesMemory ? { anchored: committed.anchored } : {}),
 			committedEpoch: committed.epoch,
 			committedSource: committed.source,
 			committed: { base: committed.document!, since: [], vector: committed.vector },
@@ -3742,7 +3764,10 @@ export async function abortOpening(plan: Plan): Promise<void> {
 }
 
 /** Write anything outstanding and let go. */
-export async function close(plan: Plan): Promise<void> {
+export async function close(
+	plan: Plan,
+	options: { checkpoint?: boolean } = {},
+): Promise<void> {
 	if (plan.timer) clearTimeout(plan.timer);
 	clearInterval(plan.attention);
 	let persistence = plan.persistence;
@@ -3752,7 +3777,13 @@ export async function close(plan: Plan): Promise<void> {
 	await Chat.close(plan.chat);
 	await plan.flushing;
 	await commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan), true);
-	await checkpointIfStale(plan);
+	// Keep the closing checkpoint on every close except a graceful handover cut whose pre-cut
+	// `settle` already checkpointed this process and left fewer than `CHECKPOINT_MAX_UPDATES`
+	// trailing updates, so the next process catches up by tiny journal delta instead of snapshot.
+	let skipCheckpoint = options.checkpoint === false
+		&& persistence.checkpointed !== undefined
+		&& persistence.sequence - persistence.journalFrom < CHECKPOINT_MAX_UPDATES;
+	if (!skipCheckpoint) await checkpointIfStale(plan);
 	Questions.shutdown(plan.questions);
 	presence.destroy(plan.presence);
 	plan.document.doc.destroy();
