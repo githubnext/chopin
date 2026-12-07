@@ -73,7 +73,7 @@ import {
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { imageSizeBytes, poolBaseBuilder } from "./base-builder";
-import { poolGuests } from "./guest-vms";
+import { guestSizeArgument, poolGuests } from "./guest-vms";
 import type { SupportHost } from "./launch-spec";
 import { machineStores, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
@@ -406,6 +406,7 @@ const SETTINGS_OPTIONS = [
 	"snapshot-root",
 	"image-helper",
 	"snapshot-image-size",
+	"guest-size",
 ];
 
 /**
@@ -476,14 +477,16 @@ async function checkPrepared(record: PreparedPool, installFrom: string | undefin
 }
 
 /**
- * `--snapshot-root`, `--image-helper` and `--snapshot-image-size`, the snapshot tools of a Linux
- * pool image, as `init` or a connect saves them; refused from their words alone when they can't be
- * used: a path that isn't absolute, a size the engine can't use, or one without what it needs.
+ * `--snapshot-root`, `--image-helper`, `--snapshot-image-size` and `--guest-size`, the snapshot tools
+ * and guest machines of a Linux pool image, as `init` or a connect saves them; refused from their
+ * words alone when they can't be used: a path that isn't absolute, a size the engine or a guest can't
+ * use, or one without what it needs.
  */
 function poolImageArguments(parsed: ReturnType<typeof parseArgs>): PoolImage | undefined {
 	let snapshotRoot = parsed.options.get("snapshot-root");
 	let imageHelper = parsed.options.get("image-helper");
 	let size = parsed.options.get("snapshot-image-size");
+	let guest = parsed.options.get("guest-size");
 	for (let [option, path] of [["snapshot-root", snapshotRoot], ["image-helper", imageHelper]]) {
 		if (path !== undefined && !isAbsolute(path)) {
 			throw new UsageError(
@@ -509,11 +512,23 @@ function poolImageArguments(parsed: ReturnType<typeof parseArgs>): PoolImage | u
 			"--snapshot-image-size takes whole bytes or whole GiB, such as 64GiB: at least 1 GiB, in whole 4096-byte blocks.",
 		);
 	}
+	let guestSize = guest === undefined ? undefined : guestSizeArgument(guest);
+	if (guest !== undefined && !guestSize) {
+		throw new UsageError(
+			"--guest-size takes CPUS:MEMORY_MIB in whole numbers, such as 4:8192: each guest machine's CPUs and memory in MiB.",
+		);
+	}
+	if (guest !== undefined && imageHelper === undefined) {
+		throw new UsageError(
+			"--guest-size needs --image-helper SOCKET: the image helper starts the guest machines.",
+		);
+	}
 	if (!snapshotRoot && !imageHelper) return undefined;
 	return {
 		...snapshotRoot ? { snapshotRoot } : {},
 		...imageHelper ? { imageHelper } : {},
 		...snapshotImageBytes ? { snapshotImageBytes } : {},
+		...guestSize ? { guestSize } : {},
 	};
 }
 
@@ -536,6 +551,7 @@ function connectArguments(args: string[], mode: "connect" | "init") {
 			"snapshot-root",
 			"image-helper",
 			"snapshot-image-size",
+			"guest-size",
 		],
 		lists: ["env", "sandbox-host", "install", "planner-install", "capability"],
 	});
@@ -1146,7 +1162,7 @@ export async function connect(
 				&& process.platform === "linux"
 				&& capabilities.some(label => label.startsWith("image:"))
 			? await poolGuests({
-				env: process.env,
+				guestSize: image?.guestSize,
 				directory,
 				helper: helperPath,
 				size: poolSize(capabilities) ?? pool.host.processors,
@@ -1500,6 +1516,10 @@ const HELP = [
 	"                                machine, in bytes or GiB, such as 64GiB: at",
 	"                                least 1 GiB, in whole 4096-byte blocks.",
 	"                                Requires --snapshot-root.",
+	"  --guest-size CPUS:MEMORY_MIB  Size of each guest virtual machine on a Linux",
+	"                                pool machine, such as 4:8192. With it,",
+	"                                repository bases are built in guest machines.",
+	"                                Requires --image-helper.",
 	"",
 	"Options for connect only:",
 	"  --name MACHINE_NAME           Machine label used when pairing. Default: host",

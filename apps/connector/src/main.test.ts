@@ -407,6 +407,8 @@ test("init stages a pool machine's image with the settings given, and pairs noth
 		"/run/pool/images.sock",
 		"--snapshot-image-size",
 		"64GiB",
+		"--guest-size",
+		"4:8192",
 		"--",
 		"agent",
 	]);
@@ -418,6 +420,7 @@ test("init stages a pool machine's image with the settings given, and pairs noth
 		snapshotRoot: "/srv/snapshots",
 		imageHelper: "/run/pool/images.sock",
 		snapshotImageBytes: 64 * 1024 ** 3,
+		guestSize: { cpus: 4, memoryMiB: 8192 },
 	});
 });
 
@@ -488,6 +491,11 @@ test("words wrong on their own are refused before the state folder is made or to
 					"64G",
 				],
 				["connect", "--agent", "atomic", "--snapshot-root", "/srv/snapshots"],
+				// A guest size that isn't CPUS:MEMORY_MIB in whole numbers, or with no helper to start guests.
+				["init", "--agent", "atomic", "--image-helper", "/run/i.sock", "--guest-size", "4"],
+				["init", "--agent", "atomic", "--image-helper", "/run/i.sock", "--guest-size", "0:8192"],
+				["init", "--agent", "atomic", "--image-helper", "/run/i.sock", "--guest-size", "4:8G"],
+				["init", "--agent", "atomic", "--guest-size", "4:8192"],
 				["status", "extra"],
 			]
 		) {
@@ -861,6 +869,19 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --snapshot-root or --image-helper.",
 	);
 	expect(given.requests).toEqual([]);
+	// Its guest machines' size too: the image says it, and only init changes it.
+	given = await connect(
+		"nothing",
+		["--capability", "size:8", "--image-helper", "/run/other.sock", "--guest-size", "8:16384"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		prepare(VERSION),
+	);
+	expect(given.code).toBe(2);
+	expect(given.stderr).toContain(
+		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --image-helper or --guest-size.",
+	);
+	expect(given.requests).toEqual([]);
 	// A helper socket saved in config.json, which the pool user can change, that isn't one root could
 	// have placed, or isn't there: nothing is asked of Chopin or of what answers there.
 	for (let untrusted of [join(scratch, "not-a-socket"), `${socket}.gone`]) {
@@ -907,6 +928,56 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	for (let refused of [unsized, given, older, changed]) expect(refused.requests).toEqual([]);
 	listener.stop(true);
 });
+
+test.skipIf(process.platform !== "linux")(
+	"a pool image's guest machine size is what init saved, never the environment's",
+	async () => {
+		let socket = join(await mkdtemp(join(scratch, "helper-")), "images.sock");
+		let listener = Bun.listen({ unix: socket, socket: { data() {} } });
+		let prepare = (guestSize?: unknown) => async (directory: string, url: string) => {
+			await writeFile(
+				join(directory, "config.json"),
+				JSON.stringify({
+					connect: {
+						server: url,
+						command: ["agent"],
+						planners: [],
+						plannerCommand: [],
+						pool: true,
+						capabilities: ["image:v1"],
+						env: {},
+						image: { imageHelper: socket, ...guestSize ? { guestSize } : {} },
+						prepared: { version: VERSION, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
+					},
+				}),
+			);
+		};
+		// The service passes on no CHOPIN_GUEST_VMS, and a connect that is given one doesn't read it.
+		let unset = await connect(
+			"nothing",
+			["--capability", "size:8"],
+			undefined,
+			{ CHOPIN_GUEST_VMS: "4:8192" },
+			prepare(),
+		);
+		expect(unset.code, unset.stderr).toBe(0);
+		expect(unset.stdout).toContain("Guest VMs: off (the image was made with no --guest-size).");
+		// The size init saved is the one checked: here, more CPUs than the machine has.
+		let saved = await connect(
+			"nothing",
+			["--capability", "size:8"],
+			undefined,
+			{},
+			prepare({ cpus: 64, memoryMiB: 8192 }),
+		);
+		expect(saved.code, saved.stderr).toBe(0);
+		expect(saved.stdout).toContain("Guest VMs: off (--guest-size can't be used).");
+		expect(saved.stderr).toContain(
+			"--guest-size asks for 64 CPUs, more than this machine's 8 (size:8).",
+		);
+		listener.stop(true);
+	},
+);
 
 test("a refused host is told with how to allow it, the host's loopback as its port there, and a sandbox's own loopback with where it is reached instead", () => {
 	let listed = refusalWords("registry.corp.example", 443, "not listed");
@@ -2018,6 +2089,10 @@ test("each command's help is its usage, what it does, the sections it takes and 
 			"                                machine, in bytes or GiB, such as 64GiB: at",
 			"                                least 1 GiB, in whole 4096-byte blocks.",
 			"                                Requires --snapshot-root.",
+			"  --guest-size CPUS:MEMORY_MIB  Size of each guest virtual machine on a Linux",
+			"                                pool machine, such as 4:8192. With it,",
+			"                                repository bases are built in guest machines.",
+			"                                Requires --image-helper.",
 		];
 		let agent = [
 			"  --agent AGENT_ID              Built-in agent recipe (copilot, atomic). Pass",

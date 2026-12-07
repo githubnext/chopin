@@ -3,13 +3,20 @@ import { chmodSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync 
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Every, guestVmsSetting, poolGuests, type VmCheck, vmCheck } from "./guest-vms";
+import {
+	type Every,
+	guestSizeArgument,
+	poolGuests,
+	savedGuestSize,
+	type VmCheck,
+	vmCheck,
+} from "./guest-vms";
 import { type GuestMachines, vmCleanups, VmRefused } from "./vm-session";
 
-test("a guest VM setting is <cpus>:<memoryMiB> in whole numbers; anything else names the variable and its form", () => {
-	expect(guestVmsSetting(undefined)).toBeUndefined();
-	expect(guestVmsSetting("4:8192")).toEqual({ cpus: 4, memoryMiB: 8192 });
-	expect(guestVmsSetting("1:512")).toEqual({ cpus: 1, memoryMiB: 512 });
+test("--guest-size is CPUS:MEMORY_MIB in whole numbers, and a saved size is used only as the option could have said it", () => {
+	expect(guestSizeArgument("4:8192")).toEqual({ cpus: 4, memoryMiB: 8192 });
+	expect(guestSizeArgument("1:512")).toEqual({ cpus: 1, memoryMiB: 512 });
+	expect(guestSizeArgument("9999:99999999")).toEqual({ cpus: 9999, memoryMiB: 99_999_999 });
 	for (
 		let bad of [
 			"",
@@ -25,10 +32,30 @@ test("a guest VM setting is <cpus>:<memoryMiB> in whole numbers; anything else n
 			"04:8192",
 			"4:8192 ",
 			"-4:8192",
+			"10000:8192",
+			"4:100000000",
 		]
 	) {
-		expect(() => guestVmsSetting(bad), JSON.stringify(bad)).toThrow(
-			"CHOPIN_GUEST_VMS must be <cpus>:<memoryMiB> in whole numbers, such as 4:8192",
+		expect(guestSizeArgument(bad), JSON.stringify(bad)).toBeUndefined();
+	}
+	expect(savedGuestSize(undefined)).toBeUndefined();
+	expect(savedGuestSize({ cpus: 4, memoryMiB: 8192 })).toEqual({ cpus: 4, memoryMiB: 8192 });
+	// config.json is the pool user's: what it holds is used only where it is a size the option allows.
+	for (
+		let bad of [
+			null,
+			"4:8192",
+			{},
+			{ cpus: 4 },
+			{ cpus: 0, memoryMiB: 8192 },
+			{ cpus: 4, memoryMiB: 1.5 },
+			{ cpus: "4", memoryMiB: 8192 },
+			{ cpus: 10_000, memoryMiB: 8192 },
+			{ cpus: 4, memoryMiB: 100_000_000 },
+		]
+	) {
+		expect(() => savedGuestSize(bad), JSON.stringify(bad)).toThrow(
+			"The saved --guest-size isn't CPUS:MEMORY_MIB in whole numbers. Make the image again with chopin init --guest-size CPUS:MEMORY_MIB, such as 4:8192.",
 		);
 	}
 });
@@ -73,7 +100,10 @@ const ready = { ok: true as const, slots: 2, cpus: 8, memoryMiB: 16_384, os: ["l
 /** What one decision at the connector's start said and did. */
 function decide(
 	given: {
+		/** The `--guest-size` words init was given. */
 		value?: string;
+		/** What config.json holds for it instead, as it may have been changed by hand. */
+		saved?: unknown;
 		helper?: string;
 		size?: number;
 		memoryMib?: number;
@@ -93,7 +123,11 @@ function decide(
 	};
 	let budget = { cpus: given.cpus ?? 8, memoryMib: given.memoryMib ?? 32_768 };
 	let deciding = poolGuests({
-		env: given.value === undefined ? {} : { CHOPIN_GUEST_VMS: given.value },
+		guestSize: "saved" in given
+			? given.saved
+			: given.value === undefined
+			? undefined
+			: guestSizeArgument(given.value),
 		directory: "/state",
 		helper: "helper" in given ? given.helper : "/run/helper.sock",
 		size: given.size ?? 8,
@@ -137,12 +171,12 @@ test("guest VMs are on only when the image sets them, within the machine's budge
 
 	// Every way it is off, each with one line saying why, and no guest machine opened.
 	let off: Array<[string, Parameters<typeof decide>[0], string, string?]> = [
-		["unset", {}, "Guest VMs: off (CHOPIN_GUEST_VMS isn't set)."],
+		["unset", {}, "Guest VMs: off (the image was made with no --guest-size)."],
 		[
 			"malformed",
-			{ value: "4" },
-			"Guest VMs: off (CHOPIN_GUEST_VMS can't be used).",
-			"CHOPIN_GUEST_VMS must be <cpus>:<memoryMiB> in whole numbers, such as 4:8192.",
+			{ saved: { cpus: 4 } },
+			"Guest VMs: off (--guest-size can't be used).",
+			"The saved --guest-size isn't CPUS:MEMORY_MIB in whole numbers. Make the image again with chopin init --guest-size CPUS:MEMORY_MIB, such as 4:8192.",
 		],
 		[
 			"no helper",
@@ -152,20 +186,20 @@ test("guest VMs are on only when the image sets them, within the machine's budge
 		[
 			"more CPUs than the machine",
 			{ value: "9:8192" },
-			"Guest VMs: off (CHOPIN_GUEST_VMS can't be used).",
-			"CHOPIN_GUEST_VMS asks for 9 CPUs, more than this machine's 8 (size:8).",
+			"Guest VMs: off (--guest-size can't be used).",
+			"--guest-size asks for 9 CPUs, more than this machine's 8 (size:8).",
 		],
 		[
 			"more CPUs than the runner budget",
 			{ value: "6:8192", cpus: 4 },
-			"Guest VMs: off (CHOPIN_GUEST_VMS can't be used).",
-			"CHOPIN_GUEST_VMS asks for 6 CPUs, more than this machine's runner budget of 4 CPUs.",
+			"Guest VMs: off (--guest-size can't be used).",
+			"--guest-size asks for 6 CPUs, more than this machine's runner budget of 4 CPUs.",
 		],
 		[
 			"more memory than the runner budget",
 			{ value: "4:40000", memoryMib: 32_768 },
-			"Guest VMs: off (CHOPIN_GUEST_VMS can't be used).",
-			"CHOPIN_GUEST_VMS asks for 40000 MiB, more than this machine's runner budget of 32768 MiB.",
+			"Guest VMs: off (--guest-size can't be used).",
+			"--guest-size asks for 40000 MiB, more than this machine's runner budget of 32768 MiB.",
 		],
 		[
 			"the helper's check refused",
@@ -175,14 +209,14 @@ test("guest VMs are on only when the image sets them, within the machine's budge
 		[
 			"more CPUs than the helper starts",
 			{ value: "4:8192", check: { ...ready, cpus: 2 } },
-			"Guest VMs: off (CHOPIN_GUEST_VMS can't be used).",
-			"CHOPIN_GUEST_VMS asks for 4 CPUs, more than the image helper starts a guest with (2).",
+			"Guest VMs: off (--guest-size can't be used).",
+			"--guest-size asks for 4 CPUs, more than the image helper starts a guest with (2).",
 		],
 		[
 			"more memory than the helper starts",
 			{ value: "4:8192", check: { ...ready, memoryMiB: 4096 } },
-			"Guest VMs: off (CHOPIN_GUEST_VMS can't be used).",
-			"CHOPIN_GUEST_VMS asks for 8192 MiB, more than the image helper starts a guest with (4096 MiB).",
+			"Guest VMs: off (--guest-size can't be used).",
+			"--guest-size asks for 8192 MiB, more than the image helper starts a guest with (4096 MiB).",
 		],
 		[
 			"the record can't be opened",
@@ -213,13 +247,13 @@ test("a runner budget that drops below a guest's size while the connector runs h
 	on.budget.cpus = 2;
 	expect(decided.ready()).toBe(false);
 	expect(on.errors).toEqual([
-		"Guest VMs: CHOPIN_GUEST_VMS asks for 4 CPUs, more than this machine's runner budget of 2 CPUs now, so no base build starts until it fits.",
+		"Guest VMs: --guest-size asks for 4 CPUs, more than this machine's runner budget of 2 CPUs now, so no base build starts until it fits.",
 	]);
 	on.budget.cpus = 8;
 	on.budget.memoryMib = 4096;
 	expect(decided.ready()).toBe(false);
 	expect(on.errors.at(-1)).toBe(
-		"Guest VMs: CHOPIN_GUEST_VMS asks for 8192 MiB, more than this machine's runner budget of 4096 MiB now, so no base build starts until it fits.",
+		"Guest VMs: --guest-size asks for 8192 MiB, more than this machine's runner budget of 4096 MiB now, so no base build starts until it fits.",
 	);
 	on.budget.memoryMib = 32_768;
 	expect(decided.ready()).toBe(true);
@@ -329,7 +363,7 @@ function starting(
 	let errors: string[] = [];
 	let clock = timers();
 	let deciding = poolGuests({
-		env: given.setting === undefined ? {} : { CHOPIN_GUEST_VMS: given.setting },
+		guestSize: given.setting === undefined ? undefined : guestSizeArgument(given.setting),
 		directory,
 		helper,
 		size: 8,
@@ -606,7 +640,7 @@ test("a guest machine whose size no longer fits the runner budget as it starts d
 	};
 	let budget = { cpus: 8, memoryMib: 32_768 };
 	let decided = await poolGuests({
-		env: { CHOPIN_GUEST_VMS: "4:8192" },
+		guestSize: { cpus: 4, memoryMiB: 8192 },
 		directory: "/state",
 		helper: "/run/helper.sock",
 		size: 8,
