@@ -6,6 +6,7 @@ import { credentialForm } from "../storage/credential-forms";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { CredentialMoves } from "./credential-moves";
 import { KeyVaultHold } from "./key-vault-hold";
+import { steppedHold } from "./key-vault-hold.test-fixtures";
 import { CredentialSealer } from "./sealing";
 import { plannerWork, Sessions, SignInUnsettled } from "./session";
 
@@ -87,22 +88,6 @@ class GitHubTokens {
 		}
 		return "revoked";
 	};
-}
-
-/** A hold whose waits pass only as the test lets them, one at a time. */
-function steppedHold() {
-	let waiting: (() => void)[] = [];
-	let hold = new KeyVaultHold({
-		wait: () => new Promise<void>(resolve => waiting.push(resolve)),
-		log: () => {},
-	});
-	/** Lets the hold's next wait pass, and lets what it then does settle. */
-	let step = async () => {
-		for (let tries = 0; waiting.length === 0 && tries < 100; tries++) await Bun.sleep(1);
-		waiting.shift()?.();
-		await Bun.sleep(5);
-	};
-	return { hold, step };
 }
 
 async function world() {
