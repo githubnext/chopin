@@ -69,9 +69,18 @@ curl -fsS -X POST https://CHOPIN_HOST/api/pool/scaler-tokens \
 
 Replace `CHOPIN_HOST` with your Chopin server's host. `GITHUB_TOKEN` is your GitHub token as an operator. The answer is `{ "token": "chopin_sc_…", "id": "…" }`: keep `token` secret, and keep `id` to revoke it.
 
+When Azure confirms that a retired pool VM and its disks are deleted, the scaler reports it gone:
+
+```sh
+curl -fsS -X POST https://CHOPIN_HOST/api/pool/machines/MACHINE_ID/deleted \
+  -H "Authorization: Bearer $SCALER_TOKEN" -H "Content-Type: application/json" -d '{}'
+```
+
+Replace `MACHINE_ID` with the machine's `id` from `GET /api/pool/demand`. `SCALER_TOKEN` is the scaler's `chopin_sc_…` token. The answer is `204`. No other request says that a VM is gone: retiring a machine stops its work while its VM may still exist, and removing its attestation mapping only keeps its UUID from pairing again. A server that answers `"poolMachineDeleted": true` from `GET /api/connector/version` has this route.
+
 A pool status or scaler token used on an operator-only endpoint answers `403 operator-required`. An endpoint that can't answer now, such as while Chopin's database doesn't respond, answers `503 unavailable` with `Retry-After: 5`. A `503` doesn't say whether the request took effect, so wait that many seconds and then:
 
-- Send a `GET`, `PUT`, or `DELETE`, or a drain, retire, revoke, or fence request, again as it was: each is safe to repeat. A repeat may answer that nothing is left to do, such as `404 not-found` for a token already revoked.
+- Send a `GET`, `PUT`, or `DELETE`, or a drain, retire, deleted, revoke, or fence request, again as it was: each is safe to repeat. A repeat may answer that nothing is left to do, such as `404 not-found` for a token already revoked.
 - Send a start-breaker reset again: it asks for the documents the first reset couldn't, as long as the same Chopin server process answers both. If Chopin restarted in between, it tries each waiting message again as it starts but can't promise every one, so a message that still waits may need its sender to send another.
 - Mint a pairing key again: a new key for the same label replaces one not spent yet.
 - Mint a scaler or status token again only if you still need one: the first request may have minted a token you never received, which nobody holds but stays active.
