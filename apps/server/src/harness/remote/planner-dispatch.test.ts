@@ -189,9 +189,13 @@ async function dispatchServer(
 	/** Automatic instructions queued for a document's Planner, once per id, as the server keeps them. */
 	let instructions: Array<[string, string]> = [];
 	let instructionIds = new Set<string>();
-	/** How far the server's clock is moved, and, while `at` is set, the instant it stands still at. */
-	let skew: { ms: number; at?: number } = { ms: 0 };
-	let clock = () => new Date((skew.at ?? Date.now()) + skew.ms);
+	/**
+	 * How far the server's clock is moved, and, while `at` is set, the instant it stands still at.
+	 * `wall` steps the wall clock alone, with no time passing.
+	 */
+	let skew: { ms: number; at?: number; wall?: number } = { ms: 0 };
+	let passed = () => (skew.at ?? Date.now()) + skew.ms;
+	let clock = () => new Date(passed() + (skew.wall ?? 0));
 	let machines!: Machines;
 	let planners!: MachinePlanners;
 	let stores: RepositoryStores | undefined;
@@ -272,8 +276,8 @@ async function dispatchServer(
 			} as never,
 			{
 				lease: () => lease,
-				// The server's clock as this harness moves it, which also times its runners' waits.
-				monotonic: () => clock().getTime(),
+				// Time passing as this harness moves it, which also times its runners' waits.
+				monotonic: passed,
 				changed: () => {},
 				context: async () => ({ source: "# Context", revision: 0 }),
 				...runsPlanners ? { planners } : {},
@@ -1027,6 +1031,25 @@ describe("a Planner backend that keeps failing to start", () => {
 			attempts: 0,
 			reason: expect.stringContaining("It started but hasn't connected yet."),
 		});
+	});
+
+	it("runs its patience on time, not the wall clock: a step of the wall clock says nothing early", async () => {
+		let { machine, visit, runtime, channel, skew, announced } = await dispatchServer();
+		let old = await machine("old-box", { version: "0.0.22" });
+		await visit();
+		await old.poll([]);
+		await runtime.plannerStarting(channel.id);
+		// The wall clock jumps ten minutes on, five times its patience, with no time passing: it is
+		// still only connecting.
+		skew.wall = 5 * PLANNER_PATIENCE_MS;
+		await runtime.sweep();
+		expect((await runtime.plannerStarting(channel.id))?.failure).toBeUndefined();
+		// Past its time, it is told as before.
+		skew.ms += PLANNER_PATIENCE_MS + 1_000;
+		announced.length = 0;
+		await runtime.sweep();
+		expect(announced).toContain(channel.id);
+		expect((await runtime.plannerStarting(channel.id))?.failure?.code).toBe("image-outdated");
 	});
 
 	it("does not run its patience out for a machine that is not the one asked, or for one that attached", async () => {

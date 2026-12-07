@@ -733,7 +733,15 @@ type DocumentStart = {
  * the backend with. A launch that attached ends it, so more than one without that is a backend
  * that exited before it attached.
  */
-type StartTrail = { since: number; launches: number; lastLaunch?: number; stalled?: boolean };
+type StartTrail = {
+	/** When it began, as the wall clock read then, for people to read. */
+	since: number;
+	/** When it began on this process's monotonic clock, which its patience runs on. */
+	waitedFrom: number;
+	launches: number;
+	lastLaunch?: number;
+	stalled?: boolean;
+};
 
 /** Whether the release `version` is older than `minimum`; a version that is not known is not. */
 function olderThan(version: string | undefined, minimum: string): boolean {
@@ -1868,12 +1876,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	};
 	/**
 	 * The pool's start breakers (`start-breaker.ts`), one per OS: a fault every VM of one image shares
-	 * holds back only the Planners of that OS. The routes feed them and read them.
+	 * holds back only the Planners of that OS. The routes feed them and read them, stepping them on
+	 * the monotonic clock, so a step of the wall clock neither cuts a wait short nor stretches it.
 	 */
 	let startBreakers: Record<RunnerOs, StartBreaker> = {
 		linux: CLOSED_BREAKER,
 		windows: CLOSED_BREAKER,
 	};
+	/**
+	 * Each OS's breaker's wall clock less its monotonic clock as of its last change: what turns its
+	 * times into the wall clock's, for people to read.
+	 */
+	let breakerOffsets: Record<RunnerOs, number> = { linux: 0, windows: 0 };
+	let breakerWall = (os: RunnerOs) => (at: number) => at + breakerOffsets[os];
 	/**
 	 * The start breakers as the pool's demand and the Runners page tell them: each OS's
 	 * (`startBreakers`), and one for the pool (`startBreaker`, as before them): closed while every
@@ -1884,10 +1899,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			.toSorted((a, b) => retryOf(startBreakers[a]) - retryOf(startBreakers[b]));
 		return {
 			startBreaker: held.length
-				? { ...breakerView(startBreakers[held[0]!]), os: held[0]! }
+				? { ...breakerView(startBreakers[held[0]!], breakerWall(held[0]!)), os: held[0]! }
 				: breakerView(CLOSED_BREAKER),
 			startBreakers: Object.fromEntries(
-				RUNNER_OSES.map(os => [os, breakerView(startBreakers[os])]),
+				RUNNER_OSES.map(os => [os, breakerView(startBreakers[os], breakerWall(os))]),
 			) as Record<RunnerOs, ReturnType<typeof breakerView>>,
 		};
 	}
@@ -1899,7 +1914,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function breakerStep(event: StartBreakerEvent, os?: RunnerOs) {
 		let changed = false;
 		for (let each of os ? [os] : RUNNER_OSES) {
-			let { state, change } = stepBreaker(startBreakers[each], event, auth.clock().getTime());
+			let now = monotonic();
+			let { state, change } = stepBreaker(startBreakers[each], event, now);
+			if (state !== startBreakers[each]) breakerOffsets[each] = auth.clock().getTime() - now;
 			startBreakers[each] = state;
 			if (!change) continue;
 			changed = true;
@@ -2510,13 +2527,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let trails = startTrails.get(documentId) ?? new Map<string, StartTrail>();
 		startTrails.set(documentId, trails);
 		for (let other of trails.keys()) if (other !== machineId) trails.delete(other);
-		let trail = trails.get(machineId) ?? { since: auth.clock().getTime(), launches: 0 };
+		let trail = trails.get(machineId)
+			?? { since: auth.clock().getTime(), waitedFrom: monotonic(), launches: 0 };
 		trails.set(machineId, trail);
 		return trail;
 	}
 	/** Whether a machine has been waited on for `PLANNER_PATIENCE_MS` without attaching. */
 	function stalled(trail: StartTrail) {
-		return auth.clock().getTime() - trail.since >= PLANNER_PATIENCE_MS;
+		return monotonic() - trail.waitedFrom >= PLANNER_PATIENCE_MS;
 	}
 	/** Tells the rooms of the documents a machine has now waited on for its patience, once each. */
 	function announceStalled() {
@@ -3279,7 +3297,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				failure: {
 					attempts: POOL_START_BREAKER_MISSES,
 					reason: START_REASONS["pool-start-paused"](held.os),
-					at: new Date(held.openedAt).toISOString(),
+					at: new Date(breakerWall(held.os)(held.openedAt)).toISOString(),
 					code: "pool-start-paused",
 				},
 			};

@@ -4144,6 +4144,24 @@ describe("the pool's start breaker", () => {
 		}
 	});
 
+	it("waits out its time, not the wall clock: a step of the wall clock past its wait tries nothing early", async () => {
+		let { env } = await opened();
+		try {
+			let four = await document(env, "Four");
+			let first = await env.connectPool("pool-4");
+			await env.runtime.plannerAsked(four, "chat-send", "U_member");
+			// The wall clock jumps past its wait, with no time passing.
+			env.stepWall(2 * POOL_START_BREAKER_BACKOFF_MS);
+			expect(await first.poll([])).toEqual({ waiting: true });
+			expect(await breaker(env)).toMatchObject({ state: "open" });
+			env.advance(POOL_START_BREAKER_BACKOFF_MS);
+			expect((await first.poll([])).planners).toHaveLength(1);
+			expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("asks the scaler for one VM once half-open, for one Planner however many wait; the rest say they're held back, and hear again once one tries", async () => {
 		let { env, docs } = await opened();
 		try {
