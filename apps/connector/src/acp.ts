@@ -38,8 +38,10 @@ const AGENT_STOP = { ...PROCESSES, graceMs: 1000 };
 export type AgentOptions = {
 	command: string[];
 	cwd: string;
-	prompt: string;
-	mcpServers: McpServer[] | ((http: boolean) => McpServer[]);
+	prompt: string | ((relocate: (path: string) => string) => string);
+	mcpServers:
+		| McpServer[]
+		| ((http: boolean, relocate: (path: string) => string) => McpServer[]);
 	signal: AbortSignal;
 	onSession?: (id: string) => Promise<void>;
 	onUpdate: (value: SessionNotification) => void;
@@ -270,6 +272,8 @@ function startAgent(
 		outOfMemory: () => outOfMemory,
 		/** Resolves once its exit is heard, or a second has passed. */
 		exit: () => atMost(exited, 1000),
+		/** Translates a sandbox path into the concrete path the started agent process sees on disk. */
+		relocate: (value: string) => child.relocate?.(value) ?? value,
 		kill,
 		async failure(error: unknown): Promise<AgentFailure> {
 			// Its exit, and the rest of its stderr, may come just after the failure they caused. A
@@ -543,9 +547,12 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		let info = agentInfo(initialized);
 		if (info) options.onInfo?.(info);
 		let session = await connection.agent.request("session/new", {
-			cwd: options.cwd,
+			cwd: agent.relocate(options.cwd),
 			mcpServers: typeof options.mcpServers === "function"
-				? options.mcpServers(initialized.agentCapabilities?.mcpCapabilities?.http === true)
+				? options.mcpServers(
+					initialized.agentCapabilities?.mcpCapabilities?.http === true,
+					agent.relocate,
+				)
 				: options.mcpServers,
 		});
 		sessionId = session.sessionId;
@@ -569,9 +576,12 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 			cancel();
 			throw new Error("Investigation cancelled.");
 		}
+		let prompt = typeof options.prompt === "function"
+			? options.prompt(agent.relocate)
+			: options.prompt;
 		let response = await connection.agent.request("session/prompt", {
 			sessionId,
-			prompt: [{ type: "text", text: options.prompt }],
+			prompt: [{ type: "text", text: prompt }],
 		});
 		return response.stopReason;
 	} catch (error) {
