@@ -2576,7 +2576,8 @@ export class Sessions {
 	 * Vault doesn't answer, or the fence refuses again, it is held here (`KeyVaultHold`), serving as
 	 * stored ones do, and stored once it can be; its custody record stands meanwhile, so a retirement
 	 * waits for it. Where the login ended meanwhile, what GitHub gave is kept where its revocation is
-	 * owed, or ended from here, as `owed` describes it. Answers "held" then; "failed" where storage
+	 * owed, or ended from here, as `owed` describes it. Where its process hands over first, what
+	 * GitHub gave is revoked from here (`#letGoHeld`). Answers "held" then; "failed" where storage
 	 * fails again, which ends the login as any failed store does; else whether it is stored.
 	 */
 	async #rotateAgain(
@@ -2607,17 +2608,56 @@ export class Sessions {
 			) return "failed";
 			// Key Vault doesn't answer, or the fence refuses again: held, and tried again.
 		}
-		void this.#hold.hold({ table: "web_sessions", row: id, form }, async () => {
-			if (await store()) return "stored";
-			// The login ended while held: what GitHub gave is kept where its revocation is owed, or,
-			// where nothing is owed under this attempt's claim, ended from here.
-			let kept = await this.#keepOwed(owed, undefined);
-			if (kept === "failed") return "retry";
-			if (kept === "not owed") void this.#endOrphan(owed);
-			if (this.#sessions.get(id) === replacement) this.#sessions.delete(id);
-			return "gone";
-		}, place);
+		void this.#hold.hold(
+			{ table: "web_sessions", row: id, form },
+			async () => {
+				if (await store()) return "stored";
+				// The login ended while held: what GitHub gave is kept where its revocation is owed, or,
+				// where nothing is owed under this attempt's claim, ended from here.
+				let kept = await this.#keepOwed(owed, undefined);
+				if (kept === "failed") return "retry";
+				if (kept === "not owed") void this.#endOrphan(owed);
+				if (this.#sessions.get(id) === replacement) this.#sessions.delete(id);
+				return "gone";
+			},
+			place,
+			() => this.#letGoHeld(replacement, owed),
+		);
 		return "held";
+	}
+
+	/**
+	 * Lets go of `replacement`, a renewal held while Key Vault doesn't answer, as its process hands
+	 * over: no other process holds what GitHub gave for it, and none would store it, so it is revoked
+	 * at GitHub as an ended login's grant nobody holds is (`#endGrant`), that grant alone, never its
+	 * person's others. Its custody record is marked unknown first: GitHub's confirmation removes it,
+	 * and where GitHub doesn't confirm in time, it stays for an operator to acknowledge. Storage keeps
+	 * the login as a crash would leave it. Where storage can't say whether a store whose answer was
+	 * lost went through after all (its record gone), nothing is revoked: the record, if it stands,
+	 * stands as after a crash.
+	 */
+	async #letGoHeld(replacement: MemorySession, owed: OwedGrant): Promise<void> {
+		let id = replacement.session.id;
+		let attempt = owed.attempt!;
+		let { credentialForms } = this.#storage;
+		if (!await credentialForms.standing(attempt).catch(() => false)) return;
+		await credentialForms.unknown(attempt).catch(() => {});
+		if (this.#sessions.get(id) === replacement) this.#sessions.delete(id);
+		this.#options.invalidate?.(replacement.accessToken);
+		let ended = await this.#endGrant({ owed: { ...owed } }).catch(() => false);
+		if (ended && await credentialForms.settle(attempt).catch(() => false)) {
+			console.info(
+				`[sessions] handing over, revoked at GitHub the renewed sign-in ${
+					id.slice(0, 8)
+				}… that Key Vault didn't answer to store; its person signs in again once its token runs out`,
+			);
+			return;
+		}
+		console.warn(
+			`[sessions] handing over, couldn't revoke at GitHub the renewed sign-in ${
+				id.slice(0, 8)
+			}… that Key Vault didn't answer to store; custody record ${attempt} stands, its outcome unknown, until an operator acknowledges it`,
+		);
 	}
 
 	/** The writer lease this process holds now, as a custody record names it; none where it holds none. */

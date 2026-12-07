@@ -72,9 +72,13 @@ class GitHubTokens {
 
 	/** Access tokens whose next revocation GitHub fails. */
 	readonly failRevoke = new Set<string>();
+	/** Access tokens whose revocation GitHub fails every time. */
+	readonly neverRevoke = new Set<string>();
 
 	revokeToken = async (accessToken: string): Promise<"revoked"> => {
-		if (this.failRevoke.delete(accessToken)) throw new Error("GitHub didn't answer");
+		if (this.failRevoke.delete(accessToken) || this.neverRevoke.has(accessToken)) {
+			throw new Error("GitHub didn't answer");
+		}
 		this.revoked.push(accessToken);
 		for (let [refresh, access] of this.#live) {
 			if (access === accessToken) this.#live.delete(refresh);
@@ -202,6 +206,64 @@ describe("a sign-in renewed while its form is retired and Key Vault doesn't answ
 		// once its process is gone, lets it go on.
 		expect((await storage.credentialForms.census(RETIRED)).custody.map(record => record.attempt))
 			.toEqual(census.custody.map(record => record.attempt));
+	});
+
+	/** A sign-in renewed as its form is retired and Key Vault stops answering: held by `hold`. */
+	async function heldRenewal(hold: KeyVaultHold) {
+		let held = await world();
+		let { state, storage, github, process, advance } = held;
+		let sessions = process(hold);
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		advance(8 * 60 * 60_000 - 4 * 60_000);
+		github.whileAsked = async () => {
+			github.whileAsked = async () => {};
+			state.current = V2;
+			await storage.credentialForms.retire(RETIRED);
+			await storage.credentialForms.fence(RETIRED);
+			state.up = false;
+		};
+		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
+		expect(hold.status().count).toBe(1);
+		return { ...held, sessions, issued };
+	}
+
+	it("is revoked at GitHub, that grant alone, as its process hands over before Key Vault answers, and its custody record goes", async () => {
+		let { hold } = steppedHold();
+		let { state, storage, github, process, advance, clock, sessions, issued } = await heldRenewal(
+			hold,
+		);
+		expect(await hold.handOver(5_000)).toBe(0);
+		expect(github.revoked).toEqual(["ghu_rotated_1"]);
+		expect(await storage.credentialForms.custody()).toEqual([]);
+		// Nothing here serves what was revoked.
+		expect(await sessions.resolve(issued.id).catch(() => undefined)).toBeUndefined();
+		// What storage keeps is as a crash leaves it: the refresh token GitHub spent, so once its access
+		// token runs out, its person signs in again.
+		state.up = true;
+		let next = process(new KeyVaultHold());
+		expect(await next.restoreSealed()).toBe(1);
+		advance(10 * 60_000);
+		expect(await next.resolve(issued.id).catch(() => undefined)).toBeUndefined();
+		expect((await storage.sessions.get(issued.id, clock()))?.credentials?.revision).toBe(1);
+	});
+
+	it("keeps its custody record, marked unknown for an operator to acknowledge, where GitHub doesn't revoke it as its process hands over", async () => {
+		let { hold } = steppedHold();
+		let { storage, github } = await heldRenewal(hold);
+		github.neverRevoke.add("ghu_rotated_1");
+		let paused = spyOn(Bun, "sleep").mockImplementation(async () => {});
+		let warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			expect(await hold.handOver(5_000)).toBe(0);
+		} finally {
+			paused.mockRestore();
+			warn.mockRestore();
+		}
+		expect(github.revoked).toEqual([]);
+		let [record, ...others] = await storage.credentialForms.custody();
+		expect(others).toEqual([]);
+		expect([record?.kind, record?.unknownAt instanceof Date]).toEqual(["login-renewal", true]);
+		expect(await storage.credentialForms.acknowledge(record!.attempt)).toBe("acknowledged");
 	});
 });
 

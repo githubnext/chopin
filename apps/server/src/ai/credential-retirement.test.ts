@@ -67,7 +67,8 @@ function claudeTokens() {
 	return { url: `http://127.0.0.1:${server.port}/v1/oauth/token`, control, issued: () => issued };
 }
 
-it("an AI sign-in renewed while its form is retired and Key Vault doesn't answer is held, then stored under the newest version, which settles its custody record", async () => {
+/** An AI sign-in renewed as its form is retired and Key Vault stops answering: held. */
+async function heldAiRenewal() {
 	let now = new Date("2026-10-09T12:00:00.000Z");
 	let storage = new MemoryStorage();
 	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "avatar", now });
@@ -123,6 +124,11 @@ it("an AI sign-in renewed while its form is retired and Key Vault doesn't answer
 	expect(held.custody.map(record => [record.kind, record.row])).toEqual([
 		["ai-renewal", "U_mona\nclaude"],
 	]);
+	return { storage, state, hold, step };
+}
+
+it("an AI sign-in renewed while its form is retired and Key Vault doesn't answer is held, then stored under the newest version, which settles its custody record", async () => {
+	let { storage, state, hold, step } = await heldAiRenewal();
 	state.up = true;
 	await step();
 	expect(hold.status().count).toBe(0);
@@ -132,6 +138,16 @@ it("an AI sign-in renewed while its form is retired and Key Vault doesn't answer
 	expect(census.custody).toEqual([]);
 	// What the sign-in connected with stays sealed as it was until it is moved.
 	expect(census.sealed.map(count => count.column)).toEqual(["ai_credentials.ciphertext"]);
+});
+
+it("an AI sign-in renewal still held as its process hands over is lost, as no provider revokes it, and its custody record stands", async () => {
+	let { storage, hold } = await heldAiRenewal();
+	let stored = await storage.aiCredentials.get("U_mona", "claude");
+	expect(await hold.handOver(1_000)).toBe(0);
+	expect(await storage.aiCredentials.get("U_mona", "claude")).toEqual(stored);
+	let [record, ...others] = await storage.credentialForms.custody();
+	expect(others).toEqual([]);
+	expect([record?.kind, record?.unknownAt]).toEqual(["ai-renewal", undefined]);
 });
 
 it("an AI sign-in's custody record goes where the provider refuses its code, and stands as unknown where the provider failed", async () => {
