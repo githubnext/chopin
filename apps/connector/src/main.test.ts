@@ -2538,21 +2538,29 @@ test.skipIf(process.platform !== "linux")(
 				stopped = true;
 				process.emit("SIGINT");
 			};
+			let sigintBefore = process.listeners("SIGINT");
 			process.exitCode = undefined;
-			await runCli(["connect", "--service"], {
-				host,
-				executable: process.execPath,
-				cap: (_service, _appId, options) => {
-					pinsPassed.push(options?.pin !== undefined);
-					return { cpu: true, set() {}, used: () => undefined };
-				},
-				support: { ...SUPPORTED_HOST, platform: "linux" },
-				recipes: hostRecipes,
-				openSandbox: async options => ({
-					...hostSandbox({ work: join(options.directory, "work") }),
-					report: { engine: "mxc" as const },
-				}),
-			});
+			try {
+				await runCli(["connect", "--service"], {
+					host,
+					executable: process.execPath,
+					cap: (_service, _appId, options) => {
+						pinsPassed.push(options?.pin !== undefined);
+						return { cpu: true, set() {}, used: () => undefined };
+					},
+					support: { ...SUPPORTED_HOST, platform: "linux" },
+					recipes: hostRecipes,
+					openSandbox: async options => ({
+						...hostSandbox({ work: join(options.directory, "work") }),
+						report: { engine: "mxc" as const },
+					}),
+				});
+			} finally {
+				for (let listener of process.listeners("SIGINT")) {
+					if (!sigintBefore.includes(listener)) process.removeListener("SIGINT", listener);
+				}
+			}
+			expect(process.listeners("SIGINT")).toEqual(sigintBefore);
 			expect(process.exitCode ?? 0, said).toBe(0);
 			expect(versionCalls).toBe(0);
 			expect(pinsPassed).toEqual([false, false]);
