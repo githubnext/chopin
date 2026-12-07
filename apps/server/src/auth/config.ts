@@ -90,6 +90,16 @@ export type AuthConfig = {
 	gitRelayOff?: true;
 };
 
+/**
+ * Whether connectors' relays push and fetch for their launches here: every capability that rides on
+ * the relay (`gitRelay`, and `gitPush` and `githubTools` with it) is advertised only where this
+ * holds. Machines that hold their own GitHub authorization (`durable`) ask for launch tokens at
+ * all; `GIT_RELAY=off` takes the relay back.
+ */
+export function relayServed(config: Pick<AuthConfig, "gitRelayOff">, durable: boolean): boolean {
+	return durable && !config.gitRelayOff;
+}
+
 const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
 const GITHUB_ORGANIZATION_LOGIN = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/i;
 /** GitHub makes a team's slug from its name: lowercase letters, digits, `-` and `_`. */

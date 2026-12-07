@@ -6,7 +6,7 @@ import { selectionPatchSchema } from "@chopin/experiment/selection";
 import type { Investigation, InvestigationProvenance } from "@chopin/experiment/records";
 import type { HostedAuth } from "../auth/routes";
 import { AdmissionDenied } from "../auth/admission";
-import { ownOrigin } from "../auth/config";
+import { ownOrigin, relayServed } from "../auth/config";
 import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
 import type { StartBreaker, StartBreakerChange, StartBreakerEvent } from "./start-breaker";
 import { fit, unreadBody } from "./unread-body";
@@ -5152,8 +5152,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** What a connector should run: the protocols spoken here and the recommended release. */
 	let versions = { protocol: CONNECTOR_PROTOCOLS, version: recommended ?? null };
-	/** Whether connectors' relays push for their launches here (GIT_RELAY, on unless set off). */
-	let relayed = auth.machines.durable && !auth.config.gitRelayOff;
+	/** Whether connectors' relays push for their launches here (`relayServed`, GIT_RELAY). */
+	let relayed = relayServed(auth.config, auth.machines.durable);
 	// `ai` says the Planners this Chopin asks machines to run take their sessions' models from
 	// people's AI accounts in it, so a connector starts its spare Planners that way from the start.
 	route("GET", "/api/connector/version", async () =>
