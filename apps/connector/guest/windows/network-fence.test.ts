@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -266,6 +266,19 @@ owner_fence_up; owner_fence_down && echo "fence down"`);
 		first.kill();
 		await first.exited;
 		expect(host.run(`convert_lock "${lock}" && echo "second held"`).stdout).toBe("second held\n");
+	});
+
+	test("the lock file is root's alone, so no other account can open it to hold the lock", async () => {
+		let host = await machine();
+		let folder = await mkdtemp(join(scratch, "lock-"));
+		let made = join(folder, "made.lock");
+		let left = join(folder, "left.lock");
+		await writeFile(left, "");
+		await chmod(left, 0o644);
+		expect(host.run(`umask 022; convert_lock "${made}" && umask`).stdout).toBe("0022\n");
+		expect((await stat(made)).mode & 0o777).toBe(0o600);
+		expect(host.run(`convert_lock "${left}" && echo held`).stdout).toBe("held\n");
+		expect((await stat(left)).mode & 0o777).toBe(0o600);
 	});
 
 	test("the VMMs' user's rule counts as still there when it can't be deleted or listed", async () => {
