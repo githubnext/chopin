@@ -430,10 +430,11 @@ mod tests {
 		fn session_compartment(&self, _: u32) -> Option<u32> {
 			Some(1)
 		}
-		fn start_relay(&self, _: u32, _: u16, _: &str, _: &str) -> Result<(), String> {
-			Ok(())
+		fn start_relay(&self, _: u32, _: u16, _: &str, _: &str) -> Result<u64, String> {
+			Ok(1)
 		}
 		fn stop_relay(&self, _: u32) {}
+		fn stop_relay_started(&self, _: u32, _: u64) {}
 		fn group_sid(&self, _: &str) -> Option<String> {
 			None
 		}
