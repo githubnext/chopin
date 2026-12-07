@@ -129,6 +129,24 @@ describe("whether a waking Planner resumes its memory", () => {
 			resume: "disk",
 			reason: { code: "not-terminal" },
 		});
+		// A pre-129 head without a valid positive integer config.bytes fails closed.
+		for (
+			let badConfig of [{ digest: "8".repeat(64) }, { digest: "8".repeat(64), bytes: 0 }, {
+				digest: "8".repeat(64),
+				bytes: -1,
+			}]
+		) {
+			expect(
+				memoryResume({
+					...input,
+					document: "D_1",
+					head: saved({ config: badConfig as never }),
+				}),
+			).toEqual({
+				resume: "disk",
+				reason: { code: "no-memory" },
+			});
+		}
 	});
 
 	/**
