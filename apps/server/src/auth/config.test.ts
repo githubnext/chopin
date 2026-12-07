@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
-import { loadAuth, poolSigningKey } from "./config";
+import { loadAuth, poolSigningKey, relayServed } from "./config";
 
 let saved = { ...process.env };
 
@@ -686,4 +686,11 @@ describe("GITHUB_APP_WEBHOOK_SECRET", () => {
 			"GITHUB_APP_WEBHOOK_SECRET needs AUTH_MODE=hosted",
 		);
 	});
+});
+
+test("the relay is served only to machines that hold their own GitHub authorization, and not with GIT_RELAY=off", () => {
+	expect(relayServed({}, true)).toBe(true);
+	expect(relayServed({}, false)).toBe(false);
+	expect(relayServed({ gitRelayOff: true }, true)).toBe(false);
+	expect(relayServed({ gitRelayOff: true }, false)).toBe(false);
 });
