@@ -163,12 +163,14 @@ describe("connector process-group callers", () => {
 	});
 
 	test("stopBackend signals valid process groups through SIGTERM, probe, and SIGKILL and treats EPERM as alive", async () => {
-		let step = 0;
+		let sigkilled = false;
 		let calls = spyKill((_pid, signal) => {
-			step++;
 			if (signal === "SIGTERM") throw errno("EPERM");
-			if (signal === 0 && step === 2) return true;
-			if (signal === "SIGKILL") return true;
+			if (signal === 0 && !sigkilled) return true;
+			if (signal === "SIGKILL") {
+				sigkilled = true;
+				return true;
+			}
 			throw errno("ESRCH");
 		});
 		let reads = 0;
