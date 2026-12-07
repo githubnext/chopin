@@ -2,6 +2,7 @@ import { afterEach, expect, it, spyOn } from "bun:test";
 
 import { keyVaultKeyId } from "../azure/key-vault";
 import { HELD_AT_MOST, KeyVaultHold } from "../auth/key-vault-hold";
+import { steppedHold } from "../auth/key-vault-hold.test-fixtures";
 import { testLease } from "../storage/contract-support";
 import { credentialForm } from "../storage/credential-forms";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -75,16 +76,7 @@ async function heldAiRenewal() {
 	let lease = await testLease(storage);
 	let { key, state } = versionedKeys();
 	let claude = claudeTokens();
-	let waiting: (() => void)[] = [];
-	let hold = new KeyVaultHold({
-		wait: () => new Promise<void>(resolve => waiting.push(resolve)),
-		log: () => {},
-	});
-	let step = async () => {
-		for (let tries = 0; waiting.length === 0 && tries < 100; tries++) await Bun.sleep(1);
-		waiting.shift()?.();
-		await Bun.sleep(20);
-	};
+	let { hold, step } = steppedHold();
 	let credentials = new AiCredentials({
 		storage,
 		machineMay: storedMachineMay(storage.machines),
@@ -252,16 +244,7 @@ it("an AI pair held for Key Vault whose access token the provider refuses is mad
 	let lease = await testLease(storage);
 	let { key, state } = versionedKeys();
 	let claude = claudeTokens();
-	let waiting: (() => void)[] = [];
-	let hold = new KeyVaultHold({
-		wait: () => new Promise<void>(resolve => waiting.push(resolve)),
-		log: () => {},
-	});
-	let step = async () => {
-		for (let tries = 0; waiting.length === 0 && tries < 100; tries++) await Bun.sleep(1);
-		waiting.shift()?.();
-		await Bun.sleep(20);
-	};
+	let { hold, step } = steppedHold();
 	let credentials = new AiCredentials({
 		storage,
 		machineMay: storedMachineMay(storage.machines),
