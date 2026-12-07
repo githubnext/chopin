@@ -4452,7 +4452,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// It ran there before this process started, so it is in use from now, as one its
 					// connector reports is (`adoptPlanner`): it goes once idle as any does (`plannersIdle`),
 					// never at the pool's next look, which would end the copy whose link is just coming back.
-					inUse.set(item.documentId, now);
+					inUse.set(item.documentId, monotonic());
 				} else poolCopies.set(id, { machineId, item, after: "lost" });
 			} else if (now >= until) {
 				// Not back, nor accepted yet on a connection still opening: its time is up.
