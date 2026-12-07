@@ -59,6 +59,12 @@ function plainAddress(value: string | undefined): string | undefined {
 
 /** The proxy's settings from `env`, or an error that names what to set. */
 export function proxySettings(env: Record<string, string | undefined>): ProxySettings {
+	// An old GIT_PROXY=off meant the proxy didn't run: one still given it doesn't start unsaid.
+	if (env.GIT_PROXY) {
+		throw new Error(
+			"GIT_PROXY is removed: give the git proxy GIT_PROXY_SECRET and start it, or don't start it. Remove GIT_PROXY.",
+		);
+	}
 	let given = FORBIDDEN_ENV.filter(name => env[name] !== undefined && env[name] !== "");
 	if (given.length) {
 		throw new Error(
