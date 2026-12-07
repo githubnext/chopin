@@ -854,7 +854,7 @@ describe("standby pre-read and takeover catch-up", () => {
 		let refreshLoads = 0;
 		let refreshEntries = 0;
 		let catchUpSpy = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
-			async () => ({ kind: "full", loaded: fullLoaded }),
+			async () => ({ kind: "full", loaded: fullLoaded, hasChatQueue: false }),
 		);
 		let loadSpy2 = spyOn(context.storage.collaboration, "load").mockImplementation(
 			async (...args) => {
@@ -884,7 +884,7 @@ describe("standby pre-read and takeover catch-up", () => {
 		let fullLoaded2 = (await origLoad(context.channel.id, context.now, true))!;
 		let retryCalls = 0;
 		let catchUpSpy3 = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
-			async () => ({ kind: "full", loaded: fullLoaded2 }),
+			async () => ({ kind: "full", loaded: fullLoaded2, hasChatQueue: false }),
 		);
 		let entriesSpy3 = spyOn(context.storage.collaboration, "transcriptEntries").mockImplementation(
 			async (id, rev) => {
