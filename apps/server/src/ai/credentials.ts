@@ -238,8 +238,8 @@ type CopilotAnswer = {
 
 /**
  * Copilot's answer about one GitHub token for one account, held for the next questions about both
- * until `until`: the key it is held by, the account it is about, when it was answered (`at`), how
- * many answers had completed when it was asked, and, once it has, what it answered. `failed` marks
+ * until `until`: the key it is held by, the account it is about, when it was answered (`answered`,
+ * `aged`), how many answers had completed when it was asked, and, once it has, what it answered. `failed` marks
  * a question Copilot couldn't answer, held until it said to ask again, whatever stood in for it
  * meanwhile, and `said` one held until a time Copilot itself named, which binds every question.
  */
@@ -253,7 +253,14 @@ type HeldAnswer = {
 	 */
 	from: number;
 	counted: TwoClockMoment;
-	at: number;
+	/**
+	 * When this process took its answer, on both clocks, and how old the answer already was then:
+	 * none for one it asked Copilot for, and for one restored, how long before by the wall clock the
+	 * process that kept it was answered, never less than none. Its age counts on both clocks from
+	 * there (`copilotRefused`).
+	 */
+	answered: TwoClockMoment;
+	aged: number;
 	key: string;
 	account: string;
 	since: number;
@@ -1729,7 +1736,7 @@ export class AiCredentials {
 		let token = ` ${Buffer.from(digest(secret)).toString("hex")}`;
 		let now = this.#clock().getTime();
 		for (let [key, entry] of this.#copilotTokens) {
-			if (!key.endsWith(token) || now - entry.at < RECHECK_AFTER_MS) continue;
+			if (!key.endsWith(token) || entry.answered.left(RECHECK_AFTER_MS - entry.aged) > 0) continue;
 			this.#withdraw(key, entry);
 			if (status === 401) this.#unauthenticated(key, now, ++this.#asks);
 		}
@@ -2632,7 +2639,8 @@ export class AiCredentials {
 			until: counted.wall + COPILOT_ANSWER_MS,
 			from: counted.wall,
 			counted,
-			at: now,
+			answered: counted,
+			aged: 0,
 			key,
 			account,
 			since: this.#completed,
@@ -2694,9 +2702,10 @@ export class AiCredentials {
 				let token: CopilotToken | undefined;
 				if (restored) {
 					token = restoredToken(restored, githubToken);
-					// When the process that kept it was answered, by its own clock: never later than now by this
-					// one's, so one whose clock ran ahead doesn't keep an answer Copilot refused standing longer.
-					entry.at = Math.min(restored.answeredAt.getTime(), this.#clock().getTime());
+					// As old as the process that kept it says, by its own clock: never younger than now, so one
+					// whose clock ran ahead doesn't keep an answer Copilot refused standing longer.
+					entry.answered = this.#moment();
+					entry.aged = Math.max(0, entry.answered.wall - restored.answeredAt.getTime());
 				} else {
 					// Storage's own time, read before Copilot is asked, which what is kept of the answer
 					// is dated from (`#keep`).
@@ -2707,7 +2716,8 @@ export class AiCredentials {
 						failed = true;
 						return await this.#failed(key, entry, err, githubToken);
 					}
-					entry.at = this.#clock().getTime();
+					entry.answered = this.#moment();
+					entry.aged = 0;
 				}
 				let access = token ? "access" as const : "none" as const;
 				// An answer already lapsed is no answer, as every caller takes it.
