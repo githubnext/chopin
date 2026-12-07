@@ -31,6 +31,17 @@ import { openEgress, VmRefused, type VmSession } from "./vm-session";
 
 const cleanups: string[] = [];
 
+function listFilesRecursive(dir: string): string[] {
+	if (!existsSync(dir)) return [];
+	let found: string[] = [];
+	for (let entry of readdirSync(dir, { withFileTypes: true })) {
+		let full = join(dir, entry.name);
+		if (entry.isDirectory()) found.push(...listFilesRecursive(full));
+		else found.push(entry.name);
+	}
+	return found;
+}
+
 afterEach(() => {
 	while (cleanups.length > 0) {
 		rmSync(cleanups.pop()!, { recursive: true, force: true });
@@ -965,8 +976,7 @@ describe("guestWake and guestSave", () => {
 			expect(egressCalls).toBe(failAt === "egress" ? 1 : 0);
 			let slot = guestSlotId(DOC);
 			let stagingSlot = join(f.paths.staging, slot);
-			expect(existsSync(join(stagingSlot, "store.json"))).toBe(false);
-			expect(existsSync(join(stagingSlot, "record.json"))).toBe(false);
+			expect(listFilesRecursive(stagingSlot)).toEqual([]);
 		}
 	});
 
@@ -1215,9 +1225,13 @@ describe("guestWake and guestSave", () => {
 
 	test("disk-only restore handles head-advanced alias skip", async () => {
 		let f = makeFixture();
+		let slot = guestSlotId(DOC);
+		let imagePath = join(f.paths.images, `${slot}.img`);
 		let vm = makeFakeVmSession({ restored: false, reseeds: true });
 		let restoreAttempt = 0;
 		let finishedGen: number | undefined;
+		let helperAttached = false;
+		let detachCalls = 0;
 
 		let wakeSession = await guestWake({
 			url: "https://chopin.example",
@@ -1252,6 +1266,8 @@ describe("guestWake and guestSave", () => {
 					}
 					expect(opts.args).toContain("--skip-unacknowledged");
 					expect(opts.args).toContain("5");
+					writeFileSync(imagePath, "alias-restored-image");
+					helperAttached = true;
 					return {
 						code: 0,
 						value: {
@@ -1265,7 +1281,13 @@ describe("guestWake and guestSave", () => {
 				}
 				return { code: 0, value: { ok: true } };
 			},
-			askHelper: async () => ({ ok: true }),
+			askHelper: async (_helper, req) => {
+				if (req.op === "detach") {
+					detachCalls++;
+					helperAttached = false;
+				}
+				return { ok: true };
+			},
 			startVm: async () => vm.session,
 			askFence: async () => ({ open: true }),
 			openEgress: async () => {},
@@ -1282,6 +1304,9 @@ describe("guestWake and guestSave", () => {
 			skippedUnacknowledged: { generation: 5 },
 		});
 		await wakeSession.stop();
+		expect(detachCalls).toBe(1);
+		expect(helperAttached).toBe(false);
+		expect(existsSync(imagePath)).toBe(false);
 	});
 
 	test("mapMemoryRefusal branches on structured codes only and never parses message strings", () => {
@@ -1851,9 +1876,7 @@ describe("guestWake and guestSave", () => {
 			reason: "save-failed",
 			message: "disk key unavailable",
 		});
-		expect(existsSync(join(slotDir, "store.json"))).toBe(false);
-		expect(existsSync(join(slotDir, "base-store.json"))).toBe(false);
-		expect(existsSync(join(slotDir, "scan.json"))).toBe(false);
+		expect(listFilesRecursive(slotDir)).toEqual([]);
 
 		// Partial credential write (store.json written, base-store.json throws): cleans store.json and stops VM on sleep.
 		failKeys = false;
@@ -1870,9 +1893,7 @@ describe("guestWake and guestSave", () => {
 			message: "ENOSPC writing base-store.json",
 		});
 		expect(vm.stopCalls()).toBe(1);
-		expect(existsSync(join(slotDir, "store.json"))).toBe(false);
-		expect(existsSync(join(slotDir, "base-store.json"))).toBe(false);
-		expect(existsSync(join(slotDir, "scan.json"))).toBe(false);
+		expect(listFilesRecursive(slotDir)).toEqual([]);
 		await wakeSession.stop();
 	});
 
@@ -2057,16 +2078,19 @@ exit 1
 		expect(helperAttached).toBe(false);
 	});
 
-	test("public stop detaches the owned disk so a subsequent wake on the same slot succeeds, and unconfirmed cleanup refuses later wakes", async () => {
+	test("public stop detaches the owned disk and carries confirmed-detach proof over Atomic's persistent chain marker across disk and memory wakes", async () => {
 		let f = makeFixture();
 		let slot = guestSlotId(DOC);
 		let imagePath = join(f.paths.images, `${slot}.img`);
+		let detachedPath = join(f.paths.staging, `${slot}.detached`);
 		let helperAttached = false;
+		let engineChainMarker = false;
 		let detachCalls = 0;
 		let failDetach = false;
+		let seenForces: boolean[] = [];
 
-		let wakeOnce = async () => {
-			let vm = makeFakeVmSession({ restored: false, reseeds: true });
+		let wakeOnce = async (mode: "disk" | "memory" = "disk") => {
+			let vm = makeFakeVmSession({ restored: mode === "memory", reseeds: true });
 			return guestWake({
 				url: "https://chopin.example",
 				machine: "m-token",
@@ -2078,11 +2102,38 @@ exit 1
 				tokenDirectory: f.tokenDirectory,
 				cpus: 4,
 				memoryMiB: 8192,
+				...(mode === "memory" ? { runner: RUNNER } : {}),
 				signal: new AbortController().signal,
 				facts: f.facts,
-				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 2 }) }),
+				requestGrant: async () => ({
+					kind: "image",
+					grant: makeGrant({
+						generation: 2,
+						...(mode === "memory"
+							? {
+								memory: {
+									resume: "memory",
+									key: { version: 1, key: MEMORY_KEY_B64URL, snapshotId: MEM_SNAP_READ },
+								},
+							}
+							: {}),
+					}),
+				}),
 				runEngine: async opts => {
 					if (opts.args[1] === "restore") {
+						let forced = opts.args.includes("--force");
+						seenForces.push(forced);
+						if (engineChainMarker && !forced) {
+							return {
+								code: 1,
+								value: {
+									error: {
+										code: "chain-conflict",
+										message: "slot already holds a chain marker; pass --force",
+									},
+								},
+							};
+						}
 						if (helperAttached) {
 							return {
 								code: 1,
@@ -2095,21 +2146,33 @@ exit 1
 								},
 							};
 						}
-						writeFileSync(imagePath, `wake-image-${detachCalls}`);
+						writeFileSync(imagePath, `wake-image-${detachCalls}-${mode}`);
 						helperAttached = true;
+						engineChainMarker = true;
 						return {
 							code: 0,
 							value: {
 								status: "restored",
 								chain: "planner-0",
 								generation: 2,
-								attachedDisk: { resumesFromMemory: false },
+								attachedDisk: { resumesFromMemory: opts.args.includes("--memory-into") },
+								...(opts.args.includes("--memory-into")
+									? {
+										memory: {
+											snapshotId: MEM_SNAP_READ,
+											keyId: "0123456789abcdef",
+											storedBytes: 100,
+											files: 3,
+										},
+									}
+									: {}),
 							},
 						};
 					}
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: async (_helper, req) => {
+					if (req.op === "status") return { ok: true, op: "status", attached: false };
 					if (req.op === "detach") {
 						detachCalls++;
 						if (failDetach) throw new Error("helper unreachable");
@@ -2126,25 +2189,30 @@ exit 1
 			});
 		};
 
-		let first = await wakeOnce();
+		let first = await wakeOnce("disk");
 		expect("kind" in first).toBe(false);
 		if ("kind" in first) throw new Error("unexpected legacy");
 		expect(helperAttached).toBe(true);
+		expect(engineChainMarker).toBe(true);
+		expect(seenForces).toEqual([false]);
 
 		// Concurrent second wake while first owns the slot is refused immediately.
-		await expect(wakeOnce()).rejects.toMatchObject({ code: "slot-busy" });
+		await expect(wakeOnce("disk")).rejects.toMatchObject({ code: "slot-busy" });
 
-		// Stopping first detaches its attachment and releases ownership.
+		// Stopping first detaches its attachment, writes confirmed-detach proof, and releases ownership.
 		await first.stop();
 		expect(helperAttached).toBe(false);
 		expect(existsSync(imagePath)).toBe(false);
+		expect(existsSync(detachedPath)).toBe(true);
 		expect(detachCalls).toBe(1);
 
-		// Second wake on the same slot now succeeds against the stateful helper.
-		let second = await wakeOnce();
+		// Second disk wake passes --force over Atomic's persistent chain marker and clears the consumed proof.
+		let second = await wakeOnce("disk");
 		expect("kind" in second).toBe(false);
 		if ("kind" in second) throw new Error("unexpected legacy");
 		expect(helperAttached).toBe(true);
+		expect(seenForces).toEqual([false, true]);
+		expect(existsSync(detachedPath)).toBe(false);
 
 		// Idempotent repeat stop on first never detaches second's attachment.
 		await first.stop();
@@ -2159,6 +2227,23 @@ exit 1
 		failDetach = false;
 		await second.stop();
 		expect(helperAttached).toBe(false);
+		expect(existsSync(detachedPath)).toBe(true);
+
+		// Third wake via memory restore also carries --force over Atomic's persistent chain marker.
+		let third = await wakeOnce("memory");
+		expect("kind" in third).toBe(false);
+		if ("kind" in third) throw new Error("unexpected legacy");
+		expect(third.restoredFromMemory).toBe(true);
+		expect(seenForces).toEqual([false, true, true]);
+		expect(existsSync(detachedPath)).toBe(false);
+		await third.stop();
+
+		// A foreign file placed at imagePath after stop is never force-overwritten.
+		writeFileSync(imagePath, "foreign-unowned-image");
+		await expect(wakeOnce("disk")).rejects.toMatchObject({ code: "chain-conflict" });
+		expect(seenForces.at(-1)).toBe(false);
+		expect(readFileSync(imagePath, "utf8")).toBe("foreign-unowned-image");
+		rmSync(imagePath, { force: true });
 
 		// Leftover owner file from a crashed prior process causes a fresh wake to safely refuse before touching the helper.
 		writeOwn(
@@ -2166,16 +2251,23 @@ exit 1
 			JSON.stringify({ ownerId: "dead-owner", state: "unconfirmed" }),
 		);
 		let detachBefore = detachCalls;
-		await expect(wakeOnce()).rejects.toMatchObject({ code: "slot-attachment-unknown" });
+		await expect(wakeOnce("disk")).rejects.toMatchObject({ code: "slot-attachment-unknown" });
 		expect(detachCalls).toBe(detachBefore);
 	});
 
-	test("stale wake refuses to detach a replacement attachment or overwrite its source image after stop", async () => {
+	test("stale wake refuses to detach a replacement attachment or delete replacement image, memory dir, or staging files", async () => {
 		for (let mode of ["replace-owner", "replace-image"] as const) {
 			let f = makeFixture();
 			let slot = guestSlotId(DOC);
 			let imagePath = join(f.paths.images, `${slot}.img`);
+			let memoryDir = join(f.paths.images, `${slot}.memory`);
+			let slotDir = join(f.paths.staging, slot);
 			let ownerPath = join(f.paths.staging, `${slot}.owner`);
+			let replacementMemoryFile = join(memoryDir, "memory-ranges");
+			let replacementStoreFile = join(slotDir, "store.json");
+			let replacementRecordFile = join(slotDir, "record.json");
+			let replacementWakeDir = join(slotDir, "replacement-owner");
+			let replacementWakeStoreFile = join(replacementWakeDir, "store.json");
 			let attachedBy: "none" | "stale" | "replacement" = "none";
 			let detachCalls = 0;
 			let diskRestoreCalls = 0;
@@ -2183,12 +2275,18 @@ exit 1
 			let originalStop = vm1.session.stop;
 			vm1.session.stop = async signal => {
 				await originalStop(signal);
-				// Simulate a replacement attached after the earlier VM stopped.
+				// Simulate a replacement attached and staging its own inputs after the earlier VM stopped.
 				attachedBy = "replacement";
 				if (mode === "replace-owner") {
 					writeOwn(ownerPath, JSON.stringify({ ownerId: "replacement-owner", state: "active" }));
 				}
 				writeFileSync(imagePath, "replacement-image-bytes-do-not-overwrite");
+				mkdirSync(memoryDir, { recursive: true, mode: 0o700 });
+				writeFileSync(replacementMemoryFile, "replacement-memory-bytes");
+				writeOwn(replacementStoreFile, "replacement-store");
+				writeOwn(replacementRecordFile, "replacement-record");
+				mkdirSync(replacementWakeDir, { recursive: true, mode: 0o700 });
+				writeOwn(replacementWakeStoreFile, "replacement-wake-store");
 			};
 
 			await expect(
@@ -2265,13 +2363,123 @@ exit 1
 				}),
 			).rejects.toMatchObject({ code: "slot-replaced" });
 
-			// Replacement attachment and source image must be completely untouched.
+			// Replacement attachment, source image, memory dir, and staging inputs must be untouched.
 			expect(detachCalls, mode).toBe(0);
 			expect(diskRestoreCalls, mode).toBe(0);
 			expect<string>(attachedBy, mode).toBe("replacement");
 			expect(readFileSync(imagePath, "utf8"), mode).toBe(
 				"replacement-image-bytes-do-not-overwrite",
 			);
+			expect(readFileSync(replacementMemoryFile, "utf8"), mode).toBe("replacement-memory-bytes");
+			expect(readFileSync(replacementStoreFile, "utf8"), mode).toBe("replacement-store");
+			expect(readFileSync(replacementRecordFile, "utf8"), mode).toBe("replacement-record");
+			expect(readFileSync(replacementWakeStoreFile, "utf8"), mode).toBe("replacement-wake-store");
+		}
+	});
+
+	test("prior helper attachment without an owner record receives no detach on status, definite attached refusal, or pre-commit memory refusal", async () => {
+		for (
+			let scenario of [
+				"status-mounted",
+				"disk-attached-refusal",
+				"gen0-attached-refusal",
+				"memory-precommit-then-attached",
+			] as const
+		) {
+			let f = makeFixture();
+			let slot = guestSlotId(DOC);
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let detachCalls = 0;
+			let restoreCalls = 0;
+			let priorAttached = true;
+
+			await expect(
+				guestWake({
+					url: "https://chopin.example",
+					machine: "m-token",
+					planner: "p-token",
+					document: DOC,
+					paths: f.paths,
+					keysFolder: f.keysFolder,
+					connectorBase: f.root,
+					tokenDirectory: f.tokenDirectory,
+					cpus: 4,
+					memoryMiB: 8192,
+					...(scenario === "memory-precommit-then-attached" ? { runner: RUNNER } : {}),
+					signal: new AbortController().signal,
+					facts: f.facts,
+					requestGrant: async (_u, _m, _p, _d, _s, mem) => ({
+						kind: "image",
+						grant: makeGrant({
+							generation: scenario === "gen0-attached-refusal" ? 0 : 4,
+							...(scenario === "memory-precommit-then-attached"
+								? {
+									memory: mem?.memoryRefused
+										? { resume: "disk", reason: { code: "consumed" } }
+										: {
+											resume: "memory",
+											key: { version: 1, key: MEMORY_KEY_B64URL, snapshotId: MEM_SNAP_READ },
+										},
+								}
+								: {}),
+						}),
+					}),
+					runEngine: async opts => {
+						if (opts.args[1] === "fetch" && opts.args.includes(imagePath)) {
+							writeFileSync(imagePath, "gen0-built-image");
+							return { code: 0, value: { ok: true } };
+						}
+						if (opts.args[1] === "restore") {
+							restoreCalls++;
+							if (
+								scenario === "memory-precommit-then-attached" && opts.args.includes("--memory-into")
+							) {
+								return {
+									code: 1,
+									value: { error: { code: "memory-missing", message: "missing memory" } },
+								};
+							}
+							writeFileSync(imagePath, "newly-built-before-helper-refusal");
+							return {
+								code: 1,
+								value: {
+									error: {
+										code: "io",
+										helperCode: "attached",
+										message: "The image is attached already.",
+									},
+								},
+							};
+						}
+						return { code: 0, value: { ok: true } };
+					},
+					askHelper: async (_helper, req) => {
+						if (req.op === "status") {
+							return { ok: true, op: "status", attached: scenario === "status-mounted" };
+						}
+						if (req.op === "attach-disk" && priorAttached) {
+							throw new ConnectorError(
+								"pool-image-attached",
+								"The pool image is already attached.",
+							);
+						}
+						if (req.op === "detach") {
+							detachCalls++;
+							priorAttached = false;
+						}
+						return { ok: true };
+					},
+					startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
+					askFence: async () => ({ open: true }),
+					openEgress: async () => {},
+				}),
+			).rejects.toMatchObject({ code: "slot-attached" });
+
+			expect(detachCalls, scenario).toBe(0);
+			expect(priorAttached, scenario).toBe(true);
+			if (scenario === "status-mounted") expect(restoreCalls, scenario).toBe(0);
+			expect(existsSync(join(f.paths.staging, `${slot}.detached`)), scenario).toBe(false);
+			expect(existsSync(join(f.paths.staging, `${slot}.owner`)), scenario).toBe(false);
 		}
 	});
 
@@ -2309,8 +2517,7 @@ exit 1
 			}),
 		).rejects.toThrow("ENOSPC writing base-store.json");
 
-		expect(existsSync(join(slotDir, "store.json"))).toBe(false);
-		expect(existsSync(join(slotDir, "base-store.json"))).toBe(false);
+		expect(listFilesRecursive(slotDir)).toEqual([]);
 		expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(false);
 	});
 
