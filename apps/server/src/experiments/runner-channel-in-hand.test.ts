@@ -155,4 +155,22 @@ describe("a pool runner's answers, from the channel its caller already holds", (
 			await env.cleanup();
 		}
 	});
+
+	it("keeps no repository from a caller's copy of a document deleted since", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let prior = (await env.storage.channels.get(doc))!;
+			await env.runtime.documentsDeleted([prior], "ana");
+			// A caller still holding its copy asks where the runner stands; that copy keeps nothing.
+			await env.runtime.runnerStatus(doc, prior);
+			let woken = await reads(env, async () => {
+				env.runtime.plannerChanged(doc);
+				await Bun.sleep(5);
+			});
+			expect(woken.reads).toBe(1);
+		} finally {
+			await env.cleanup();
+		}
+	});
 });
