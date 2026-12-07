@@ -1158,12 +1158,10 @@ export async function serverHostedCapabilities(
 					`Can't check hosted capabilities at ${url}: invalid version reply (githubTools and gitPush require gitRelay).`,
 				);
 			}
-			if (githubTools && !gitPush) {
-				throw new Error(
-					`Can't check hosted capabilities at ${url}: invalid version reply (githubTools requires gitPush).`,
-				);
-			}
-			return { gitRelay, githubTools, gitPush };
+			// Pre-activation servers with GITHUB_TOOLS=on and GIT_PROXY_PUSH=off validly advertise
+			// `{ gitRelay: true, githubTools: true }` without `gitPush`; keep ordinary relay available
+			// and activate `githubTools` only when `gitPush` is also advertised.
+			return { gitRelay, githubTools: githubTools && gitPush, gitPush };
 		}
 		let retryable = response.status === 429 || response.status === 502
 			|| response.status === 503 || response.status === 504;

@@ -1032,15 +1032,6 @@ test("transient /api/connector/version failures retry and fail closed for declar
 				JSON.stringify({ protocol: { min: 2, max: 9 }, version: null, gitPush: true }),
 				"application/json",
 			],
-			[
-				JSON.stringify({
-					protocol: { min: 2, max: 9 },
-					version: null,
-					gitRelay: true,
-					githubTools: true,
-				}),
-				"application/json",
-			],
 		] as const
 	) {
 		let malformed = Bun.serve({
@@ -2417,13 +2408,118 @@ process.exit(0);
 		expect(JSON.stringify(runOld.files)).toContain(NARROW_TOKEN);
 		expect(runOld.prompt).toContain("gh pr create --draft");
 
-		// 5. Fail closed on contradictory server capabilities (githubTools without gitPush) and missing identity on /oauth/token.
+		// 4b. Mixed-version compatibility: a pre-activation server advertising { gitRelay: true, githubTools: true }
+		// without gitPush keeps ordinary relay-git working for both [relay-git] and [relay-git, github-tools] launches
+		// without activating github-tools or withholding the narrowed App token.
+		let chopinLegacyTools = fakeChopin({ gitRelay: true, gitPush: false, githubTools: true });
+		expect(
+			await serverHostedCapabilities(chopinLegacyTools.url, AbortSignal.timeout(5_000)),
+		).toEqual({ gitRelay: true, githubTools: false, gitPush: false });
+		for (
+			let [tag, launchUses] of [
+				["relay-only", [RELAY_GIT]],
+				["both-uses", [RELAY_GIT, GITHUB_TOOLS]],
+			] as const
+		) {
+			let stateMixed = await scratch(`chopin-p5-mixed-${tag}-`);
+			let captureMixed = join(stateMixed, "captured.json");
+			await runWork(
+				api as never,
+				"implementation",
+				{
+					documentId: `doc-p5-mixed-${tag}`,
+					build: {
+						id: `build-p5-mixed-${tag}`,
+						repositoryId: REPOSITORY.id,
+						checkout: { repository: "org/repo", commit },
+					},
+					title: `Phase 5 mixed ${tag}`,
+					runToken: `chopin_r_${"R".repeat(36)}`,
+					modelChoice: {},
+				},
+				{
+					url: chopinLegacyTools.url,
+					machine: MACHINE,
+					command: [process.execPath, agentScript],
+					uses: [...launchUses],
+					env: { P5_CAPTURE: captureMixed },
+					gitUpstreamBase: upstream.origin,
+					gitRedirectBase: upstream.origin,
+					revokeGitHub: async () => {},
+					checkouts: checkouts(),
+					directory: stateMixed,
+					output: createOutput({ write: () => {} }),
+					signal: new AbortController().signal,
+					heartbeatMs: 60_000,
+					sandbox: hostSandbox({ aiRelay }),
+					ai: RUN_AI,
+				},
+			);
+			let mixedOut = JSON.parse(await readFile(captureMixed, "utf8")) as {
+				env: Record<string, string>;
+				files: Record<string, string>;
+				prompt: string;
+			};
+			expect(mixedOut.env.CHOPIN_GITHUB_TOOLS, tag).toBeUndefined();
+			expect(JSON.stringify(mixedOut.files), tag).toContain(NARROW_TOKEN);
+			expect(mixedOut.prompt, tag).toContain("gh pr create --draft");
+		}
+		expect(
+			chopinLegacyTools.tokenRequests.some(req =>
+				Array.isArray(req.uses) && req.uses.includes(GITHUB_TOOLS)
+			),
+		).toBe(false);
+		let mixedPlannerState = await scratch("chopin-p5-mixed-planner-");
+		let mixedPlannerCapture = join(mixedPlannerState, "planner-captured.json");
+		let mixedPlannerScript = join(mixedPlannerState, "p5-mixed-planner.ts");
+		await writeFile(
+			mixedPlannerScript,
+			`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(mixedPlannerCapture)}, JSON.stringify({ env: process.env }));
+process.exit(0);
+`,
+		);
+		let mixedPlannerStop = new AbortController();
+		let mixedPlanners = dispatchedPlanners({
+			url: chopinLegacyTools.url,
+			machine: MACHINE,
+			command: [process.execPath, mixedPlannerScript],
+			plannerUses: [RELAY_GIT],
+			gitUpstreamBase: upstream.origin,
+			gitRedirectBase: upstream.origin,
+			revokeGitHub: async () => {},
+			checkouts: checkouts(),
+			directory: mixedPlannerState,
+			output: createOutput({ write: () => {} }),
+			signal: mixedPlannerStop.signal,
+			sandbox: hostSandbox({ aiRelay }),
+		});
+		mixedPlanners.assign([
+			{
+				id: "doc-p5-mixed-planner",
+				url: `${chopinLegacyTools.url}/documents/doc-p5-mixed-planner`,
+			},
+		]);
+		let mixedDeadline = Date.now() + 10_000;
+		while (Date.now() < mixedDeadline) {
+			try {
+				await readFile(mixedPlannerCapture, "utf8");
+				break;
+			} catch {
+				await Bun.sleep(50);
+			}
+		}
+		mixedPlannerStop.abort();
+		await mixedPlanners.stop();
+		let mixedPlannerOut = JSON.parse(await readFile(mixedPlannerCapture, "utf8")) as {
+			env: Record<string, string>;
+		};
+		expect(mixedPlannerOut.env.CHOPIN_GITHUB_TOOLS).toBeUndefined();
+		expect(mixedPlannerOut.env.CHOPIN_GITHUB_TOKEN_FILE).toBeDefined();
+
+		// 5. Fail closed on missing commit identity or immediate /oauth/token git refusal on negotiated github-tools launches.
 		for (
 			let [label, server] of [
-				[
-					"githubTools without gitPush",
-					fakeChopin({ gitRelay: true, gitPush: false, githubTools: true }),
-				],
 				[
 					"githubTools without commit identity on /oauth/token",
 					fakeChopin({
