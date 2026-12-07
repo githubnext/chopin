@@ -43,7 +43,7 @@ describe("git proxy LFS batch endpoint", () => {
 		},
 	};
 	let seenLfsRequests: Array<{ headers: Record<string, string>; body: unknown }> = [];
-	let onUpstreamLfs: (() => void) | undefined;
+	let onUpstreamLfs: ((headers: Record<string, string>) => Response | undefined | void) | undefined;
 
 	function mintToken(): string {
 		return tokens.mint(
@@ -73,7 +73,8 @@ describe("git proxy LFS batch endpoint", () => {
 				});
 				let body = await request.json();
 				seenLfsRequests.push({ headers, body });
-				onUpstreamLfs?.();
+				let custom = onUpstreamLfs?.(headers);
+				if (custom) return custom;
 				return Response.json(lfsResponse.body, {
 					status: lfsResponse.status,
 					headers: {
@@ -282,6 +283,52 @@ describe("git proxy LFS batch endpoint", () => {
 		} finally {
 			onUpstreamLfs = undefined;
 			launchLive = true;
+		}
+	});
+
+	it("refuses with 502 if GitHub's LFS answer echoes the installation token in body or actions.*.header.Authorization", async () => {
+		for (let mode of ["echo-basic-auth", "echo-bearer", "plaintext-href"] as const) {
+			onUpstreamLfs = headers =>
+				Response.json(
+					{
+						transfer: "basic",
+						objects: [
+							{
+								oid: OID_1,
+								size: 123,
+								actions: {
+									download: {
+										href: mode === "plaintext-href"
+											? `https://objects.github.test/a?t=${github.token}`
+											: "https://objects.github.test/a",
+										...(mode === "echo-basic-auth"
+											? { header: { Authorization: headers.authorization } }
+											: mode === "echo-bearer"
+											? { header: { authorization: `Bearer ${github.token}` } }
+											: {}),
+									},
+								},
+							},
+						],
+					},
+					{
+						status: 200,
+						headers: { "content-type": "application/vnd.git-lfs+json" },
+					},
+				);
+			try {
+				let res = await postBatch({
+					operation: "download",
+					transfers: ["basic"],
+					objects: [{ oid: OID_1, size: 123 }],
+				});
+				expect(res.status, mode).toBe(502);
+				let text = await res.text();
+				expect(text, mode).not.toContain(github.token);
+				expect(text, mode).not.toContain("objects.github.test");
+			} finally {
+				onUpstreamLfs = undefined;
+			}
 		}
 	});
 });
