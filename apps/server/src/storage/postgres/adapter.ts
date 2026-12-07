@@ -22,7 +22,7 @@ import { PostgresBackgroundJobStore } from "./jobs";
 import { PostgresExperimentStore } from "./experiments";
 import { PostgresChatAttachmentStore } from "./chat-attachments";
 import { PostgresBuildHoldStore } from "./build-holds";
-import { PostgresChatQueueStore, readChatQueue } from "./chat-queue";
+import { PostgresChatQueueStore } from "./chat-queue";
 import { PostgresImageStore } from "./images";
 import { PostgresDecisionAnswerStore } from "./decision-answers";
 import { historyRows, writeHistory } from "./decision-history";
@@ -1853,7 +1853,8 @@ export class PostgresStorage implements StorageAdapter {
 		load: (channelId, now, lean) => this.#load(channelId, now, lean),
 		transcript: (channelId, revision) => this.#transcript(channelId, revision),
 		transcriptEntries: (channelId, revision) => this.#transcriptEntries(channelId, revision),
-		catchUp: (channelId, cursor, now) => this.#catchUp(channelId, cursor, now),
+		catchUp: (channelId, cursor, now, includeChatQueue) =>
+			this.#catchUp(channelId, cursor, now, includeChatQueue),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -2895,22 +2896,30 @@ export class PostgresStorage implements StorageAdapter {
 		);
 	}
 
-	#catchUp(channelId: string, cursor: PreReadCursor, now: Date): Promise<CatchUpResult> {
+	#catchUp(
+		channelId: string,
+		cursor: PreReadCursor,
+		now: Date,
+		includeChatQueue = true,
+	): Promise<CatchUpResult> {
 		return this.#run(
 			"catch up pre-read channel",
 			() =>
 				this.#sql.begin("isolation level repeatable read read only", async transaction => {
-					let [channelRow] = await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
+					let [channelRow] = includeChatQueue
+						? await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
 				SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
 					(EXISTS (SELECT 1 FROM chat_queue WHERE channel_id = channels.id)
 						OR EXISTS (SELECT 1 FROM chat_queue_kept WHERE channel_id = channels.id)) AS "hasChatQueue"
 				FROM channels WHERE id = ${channelId}
+			`
+						: await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
+				SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
+					false AS "hasChatQueue"
+				FROM channels WHERE id = ${channelId}
 			`;
 					if (!channelRow) return { kind: "missing" };
-					let hasChatQueue = Boolean(channelRow.hasChatQueue);
-					let chatQueue = hasChatQueue && channelRow.parentChannelId === null
-						? await readChatQueue(transaction, channelId)
-						: [];
+					let hasChatQueue = includeChatQueue && Boolean(channelRow.hasChatQueue);
 					let nextSequence = integer(channelRow.nextSequence ?? 1, "channel sequence");
 					if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
 					let latestSequence = nextSequence - 1;
@@ -2933,7 +2942,7 @@ export class PostgresStorage implements StorageAdapter {
 							true,
 						);
 						if (!loaded) return { kind: "missing" };
-						return { kind: "full", loaded, hasChatQueue, chatQueue };
+						return { kind: "full", loaded, hasChatQueue };
 					};
 					if (
 						!snapMeta || snapMeta.epoch !== cursor.epoch
@@ -2951,7 +2960,6 @@ export class PostgresStorage implements StorageAdapter {
 							throughSequence: through,
 							agent: storedAgent,
 							hasChatQueue,
-							chatQueue,
 						};
 					}
 					let sidecarState = await this.#readSidecarInTx(
@@ -3001,7 +3009,6 @@ export class PostgresStorage implements StorageAdapter {
 							...(transcriptDelta ? { transcriptDelta } : {}),
 							agent: storedAgent,
 							hasChatQueue,
-							chatQueue,
 						};
 					}
 					let [snapshotRow] = await transaction<SnapshotRow[]>`
@@ -3027,7 +3034,6 @@ export class PostgresStorage implements StorageAdapter {
 						...(transcriptDelta ? { transcriptDelta } : {}),
 						agent: storedAgent,
 						hasChatQueue,
-						chatQueue,
 					};
 				}),
 		);

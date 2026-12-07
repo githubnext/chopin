@@ -43,29 +43,6 @@ function row(value: Row): ChatQueueRow {
 	};
 }
 
-/** Read all waiting Chat queue rows for one channel inside a query or transaction. */
-export async function readChatQueue(
-	sql: SQL | TransactionSQL,
-	channelId: string,
-): Promise<ChatQueueRow[]> {
-	let rows = await sql<Row[]>`
-		SELECT * FROM (
-			SELECT channel_id AS "channelId", thread, entry_id AS "entryId", user_id AS "userId",
-				handle, session_id AS "sessionId", focus, orchestrated, invoked, NULL::jsonb AS caller,
-				repository, created_at AS "createdAt"
-			FROM chat_queue
-			WHERE channel_id = ${channelId}
-			UNION ALL
-			SELECT channel_id, thread, entry_id, user_id, handle, session_id, focus, orchestrated,
-				invoked, caller, repository, created_at
-			FROM chat_queue_kept
-			WHERE channel_id = ${channelId}
-		) AS waiting
-		ORDER BY "createdAt", "entryId"
-	`;
-	return rows.map(row);
-}
-
 export class PostgresChatQueueStore implements ChatQueueStore {
 	constructor(
 		private sql: SQL,
@@ -151,7 +128,24 @@ export class PostgresChatQueueStore implements ChatQueueStore {
 	}
 
 	list(channelId: string) {
-		return this.run("read the messages waiting in line", () => readChatQueue(this.sql, channelId));
+		return this.run("read the messages waiting in line", async () => {
+			let rows = await this.sql<Row[]>`
+				SELECT * FROM (
+					SELECT channel_id AS "channelId", thread, entry_id AS "entryId", user_id AS "userId",
+						handle, session_id AS "sessionId", focus, orchestrated, invoked, NULL::jsonb AS caller,
+						repository, created_at AS "createdAt"
+					FROM chat_queue
+					WHERE channel_id = ${channelId}
+					UNION ALL
+					SELECT channel_id, thread, entry_id, user_id, handle, session_id, focus, orchestrated,
+						invoked, caller, repository, created_at
+					FROM chat_queue_kept
+					WHERE channel_id = ${channelId}
+				) AS waiting
+				ORDER BY "createdAt", "entryId"
+			`;
+			return rows.map(row);
+		});
 	}
 
 	channels() {

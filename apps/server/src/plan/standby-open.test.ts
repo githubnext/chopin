@@ -300,20 +300,55 @@ describe("standby pre-read and takeover catch-up", () => {
 		};
 		await context.storage.chatQueue.put(context.lease, queuedRow);
 
-		let queueLists = spyOn(context.storage.chatQueue, "list");
-		let reopened = await Service.open(
+		// Standby refresh passes includeChatQueue=false and does not read waiting Chat queue rows.
+		let refreshFlags: Array<boolean | undefined> = [];
+		let origCatchUp = context.storage.collaboration.catchUp.bind(context.storage.collaboration);
+		let catchUpSpy = spyOn(context.storage.collaboration, "catchUp").mockImplementation(
+			async (channelId, cursor, now, includeChatQueue) => {
+				refreshFlags.push(includeChatQueue);
+				let res = await origCatchUp(channelId, cursor, now, includeChatQueue);
+				if (includeChatQueue === false && res.kind !== "missing") {
+					expect(res.hasChatQueue).toBe(false);
+				}
+				return res;
+			},
+		);
+		preRead = await Service.refreshStandby(preRead!, context.storage, context.now);
+		expect(preRead).toBeDefined();
+		expect(refreshFlags).toEqual([false]);
+		catchUpSpy.mockRestore();
+
+		// On takeover, ready(plan) fires immediately without waiting on a held chatQueue.list() read,
+		// and once the queue read resolves, the queued message is restored.
+		let holdQueue = Promise.withResolvers<void>();
+		let queueStarted = Promise.withResolvers<void>();
+		let origList = context.storage.chatQueue.list.bind(context.storage.chatQueue);
+		let listSpy = spyOn(context.storage.chatQueue, "list").mockImplementation(async channelId => {
+			queueStarted.resolve();
+			await holdQueue.promise;
+			return origList(channelId);
+		});
+		let readyCalled = Promise.withResolvers<void>();
+		let opening = Service.open(
 			context.channel.id,
 			context.backend,
 			context.server,
-			undefined,
+			() => readyCalled.resolve(),
 			preRead,
 		);
 		try {
-			expect(reopened.chat.queue.map(item => item.entry)).toEqual(["m1"]);
-			expect(queueLists).toHaveBeenCalledTimes(0);
+			await queueStarted.promise;
+			await readyCalled.promise;
+			// Early answer fired while chatQueue.list() is still held.
+			holdQueue.resolve();
+			let reopened = await opening;
+			try {
+				expect(reopened.chat.queue.map(item => item.entry)).toEqual(["m1"]);
+			} finally {
+				await Service.close(reopened);
+			}
 		} finally {
-			queueLists.mockRestore();
-			await Service.close(reopened);
+			listSpy.mockRestore();
 		}
 	});
 
@@ -425,7 +460,6 @@ describe("standby pre-read and takeover catch-up", () => {
 						...(res.transcriptDelta ? { transcriptDelta: res.transcriptDelta } : {}),
 						agent: res.agent,
 						hasChatQueue: res.hasChatQueue,
-						...(res.chatQueue ? { chatQueue: res.chatQueue } : {}),
 					};
 				}
 				return res;
