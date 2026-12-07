@@ -1202,9 +1202,14 @@ const UNCERTAIN =
  * A turn armed as it started, on a client that offered `turn-reattach`: the first process applied
  * a text frame, a write it applied and a read, and the turn goes on writing on the client.
  */
-async function armed(firstOptions: Parameters<typeof startProcess>[2] = {}) {
+async function armed(
+	firstOptions: Parameters<typeof startProcess>[2] = {},
+	/** Sets the first process's hooks up before the turn starts. */
+	prepare?: (context: Chat.Room) => void,
+) {
 	let linked = await linkAuth(undefined, { persistent: true });
 	let first = await startProcess(linked, "first", firstOptions);
+	prepare?.(first.context);
 	let raw = await rawLink(first.server.url, MEMBER_TOKEN, ARMED);
 	raw.send({ type: "attach", version: 1, document: linked.channel.id });
 	await raw.next("attached");
@@ -2913,4 +2918,104 @@ describe("a remote turn a deploy handed over, taken back or not", () => {
 		await next.adopted;
 		expect(next.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ request: asked });
 	});
+});
+
+describe("a remote turn armed as it started, taken back after a kill and handed over again", () => {
+	for (let sentAgain of [0, 1]) {
+		it(`is answered each write the killed process made, never run again, when its taker restarts after its client sent ${sentAgain ? "part" : "none"} of the turn again`, async () => {
+			// Each run of a write that no revision guards, in any process.
+			let orchestrated = 0;
+			let orchestrate = (context: Chat.Room) => {
+				context.orchestrate = async () => {
+					orchestrated++;
+					return { ok: true, documents: [] } as never;
+				};
+			};
+			let a = await armed({}, orchestrate);
+			let before = a.first.plan.revision;
+			let edit = {
+				revision: before,
+				operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+			};
+			a.client.tools();
+			a.client.text("t1", "Writing");
+			a.client.call("call-edit", "edit_plan", edit);
+			let edited = await result(a.raw, "call-edit");
+			a.client.call("call-orchestrate", "orchestrate", { operation: "list" });
+			let listed = await result(a.raw, "call-orchestrate");
+			expect(orchestrated).toBe(1);
+			let applied = a.first.plan.revision;
+			await a.first.kill();
+			a.raw.socket.close();
+			await until(() => !a.first.context.chat.busy);
+			let rearmed = Promise.withResolvers<void>();
+			let next = await takeOver(a, {
+				holdWritten: hold => {
+					if (hold.sessions.some(session => session.turn?.id === a.turn && session.turn.armed)) {
+						rearmed.resolve();
+					}
+				},
+			});
+			orchestrate(next.context);
+			await next.browserReturns();
+			let raw = await resume(a, next, undefined, MEMBER_TOKEN, ARMED);
+			expect((await raw.next("resumed")).turns).toEqual([{
+				session: a.session,
+				turn: a.turn,
+				after: 0,
+			}]);
+			// Its harness took it back, and keeps it again.
+			await rearmed.promise;
+			let resent = frames(raw, a.session, a.turn, 1);
+			if (sentAgain) {
+				resent.tools();
+				resent.text("t1", "Writing");
+				resent.call("call-edit", "edit_plan", edit);
+				expect(await result(raw, "call-edit")).toEqual(edited);
+			}
+			// The process restarts before its client sent the rest of the turn again.
+			let { handed } = await cutProcess(a.linked, next);
+			expect(handed).toBe(true);
+			await until(() => !next.context.chat.busy);
+
+			let third = await takeOver({ linked: a.linked }, { name: "third" });
+			orchestrate(third.context);
+			await third.browserReturns();
+			let back = await resume(a, third, undefined, MEMBER_TOKEN, ARMED);
+			let after = resent.seq;
+			expect((await back.next("resumed")).turns).toEqual([{
+				session: a.session,
+				turn: a.turn,
+				after,
+			}]);
+			// What its client already asked for here is answered again, as a hand-over's writes are; what
+			// it hasn't asked for again, only once it does.
+			await taken(back, a.session);
+			let answered = back.messages.filter(message => message.type === "host-tool-result");
+			expect(answered.map(message => message.toolCallId)).toEqual(sentAgain ? ["call-edit"] : []);
+			back.messages.splice(0);
+			let client = frames(back, a.session, a.turn, after + 1);
+			if (!sentAgain) {
+				client.tools();
+				client.text("t1", "Writing");
+				client.call("call-edit", "edit_plan", edit);
+				expect(await result(back, "call-edit")).toEqual(edited);
+			}
+			client.call("call-orchestrate", "orchestrate", { operation: "list" });
+			expect(await result(back, "call-orchestrate")).toEqual(listed);
+			client.text("t1", " done.");
+			client.finish();
+			client.end();
+			await third.adopted;
+			await until(() => !third.context.chat.busy);
+			// Each write answered once more at most, and none run again.
+			expect(back.messages.filter(message => message.type === "host-tool-result")).toEqual([]);
+			expect(orchestrated).toBe(1);
+			expect(third.plan.revision).toBe(applied);
+			expect(Plan.source(third.plan).match(/Applied once\./g)).toHaveLength(1);
+			expect(said(third.context).filter(text => text.includes("Writing"))).toEqual([
+				"Writing done.",
+			]);
+		});
+	}
 });

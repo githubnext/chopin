@@ -1685,6 +1685,14 @@ export type PlannerHeldTurn = {
 	 * known to have applied.
 	 */
 	pending?: string[];
+	/**
+	 * Writes in `decided` a process before this one made whose calls the turn's client has not sent
+	 * again since, by the client's id: a turn taken back to be run again from its first frame and
+	 * handed on before its client sent all of it again. The process that takes the turn answers each
+	 * from `decided` once its call comes again, never runs it again, and doesn't send its result
+	 * before.
+	 */
+	unasked?: string[];
 };
 
 /**

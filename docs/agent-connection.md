@@ -205,7 +205,7 @@ With `restart-notice`, the server sends `restarting` (`reconnectWithinMs`) befor
 
 ### A turn across a restart
 
-With `turn-handover` and `resumable-sessions`, the outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), and saves state. The client keeps the turn running across `1012`, queues frames with `seq > after`, and lists the turn in `resume.turns`. The new server replies `resumed` with `{ session, turn, after }`, replays write results, and resumes streaming.
+With `turn-handover` and `resumable-sessions`, the outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), and saves state. The client keeps the turn running across `1012`, queues frames with `seq > after`, and lists the turn in `resume.turns`. The new server replies `resumed` with `{ session, turn, after }`, replays write results, and resumes streaming. If the outgoing server had taken the turn back after a crash (see the next section), a write from before the crash that you haven't sent again yet isn't replayed: the new server answers it when you send its call again, and never runs it a second time.
 
 ### A turn when the server stops without warning
 
