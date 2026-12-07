@@ -16,8 +16,18 @@ pub enum Request {
 	/// Give the session of `agent` a network compartment of its own, whose only way out is a relay
 	/// to the owner's proxy on `proxy_port`, which opens each connection with `secret`; and, given
 	/// its `share`, a job that holds every process of the session to it; `kind` says what the launch
-	/// is, for a pool that shares one budget.
-	Attach { agent: String, app_id: String, proxy_port: u16, secret: String, share: Option<Share>, kind: Option<Kind> },
+	/// is, for a pool that shares one budget. With `end_with_owner`, the launch ends with the process that asked for
+	/// it, the helper's pipe client (never a process a request names): its account's every process is ended, and the
+	/// session detached, when that process exits, or when the helper starts again.
+	Attach {
+		agent: String,
+		app_id: String,
+		proxy_port: u16,
+		secret: String,
+		share: Option<Share>,
+		kind: Option<Kind>,
+		end_with_owner: bool,
+	},
 	/// Take the compartment back from the session of `agent`, and delete it.
 	Detach { agent: String },
 	/// Before the session of `agent` signs in, make it a member of `group`, the local group of one
@@ -54,6 +64,8 @@ struct Wire {
 	kind: Option<String>,
 	#[serde(rename = "sharedBudget")]
 	shared_budget: Option<bool>,
+	#[serde(rename = "endWithOwner")]
+	end_with_owner: Option<bool>,
 }
 
 /// The helper's answer: `ok`, with what was asked for, or a refusal with a code and words.
@@ -68,6 +80,9 @@ pub enum Response {
 		job: Option<String>,
 		#[serde(skip_serializing_if = "Option::is_none")]
 		launcher: Option<String>,
+		/// Whether the launch ends with the process that attached it (`Request::Attach`'s `end_with_owner`).
+		#[serde(rename = "endWithOwner", skip_serializing_if = "std::ops::Not::not")]
+		end_with_owner: bool,
 	},
 	/// What the pool's launches commit together now, in bytes, and how many there are; and whether
 	/// the helper holds them to one shared budget, as asked.
@@ -93,6 +108,10 @@ pub enum Response {
 		records: usize,
 		leaving: Vec<Leaving>,
 		ended: Vec<Ended>,
+		/// That this helper ends a launch attached with `endWithOwner` when the process that attached it exits: a
+		/// launcher asks this once at its start.
+		#[serde(rename = "endWithOwner")]
+		end_with_owner: bool,
 	},
 	Done {
 		ok: bool,
@@ -189,6 +208,7 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			("cpus", wire.cpus.is_some()),
 			("kind", wire.kind.is_some()),
 			("sharedBudget", wire.shared_budget.is_some()),
+			("endWithOwner", wire.end_with_owner.is_some()),
 		];
 		match given.iter().find(|(name, set)| *set && !allowed.contains(name)) {
 			Some((name, _)) => Err(malformed(&format!("{name} doesn't belong in this request."))),
@@ -210,7 +230,7 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 	};
 	match wire.op.as_str() {
 		"attach" => {
-			none_but(&["agentUserName", "appId", "proxyPort", "secret", "memoryMib", "cpus", "kind"])?;
+			none_but(&["agentUserName", "appId", "proxyPort", "secret", "memoryMib", "cpus", "kind", "endWithOwner"])?;
 			let agent = agent()?;
 			let app_id = match &wire.app_id {
 				Some(id) if chopin_app_id(id) => id.clone(),
@@ -238,7 +258,8 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 					None => return Err(malformed("kind isn't planner or build.")),
 				},
 			};
-			Ok(Request::Attach { agent, app_id, proxy_port, secret, share, kind })
+			let end_with_owner = wire.end_with_owner.unwrap_or(false);
+			Ok(Request::Attach { agent, app_id, proxy_port, secret, share, kind, end_with_owner })
 		}
 		"join" => {
 			none_but(&["agentUserName", "appId", "group"])?;
@@ -307,8 +328,17 @@ mod tests {
 				secret: SECRET.into(),
 				share: None,
 				kind: None,
+				end_with_owner: false,
 			})
 		);
+		let owned = format!(
+			r#"{{"op":"attach","agentUserName":"E3-M6","appId":"chopin-0a1b2c3d","proxyPort":53129,"secret":"{SECRET}","endWithOwner":true}}"#
+		);
+		assert!(matches!(parse(&owned), Ok(Request::Attach { end_with_owner: true, .. })));
+		// Only an attach may ask it; and it is a flag, never a process: no field names one.
+		assert!(parse(r#"{"op":"detach","agentUserName":"E3-M6","endWithOwner":true}"#).is_err());
+		assert!(parse(&owned.replace(r#""endWithOwner":true"#, r#""endWithOwner":1234"#)).is_err());
+		assert!(parse(&owned.replace(r#""endWithOwner":true"#, r#""ownerPid":1234"#)).is_err());
 		for bad in [
 			r#""agentUserName":"e3-m6""#,
 			r#""agentUserName":"E3M6""#,
@@ -469,15 +499,20 @@ mod tests {
 	fn answers_are_one_json_object() {
 		let said = |r: Response| serde_json::to_string(&r).unwrap();
 		assert_eq!(
-			said(Response::Attached { ok: true, compartment: 7, job: None, launcher: None }),
+			said(Response::Attached { ok: true, compartment: 7, job: None, launcher: None, end_with_owner: false }),
 			r#"{"ok":true,"compartment":7}"#
+		);
+		assert_eq!(
+			said(Response::Attached { ok: true, compartment: 7, job: None, launcher: None, end_with_owner: true }),
+			r#"{"ok":true,"compartment":7,"endWithOwner":true}"#
 		);
 		assert_eq!(
 			said(Response::Attached {
 				ok: true,
 				compartment: 7,
 				job: Some("Global\\chopin-launch-0".into()),
-				launcher: Some("C:\\h.exe".into())
+				launcher: Some("C:\\h.exe".into()),
+				end_with_owner: false,
 			}),
 			r#"{"ok":true,"compartment":7,"job":"Global\\chopin-launch-0","launcher":"C:\\h.exe"}"#
 		);
@@ -497,12 +532,13 @@ mod tests {
 				version: "1",
 				records: 1,
 				leaving: Vec::new(),
-				ended: vec![ended(None), ended(Some("out-of-memory"))]
+				ended: vec![ended(None), ended(Some("out-of-memory"))],
+				end_with_owner: true,
 			}),
 			concat!(
 				r#"{"ok":true,"version":"1","records":1,"leaving":[],"ended":["#,
 				r#"{"agentUserName":"E3-M6","reason":"Stopped."},"#,
-				r#"{"agentUserName":"E3-M6","reason":"Stopped.","code":"out-of-memory"}]}"#
+				r#"{"agentUserName":"E3-M6","reason":"Stopped.","code":"out-of-memory"}],"endWithOwner":true}"#
 			)
 		);
 		assert_eq!(said(Response::refused("not-yours", "No.")), r#"{"ok":false,"code":"not-yours","message":"No."}"#);
