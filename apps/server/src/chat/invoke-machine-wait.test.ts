@@ -10,10 +10,11 @@ import { expect, jest, setSystemTime, test } from "bun:test";
 import { refusal } from "@chopin/protocol/reasons";
 
 import * as Chat from "./service";
-import { harness, installJobCleanup, reopened, until } from "./job.test-fixtures";
+import { harness, installJobCleanup, member, reopened, until } from "./job.test-fixtures";
 
 import type { Chat as Wire } from "@chopin/protocol";
 import type { KeptCaller } from "./service";
+import type { Socket } from "../wire";
 
 installJobCleanup();
 
@@ -402,4 +403,30 @@ test("a release from before kept instructions, which reads no kept row, finds it
 	let restored = Chat.restore(structuredClone(h.chat.entries), false, rows);
 	expect(restored.queue).toEqual([]);
 	expect(restored.entries.find(entry => entry.id === "e1")?.queued?.position).toBeUndefined();
+});
+
+test("after a restart with nothing asked for a machine, a person's message ahead of a kept instruction whose caller can't be told about ends alone; the kept one is held, not ended", async () => {
+	let h = harness();
+	starting(h);
+	h.context.callerStands = async () => true;
+	// Bo's own Chat message waits for the machine, and Ana's kept instruction behind it.
+	let bo = member("@chopin review it");
+	await Chat.send(
+		h.context,
+		{ data: { handle: "bo", principalId: "U_bo" }, send() {} } as unknown as Socket,
+		bo,
+	);
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	await Bun.sleep(10);
+	expect(h.chat.queue.map(item => item.entry)).toEqual([bo.requestId, "e1"]);
+	// The next process: no runner was recovered, nothing asked, and Ana's login isn't open there.
+	let next = await reopened(h);
+	next.context.callerStands = async () => undefined;
+	next.context.plannerNotAttached = async () => refusal("no-machine");
+	next.context.askForWaiting = async () => "unknown";
+	Chat.resume(next.context);
+	await until(() => entryOf(next, "e1").queued?.held === true && !next.chat.starting);
+	expect(next.chat.queue.map(item => item.entry)).toEqual(["e1"]);
+	expect(next.chat.entries.filter(entry => entry.turnFailure).map(entry => entry.turnFailure))
+		.toEqual([expect.objectContaining({ code: "machine-didnt-start", request: bo.requestId })]);
 });
