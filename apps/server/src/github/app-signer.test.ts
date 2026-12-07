@@ -247,6 +247,33 @@ describe("a launch's installation token", () => {
 		}
 	});
 
+	it("for mcp launches hands nobody a shared token that came back too late to share, minting one now instead", async () => {
+		let given = github();
+		let writeToken = given.app.writeToken;
+		let first = true;
+		given.app.writeToken = async (installation, repository, permissions) => {
+			let token = await writeToken(installation, repository, permissions);
+			// GitHub answered at once, and its answer arrived after a 56-minute suspend.
+			if (first) given.clock.now += 56 * 60_000;
+			first = false;
+			return token;
+		};
+		let signs = signer(given);
+		let asked = { pull_requests: "write", metadata: "read" } as const;
+		let tokens = await Promise.all([
+			signs.mint({ kind: "mcp", repository: SCORE }, asked),
+			signs.mint({ kind: "mcp", repository: SCORE }, asked),
+		]);
+		expect(tokens.map(token => token.token)).toEqual(["ghs_2", "ghs_2"]);
+		// The one minted in its place is shared from then on, until five minutes before it expires.
+		given.clock.steady += 54 * 60_000;
+		given.clock.now += 54 * 60_000;
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_2");
+		given.clock.steady += 2 * 60_000;
+		given.clock.now += 2 * 60_000;
+		expect((await signs.mint({ kind: "mcp", repository: SCORE }, asked)).token).toBe("ghs_3");
+	});
+
 	it("for a git launch is minted anew each time: the git proxy keeps its own, and asks again once GitHub stops taking one", async () => {
 		let given = github();
 		let signs = signer(given);

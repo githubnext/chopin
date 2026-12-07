@@ -98,6 +98,12 @@ export type SignerApp = Pick<GitHubApp, "installation" | "repositoryNumber" | "w
  */
 const FRESH_MS = 5 * 60_000;
 
+/**
+ * A token shared among launches: when it was asked for, on both clocks, and how long after that it
+ * is shared, once GitHub has answered.
+ */
+type HeldToken = { asked: TwoClockMoment; lasts: number; token: Promise<InstallationToken> };
+
 function canonical(permissions: AppPermissions): string {
 	return JSON.stringify(Object.entries(permissions).sort(([a], [b]) => (a < b ? -1 : 1)));
 }
@@ -115,10 +121,7 @@ export class AppSigner {
 	 * its own for each person and revokes one whose launch ended, and a token GitHub stopped taking is
 	 * asked for anew. Nor is one a machine is handed: its launch's end revokes it.
 	 */
-	readonly #held = new Map<
-		string,
-		{ asked: TwoClockMoment; lasts: number; token: Promise<InstallationToken> }
-	>();
+	readonly #held = new Map<string, HeldToken>();
 
 	constructor(deps: {
 		app: SignerApp;
@@ -175,20 +178,34 @@ export class AppSigner {
 		if (known) return known.token;
 		// Taken before it is asked for: GitHub's expiry is counted from no later than that.
 		let asked = new TwoClockMoment(this.#clock, this.#monotonic);
-		let entry = {
+		let entry: HeldToken = {
 			asked,
 			lasts: Number.POSITIVE_INFINITY,
-			token: this.#mint(repository, permissions),
+			token: this.#mint(repository, permissions).then(async token => {
+				let lasts = token.expiresAt - asked.wall - FRESH_MS;
+				if (asked.left(lasts) > 0) {
+					if (this.#held.get(key) === entry) entry.lasts = lasts;
+					return token;
+				}
+				// It came back too late to share, as across a suspend while it was asked for: none of
+				// those waiting for it gets it. One asked for now is theirs instead, and is shared, dated
+				// from this second asking; should that come back too late as well, nobody shares it.
+				let again = new TwoClockMoment(this.#clock, this.#monotonic);
+				let fresh = await this.#mint(repository, permissions);
+				let left = fresh.expiresAt - again.wall - FRESH_MS;
+				if (this.#held.get(key) === entry) {
+					if (again.left(left) > 0) {
+						entry.asked = again;
+						entry.lasts = left;
+					} else this.#held.delete(key);
+				}
+				return fresh;
+			}),
 		};
 		this.#held.set(key, entry);
-		entry.token.then(
-			token => {
-				if (this.#held.get(key) === entry) entry.lasts = token.expiresAt - asked.wall - FRESH_MS;
-			},
-			() => {
-				if (this.#held.get(key) === entry) this.#held.delete(key);
-			},
-		);
+		entry.token.catch(() => {
+			if (this.#held.get(key) === entry) this.#held.delete(key);
+		});
 		return entry.token;
 	}
 
