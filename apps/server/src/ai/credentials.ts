@@ -2169,12 +2169,16 @@ export class AiCredentials {
 		let current = await this.#record(record.userId, record.provider);
 		if (!current || connection(current) !== identity || current.rejectedAt) return;
 		let unsaved = this.#unsaved.get(identity);
-		// Held for Key Vault, the pair stays the very one its hold stores; a use renews it meanwhile
-		// rather than sending the refused token (`#signedIn` with `renew`).
-		if (unsaved?.holding) return;
 		let tokens = unsaved?.tokens ?? await this.#tokens(current);
 		if (!tokens || tokens.access !== refused || !this.#current(tokens)) return;
 		let due = { ...tokens, expires: 0 };
+		// Held for Key Vault: made due in place, so its hold stores that very pair, due, once Key Vault
+		// seals it again, and no use sends the refused token meanwhile.
+		if (unsaved?.holding) {
+			unsaved.tokens = due;
+			this.#pairs++;
+			return;
+		}
 		// The same pair, only made due: a renewal's pair storage hasn't taken yet keeps its custody
 		// record and its place under the hold's bound.
 		let pending: UnsavedTokens = {
@@ -2419,6 +2423,9 @@ export class AiCredentials {
 			);
 		} catch (err) {
 			if (!(err instanceof CredentialKeyUnavailable)) throw err;
+			// Only what a provider gave is held: a stored pair only made due is still stored as it was,
+			// and kept to save again with the connection's next use.
+			if (!pending.attempt) return "kept";
 			if (!pending.holding) {
 				pending.holding = true;
 				void this.#held.hold({

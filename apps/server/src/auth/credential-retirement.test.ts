@@ -377,6 +377,7 @@ describe("a sign-in's grant, while its form is retired", () => {
 		});
 		let unstored = (await sessions.signingIn())!;
 		await sessions.signInLost(unstored, { grant: github.grant("elsewhere") });
+		await sessions.revocations();
 		expect(github.revoked).toEqual(["ghu_elsewhere"]);
 		// GitHub failed, or couldn't be reached: it may have given a grant nobody has.
 		let failed = (await sessions.signingIn())!;
