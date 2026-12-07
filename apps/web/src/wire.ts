@@ -659,7 +659,7 @@ export class Wire {
 			try {
 				listener(frame as never);
 			} catch (err) {
-				console.error(`[wire] ${frame.kind} listener failed:`, err);
+				console.error("[wire] %s listener failed:", frame.kind, err);
 			}
 		}
 		if (frame.kind === "session:deleted") {

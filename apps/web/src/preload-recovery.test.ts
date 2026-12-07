@@ -143,11 +143,24 @@ describe("entryOf", () => {
 		);
 	});
 
+	it("matches script tags and module/src attributes case-insensitively while preserving src case", () => {
+		expect(
+			entryOf(
+				'<SCRIPT TYPE="MODULE" SRC="/assets/Index-CS81MqW4.js"></SCRIPT>',
+			),
+		).toBe("/assets/Index-CS81MqW4.js");
+		expect(
+			entryOf('<Script Src="/assets/App-AbCd.js" Type="Module"></Script>'),
+		).toBe("/assets/App-AbCd.js");
+	});
+
 	it("is undefined for a page that loads none, such as an error page", () => {
 		expect(entryOf("")).toBeUndefined();
 		expect(entryOf("<html><body>Bad gateway</body></html>")).toBeUndefined();
 		expect(entryOf('<script src="/a.js"></script><script type="module">run()</script>'))
 			.toBeUndefined();
+		expect(entryOf('<script data-type="module" src="/a.js"></script>')).toBeUndefined();
+		expect(entryOf('<script type="module" data-src="/a.js"></script>')).toBeUndefined();
 	});
 });
 

@@ -192,6 +192,15 @@ describe("instance admission", () => {
 		expect(boundary.invalidated).toEqual(["token"]);
 		expect(boundary.userCalls).toHaveLength(3);
 
+		// Distinct tokens keep isolated cache entries when one is invalidated.
+		await admission.user("token-a");
+		await admission.user("token-b");
+		admission.invalidate("token-a");
+		await admission.user("token-b");
+		await admission.user("token-a");
+		expect(boundary.userCalls.filter(value => value === "token-b")).toHaveLength(1);
+		expect(boundary.userCalls.filter(value => value === "token-a")).toHaveLength(2);
+
 		boundary.userFailure = new GitHubError("temporary", 502);
 		await expect(admission.user("failing")).rejects.toMatchObject({ status: 503 });
 		await expect(admission.user("failing")).rejects.toMatchObject({ status: 503 });
