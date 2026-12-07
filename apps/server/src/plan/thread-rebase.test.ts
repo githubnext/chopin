@@ -13,6 +13,7 @@ import * as Room from "./room";
 import * as Service from "./service";
 import { openPlan, seedOpenThread } from "../testing/plan";
 
+import type { EditorState } from "lexical";
 import type { Socket } from "../wire";
 
 /** A deterministic stream of numbers in [0, 1), so a failing seed can be run again. */
@@ -82,16 +83,19 @@ async function typing(paragraphs: number) {
 }
 
 /**
- * The threads as a commit leaves `threads` after a batch by "mona" when it brings every one of them
- * forward onto `plan`'s document, `blocks` being the digests of the blocks before the batch.
+ * The threads as a commit leaves `threads` after a batch by "mona" from the editor state `before`
+ * when it brings every one of them forward onto `plan`'s document, `blocks` being the digests of the
+ * blocks before the batch.
  */
 function rebasedWhole(
 	plan: Service.Plan,
 	threads: Map<string, Comments.Record>,
+	before: EditorState,
 	blocks: ReadonlySet<string>,
 ) {
 	let copy = { ...plan, threads: new Map(threads) } as Service.Plan;
-	Comments.rebase(copy);
+	// A copy no batch has brought forward before: every thread is brought forward.
+	Comments.rebase(copy, { before, changed: new Set() });
 	Comments.settle(copy, threads, "mona", blocks);
 	return Object.fromEntries(copy.threads);
 }
@@ -181,11 +185,12 @@ describe("bringing threads forward after typing", () => {
 						await Room.settle();
 					}
 					let blocks = new Set(Room.digests(plan.document));
+					let state = plan.document.editor.getEditorState();
 					await type(Math.floor(next() * 12), `w${step}`, next() < 0.4);
 					expect({ seed, step, threads: Object.fromEntries(plan.threads) }).toEqual({
 						seed,
 						step,
-						threads: rebasedWhole(plan, before, blocks),
+						threads: rebasedWhole(plan, before, state, blocks),
 					});
 				}
 			} finally {

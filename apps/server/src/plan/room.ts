@@ -1859,6 +1859,34 @@ function whole(text: string, passage: Passage, start: number, end: number): numb
 }
 
 /**
+ * Where a passage's words are now, when the edit from `before` only moved them.
+ *
+ * Text typed just before them can merge their node with a new one, writing every word again, so
+ * their positions come back short or empty though nothing was taken out. The run as it read before and as it
+ * reads now end the same way: words that lay wholly in that shared end read as they did, moved by
+ * what the edit added or took before them.
+ */
+function shifted(
+	before: EditorState,
+	nodes: LexicalNode[],
+	text: string,
+	passage: Passage,
+): number | undefined {
+	let old: string | undefined;
+	before.read(() => {
+		let earlier = nodes.map(node => $getNodeByKey(node.getKey()));
+		if (earlier.every(node => node !== null)) old = runOf(earlier as LexicalNode[]).text;
+	});
+	if (old === undefined) return undefined;
+	let { offset, length } = passage;
+	let tail = 0;
+	let most = Math.min(old.length, text.length);
+	while (tail < most && old[old.length - 1 - tail] === text[text.length - 1 - tail]) tail++;
+	if (offset < old.length - tail || offset + length > old.length) return undefined;
+	return offset + text.length - old.length;
+}
+
+/**
  * Bring a passage forward onto the document as it is now.
  *
  * Same ladder as an anchor, one level finer. The blocks are rebased first,
@@ -1868,8 +1896,11 @@ function whole(text: string, passage: Passage, start: number, end: number): numb
  * re-derived by finding the quote. Anything left over is marked drifted and
  * kept: a comment pointing at the wrong sentence is worse than one admitting
  * its sentence is gone, and the thread is still worth reading either way.
+ *
+ * `before`: the editor state the edit since the passage was last brought forward started from,
+ * where it is known, so words the edit only moved are found where it moved them (`shifted`).
  */
-export function rebasePassage(target: Document, passage: Passage): Passage {
+export function rebasePassage(target: Document, passage: Passage, before?: EditorState): Passage {
 	let resolvable = !passage.drifted && passage.blocks[0]?.epoch === target.epoch;
 	let blocks = rebase(target, passage.blocks);
 	let nodes = blocks.some(block => block.orphaned) ? undefined : runNodes(target, blocks);
@@ -1888,7 +1919,10 @@ export function rebasePassage(target: Document, passage: Passage): Passage {
 		if (from !== undefined && to !== undefined) {
 			let start = Math.min(from, to);
 			let end = Math.max(from, to);
-			let kept = end - start < passage.length ? whole(run.text, passage, start, end) : undefined;
+			let kept = end - start < passage.length
+				? whole(run.text, passage, start, end)
+					?? (before ? shifted(before, nodes, run.text, passage) : undefined)
+				: undefined;
 			try {
 				return kept === undefined
 					? cut(target, blocks, run, start, end)

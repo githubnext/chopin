@@ -223,7 +223,7 @@ export function rebase(
 
 		let next: Record = {
 			...record,
-			passage: room.rebasePassage(plan.document, record.passage),
+			passage: room.rebasePassage(plan.document, record.passage, edit?.before),
 		};
 
 		if (record.result) {

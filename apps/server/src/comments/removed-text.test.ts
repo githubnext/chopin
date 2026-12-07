@@ -219,6 +219,23 @@ function append(browser: Document, text: string): void {
 	}, { discrete: true });
 }
 
+/**
+ * Put `text` before the text node that holds `find`, as a node of its own: Lexical merges the two,
+ * writing the words that were there again into one node.
+ */
+function prefix(browser: Document, find: string, text: string): void {
+	browser.editor.update(() => {
+		for (let block of $getRoot().getChildren()) {
+			if (!$isElementNode(block)) continue;
+			let leaf = block.getAllTextNodes().find(node => node.getTextContent().includes(find));
+			if (!leaf) continue;
+			leaf.insertBefore($createTextNode(text));
+			return;
+		}
+		throw new Error(`no "${find}" in the document`);
+	}, { discrete: true });
+}
+
 function undone(undo: UndoManager): () => void {
 	return () => {
 		undo.undo();
@@ -449,6 +466,33 @@ describe("a thread whose words stay put while their spans change", () => {
 		);
 		expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toEqual([]);
 		expect(broadcasts.filter(frame => frame.kind === "comment:reopened")).toEqual([]);
+	});
+
+	for (let quote of ["The renderer", QUOTE]) {
+		it(`stays open when text put before "${quote}" is merged into its node`, async () => {
+			let { plan, broadcasts, id, browser, bo } = await commented(SOURCE, quote);
+
+			await send(plan, bo, browser, () => prefix(browser, quote, "Now "));
+
+			expect(Service.source(plan)).toContain("Now The renderer caches tiles for 60 seconds.");
+			expect(plan.threads.get(id)!.status).toBe("open");
+			expect(subjectOf(plan, id)).toEqual(
+				expect.objectContaining({ quote, length: quote.length }),
+			);
+			expect(broadcasts.filter(frame => frame.kind === "comment:resolved")).toEqual([]);
+		});
+	}
+
+	it("is still removed when text put before the words it marks merges with them rewritten", async () => {
+		let { plan, id, browser, bo } = await commented(SOURCE, "The renderer");
+
+		await send(plan, bo, browser, () => {
+			prefix(browser, "The renderer", "Now ");
+			cut(browser, "The renderer", "A cache");
+		});
+
+		expect(Service.source(plan)).toContain("Now A cache caches tiles");
+		expect(plan.threads.get(id)!.status).toBe("resolved");
 	});
 
 	it("is still removed when the words it marks go and the same words follow", async () => {
