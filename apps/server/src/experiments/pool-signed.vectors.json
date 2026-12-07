@@ -240,6 +240,65 @@
 				"payload": "eyJiYXNlSWQiOiJidWlsZGVyLWltYWdlLTEiLCJkaWdlc3QiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0IiwiZW52aXJvbm1lbnQiOiJlbnYtMSIsImV4cGlyZXNBdCI6MTgzMzMxODAwMDAwMCwib3MiOiJsaW51eCIsInBvc2l0aW9uIjoyLCJwdXJwb3NlIjoiYmFzZSIsInJlcG9zaXRvcnkiOiJvY3RvL3JlcG8ifQ",
 				"signature": "j7dDMFO_RXhhtvugFEt6h6W3bJOA8ZMHbaeSa-kgIjlspsRn9dx6mmYrjtplO3sV3Hv6d29cwkRTm15yDSX5AQ"
 			}
+		},
+		{
+			"note": "a record to attach a saved image made from a base with a guest base, which it carries",
+			"purpose": "record",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"document": "doc-1",
+				"generation": 3,
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"helperKeyId": "1a2b3c4d5e6f7a8b",
+				"guestBase": "abababababababababababababababababababababababababababababababab"
+			},
+			"canonicalPayload": "{\"digest\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\",\"document\":\"doc-1\",\"expiresAt\":1798761600000,\"generation\":3,\"guestBase\":\"abababababababababababababababababababababababababababababababab\",\"helperKeyId\":\"1a2b3c4d5e6f7a8b\",\"purpose\":\"record\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiZ3Vlc3RCYXNlIjoiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYiIsImhlbHBlcktleUlkIjoiMWEyYjNjNGQ1ZTZmN2E4YiIsInB1cnBvc2UiOiJyZWNvcmQifQ",
+				"signature": "1LRes7xv6mTIB-Oo1nE5srTxnrMI0OcwOT847qpBDHcJn9S5m82CKCx-OkQ-CuHiN9d6A5Rm5GaEf9E5DBFLAQ"
+			},
+			"attachDisk": "accepted"
+		},
+		{
+			"note": "a record to attach a saved image made from a base with no guest base, which leaves it out",
+			"purpose": "record",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"document": "doc-1",
+				"generation": 3,
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"helperKeyId": "1a2b3c4d5e6f7a8b"
+			},
+			"canonicalPayload": "{\"digest\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\",\"document\":\"doc-1\",\"expiresAt\":1798761600000,\"generation\":3,\"helperKeyId\":\"1a2b3c4d5e6f7a8b\",\"purpose\":\"record\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiaGVscGVyS2V5SWQiOiIxYTJiM2M0ZDVlNmY3YThiIiwicHVycG9zZSI6InJlY29yZCJ9",
+				"signature": "VzUDutQkzF4Mmxt4LHjcrw7zuG68DRsDTRl2ISN7UURWqGwtUBIR1J2BjaCRUwCIiNXTajafGQAsInnzHvZACg"
+			},
+			"attachDisk": "accepted"
+		},
+		{
+			"note": "a record whose guest base isn't 64 lowercase hexadecimal characters: its signature verifies, and attach-disk refuses it as malformed",
+			"purpose": "record",
+			"expiresAt": 1798761600000,
+			"fields": {
+				"document": "doc-1",
+				"generation": 3,
+				"digest": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+				"helperKeyId": "1a2b3c4d5e6f7a8b",
+				"guestBase": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"
+			},
+			"canonicalPayload": "{\"digest\":\"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\",\"document\":\"doc-1\",\"expiresAt\":1798761600000,\"generation\":3,\"guestBase\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\",\"helperKeyId\":\"1a2b3c4d5e6f7a8b\",\"purpose\":\"record\"}",
+			"envelope": {
+				"v": 1,
+				"keyId": "b184520a24c21584",
+				"payload": "eyJkaWdlc3QiOiIwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmMGYwZjBmIiwiZG9jdW1lbnQiOiJkb2MtMSIsImV4cGlyZXNBdCI6MTc5ODc2MTYwMDAwMCwiZ2VuZXJhdGlvbiI6MywiZ3Vlc3RCYXNlIjoiQUJBQkFCQUJBQkFCQUJBQkFCQUJBQkFCQUJBQkFCQUJBQkFCQUJBQkFCQUJBQkFCQUJBQkFCQUJBQkFCQUJBQiIsImhlbHBlcktleUlkIjoiMWEyYjNjNGQ1ZTZmN2E4YiIsInB1cnBvc2UiOiJyZWNvcmQifQ",
+				"signature": "5lCP4ZGuoleJOtyrlxSYHFv-1ZjrM656vBz8eprtyTThmqEOgaZd-_45FbTlLelRwlM_dXwRHJqewfQT6D7yCQ"
+			},
+			"attachDisk": "malformed"
 		}
 	],
 	"refused": [

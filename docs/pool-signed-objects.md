@@ -161,7 +161,10 @@ test keys, published on purpose; never use them for anything else. It contains:
 - `now`: the time at which to verify;
 - `keyProof`: the domain, public key, challenge payload, and detached signature for a helper key proof;
 - `valid`: objects signed with `signingKey`, each with its fields, its canonical payload, and its envelope. Ed25519
-  signatures are deterministic, so signing the same fields gives the same envelope byte for byte;
+  signatures are deterministic, so signing the same fields gives the same envelope byte for byte. Three `record`
+  objects, those with `attachDisk`, also say how a helper's attach-disk takes their fields: `accepted`, with or
+  without `guestBase`, or `malformed`, for a `guestBase` that isn't 64 lowercase hexadecimal characters though the
+  signature verifies;
 - `refused`: envelopes that a verifier trusting `signingKey` alone refuses, each with the reason (`why`), the time
   to verify at, if it differs from `now`, and sometimes a `note` saying what's wrong with it. Some are signed by
   `signingKey` over a payload that isn't canonical JSON, isn't a JSON object, or has no integer `expiresAt`, so a

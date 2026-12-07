@@ -28,6 +28,8 @@ type Vectors = {
 		fields: Record<string, string | number>;
 		canonicalPayload: string;
 		envelope: SignedEnvelope;
+		/** How a helper's attach-disk takes a record's fields: `malformed` refuses them though the signature verifies. */
+		attachDisk?: "accepted" | "malformed";
 	}>;
 	refused: Array<{ why: string; purpose: SignedPurpose; envelope: unknown; now?: number }>;
 };
@@ -470,6 +472,21 @@ describe("the published test vectors", () => {
 				expiresAt: vector.expiresAt,
 				fields: vector.fields,
 			});
+		}
+	});
+
+	test("the records attach-disk takes carry a guest base of 64 lowercase hex characters or none, and those it refuses don't", () => {
+		let records = vectors.valid.filter(vector => vector.attachDisk !== undefined);
+		expect(records.map(vector => [vector.attachDisk, "guestBase" in vector.fields])).toEqual([
+			["accepted", true],
+			["accepted", false],
+			["malformed", true],
+		]);
+		for (let { attachDisk, fields } of records) {
+			let { guestBase } = fields;
+			let wellFormed = guestBase === undefined
+				|| (typeof guestBase === "string" && /^[0-9a-f]{64}$/.test(guestBase));
+			expect(attachDisk).toBe(wellFormed ? "accepted" : "malformed");
 		}
 	});
 
