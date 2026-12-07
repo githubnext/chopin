@@ -43,6 +43,7 @@ describe("git proxy LFS batch endpoint", () => {
 		},
 	};
 	let seenLfsRequests: Array<{ headers: Record<string, string>; body: unknown }> = [];
+	let onUpstreamLfs: (() => void) | undefined;
 
 	function mintToken(): string {
 		return tokens.mint(
@@ -72,6 +73,7 @@ describe("git proxy LFS batch endpoint", () => {
 				});
 				let body = await request.json();
 				seenLfsRequests.push({ headers, body });
+				onUpstreamLfs?.();
 				return Response.json(lfsResponse.body, {
 					status: lfsResponse.status,
 					headers: {
@@ -252,9 +254,34 @@ describe("git proxy LFS batch endpoint", () => {
 		expect(seenLfsRequests).toHaveLength(0);
 
 		// Upstream 503 propagates 503 with Retry-After.
+		let previous = lfsResponse;
 		lfsResponse = { status: 503, body: { message: "busy" }, headers: { "retry-after": "12" } };
 		let busy = await postBatch({ operation: "download", objects: [{ oid: OID_1, size: 1 }] });
 		expect(busy.status).toBe(503);
 		expect(busy.headers.get("retry-after")).toBe("12");
+		lfsResponse = previous;
+	});
+
+	it("withholds LFS download grants when launch access ends while GitHub's reply is in flight", async () => {
+		seenLfsRequests.length = 0;
+		launchLive = true;
+		onUpstreamLfs = () => {
+			launchLive = false;
+		};
+		try {
+			let res = await postBatch({
+				operation: "download",
+				transfers: ["basic"],
+				objects: [{ oid: OID_1, size: 123 }],
+			});
+			expect(seenLfsRequests).toHaveLength(1);
+			expect(res.status).toBe(403);
+			let text = await res.text();
+			expect(text).not.toContain("objects.github.test");
+			expect(text).toContain("no longer runs");
+		} finally {
+			onUpstreamLfs = undefined;
+			launchLive = true;
+		}
 	});
 });
