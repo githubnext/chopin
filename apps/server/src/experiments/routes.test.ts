@@ -1247,9 +1247,26 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 					await unlock.promise;
 				});
 				await locked.promise;
+				// How many eligibility lookups PostgreSQL holds waiting on the lock.
+				let waitingOnLock = async () => {
+					let [row] = await sql<{ waiting: number }[]>`
+						SELECT count(*)::int AS waiting FROM pg_stat_activity
+						WHERE datname = current_database() AND wait_event_type = 'Lock'
+							AND query LIKE '%FROM pool_vm_mappings%'
+					`;
+					return row!.waiting;
+				};
+				// Until PostgreSQL holds `count` lookups waiting on the lock, or 10 seconds have passed.
+				let waitedOnLock = async (count: number) => {
+					for (let deadline = Date.now() + 10_000; await waitingOnLock() !== count;) {
+						if (Date.now() > deadline) throw new Error(`no ${count} lookups waited on the lock`);
+						await Bun.sleep(10);
+					}
+				};
 				let started = Date.now();
 				let waiting = [pairChallenge(context, resourceId), pairChallenge(context, resourceId)];
-				await Bun.sleep(200);
+				// Both have their places once both wait on the lock.
+				await waitedOnLock(2);
 				expect((await pairChallenge(context, resourceId)).status).toBe(503);
 				// 8 other reads at once still find connections while both lookups wait.
 				let reads = await Promise.all(
@@ -1258,10 +1275,25 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				expect(reads.filter(read => read === undefined)).toHaveLength(8);
 				expect(Date.now() - started).toBeLessThan(1_500);
 				for (let answer of await Promise.all(waiting)) expect(answer.status).toBe(503);
-				// PostgreSQL ended both waiting queries, so a lookup is admitted again under the lock.
-				await Bun.sleep(500);
-				let again = pairChallenge(context, resourceId);
-				await Bun.sleep(200);
+				// PostgreSQL ends both waiting queries at their statement timeout, and once the server has given
+				// their places back a lookup is admitted again under the lock, where it waits. Until then one is
+				// refused at once, busy, and asked again.
+				await waitedOnLock(0);
+				let again: Promise<Response> | undefined;
+				for (let attempt = 0; !again; attempt++) {
+					expect(attempt).toBeLessThan(100);
+					let lookup = pairChallenge(context, resourceId);
+					let answered = lookup.then(() => true, () => true);
+					// Admitted, it waits on the lock; refused, it is answered at once.
+					while (!again) {
+						if (await Promise.race([answered, Bun.sleep(20).then(() => false)])) break;
+						if (await waitingOnLock() > 0) again = lookup;
+					}
+					if (!again) {
+						expect(await (await lookup).json()).toMatchObject({ error: "attestation-busy" });
+						await Bun.sleep(50);
+					}
+				}
 				unlock.resolve();
 				expect(await (await again).json()).toMatchObject({ error: "attestation-not-registered" });
 				expect(Date.now() - started).toBeLessThan(6_000);
