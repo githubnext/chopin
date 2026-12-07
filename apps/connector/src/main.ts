@@ -518,9 +518,10 @@ function poolImageArguments(parsed: ReturnType<typeof parseArgs>): PoolImage | u
 			"--guest-size takes CPUS:MEMORY_MIB in whole numbers, such as 4:8192: each guest machine's CPUs and memory in MiB.",
 		);
 	}
-	if (guest !== undefined && imageHelper === undefined) {
+	// Guest machines build the bases a host would, so they need the snapshot disk the host's would.
+	if (guest !== undefined && snapshotRoot === undefined) {
 		throw new UsageError(
-			"--guest-size needs --image-helper SOCKET: the image helper starts the guest machines.",
+			"--guest-size builds bases in guest machines under --snapshot-root DIRECTORY, and none is given.",
 		);
 	}
 	if (!snapshotRoot && !imageHelper) return undefined;
@@ -1519,7 +1520,7 @@ const HELP = [
 	"  --guest-size CPUS:MEMORY_MIB  Size of each guest virtual machine on a Linux",
 	"                                pool machine, such as 4:8192. With it,",
 	"                                repository bases are built in guest machines.",
-	"                                Requires --image-helper.",
+	"                                Requires --snapshot-root.",
 	"",
 	"Options for connect only:",
 	"  --name MACHINE_NAME           Machine label used when pairing. Default: host",
