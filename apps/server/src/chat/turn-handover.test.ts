@@ -23,7 +23,10 @@ import {
 import { connectAgent } from "@chopin/agent-link/client";
 import * as Chat from "./service";
 import * as Threads from "./threads";
-import { holdsMachineMay } from "../testing/machine-may";
+import { holdsMachineMay, storedMachineMay } from "../testing/machine-may";
+import { Machines } from "../auth/machines";
+import { MachinePlanners } from "../harness/remote/machine-planners";
+import { runnerKey } from "../experiments/runner-key";
 
 import type { Server } from "bun";
 import type { AgentHandlers, TurnContext } from "@chopin/agent-link/client";
@@ -74,6 +77,8 @@ async function startProcess(
 		saving?: () => Promise<void> | undefined;
 		/** Runs once Chat's transcript is saved, before what follows the save. */
 		saved?: () => Promise<void> | undefined;
+		/** Pool machines' Planners, which attach with a machine's credential, read with `sessions`. */
+		planners?: (sessions: Sessions) => MachinePlanners;
 	} = {},
 ) {
 	let { storage, channel, logins } = linked;
@@ -101,9 +106,15 @@ async function startProcess(
 		},
 	});
 	await attachments.restore(await storage.plannerHolds.list());
-	let server = linkServer(auth, 2_000, options.revalidateEveryMs, 60_000, undefined, undefined, {
-		attachments,
-	});
+	let server = linkServer(
+		auth,
+		2_000,
+		options.revalidateEveryMs,
+		60_000,
+		undefined,
+		options.planners?.(options.sessions ?? linked.sessions),
+		{ attachments },
+	);
 	cleanups.push(server.stop);
 	let events: Array<{ kind: string; [key: string]: unknown }> = [];
 	let publisher = {
@@ -406,6 +417,8 @@ async function takeOver(
 		holdWrite?: (hold: PlannerLinkHold) => Promise<void> | undefined;
 		/** Runs once a hold row is in the database. */
 		holdWritten?: (hold: PlannerLinkHold) => void;
+		/** Pool machines' Planners, read with the process's own sign-ins. */
+		planners?: (sessions: Sessions) => MachinePlanners;
 	} = {},
 ) {
 	let { linked } = d;
@@ -3203,4 +3216,174 @@ describe("a remote turn armed as it started, taken back after a kill and handed 
 			expect(orchestrated).toBe(1);
 		});
 	}
+});
+
+describe("a remote turn armed as it started on a pool machine's link, whose process is killed", () => {
+	it("is kept in a row bound to the machine, and taken back by the next process when the machine comes back with its credential", async () => {
+		let linked = await linkAuth(undefined, { persistent: true });
+		let { storage, auth, channel } = linked;
+		let leased = (await storage.leases.acquire("writer", "machines", 60_000))!;
+		let machines = new Machines(storage, () => new Date(), {
+			key: new Uint8Array(32).fill(7),
+			lease: () => leased,
+		});
+		let planners = (sessions: Sessions) =>
+			new MachinePlanners({
+				machines,
+				sessions,
+				storage,
+				lease: () => leased,
+				machineMay: storedMachineMay(storage.machines),
+				github: auth.github,
+				config: auth.config,
+			});
+		// A pool machine leased as the document's runner for the member, as the line leases one.
+		let { machine, token } = await machines.pairPool("member-laptop");
+		let runner = {
+			key: runnerKey(channel.id, "U_member"),
+			document: channel.id,
+			userId: "U_member",
+		};
+		expect(await storage.machines.lease(leased, machine.id, runner, new Date())).toBe(true);
+		let first = await startProcess(linked, "first", { planners });
+		let credential = await planners(linked.sessions).issue(
+			await machines.authenticate(token),
+			channel.id,
+			"U_member",
+		);
+		let raw = await rawLink(first.server.url, credential.token, ARMED);
+		raw.send({ type: "attach", version: 1, document: channel.id });
+		await raw.next("attached");
+		raw.send({ type: "resume", sessions: [] });
+		await raw.next("resumed");
+		let member = {
+			data: { handle: "member", principalId: "U_member", sessionId: linked.logins.get("member") },
+			send() {},
+		} as unknown as Socket;
+		await Chat.send(first.context, member, {
+			kind: "chat:send",
+			rid: crypto.randomUUID(),
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			text: "@chopin write it",
+			ts: 0,
+		} as never);
+		let start = await raw.next("start");
+		raw.send({ type: "started", session: start.session });
+		let turn = await raw.next("turn");
+		expect(turn.reattachWithinMs).toBe(120_000);
+		let session = start.session as string;
+		// Its row names the machine, whose credential the next process accepts, and no sign-in.
+		let row = await storage.plannerHolds.get(channel.id);
+		expect(row).toMatchObject({ machineId: machine.id, machine: "member-laptop" });
+		expect(row?.ownerSessionId).toBeUndefined();
+		expect(row?.sessions.find(held => held.id === session)?.turn).toMatchObject({
+			id: turn.turn,
+			armed: true,
+		});
+		let before = first.plan.revision;
+		let client = frames(raw, session, turn.turn, 1);
+		await write(raw, client, before);
+		let applied = first.plan.revision;
+		await first.kill();
+		raw.socket.close();
+		await until(() => !first.context.chat.busy);
+
+		let next = await takeOver({ linked }, { planners });
+		await next.browserReturns();
+		let back = await rawLink(next.server.url, credential.token, ARMED);
+		back.send({ type: "attach", version: 1, document: channel.id });
+		await back.next("attached");
+		back.send({
+			type: "resume",
+			sessions: [{ session, requests: [] }],
+			turns: [{ session, turn: turn.turn }],
+		});
+		expect((await back.next("resumed")).turns).toEqual([{ session, turn: turn.turn, after: 0 }]);
+		let again = frames(back, session, turn.turn, 1);
+		await write(back, again, before);
+		again.text("t1", " done.");
+		again.finish();
+		again.end();
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(next.plan.revision).toBe(applied);
+		expect(Plan.source(next.plan).match(/Applied once\./g)).toHaveLength(1);
+		expect(said(next.context).filter(text => text.includes("Writing"))).toEqual(["Writing done."]);
+	});
+});
+
+describe("a remote turn armed as it started, whose link drops as Chat saves its end", () => {
+	it("is kept, with what Chat needs, in the row its dropped link leaves for a question it waits on", async () => {
+		let saving: Promise<void> | undefined;
+		let entered = Promise.withResolvers<void>();
+		let a = await armed({
+			saving: () => {
+				if (!saving) return undefined;
+				entered.resolve();
+				return saving;
+			},
+		});
+		await write(a.raw, a.client, a.first.plan.revision);
+		// The Planner asks a question its session waits on.
+		a.raw.send({
+			type: "input-request",
+			request: "ask-1",
+			session: a.session,
+			input: { method: "confirm", title: "Ship?", message: "Now." },
+		});
+		await until(() => a.first.attachments.waiting(a.linked.channel.id));
+		// Chat's save of the turn's end doesn't finish before the process is killed.
+		saving = new Promise(() => {});
+		a.client.text("t1", " done.");
+		a.client.finish();
+		a.client.end();
+		await entered.promise;
+		// Its link drops meanwhile: the session is kept for its question, and the row written with it
+		// holds the turn, whose end Chat hasn't saved, with Chat's part of it.
+		a.raw.socket.close(3000, "network failed");
+		let held = async () =>
+			(await a.linked.storage.plannerHolds.get(a.linked.channel.id))?.sessions.find(session =>
+				session.id === a.session
+			);
+		await until(async () => (await held())?.waiting.includes("ask-1") === true);
+		expect((await held())?.turn).toMatchObject({
+			id: a.turn,
+			armed: true,
+			chat: { turn: { handle: "rival" }, rebuild: { documentChat: true } },
+		});
+		// Killed with Chat's save still under way, as the row is written for.
+		await a.first.kill();
+	});
+});
+
+describe("a remote turn armed as it started for a message sent from a nested document", () => {
+	it("keeps in its row which nested document its message was sent from", async () => {
+		let { linked, first, raw } = await armedLink();
+		let child = crypto.randomUUID();
+		first.context.children = {
+			resolve: async (id: string) => (id === child ? { id, title: "Rollout" } : undefined),
+		} as never;
+		await Chat.send(first.context, {
+			data: { handle: "rival", principalId: "U_rival", sessionId: linked.logins.get("rival") },
+			send() {},
+		} as unknown as Socket, {
+			kind: "chat:send",
+			rid: crypto.randomUUID(),
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			text: "@chopin tighten it",
+			focus: child,
+			ts: 0,
+		} as never);
+		let start = await raw.next("start");
+		raw.send({ type: "started", session: start.session });
+		let turn = await raw.next("turn");
+		expect(turn.reattachWithinMs).toBe(120_000);
+		let row = await linked.storage.plannerHolds.get(linked.channel.id);
+		let held = row?.sessions.find(session => session.id === start.session)?.turn;
+		expect(held?.chat).toMatchObject({
+			request: { focus: { channelId: child, title: "Rollout" } },
+		});
+	});
 });
