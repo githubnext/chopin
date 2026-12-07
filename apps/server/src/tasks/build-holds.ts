@@ -109,9 +109,11 @@ export type BuildHoldDeps = {
 	changed: (channelId: string) => void;
 	/**
 	 * Whether the Chopin login `sessionId` is still signed in: a sign-out, of it or everywhere, ends
-	 * it for good, and a later sign-in is another login, so nothing compares any clock.
+	 * it for good, and a later sign-in is another login, so nothing compares any clock. `undefined`
+	 * while that can't be told, as for a login storage keeps signed in that this process hasn't opened
+	 * yet (`Sessions.standing`): a kept request waits and is asked about again.
 	 */
-	sessionLive: (sessionId: string) => Promise<boolean>;
+	sessionLive: (sessionId: string) => Promise<boolean | undefined>;
 	/**
 	 * Whether `userId` was signed out everywhere since `asked`, a Build plan press's time on the
 	 * database's clock, with `generation` their sign-out generation read then, or while that
@@ -217,14 +219,15 @@ export function buildHolds(deps: BuildHoldDeps) {
 	/**
 	 * Whether the hold's person may still start its work: write access to the document, and their
 	 * standing as `stillSignedIn` reads it. Asked before a draft starts and again as its build is
-	 * queued (`mayQueue`).
+	 * queued (`mayQueue`). `undefined` where either can't be told now.
 	 */
 	async function mayStart(hold: BuildHold): Promise<boolean | undefined> {
-		if (!await stillSignedIn(hold)) return false;
+		let signedIn = await stillSignedIn(hold);
+		if (signedIn !== true) return signedIn;
 		let writes = await deps.writes(hold);
 		// The App can still read write access after a sign-out: the sign-in is the last thing read.
-		if (writes === true && !await stillSignedIn(hold)) return false;
-		return writes;
+		if (writes !== true) return writes;
+		return await stillSignedIn(hold);
 	}
 
 	/**
@@ -234,9 +237,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 	 * its presser was not signed out everywhere since they pressed (`asked`), a sign-out still being
 	 * finished included, so its build is never queued after one; an ordinary sign-out of a browser
 	 * leaves it be. A press kept with no time of its own, as an earlier release kept one, counts as
-	 * made before any such sign-out.
+	 * made before any such sign-out. `undefined` while whether that login is signed in can't be told.
 	 */
-	async function stillSignedIn(hold: BuildHold): Promise<boolean> {
+	async function stillSignedIn(hold: BuildHold): Promise<boolean | undefined> {
 		let asked = hold.options?.asked;
 		let since = asked === undefined ? undefined : new Date(asked);
 		let generation = since === undefined ? undefined : hold.options?.generation;
@@ -245,7 +248,9 @@ export function buildHolds(deps: BuildHoldDeps) {
 			return !await deps.signedOutEverywhere(hold.userId, since, generation);
 		}
 		let sessionId = hold.options.sessionId;
-		if (sessionId === undefined || !await deps.sessionLive(sessionId)) return false;
+		if (sessionId === undefined) return false;
+		let live = await deps.sessionLive(sessionId);
+		if (live !== true) return live;
 		// Nor signed out everywhere since it was asked for, whatever login it is kept on now.
 		return since === undefined || !deps.signedOutEverywhere
 			|| !await deps.signedOutEverywhere(hold.userId, since, generation);
@@ -253,7 +258,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 
 	/** Why the hold's person may not start its work: signed out, or no longer able to edit. */
 	async function notAllowed(hold: BuildHold): Promise<string> {
-		if (await stillSignedIn(hold)) return lostAccess(hold);
+		if (await stillSignedIn(hold) === true) return lostAccess(hold);
 		return hold.options?.signIn ? signedOut(hold) : SIGNED_OUT_AFTER_PRESS;
 	}
 
@@ -576,7 +581,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 		if (refused?.reason === "no-machine" || refused?.reason === "no-client") {
 			return { kind: "refused", refusal: refused };
 		}
-		if (input.sessionId !== undefined && !await deps.sessionLive(input.sessionId)) {
+		if (input.sessionId !== undefined && await deps.sessionLive(input.sessionId) !== true) {
 			return { kind: "signed-out" };
 		}
 		let hold = await pressHold(press);
@@ -636,7 +641,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 			}
 			// What lets it be kept is the login it was asked under: with none, or one signed out
 			// since, nothing is kept or followed.
-			let live = sessionId !== undefined && await deps.sessionLive(sessionId);
+			let live = sessionId !== undefined && await deps.sessionLive(sessionId) === true;
 			let press = (planRevision: number): BuildPress => ({
 				channelId,
 				id: crypto.randomUUID(),
@@ -705,7 +710,7 @@ export function buildHolds(deps: BuildHoldDeps) {
 			);
 			// Kept on the login it was asked under alone: a sign-out while it started leaves it unkept.
 			let wrapped = live;
-			live &&= await deps.sessionLive(sessionId!);
+			live &&= await deps.sessionLive(sessionId!) === true;
 			if (live && result.status === "drafting") {
 				followed = await follow(press(result.planRevision), draftId).catch(err => {
 					console.error("chopin: could not follow a Build's draft -", err);
