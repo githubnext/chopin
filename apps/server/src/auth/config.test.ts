@@ -13,6 +13,7 @@ function base(extra: Record<string, string> = {}) {
 			"GITHUB_APP_WEBHOOK_SECRET",
 			"GITHUB_TOOLS",
 			"GIT_RELAY",
+			"GIT_PROXY_PUSH",
 			"GITHUB_APP_ID",
 			"GITHUB_APP_PRIVATE_KEY",
 			"POOL_COPIER_SCALE_SET",
@@ -593,6 +594,61 @@ describe("GIT_PROXY_SECRET", () => {
 	test("is listed in .env.example", () => {
 		let example = readFileSync(new URL("../../../../.env.example", import.meta.url), "utf8");
 		expect(/^#?GIT_PROXY_SECRET=/m.test(example)).toBe(true);
+	});
+});
+
+describe("GIT_PROXY_PUSH", () => {
+	let key = () =>
+		(require("node:crypto") as typeof import("node:crypto")).generateKeyPairSync("rsa", {
+			modulusLength: 2048,
+		})
+			.privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+
+	test("is off by default, when empty, and when off", () => {
+		expect(loadAuth(8787, "127.0.0.1").gitProxyPush).toBeUndefined();
+		base({ GIT_PROXY_PUSH: "" });
+		expect(loadAuth(8787, "127.0.0.1").gitProxyPush).toBeUndefined();
+		base({ GIT_PROXY_PUSH: "off" });
+		expect(loadAuth(8787, "127.0.0.1").gitProxyPush).toBeUndefined();
+	});
+
+	test("on with GIT_PROXY_SECRET and the App's key enables proxy pushes", () => {
+		base({
+			GIT_PROXY_SECRET: "a".repeat(40),
+			GIT_PROXY_PUSH: "on",
+			GITHUB_APP_ID: "12345",
+			GITHUB_APP_PRIVATE_KEY: key(),
+		});
+		let auth = loadAuth(8787, "127.0.0.1");
+		expect(auth.gitProxy).toEqual({ secret: "a".repeat(40) });
+		expect(auth.gitProxyPush).toBe(true);
+	});
+
+	test("on without GIT_PROXY_SECRET or the App's key refuses startup naming what's missing", () => {
+		delete process.env.GIT_PROXY_SECRET;
+		base({ GIT_PROXY_PUSH: "on", GITHUB_APP_ID: "12345", GITHUB_APP_PRIVATE_KEY: key() });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("GIT_PROXY_PUSH=on needs GIT_PROXY_SECRET");
+
+		base({ GIT_PROXY_SECRET: "a".repeat(40), GIT_PROXY_PUSH: "on" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow(
+			"GIT_PROXY_PUSH=on needs GITHUB_APP_ID and the App's key",
+		);
+
+		delete process.env.GIT_PROXY_SECRET;
+		base({ GIT_PROXY_PUSH: "on" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow(
+			"GIT_PROXY_PUSH=on needs GIT_PROXY_SECRET and GITHUB_APP_ID and the App's key",
+		);
+	});
+
+	test("other values refuse startup", () => {
+		base({ GIT_PROXY_PUSH: "true" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("GIT_PROXY_PUSH must be on or off");
+	});
+
+	test("is listed in .env.example", () => {
+		let example = readFileSync(new URL("../../../../.env.example", import.meta.url), "utf8");
+		expect(/^#?GIT_PROXY_PUSH=/m.test(example)).toBe(true);
 	});
 });
 

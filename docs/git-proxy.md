@@ -2,7 +2,7 @@
 
 This page is for people who run a Chopin deployment. It explains what Chopin's git proxy does, how to run it beside the server, and what a git client sees when the proxy refuses a request. It doesn't cover the launch relay on pool machines, which sends a launch's git to the proxy.
 
-The proxy serves fetches (`git-upload-pack`), pushes (`git-receive-pack`) under Chopin's branch-ownership and workflow-edit policy, and read-only Git LFS batch downloads (`operation: "download"`); Git LFS uploads get `403`. Starting it advertises `gitPush: true` on `GET /api/connector/version` when the server also has its GitHub App signer configured, which switches declaring launch relays from pushing to GitHub directly to pushing through the proxy with an exchanged `APP_ORIGIN/git` token.
+The proxy serves fetches (`git-upload-pack`), pushes (`git-receive-pack`) under Chopin's branch-ownership and workflow-edit policy, and read-only Git LFS batch downloads (`operation: "download"`); Git LFS uploads get `403`. Setting `GIT_PROXY_SECRET` turns on the proxy's internal routes; setting `GIT_PROXY_PUSH=on` on the server — after the push-capable proxy is deployed and serving — advertises `gitPush: true` on `GET /api/connector/version`, which switches declaring launch relays from pushing to GitHub directly to pushing through the proxy with an exchanged `APP_ORIGIN/git` token.
 
 ## How the proxy works
 
@@ -95,6 +95,16 @@ The proxy holds the git audience's public keys and the installation tokens it fe
    ```
 
    Any `OWNER/REPO` works, because the proxy asks for the token before it reads the path's repository. The answer is `401` with the text `Chopin's git proxy needs this launch's git token.`
+
+6. Turn on proxy pushes once the push-capable proxy is running and reachable at `/git/`. Set `GIT_PROXY_PUSH=on` on Chopin's server (alongside `GIT_PROXY_SECRET` and the GitHub App's key) and restart it:
+
+   ```sh
+   GIT_PROXY_PUSH=on
+   ```
+
+   The server's startup log says `git proxy pushes: on`, and `GET /api/connector/version` includes `"gitPush": true`. New declaring launches then route fetches, pushes, and LFS downloads through `/git/<owner>/<repo>` with an exchanged `APP_ORIGIN/git` token instead of holding a full GitHub App token on the VM.
+
+   Do not set `GIT_PROXY_PUSH=on` while an older fetch-only proxy still serves `/git/`: declaring launches switch to the proxy and fail closed on pushes (`403` from the old proxy). To roll back, reverse the order: set `GIT_PROXY_PUSH=off` (or unset it) on Chopin's server and restart it first, wait for active launches to finish, and only then roll back or stop the push-capable proxy.
 
 ## Settings
 

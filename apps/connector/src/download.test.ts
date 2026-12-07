@@ -203,6 +203,7 @@ const REQUESTS = new Set([
 	"github-token.ts revokeGitHubToken",
 	"machine.ts exchangeMcpToken",
 	"machine.ts imageRequest",
+	"machine.ts machineGitToken",
 	"machine.ts metadataTakesExchange",
 	"machine.ts postResponse",
 	"machine.ts takes",

@@ -630,6 +630,7 @@ export function describe(config: Config): string {
 			: "snapshot store: off",
 		config.auth.gitProxy ? "git proxy: on" : "git proxy: off",
 		config.auth.gitRelayOff ? "git relay: off (GIT_RELAY=off)" : "git relay: on",
+		config.auth.gitProxyPush ? "git proxy pushes: on" : "git proxy pushes: off",
 	];
 	// One setting per line, so the log never needs a separator glyph.
 	return [`chopin http://${config.host}:${config.port}`, ...parts.map(part => `  ${part}`)]

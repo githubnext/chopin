@@ -177,6 +177,8 @@ async function setup(
 		poolConnectionsMax?: number;
 		/** The secret Chopin's git proxy holds (GIT_PROXY_SECRET); no git proxy unless said. */
 		gitProxy?: { secret: string };
+		/** Whether `/api/connector/version` advertises `gitPush: true` (GIT_PROXY_PUSH=on). */
+		gitProxyPush?: true;
 		/** The key that wraps snapshot keys, which turns snapshot encryption on; off unless said. */
 		snapshotKeyWrapper?: SnapshotKeyWrapper;
 	} = {},
@@ -283,6 +285,7 @@ async function setup(
 		githubTools,
 		gitRelayOff,
 		gitProxy,
+		gitProxyPush,
 		snapshotKeyWrapper,
 		...rest
 	} = extra;
@@ -301,6 +304,7 @@ async function setup(
 		...(githubTools ? { githubTools } : {}),
 		...(gitRelayOff ? { gitRelayOff } : {}),
 		...(gitProxy ? { gitProxy } : {}),
+		...(gitProxyPush ? { gitProxyPush } : {}),
 	};
 	/** Time moved on (`offset`), and a step of the wall clock alone (`stepped`). */
 	let clock = { offset: 0, stepped: 0 };
@@ -12604,6 +12608,7 @@ test("protocol 9 refuses /api/connector/github-token only for launches that decl
 
 test("GIT_RELAY=off stops /api/connector/version advertising the relay and what rides on it, so a launch asks for today's token", async () => {
 	let { app } = fakeApp(new Set(["bob"]));
+	let proxy = { secret: "a".repeat(40) };
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
 	let implementations = () =>
 		({
@@ -12612,12 +12617,26 @@ test("GIT_RELAY=off stops /api/connector/version advertising the relay and what 
 			place: async () => {},
 			connected: async () => {},
 		}) as unknown as ImplementationConnector;
-	let on = await setup(undefined, { app, githubTools: true, implementations });
+	let on = await setup(undefined, {
+		app,
+		githubTools: true,
+		gitProxy: proxy,
+		gitProxyPush: true,
+		implementations,
+	});
 	expect(await (await on.request("/api/connector/version")).json()).toMatchObject({
 		gitRelay: true,
+		gitPush: true,
 		githubTools: true,
 	});
-	let off = await setup(undefined, { app, githubTools: true, gitRelayOff: true, implementations });
+	let off = await setup(undefined, {
+		app,
+		githubTools: true,
+		gitProxy: proxy,
+		gitProxyPush: true,
+		gitRelayOff: true,
+		implementations,
+	});
 	let version = await (await off.request("/api/connector/version")).json();
 	expect(version).not.toHaveProperty("gitRelay");
 	expect(version).not.toHaveProperty("githubTools");
@@ -12638,4 +12657,33 @@ test("GIT_RELAY=off stops /api/connector/version advertising the relay and what 
 	);
 	expect(token.status).toBe(200);
 	expect((await token.json()).permissions).toMatchObject({ contents: "write" });
+});
+
+test("/api/connector/version advertises gitPush only when GIT_PROXY_PUSH=on with GIT_PROXY_SECRET and the App's key (not for a fetch-only proxy)", async () => {
+	let { app } = fakeApp(new Set(["bob"]));
+	let proxy = { secret: "a".repeat(40) };
+
+	// Configured fetch-only proxy (GIT_PROXY_SECRET set, GIT_PROXY_PUSH off): gitRelay stays on,
+	// gitPush MUST stay absent so declaring relays do not switch pushes to a fetch-only proxy.
+	let fetchOnly = await setup(undefined, { app, gitProxy: proxy });
+	let fetchOnlyVersion = await (await fetchOnly.request("/api/connector/version")).json();
+	expect(fetchOnlyVersion).toMatchObject({ gitRelay: true });
+	expect(fetchOnlyVersion).not.toHaveProperty("gitPush");
+
+	// Explicit opt-in (GIT_PROXY_PUSH=on) with GIT_PROXY_SECRET and App key: advertises gitPush.
+	let pushOn = await setup(undefined, { app, gitProxy: proxy, gitProxyPush: true });
+	expect(await (await pushOn.request("/api/connector/version")).json()).toMatchObject({
+		gitRelay: true,
+		gitPush: true,
+	});
+
+	// Missing either GIT_PROXY_SECRET or App key never advertises gitPush.
+	let noProxy = await setup(undefined, { app, gitProxyPush: true });
+	expect(await (await noProxy.request("/api/connector/version")).json()).not.toHaveProperty(
+		"gitPush",
+	);
+	let noApp = await setup(undefined, { gitProxy: proxy, gitProxyPush: true });
+	expect(await (await noApp.request("/api/connector/version")).json()).not.toHaveProperty(
+		"gitPush",
+	);
 });
