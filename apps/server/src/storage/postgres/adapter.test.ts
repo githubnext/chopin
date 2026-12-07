@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import { type AddressInfo, connect, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 
@@ -21,7 +21,34 @@ import { sidecarOpenCards } from "../../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { UNANSWERED_SIDECARS } from "../../questions/unanswered.test-fixtures";
 
-let url = process.env.TEST_DATABASE_URL;
+/**
+ * A database of this run's own on TEST_DATABASE_URL's server, dropped once the file is done. A database runs share
+ * keeps what earlier runs and other files left in it, such as a pool size an operator set or a machine's token, and
+ * these tests read the database as a fresh one, as CI gives them.
+ */
+async function runDatabase(shared: string): Promise<string> {
+	let name = `adapter_run_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+	let admin = new SQL(shared);
+	try {
+		await admin.unsafe(`CREATE DATABASE ${name}`);
+	} finally {
+		await admin.close();
+	}
+	afterAll(async () => {
+		let dropping = new SQL(shared);
+		try {
+			await dropping.unsafe(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+		} finally {
+			await dropping.close();
+		}
+	});
+	let own = new URL(shared);
+	own.pathname = `/${name}`;
+	return own.toString();
+}
+
+let shared = process.env.TEST_DATABASE_URL;
+let url = shared ? await runDatabase(shared) : undefined;
 
 function digest(source: string): string {
 	return new Bun.CryptoHasher("sha256").update(source).digest("hex");
