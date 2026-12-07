@@ -327,6 +327,8 @@ async function readExposed(
 				});
 		if (!("closed" in read)) return { read: read.read, waited };
 	}
+	// A caller gone while the read waited in the document's queue gets nothing, not a load from storage.
+	if (signal?.aborted) return { read: undefined, waited };
 	let stored = await Plan.loadStored(storage, channel.id, now);
 	return { read: stored ? exposed(channel, await Plan.readStored(stored)) : undefined, waited };
 }
@@ -1150,6 +1152,9 @@ export function hosted(
 						}
 					}
 
+					// A caller gone while the read waited in the document's queue gets nothing, not a load from
+					// storage.
+					if (caller.signal?.aborted) return undefined;
 					let stored = await Plan.loadStored(auth.storage, channel.id, auth.clock());
 					if (
 						!stored
@@ -1189,6 +1194,7 @@ export function hosted(
 				let { plan: opened, waited } = await openedPlan(channel.id, caller.signal);
 				if (caller.signal?.aborted) return undefined;
 				let read = await answer(opened);
+				if (caller.signal?.aborted) return undefined;
 				// Whoever asked may have lost access to the document while the read waited for its open.
 				if (waited && !await stillReaches(caller, channel.id)) return undefined;
 				if (caller.signal?.aborted) return undefined;

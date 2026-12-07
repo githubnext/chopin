@@ -1735,6 +1735,73 @@ describe("the hosted MCP adapter", () => {
 		}
 	});
 
+	for (let tool of ["read_implementation", "get_document"] as const) {
+		it(`${tool} loads nothing from storage once its caller went while it waited in the document's queue`, async () => {
+			let context = setup();
+			let opened = await plan(context);
+			opened.plan.creation = {
+				brief: creation.brief,
+				origin: {
+					idempotencyKey: creation.idempotencyKey,
+					fingerprint: creation.fingerprint,
+					repository: creation.repository,
+					baseBranch: creation.baseBranch,
+					baseCommit: creation.baseCommit,
+					title: "Created",
+				},
+			};
+			expect(
+				(await implementationGraphs().revise(opened.plan, {
+					planRevision: 0,
+					graphRevision: 0,
+					operations: [{ op: "add", task: claimTask }],
+				})).ok,
+			).toBe(true);
+			expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+			let adapter = hosted(context.auth, { lease: () => opened.lease });
+			let gone = new AbortController();
+			let caller = await adapter.caller(
+				new Request("https://chopin.test/mcp", {
+					headers: { authorization: "Bearer allowed" },
+					signal: gone.signal,
+				}),
+			);
+			if (!caller || !adapter.implementations || !adapter.documents) {
+				throw new Error("adapter unavailable");
+			}
+			let live = Rooms.join(
+				{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+			);
+			let open = Promise.withResolvers<Service.Plan>();
+			live.opening = open.promise;
+			// The document's queue is busy, so the read waits there once the open has finished.
+			let busy = Promise.withResolvers<void>();
+			let holding = Service.exclusive(opened.plan, () => busy.promise);
+			let ahead = opened.plan.flushing;
+			let loads = spyOn(context.storage.collaboration, "load");
+			try {
+				let reading = tool === "get_document"
+					? adapter.documents.read(caller, opened.channel.id)
+					: adapter.implementations.readImplementation(caller, opened.channel.id);
+				await Bun.sleep(10);
+				live.plan = opened.plan;
+				open.resolve(opened.plan);
+				while (opened.plan.flushing === ahead) await Bun.sleep(1);
+				// The caller goes, and the room closes, before the read reaches the document.
+				gone.abort();
+				live.plan = undefined;
+				busy.resolve();
+				await holding;
+				expect(await reading).toBeUndefined();
+				expect(loads).not.toHaveBeenCalled();
+			} finally {
+				loads.mockRestore();
+				Rooms.forget(live);
+				await Service.close(opened.plan);
+			}
+		});
+	}
+
 	it("reads a document from storage when the open it waited for failed", async () => {
 		let context = setup();
 		let opened = await plan(context);
