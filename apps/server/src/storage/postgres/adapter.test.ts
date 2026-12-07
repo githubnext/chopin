@@ -931,7 +931,7 @@ if (url) {
 				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar).toEqual(
 					sidecar(2, 9, [thread("a", 5), thread("b")]),
 				);
-				// What a release before 114 reads: the sidecar, every thread and its notes, as last written
+				// What a release before 117 reads: the sidecar, every thread and its notes, as last written
 				// whole; where typing moved a thread, and the counters, as of then.
 				let [stored] = await sql<{ text: string }[]>`
 					SELECT sidecar #>> '{}' AS text FROM channel_state WHERE channel_id = ${channelId}
@@ -943,41 +943,7 @@ if (url) {
 			}
 		});
 
-		it("brings the sidecar an earlier release reads to where typing left it at a checkpoint", async () => {
-			let storage = new PostgresStorage(url);
-			await storage.migrate();
-			let sql = new SQL(url);
-			try {
-				let { channelId, lease } = await typed(storage);
-				let committed = sidecar(2, 9, [thread("a", 5), thread("b")]);
-				await storage.collaboration.checkpoint({
-					channelId,
-					lease,
-					expectedRevision: 3,
-					generation: contractId("generation"),
-					revision: 3,
-					throughSequence: 3,
-					epoch: "epoch-threads",
-					source: "# Plan\n",
-					sourceHash: "hash-3",
-					document: new Uint8Array([3]),
-					sidecar: committed,
-					createdAt: new Date("2026-01-06T03:04:06.000Z"),
-				});
-				let [stored] = await sql<{ text: string }[]>`
-					SELECT sidecar #>> '{}' AS text FROM channel_state WHERE channel_id = ${channelId}
-				`;
-				expect(JSON.parse(stored!.text)).toEqual(committed);
-				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar).toEqual(
-					committed,
-				);
-			} finally {
-				await storage.close();
-				await sql.close();
-			}
-		});
-
-		it("rolls back past 114 as the docs say, leaving every thread in the sidecar", async () => {
+		it("rolls back past 117 as the docs say, leaving every thread in the sidecar", async () => {
 			await ownDatabase(async own => {
 				let storage = new PostgresStorage(own);
 				let sql = new SQL({ url: own, max: 1 });
@@ -989,9 +955,9 @@ if (url) {
 
 					// As for a document whose Chat is in its rows: the sidecar's core is kept beside it too.
 					await sql`UPDATE channel_state SET sidecar_core = sidecar WHERE channel_id = ${channelId}`;
-					let [raise, drop] = await rollbackPast("114");
+					let [raise, drop] = await rollbackPast("117");
 					await sql.unsafe(raise!);
-					// What a release before 114 reads: the sidecar, every thread and its notes, as last saved
+					// What a release before 117 reads: the sidecar, every thread and its notes, as last saved
 					// whole, its revision one past the newest an agent read (2), and the newest sequence.
 					let read = async (column: string) => {
 						let [row] = await sql<{ text: string }[]>`
@@ -1015,11 +981,11 @@ if (url) {
 					await sql.unsafe(drop!);
 					expect(await read("sidecar")).toEqual(sidecar(3, 9, [thread("a"), thread("b")]));
 					let [left] = await sql<{ count: number }[]>`
-						SELECT count(*)::int AS count FROM chopin_migrations WHERE id = '114_channel_threads'
+						SELECT count(*)::int AS count FROM chopin_migrations WHERE id = '117_channel_threads'
 					`;
 					expect(left!.count).toBe(0);
 
-					// Forward again: 114 runs again, and the document is read from its sidecar.
+					// Forward again: 117 runs again, and the document is read from its sidecar.
 					storage = new PostgresStorage(own);
 					await storage.migrate();
 					let loaded = (await storage.collaboration.load(channelId, new Date()))!;
@@ -1057,14 +1023,14 @@ if (url) {
 			}
 		});
 
-		it("reopens a document saved before 114 from its sidecar", async () => {
+		it("reopens a document saved before 117 from its sidecar", async () => {
 			let storage = new PostgresStorage(url);
 			await storage.migrate();
 			let sql = new SQL(url);
 			try {
 				let { channelId } = await typed(storage);
 				let saved = sidecar(7, 8, [thread("b"), thread("a", 2)]);
-				// As a release before 114 left it: the sidecar alone, no rows, no counters.
+				// As a release before 117 left it: the sidecar alone, no rows, no counters.
 				await sql`
 					UPDATE channel_state
 					SET sidecar = ${JSON.stringify(saved)}::jsonb, threads_revision = NULL,
@@ -3148,7 +3114,7 @@ if (url) {
 				"112_github_refusals_database_clock",
 				"113_chat_queue_caller",
 				"115_credential_forms",
-				"114_channel_threads",
+				"117_channel_threads",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

@@ -1,5 +1,5 @@
 /**
- * A document's comment threads as rows of `channel_threads` (migration 114), one per thread, and the
+ * A document's comment threads as rows of `channel_threads` (migration 117), one per thread, and the
  * sidecar's `revision` and `documentSeq` beside them in `channel_state`, so typing writes only the
  * threads it moved and those two, not the whole sidecar.
  *
