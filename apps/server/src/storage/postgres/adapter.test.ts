@@ -943,6 +943,91 @@ if (url) {
 			}
 		});
 
+		it("keeps a sidecar saved at the revision a later checkpoint stores, whole or beside Chat's rows", async () => {
+			let storage = new PostgresStorage(url);
+			await storage.migrate();
+			let sql = new SQL(url);
+			try {
+				// Kept whole, and kept less its Chat, whose rows hold it.
+				for (let transcript of [undefined, []]) {
+					let { channelId, lease } = await userAndChannel(storage);
+					let saved = {
+						...sidecar(1, 1, [thread("a"), thread("b")]),
+						transcript,
+						execution: { state: "running" },
+					};
+					let commit = (
+						expectedRevision: number,
+						input: { sidecar: JsonValue } | {
+							anchors: { threads: JsonValue[]; revision: number; documentSeq: number };
+						},
+					) =>
+						storage.collaboration.commit({
+							channelId,
+							lease,
+							expectedRevision,
+							operationId: contractId("operation"),
+							epoch: "epoch-threads",
+							update: new Uint8Array([expectedRevision + 1]),
+							events: [],
+							now: new Date("2026-01-06T03:04:05.000Z"),
+							...input,
+						});
+					await commit(0, { sidecar: saved as JsonValue });
+					await commit(1, { anchors: { threads: [thread("a", 3)], revision: 2, documentSeq: 7 } });
+					// The writer's document as committed, which its next checkpoint stores.
+					let committed = {
+						...saved,
+						revision: 2,
+						documentSeq: 7,
+						threads: [thread("a", 3), thread("b")],
+					};
+					// Meanwhile, at the same revision and with no room open, a lifecycle release saves the
+					// sidecar, and its copy beside Chat's rows, less the execution.
+					await sql`
+						UPDATE channel_state
+						SET
+							sidecar = to_jsonb(((sidecar #>> '{}')::jsonb - 'execution')::text),
+							sidecar_core = to_jsonb(((sidecar_core #>> '{}')::jsonb - 'execution')::text)
+						WHERE channel_id = ${channelId}
+					`;
+					await storage.collaboration.checkpoint({
+						channelId,
+						lease,
+						expectedRevision: 2,
+						generation: contractId("generation"),
+						revision: 2,
+						throughSequence: 2,
+						epoch: "epoch-threads",
+						source: "# Plan\n",
+						sourceHash: "hash-2",
+						document: new Uint8Array([2]),
+						sidecar: committed as JsonValue,
+						createdAt: new Date("2026-01-06T03:04:06.000Z"),
+					});
+					let reopened = (await storage.collaboration.load(channelId, new Date()))!;
+					expect(reopened.snapshot?.throughSequence).toBe(2);
+					expect(reopened.updates).toEqual([]);
+					expect(reopened.sidecar).toEqual(
+						{ ...sidecar(2, 7, [thread("a", 3), thread("b")]), transcript } as JsonValue,
+					);
+					// What a release before 117 reads: neither copy has the execution back.
+					let [stored] = await sql<{ whole: string; core: string | null }[]>`
+						SELECT sidecar #>> '{}' AS whole, sidecar_core #>> '{}' AS core
+						FROM channel_state WHERE channel_id = ${channelId}
+					`;
+					expect(stored!.core === null).toBe(transcript === undefined);
+					expect(JSON.parse(stored!.whole)).not.toHaveProperty("execution");
+					if (stored!.core !== null) {
+						expect(JSON.parse(stored!.core)).not.toHaveProperty("execution");
+					}
+				}
+			} finally {
+				await storage.close();
+				await sql.close();
+			}
+		});
+
 		it("rolls back past 117 as the docs say, leaving every thread in the sidecar", async () => {
 			await ownDatabase(async own => {
 				let storage = new PostgresStorage(own);
