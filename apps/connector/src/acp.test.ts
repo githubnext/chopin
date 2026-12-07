@@ -632,3 +632,66 @@ test.skipIf(process.platform === "win32")(
 		expect(valid.childKillCalls).toEqual([]);
 	},
 );
+
+test("checkAgent awaits stopSession even when a session agent exits before stop runs", async () => {
+	let releaseStopSession = Promise.withResolvers<void>();
+	let stopSessionCalled = Promise.withResolvers<void>();
+	let stopSessionDone = false;
+	let sessionSandbox: Sandbox = {
+		report: { engine: "windows" },
+		work: process.cwd(),
+		bridge: { command: process.execPath, args: [] },
+		spawn() {
+			let stdin = new PassThrough();
+			let stdout = new PassThrough();
+			let stderr = new PassThrough();
+			let child = Object.assign(new EventEmitter(), {
+				stdin,
+				stdout,
+				stderr,
+				pid: 9_999_991,
+				exitCode: null as number | null,
+				signalCode: null as NodeJS.Signals | null,
+				kill: () => true,
+				stopSession: async () => {
+					stopSessionCalled.resolve();
+					await releaseStopSession.promise;
+					stopSessionDone = true;
+				},
+			});
+			setTimeout(() => {
+				child.emit("workload");
+				child.exitCode = 1;
+				child.emit("exit", 1, null);
+				stdout.end();
+				stderr.end();
+				child.emit("close", 1, null);
+			}, 10);
+			return child as unknown as Spawned;
+		},
+		close: async () => {},
+	};
+	let finished = false;
+	let checking = checkAgent(["atomic-acp"], {
+		sandbox: sessionSandbox,
+		cwd: process.cwd(),
+		env: {},
+	}).then(result => {
+		finished = true;
+		return result;
+	});
+	await Promise.race([
+		stopSessionCalled.promise,
+		Bun.sleep(1_000).then(() => {
+			throw new Error("stopSession was not called after agent exit");
+		}),
+	]);
+	await Bun.sleep(40);
+	expect(finished).toBe(false);
+	expect(stopSessionDone).toBe(false);
+	releaseStopSession.resolve();
+	let failure = await checking;
+	expect(failure?.how).toBe("exit 1");
+	expect(finished).toBe(true);
+	expect(stopSessionDone).toBe(true);
+});

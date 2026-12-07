@@ -1696,8 +1696,11 @@ async function launch(
 	booted();
 	options.signal.removeEventListener("abort", stop);
 	// A backend that exited by itself may leave children in its process group; they go too. On
-	// Windows its process id may already belong to another process, so nothing more is stopped.
-	if (how === undefined || process.platform !== "win32") await stopBackend(child);
+	// Windows its process id may already belong to another process, unless it ran in a Windows
+	// session whose cleanup (`stopSession`) must still finish.
+	if (how === undefined || process.platform !== "win32" || child.stopSession) {
+		await stopBackend(child);
+	}
 	how ??= await exited;
 	await atMost(drained, 500);
 	// On Windows Bun keeps only an exit code's low byte: the session helper's launcher names the
@@ -1813,7 +1816,7 @@ export async function stopBackend(
 ): Promise<void> {
 	let pid = child.pid;
 	// A launch in a Windows session ends with its session: gracefully, then by ending the session.
-	if (processes.platform === "win32" && child.stopSession) {
+	if (child.stopSession) {
 		return child.stopSession(processes.graceMs);
 	}
 	if (processes.platform === "win32") {

@@ -159,17 +159,19 @@ export class OutOfMemory extends Error {
 }
 
 /** A launch's start, once it may start, and what lets go of what it holds if it never does. */
-export type Starter = { start(): Spawned; cancel(): void };
+export type Starter = { start(): Spawned; cancel(): void | Promise<void> };
 
 /**
  * A launch whose sandbox starts once `starting` gives it its start: one the machine's pool has no
  * room for yet waits for room. Until then its stdin is kept for the workload, a stop starts nothing
  * and ends it at once (`starting`'s signal ends its waits), and a start that can't be made ends it
- * with exit 1 and why on its stderr. Once started it is the sandbox's launch.
+ * with exit 1 and why on its stderr. Once started it is the sandbox's launch. With
+ * `options.session`, its `stopSession` awaits cancellation and cleanup before resolving.
  */
 export function awaitingStart(
 	stdin: "pipe" | "ignore",
 	starting: (signal: AbortSignal) => Promise<Starter>,
+	options?: { session?: boolean },
 ): Spawned {
 	let child: Spawned | undefined;
 	let stopped: NodeJS.Signals | undefined;
@@ -208,15 +210,6 @@ export function awaitingStart(
 		},
 	});
 	Object.defineProperty(launch, "pid", { enumerable: true, get: () => child?.pid });
-	if (process.platform === "win32") {
-		Object.assign(launch, {
-			stopSession(graceMs: number) {
-				if (child) return child.stopSession?.(graceMs) ?? Promise.resolve();
-				stop("SIGTERM");
-				return Promise.resolve();
-			},
-		});
-	}
 	let ended = false;
 	let end = (code: number | null, signal: NodeJS.Signals | null, said?: string) => {
 		if (ended) return;
@@ -235,45 +228,77 @@ export function awaitingStart(
 		if (error instanceof NoRoom) launch.emit("no-room", error);
 		end(1, null, `${error instanceof Error ? error.message : String(error)}\n`);
 	};
-	background(
-		"start a launch that waited for room",
-		starting(waits.signal).then(starter => {
-			if (stopped) {
-				starter.cancel();
-				return end(null, stopped);
-			}
-			let started: Spawned;
+	let ready = (async () => {
+		let starter: Starter;
+		try {
+			starter = await starting(waits.signal);
+		} catch (error) {
+			return failed(error);
+		}
+		if (stopped) {
 			try {
-				started = starter.start();
-			} catch (error) {
-				return failed(error);
+				await starter.cancel();
+			} finally {
+				end(null, stopped);
 			}
-			child = started;
-			// Its close comes once what it printed has passed through.
-			let flushed = Promise.all(
-				[launch.stdout, launch.stderr].map(stream =>
-					new Promise(resolve => stream.once("finish", resolve))
-				),
-			);
-			started.stdout.pipe(launch.stdout);
-			started.stderr.pipe(launch.stderr);
-			for (let chunk of queue) started.stdin?.write(chunk);
-			queue = [];
-			if (ending) started.stdin?.end();
-			// What ended it is said before its exit, as the started process says it.
-			started.once("out-of-memory", error => launch.emit("out-of-memory", error));
-			started.once("exit", (code, signal) => {
-				launch.exitCode = code;
-				launch.signalCode = signal;
-				launch.emit("exit", code, signal);
-			});
-			started.once("close", (code, signal) => {
-				background("close a launch", flushed.then(() => launch.emit("close", code, signal)));
-			});
-			started.once("error", error => launch.emit("error", error));
-			started.once("workload", () => launch.emit("workload"));
-		}, failed),
-	);
+			return;
+		}
+		let started: Spawned;
+		try {
+			started = starter.start();
+		} catch (error) {
+			if (options?.session) {
+				try {
+					await starter.cancel();
+				} finally {
+					failed(error);
+				}
+				return;
+			}
+			return failed(error);
+		}
+		child = started;
+		// Its close comes once what it printed has passed through.
+		let flushed = Promise.all(
+			[launch.stdout, launch.stderr].map(stream =>
+				new Promise(resolve => stream.once("finish", resolve))
+			),
+		);
+		started.stdout.pipe(launch.stdout);
+		started.stderr.pipe(launch.stderr);
+		for (let chunk of queue) started.stdin?.write(chunk);
+		queue = [];
+		if (ending) started.stdin?.end();
+		// What ended it is said before its exit, as the started process says it.
+		started.once("out-of-memory", error => launch.emit("out-of-memory", error));
+		started.once("exit", (code, signal) => {
+			launch.exitCode = code;
+			launch.signalCode = signal;
+			launch.emit("exit", code, signal);
+		});
+		started.once("close", (code, signal) => {
+			background("close a launch", flushed.then(() => launch.emit("close", code, signal)));
+		});
+		started.once("error", error => launch.emit("error", error));
+		started.once("workload", () => launch.emit("workload"));
+	})();
+	background("start a launch that waited for room", ready);
+	if (options?.session || process.platform === "win32") {
+		let current = () => child;
+		Object.assign(launch, {
+			async stopSession(graceMs: number) {
+				let started = current();
+				if (started) {
+					await (started.stopSession?.(graceMs) ?? Promise.resolve());
+					return;
+				}
+				stop("SIGTERM");
+				await ready;
+				started = current();
+				if (started) await (started.stopSession?.(graceMs) ?? Promise.resolve());
+			},
+		});
+	}
 	return launch as unknown as Spawned;
 }
 

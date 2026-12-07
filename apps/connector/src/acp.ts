@@ -208,14 +208,14 @@ function startAgent(
 	});
 	let kill = (signal: NodeJS.Signals = "SIGTERM") => {
 		try {
-			if (process.platform !== "win32" && child.pid !== undefined) {
-				signalProcessGroup(child.pid, signal);
-			} // A launch in a Windows session ends with its session.
-			else if (child.stopSession) {
+			// A launch in a Windows session ends with its session.
+			if (child.stopSession) {
 				background(
 					"stop an agent's session",
 					child.stopSession(signal === "SIGKILL" ? 0 : AGENT_STOP.graceMs),
 				);
+			} else if (process.platform !== "win32" && child.pid !== undefined) {
+				signalProcessGroup(child.pid, signal);
 			} else child.kill(signal);
 		} catch { /* Process may have already exited. */ }
 	};
@@ -302,8 +302,13 @@ function startAgent(
 		 */
 		async stop() {
 			connection.close();
-			// On Windows an exited agent's process id may already belong to another process.
-			if (process.platform === "win32" && (child.exitCode !== null || child.signalCode !== null)) {
+			// On Windows an exited agent's process id may already belong to another process, unless
+			// it ran in a Windows session whose cleanup (`stopSession`) must still finish.
+			if (
+				process.platform === "win32"
+				&& !child.stopSession
+				&& (child.exitCode !== null || child.signalCode !== null)
+			) {
 				return;
 			}
 			await stopBackend(child, AGENT_STOP);
