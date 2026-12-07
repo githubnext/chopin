@@ -448,6 +448,15 @@ function checkoutCommit() {
 }
 
 /**
+ * What a Windows guest's launcher is compiled from, under the package: its entry, then each worker
+ * it starts, which a compiled program can start only when it was compiled in beside its entry.
+ */
+export const WINDOWS_LAUNCHER_ENTRIES = [
+	"src/guest-launcher-windows.ts",
+	"src/windows-credential-pipe-worker.ts",
+];
+
+/**
  * A Windows guest's launcher (`guest-launcher-windows.ts`), compiled for Windows x64 to `outfile`:
  * as chopin's own binaries are, it reads no `.env`, bunfig, tsconfig or package.json where it runs.
  */
@@ -457,7 +466,7 @@ async function windowsLauncher(scratch: string, outfile: string) {
 	let result = Bun.spawnSync([
 		process.execPath,
 		"build",
-		join(PACKAGE, "src", "guest-launcher-windows.ts"),
+		...WINDOWS_LAUNCHER_ENTRIES.map(entry => join(PACKAGE, entry)),
 		"--compile",
 		"--no-compile-autoload-dotenv",
 		"--no-compile-autoload-bunfig",

@@ -441,11 +441,19 @@ export class GuestLauncher {
 	}
 
 	/**
-	 * Writes `data` as the credential file `name` of `launch`, in the guest's tmpfs, replacing the
-	 * old file whole.
+	 * Gives `launch` the credential `name`, `data`, replacing the old one whole: a file in the guest's
+	 * tmpfs, or, in a Windows guest, a pipe the launcher serves. Answers the path the launch reads
+	 * it at; a launcher older than one that says answers nothing.
 	 */
 	async put(launch: string, name: string, data: Uint8Array) {
-		await this.#ask({ op: "put", launch, name, data: Buffer.from(data).toString("base64") });
+		let reply = await this.#ask({
+			op: "put",
+			launch,
+			name,
+			data: Buffer.from(data).toString("base64"),
+		});
+		// Where the launch reads it; a launcher older than one that says leaves it to the host.
+		return (reply as { path?: string }).path;
 	}
 
 	/**

@@ -117,6 +117,8 @@ export type RefusalCode =
 	| "ended"
 	| "not-tmpfs"
 	| "no-input"
+	| "pipe-squatted"
+	| "not-watched"
 	| "failed";
 
 export type Reply =
@@ -125,6 +127,8 @@ export type Reply =
 	| { id: number; ok: true; launches: LaunchState[] }
 	| { id: number; ok: true; changed: boolean }
 	| { id: number; ok: true; removed: boolean }
+	/** A credential put: where the launch reads it. */
+	| { id: number; ok: true; path: string }
 	| { id: number; ok: true; input: InputState }
 	| { id: number; ok: true }
 	| { id: number; ok: false; code: RefusalCode; message: string };
@@ -444,6 +448,8 @@ const REFUSALS: ReadonlySet<unknown> = new Set<RefusalCode>([
 	"ended",
 	"not-tmpfs",
 	"no-input",
+	"pipe-squatted",
+	"not-watched",
 	"failed",
 ]);
 
@@ -524,6 +530,12 @@ export function parseFromGuest(line: Buffer): Reply | GuestEvent {
 			bad("A remove reply doesn't say whether a file was removed.");
 		}
 		return { id: id as number, ok: true, removed: message.removed };
+	}
+	if ("path" in message) {
+		if (typeof message.path !== "string" || !message.path || message.path.length > 512) {
+			bad("A put reply names no path.");
+		}
+		return { id: id as number, ok: true, path: message.path };
 	}
 	if ("launches" in message) {
 		if (!Array.isArray(message.launches) || message.launches.length > 1000) {

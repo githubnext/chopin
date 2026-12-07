@@ -13,7 +13,7 @@ import {
 } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type { CodingAgent } from "@chopin/protocol/agents";
 import {
 	ATOMIC_LOCK,
@@ -26,6 +26,7 @@ import {
 	pinnedAtomic,
 	plainModes,
 	plainZip,
+	WINDOWS_LAUNCHER_ENTRIES,
 } from "./build-guest-tools";
 
 test("the guest tools asset is named for its OS and architecture, and carries the Atomic chopin's agents pin", () => {
@@ -452,4 +453,28 @@ test("a Windows asset holds only paths a FAT32 disk can hold as named, and zip t
 	);
 	// One folder, spelled the same each time, holds many files.
 	checkFatPaths(["node/lib/a.js", "node/lib/b.js", "node/lib/sub/c.js"]);
+});
+
+test("every worker a Windows guest's launcher starts is compiled into it", async () => {
+	let root = join(import.meta.dir, "..");
+	// What the launcher's entry reaches, as the build follows its imports.
+	let built = await Bun.build({
+		entrypoints: [join(root, WINDOWS_LAUNCHER_ENTRIES[0]!)],
+		target: "bun",
+		metafile: true,
+	});
+	let started = new Set<string>();
+	for (let input of Object.keys(built.metafile!.inputs)) {
+		let file = resolve(input);
+		for (
+			let [, worker] of (await readFile(file, "utf8")).matchAll(
+				/new Worker\(\s*new URL\(\s*"([^"]+)"\s*,\s*import\.meta\.url/g,
+			)
+		) {
+			started.add(relative(root, join(dirname(file), worker!)));
+		}
+	}
+	// It starts the credential pipes' worker, and nothing it starts is left out.
+	expect([...started]).toContain("src/windows-credential-pipe-worker.ts");
+	for (let worker of started) expect(WINDOWS_LAUNCHER_ENTRIES).toContain(worker);
 });

@@ -69,6 +69,8 @@ export type HelperAnswer =
 		records?: number;
 		version?: string;
 		ended?: Array<{ agentUserName: string; reason: string; code?: string }>;
+		endWithOwner?: boolean;
+		sessionId?: number;
 	}
 	| { ok: false; code: string; message: string };
 
@@ -85,7 +87,14 @@ export class HelperRefused extends Error {
  * share, the job that holds every process of the session to it, which each program of the launch
  * joins by being started through `launcher` (`<launcher> launch <job>`, its words in `CHOPIN_LAUNCH`).
  */
-export type Attached = { compartment: number; job?: { name: string; launcher: string } };
+export type Attached = {
+	compartment: number;
+	job?: { name: string; launcher: string };
+	/** The helper ends the launch when the process that attached it exits (`endWithOwner`). */
+	endsWithOwner?: true;
+	/** The Windows session the helper found the launch's account signed into, and gave the network. */
+	sessionId?: number;
+};
 
 /** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
 const LAUNCH_ENV = "CHOPIN_LAUNCH";
@@ -115,7 +124,8 @@ export type SessionHelper = {
 	 * `proxyPort`, each connection opened with `secret`, and, given its `memoryMib` and `cpus`, a job
 	 * that holds the session to that share of the machine; `kind` says whether the launch is a Planner
 	 * or a build, for a pool that shares one budget. A helper older than one that takes `kind`
-	 * refuses it as `malformed`.
+	 * refuses it as `malformed`. With `endWithOwner`, the helper ends the launch, every process of its
+	 * account, when the process that attached it, this one, exits; its answer says whether it will.
 	 */
 	attach(request: {
 		agentUserName: string;
@@ -125,7 +135,10 @@ export type SessionHelper = {
 		memoryMib?: number;
 		cpus?: number;
 		kind?: AgentKind;
+		endWithOwner?: true;
 	}): Promise<Attached>;
+	/** Whether the helper ends a launch attached `endWithOwner` when its owner exits. */
+	endsWithOwner?(): Promise<boolean>;
 	/**
 	 * Holds the launches of the Chopin of `appId` to `memoryMib` and, where given, `cpus` together
 	 * from now on; answers what they commit together now, in bytes. With `sharedBudget`, its launches
@@ -274,18 +287,25 @@ export function sessionHelper(
 	let ask = (request: Record<string, unknown>) => askHelper(request, pipe, connect).then(answered);
 	return {
 		async attach(request) {
-			let { compartment, job, launcher } = await ask({ op: "attach", ...request });
+			let { compartment, job, launcher, endWithOwner, sessionId } = await ask({
+				op: "attach",
+				...request,
+			});
 			if (typeof compartment !== "number") {
 				throw new HelperRefused("malformed", "The session helper gave the session no network.");
 			}
-			if (request.memoryMib === undefined) return { compartment };
+			let ends = {
+				...request.endWithOwner && endWithOwner === true ? { endsWithOwner: true as const } : {},
+				...Number.isSafeInteger(sessionId) && sessionId! > 0 ? { sessionId: sessionId! } : {},
+			};
+			if (request.memoryMib === undefined) return { compartment, ...ends };
 			if (typeof job !== "string" || typeof launcher !== "string") {
 				throw new HelperRefused(
 					"malformed",
 					"The session helper gave the session no job to hold it to its share.",
 				);
 			}
-			return { compartment, job: { name: job, launcher } };
+			return { compartment, job: { name: job, launcher }, ...ends };
 		},
 		async pool(request) {
 			let { memoryUsed, launches, sharedBudget } = await ask({ op: "pool", ...request });
@@ -315,6 +335,9 @@ export function sessionHelper(
 		},
 		async status() {
 			return (await ask({ op: "status" })).version ?? "unknown";
+		},
+		async endsWithOwner() {
+			return (await ask({ op: "status" })).endWithOwner === true;
 		},
 		async probe() {
 			await ask({ op: "probe" });

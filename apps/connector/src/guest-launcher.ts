@@ -121,7 +121,7 @@ type Connection = { socket: Duplex; waiting: boolean };
 const STREAMS: Stream[] = ["stdout", "stderr"];
 
 /** Why a request is refused, with the code the host branches on. */
-class Refused extends Error {
+export class Refused extends Error {
 	constructor(readonly code: RefusalCode, message: string) {
 		super(message);
 	}
@@ -194,6 +194,16 @@ export type LaunchPlatform = {
 	 * launcher without it refuses them (`not-tmpfs`).
 	 */
 	credentials: boolean;
+	/**
+	 * Keeps each launch's credentials its own way in place of files on a tmpfs (a Windows guest's:
+	 * pipes the launcher serves): `put` answers where the launch reads one, `remove` withdraws one,
+	 * and `forget`, once the launch's processes are gone, lets every one of a launch go.
+	 */
+	keeper?: {
+		put(launch: string, name: string, data: Buffer): Promise<string>;
+		remove(launch: string, name: string): boolean;
+		forget(launch: string): Promise<void>;
+	};
 	/**
 	 * Makes the guest the machine of `chain` (see `applyIdentity`); a guest whose identity is set
 	 * before its launcher starts has none, and refuses the request.
@@ -464,6 +474,8 @@ export function guestLauncher(options: LauncherOptions) {
 			rmSync(record(current.id), { force: true });
 			// Its own log says why in full, as what refused it said it, in one plain line.
 			log(plainLine(`launch ${current.id} couldn't start: ${String(error)}`));
+			// One the platform refused says why itself.
+			if (error instanceof Refused) throw error;
 			throw new Refused(
 				"spawn-failed",
 				`Couldn't start ${request.argv[0]}: ${
@@ -555,6 +567,22 @@ export function guestLauncher(options: LauncherOptions) {
 				return { id: request.id, ok: true };
 			}
 			case "put":
+				if (platform.keeper) {
+					// What an earlier launcher left goes before any launch's credential comes.
+					await prepared();
+					if (finished.has(request.launch)) {
+						throw new Refused(
+							"ended",
+							`Launch ${request.launch} has ended or was forgotten; its credentials are gone.`,
+						);
+					}
+					let path = await platform.keeper.put(
+						request.launch,
+						request.name,
+						Buffer.from(request.data, "base64"),
+					);
+					return { id: request.id, ok: true, path };
+				}
 				if (!platform.credentials) {
 					throw new Refused("not-tmpfs", "This guest's launcher keeps no credentials.");
 				}
@@ -565,8 +593,15 @@ export function guestLauncher(options: LauncherOptions) {
 					Buffer.from(request.data, "base64"),
 					finished.has(request.launch),
 				);
-				return { id: request.id, ok: true };
+				return { id: request.id, ok: true, path: join(folder(request.launch), request.name) };
 			case "remove":
+				if (platform.keeper) {
+					return {
+						id: request.id,
+						ok: true,
+						removed: platform.keeper.remove(request.launch, request.name),
+					};
+				}
 				if (!platform.credentials) return { id: request.id, ok: true, removed: false };
 				try {
 					return {
@@ -605,6 +640,7 @@ export function guestLauncher(options: LauncherOptions) {
 					}
 				}
 				launches.delete(request.launch);
+				await platform.keeper?.forget(request.launch);
 				try {
 					if (platform.credentials) forgetCredentials(folder(request.launch));
 				} catch (error) {

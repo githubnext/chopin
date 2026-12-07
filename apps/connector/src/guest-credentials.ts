@@ -129,7 +129,7 @@ export function credentialFile(
 
 /** What a mirror asks of the guest's launcher, on one connection, each answered before the next. */
 export type CredentialLauncher = {
-	put(launch: string, name: string, data: Uint8Array): Promise<void>;
+	put(launch: string, name: string, data: Uint8Array): Promise<unknown>;
 	/** Takes the file away; false where there was none. */
 	remove(launch: string, name: string): Promise<boolean>;
 };
