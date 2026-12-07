@@ -18,7 +18,7 @@ import { serveLauncher } from "./guest-launcher";
 import { windowsBootId, windowsPlatform } from "./guest-launcher-windows";
 import type { Ended, Offsets, Stream } from "./guest-protocol";
 import { LAUNCH_LINE } from "./sandbox-proxy";
-import type { SessionHelper } from "./windows-helper";
+import { HelperRefused, type SessionHelper } from "./windows-helper";
 import type { FolderAccess } from "./windows-sandbox";
 import {
 	type AgentUser,
@@ -46,7 +46,7 @@ function fakeSessions(log: Log, fail: Failing = {}) {
 	let made = 0;
 	let running = new Map<string, ChildProcess>();
 	return {
-		appId: "chopin-guest",
+		appId: "chopin-0123abcd",
 		async provision() {
 			if (fail.step === "provision") {
 				fail.step = undefined;
@@ -111,6 +111,11 @@ function fakeHelper(log: Log, secrets: Map<string, string>): SessionHelper {
 	return {
 		async join(request) {
 			log.push(`join ${request.agentUserName} ${request.group}`);
+			// As the helper does: only a Planner group of the same Chopin.
+			let app = request.appId.match(/^chopin-([0-9a-f]{8})$/)?.[1];
+			if (!app || !new RegExp(`^chopin-${app}-[0-9a-f]{16}$`).test(request.group)) {
+				throw new HelperRefused("malformed", "group isn't one of this Chopin's Planner groups.");
+			}
 			return "S-1-5-21-1-2-3-9000";
 		},
 		async attach(request) {
@@ -188,6 +193,8 @@ async function windowsLauncher(
 		/** The launcher's state folder, where a session an earlier launcher left is recorded. */
 		state?: string;
 		retryEndMs?: number;
+		/** The launches' group, where not the guest's own. */
+		group?: string;
 	} = {},
 ) {
 	let folder = mkdtempSync(join(tmpdir(), "chopin-windows-launcher-"));
@@ -219,6 +226,7 @@ async function windowsLauncher(
 					: { code: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
 			},
 			...options.retryEndMs ? { retryEndMs: options.retryEndMs } : {},
+			...options.group ? { group: options.group } : {},
 			boot: () => "7",
 			ledger: path => mkdirSync(path, { recursive: true, mode: 0o700 }),
 		}),
@@ -300,7 +308,7 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 			"sweep sessions",
 			"sweep networks",
 			"provision A1",
-			"join A1 guest-work",
+			"join A1 chopin-0123abcd-0000000000000000",
 			"lend C:\\chopin-work to S-1-5-21-1-2-3-9000 to change",
 			"start A1",
 			`attach A1 to ${forwarder.port}`,
@@ -318,8 +326,25 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		await client.start("build-2", sh("true"));
 		await hear(client, "build-2").ended;
 		expect(log.filter(line => line.startsWith("join ") || line.startsWith("lend "))).toEqual([
-			"join A2 guest-work",
+			"join A2 chopin-0123abcd-0000000000000000",
 		]);
+	});
+
+	test("a launch's account joins a Planner group of the launcher's Chopin, the only kind the session helper takes, and a refusal is logged in its words", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log);
+		await client.start("planner-1", sh("true"));
+		await hear(client, "planner-1").ended;
+		expect(log.filter(line => line.startsWith("join "))).toEqual([
+			"join A1 chopin-0123abcd-0000000000000000",
+		]);
+		// A group the helper doesn't take: the start fails, and the launcher's log says why.
+		let refusing = await windowsLauncher(log, { group: "guest-work" });
+		let refused = await refusing.client.start("planner-2", sh("true")).catch(error => error);
+		expect(refused.refusal).toBe("spawn-failed");
+		expect(log).toContain(
+			"log: launch planner-2 couldn't start: HelperRefused: group isn't one of this Chopin's Planner groups.",
+		);
 	});
 
 	test("a launch whose session couldn't be readied leaves nothing behind, and its id starts again", async () => {
@@ -330,7 +355,7 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		await settle();
 		expect(log.filter(line => !line.startsWith("log: ") && !line.startsWith("sweep "))).toEqual([
 			"provision A1",
-			"join A1 guest-work",
+			"join A1 chopin-0123abcd-0000000000000000",
 			"lend C:\\chopin-work to S-1-5-21-1-2-3-9000 to change",
 			"start A1",
 			"stop A1",

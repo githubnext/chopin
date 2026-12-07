@@ -302,6 +302,11 @@ export function serveLauncher(options: LauncherOptions & { socket: string }) {
 	};
 }
 
+/** `text` as one plain line of a log: printable ASCII, each other character `?`, at most 500 of them. */
+function plainLine(text: string) {
+	return text.replace(/[^\x20-\x7e]/g, "?").slice(0, 500);
+}
+
 /**
  * The launcher: it serves the host's requests on each connection it is given, keeping credentials
  * under `root`. Each launch id it accepts is written down under `accepted` for this boot before its
@@ -457,6 +462,8 @@ export function guestLauncher(options: LauncherOptions) {
 			launches.delete(current.id);
 			// Nothing ran: the id is free to start again.
 			rmSync(record(current.id), { force: true });
+			// Its own log says why in full, as what refused it said it, in one plain line.
+			log(`launch ${current.id} couldn't start: ${plainLine(String(error))}`);
 			throw new Refused(
 				"spawn-failed",
 				`Couldn't start ${request.argv[0]}: ${

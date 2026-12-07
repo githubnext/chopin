@@ -47,8 +47,15 @@ export const WINDOWS_GUEST_WORK = "C:\\chopin-work";
 /** How long after Windows didn't end a launch's session its end is tried again, until it ends. */
 export const END_RETRY_MS = 10_000;
 
-/** The group of the guest's own every launch's account joins, which `WINDOWS_GUEST_WORK` is given to. */
-export const WINDOWS_GUEST_GROUP = "guest-work";
+/**
+ * The group of the guest's own every launch's account joins, which `WINDOWS_GUEST_WORK` is given to:
+ * one of the Planner groups of the launcher's Chopin (`appId`), as the session helper takes no other,
+ * named `chopin-<its 8 hex>-<16 hex>` as a pool machine's Planner groups are. The guest runs one
+ * Planner's launches, so one fixed name does.
+ */
+export function windowsGuestGroup(appId: string) {
+	return `${appId}-0000000000000000`;
+}
 
 /** Where Windows counts its boots: a reboot changes `BootId`, and a restored checkpoint keeps it. */
 const BOOT_KEY =
@@ -93,7 +100,7 @@ export type WindowsPlatformOptions = {
 	folders: FolderAccess;
 	/** The guest's work folder (`WINDOWS_GUEST_WORK`). */
 	work?: string;
-	/** The launches' group (`WINDOWS_GUEST_GROUP`). */
+	/** The launches' group (`windowsGuestGroup`). */
 	group?: string;
 	/** Stand-ins, for tests. */
 	sessions?: WindowsSessions;
@@ -131,7 +138,7 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 	let sessions = options.sessions ?? windowsSessions({ state, wxcExec: options.wxcExec });
 	let run = options.run ?? wxcRunner(options.wxcExec);
 	let work = options.work ?? WINDOWS_GUEST_WORK;
-	let group = options.group ?? WINDOWS_GUEST_GROUP;
+	let group = options.group ?? windowsGuestGroup(sessions.appId);
 	let held = new Map<string, Held>();
 	/** The work folder, given to the launches' group once, the first time a launch joins it. */
 	let lent: Promise<void> | undefined;
