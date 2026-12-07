@@ -27,7 +27,8 @@ env:
 
 jobs:
   # The session helper and the checkout projection, which a Windows chopin carries for its
-  # one-time setup to install, built on Windows with the pinned Rust toolchain.
+  # one-time setup to install, and the standby purge, which a Windows guest runs from its tools disk
+  # before its memory is saved, built on Windows with the pinned Rust toolchain.
   session-helper:
     name: session helper
     runs-on: windows-latest
@@ -50,12 +51,22 @@ jobs:
 
       - run: cargo build --locked --release
 
+      - run: cargo build --locked --release
+        working-directory: apps/standby-purge
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-programs
           path: |
             apps/session-helper/target/release/chopin-session-helper.exe
             apps/session-helper/target/release/chopin-checkout-projection.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-guest-tools
+          path: apps/standby-purge/target/release/chopin-standby-purge.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -101,6 +112,11 @@ jobs:
           name: windows-programs
           path: windows-programs
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-guest-tools
+          path: windows-guest-tools
+
       - run: bun run --cwd apps/connector build:binaries
         env:
           CHOPIN_WINDOWS_PROGRAMS: ${{ github.workspace }}/windows-programs
@@ -120,6 +136,7 @@ jobs:
         run: |
           mkdir release
           cp apps/connector/dist/chopin-* apps/connector/install/install.sh apps/connector/install/install.ps1 release/
+          cp windows-guest-tools/chopin-standby-purge.exe release/chopin-standby-purge-windows-x64.exe
           cd release
           sha256sum -- * > checksums.txt
           cat checksums.txt
@@ -361,6 +378,7 @@ jobs:
             release/chopin-darwin-x64
             release/chopin-darwin-arm64
             release/chopin-windows-x64.exe
+            release/chopin-standby-purge-windows-x64.exe
 
       - name: Create the GitHub release
         env:
@@ -390,6 +408,7 @@ jobs:
             release/chopin-darwin-x64 \
             release/chopin-darwin-arm64 \
             release/chopin-windows-x64.exe \
+            release/chopin-standby-purge-windows-x64.exe \
             release/checksums.txt \
             release/install.sh \
             release/install.ps1

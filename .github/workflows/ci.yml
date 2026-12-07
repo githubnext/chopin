@@ -1,7 +1,7 @@
 # Jobs are split by what they wait on, so the slowest one decides the wall time
 # and nothing queues behind unrelated work. Static checks, three unit shards,
-# eight design shards and the diagram suite, the container, the CLI and the
-# session helper all start together, as does `container images`;
+# eight design shards and the diagram suite, the container, the CLI, the
+# session helper and the standby purge all start together, as does `container images`;
 # the jobs that run containers (the PostgreSQL contract, thirty-two browser
 # shards and six shards of the sealed conversation-plan suite) start once it has
 # the images they run saved for them. Two small gates keep the required check
@@ -810,6 +810,36 @@ jobs:
           path: |
             apps/session-helper/target/release/chopin-session-helper.exe
             apps/session-helper/target/release/chopin-checkout-projection.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # The standby purge, a small Rust Windows program a Windows guest runs from its tools disk before
+  # its memory is saved: format, lint, tests and a release build, on Windows with the pinned toolchain.
+  standby-purge:
+    name: standby purge (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/standby-purge
+    env:
+      RUST_TOOLCHAIN: 1.89.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned Rust toolchain
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component clippy,rustfmt
+          rustup default $env:RUST_TOOLCHAIN
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chopin-standby-purge-windows-x64
+          path: apps/standby-purge/target/release/chopin-standby-purge.exe
           if-no-files-found: error
           retention-days: 7
 

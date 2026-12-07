@@ -12,6 +12,7 @@ type Step = {
 	name?: string;
 	uses?: string;
 	run?: string;
+	"working-directory"?: string;
 	with?: Record<string, unknown>;
 	env?: Record<string, string>;
 };
@@ -40,6 +41,8 @@ let uses = (job: Job, action: string) =>
 	job.steps.filter(step => step.uses?.startsWith(`${action}@`));
 
 let actionlint = Bun.which("actionlint");
+/** The standby purge's release asset: a Windows guest runs it from its tools disk before its memory is saved. */
+const STANDBY_PURGE = "chopin-standby-purge-windows-x64.exe";
 test.skipIf(!actionlint)("passes actionlint", () => {
 	let result = Bun.spawnSync([actionlint!, path], { stdout: "pipe", stderr: "pipe" });
 	expect(result.stdout.toString() + result.stderr.toString()).toBe("");
@@ -131,7 +134,9 @@ describe("the CLI release workflow", () => {
 	test("verifies the assets, then attests every binary before the release", () => {
 		let [attest] = uses(publish, "actions/attest-build-provenance");
 		expect(attest?.with?.["subject-path"]).toBe(
-			TARGETS.map(target => `release/${binaryName(target)}`).join("\n"),
+			[...TARGETS.map(target => `release/${binaryName(target)}`), `release/${STANDBY_PURGE}`].join(
+				"\n",
+			),
 		);
 		let steps = publish.steps.map(step => step.uses ?? step.run ?? "");
 		let verify = steps.findIndex(step => step.includes("sha256sum --check"));
@@ -169,13 +174,28 @@ describe("the CLI release workflow", () => {
 		expect(sbom.steps[upload].with?.path).toBe("sbom.spdx.json\nsbom.cdx.json");
 	});
 
-	test("releases the five binaries, checksums.txt and both install scripts", () => {
+	test("releases the five binaries, the standby purge, checksums.txt and both install scripts", () => {
 		let create = publish.steps.find(step => step.run?.includes("gh release create"))?.run ?? "";
 		expect(create).toContain('"cli-v$VERSION"');
 		for (let target of TARGETS) expect(create).toContain(`release/${binaryName(target)}`);
-		for (let file of ["checksums.txt", "install.sh", "install.ps1"]) {
+		for (let file of [STANDBY_PURGE, "checksums.txt", "install.sh", "install.ps1"]) {
 			expect(create).toContain(`release/${file}`);
 		}
+	});
+
+	test("builds the standby purge on Windows beside the session helper, and lists it in checksums.txt with the binaries", () => {
+		let helper = workflow.jobs["session-helper"]!;
+		expect(
+			helper.steps.some(step =>
+				step.run === "cargo build --locked --release"
+				&& step["working-directory"] === "apps/standby-purge"
+			),
+		).toBe(true);
+		expect(helper.steps.some(step => step.with?.name === "windows-guest-tools")).toBe(true);
+		expect(build.steps.some(step => step.with?.name === "windows-guest-tools")).toBe(true);
+		let collect = build.steps.find(step => step.run?.includes("checksums.txt"))?.run ?? "";
+		expect(collect.indexOf(`release/${STANDBY_PURGE}`)).toBeGreaterThan(-1);
+		expect(collect.indexOf(`release/${STANDBY_PURGE}`)).toBeLessThan(collect.indexOf("sha256sum"));
 	});
 });
 
