@@ -56,16 +56,18 @@ describe("values held while Key Vault doesn't answer", () => {
 
 	it(`admit no renewal once ${HELD_AT_MOST} are held, or once the oldest has waited longer than the renewal's token would live`, async () => {
 		let { hold, advance } = driven();
-		expect(hold.admits(8 * 60 * 60_000)).toBe(true);
+		let place = hold.admit(8 * 60 * 60_000);
+		expect(place).toBeDefined();
+		place!.release();
 		let release = Promise.withResolvers<void>();
 		let held = [hold.hold(VALUE, async () => {
 			await release.promise;
 			return "stored";
 		})];
 		advance(10 * 60_000);
-		expect(hold.admits(8 * 60 * 60_000)).toBe(true);
+		hold.admit(8 * 60 * 60_000)!.release();
 		// Key Vault hasn't answered for longer than the token it would store lives.
-		expect(hold.admits(5 * 60_000)).toBe(false);
+		expect(hold.admit(5 * 60_000)).toBeUndefined();
 		for (let index = 1; index < HELD_AT_MOST; index++) {
 			held.push(hold.hold({ ...VALUE, row: `row-${index}` }, async () => {
 				await release.promise;
@@ -73,9 +75,33 @@ describe("values held while Key Vault doesn't answer", () => {
 			}));
 		}
 		expect(hold.status().count).toBe(HELD_AT_MOST);
-		expect(hold.admits(8 * 60 * 60_000)).toBe(false);
+		expect(hold.admit(8 * 60 * 60_000)).toBeUndefined();
 		release.resolve();
 		await Promise.all(held);
-		expect(hold.admits(5 * 60_000)).toBe(true);
+		expect(hold.admit(5 * 60_000)).toBeDefined();
+	});
+
+	it(`count each renewal under way against the ${HELD_AT_MOST} as it may yet have to be held, so held ones never pass it`, async () => {
+		let { hold } = driven();
+		let places = Array.from({ length: HELD_AT_MOST }, () => hold.admit(60_000));
+		expect(places.every(place => place !== undefined)).toBe(true);
+		expect(hold.admit(60_000)).toBeUndefined();
+		// One of them is held: it keeps its place, and nothing more is admitted.
+		let release = Promise.withResolvers<void>();
+		let held = hold.hold(VALUE, async () => {
+			await release.promise;
+			return "stored";
+		}, places[0]);
+		expect(hold.status().count).toBe(1);
+		expect(hold.admit(60_000)).toBeUndefined();
+		// Another stored, or let go of, without being held: its place frees one.
+		places[1]!.release();
+		places[1]!.release();
+		let next = hold.admit(60_000);
+		expect(next).toBeDefined();
+		expect(hold.admit(60_000)).toBeUndefined();
+		release.resolve();
+		await held;
+		expect(hold.admit(60_000)).toBeDefined();
 	});
 });

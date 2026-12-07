@@ -171,6 +171,31 @@ export function credentialFormContract(name: string, factory: StorageFactory) {
 					),
 				).toBeInstanceOf(CredentialFormFenced);
 
+				// A machine's database login: no release seals a new one, but the column is fenced too,
+				// and a write that keeps the value it read goes through.
+				let machineLogin = {
+					machineId,
+					role: `m_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`,
+					revision: 1,
+					ciphertext: underVault(form),
+					state: "ready" as const,
+					updatedAt: NOW,
+				};
+				expect(await refused(storage.machineDatabases.claim(machineLogin))).toBeInstanceOf(
+					CredentialFormFenced,
+				);
+				let keptLogin = await storage.machineDatabases.claim({
+					...machineLogin,
+					ciphertext: local(),
+				});
+				expect(
+					await storage.machineDatabases.put({
+						...keptLogin,
+						state: "disabled",
+						disabledAt: LATER,
+					}),
+				).toBe(true);
+
 				let signIn: AiCredentialRecord = {
 					userId,
 					provider: "claude",

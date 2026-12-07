@@ -17,7 +17,7 @@ import {
 } from "../errors";
 import { migrate, verifyMigrations } from "./migrations";
 import { PostgresNavigationStore } from "./navigation";
-import { PostgresCredentialFormStore } from "./credential-forms";
+import { intended, PostgresCredentialFormStore } from "./credential-forms";
 import { PostgresBackgroundJobStore } from "./jobs";
 import { PostgresExperimentStore } from "./experiments";
 import { PostgresChatAttachmentStore } from "./chat-attachments";
@@ -111,7 +111,6 @@ import type {
 	BackgroundJobStore,
 	ChannelStore,
 	CollaborationStore,
-	CustodyIntent,
 	LeaseStore,
 	NavigationStore,
 	OwedRevocation,
@@ -491,18 +490,6 @@ function lease(row: LeaseRow): Lease {
 		fencing: integer(row.fencing, "lease fencing token"),
 		expiresAt: date(row.expiresAt, "lease expiry"),
 	};
-}
-
-/**
- * Writes `intent`'s custody record, where there is one, in the transaction `sql` is: refused by the
- * database (CF001) where its form is fenced, which ends that transaction.
- */
-async function intended(sql: SQL, intent: CustodyIntent | undefined): Promise<void> {
-	if (!intent) return;
-	await sql`
-		INSERT INTO credential_custody (attempt, kind, target_table, target_row, form)
-		VALUES (${intent.attempt}::uuid, ${intent.kind}, ${intent.table}, ${intent.row}, ${intent.form})
-	`;
 }
 
 /** Removes the custody record of `attempt`, where there is one, in the transaction `sql` is. */

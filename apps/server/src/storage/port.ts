@@ -216,6 +216,11 @@ export type CustodyIntent = {
 	table: "web_sessions" | "ai_credentials";
 	row: string;
 	form: CredentialForm;
+	/**
+	 * The writer lease its process holds as it asks: while that lease is held, the attempt may still
+	 * store what it got, so its record isn't acknowledged.
+	 */
+	lease?: { name: string; fencing: number };
 };
 
 /** A custody record as storage keeps it. */
@@ -226,8 +231,9 @@ export type CustodyRecord = CustodyIntent & {
 	/** The process that wrote it, as its connections name it. */
 	process?: string;
 	/**
-	 * Whether that process is still connected to storage: its attempt may then still store what it
-	 * got, as one waiting for Key Vault does, so the record isn't acknowledged.
+	 * Whether that process may still act: it is connected to storage, or still holds the writer lease
+	 * it held as it asked. Its attempt may then still store what it got, as one waiting for Key Vault
+	 * does, so the record isn't acknowledged.
 	 */
 	running: boolean;
 };
@@ -308,6 +314,11 @@ export interface CredentialFormStore {
 	intend(intent: CustodyIntent): Promise<void>;
 	/** Removes `attempt`'s record, by that attempt alone. True where there was one. */
 	settle(attempt: string): Promise<boolean>;
+	/**
+	 * Whether `attempt`'s record still stands: an attempt that lost the answer to its own store reads
+	 * whether that store went through, as only it, in the same write, removes its record.
+	 */
+	standing(attempt: string): Promise<boolean>;
 	/** Marks `attempt`'s record as one whose outcome isn't known: it stays until acknowledged. */
 	unknown(attempt: string): Promise<void>;
 	/** Every custody record standing, the oldest first. */
@@ -328,11 +339,16 @@ export interface CredentialFormStore {
 	census(form: CredentialForm): Promise<CredentialCensus>;
 	/**
 	 * An operator's acknowledgement that `attempt`'s outcome is unknown and what it got, if anything,
-	 * is lost: its record goes, in one write, only where its attempt marked it unknown or its process
-	 * is no longer connected (`acknowledged`). One still running is left as it is (`running`), as it
-	 * may yet store what it got; `none` where there is no such record.
+	 * is lost: its record goes, in one write, where its attempt marked it unknown, or where the
+	 * operator confirms its process `stopped` and that process neither is connected nor holds the
+	 * writer lease it held (`acknowledged`). Otherwise it stays: `running` while its process may still
+	 * act, as it may yet store what it got; `unconfirmed` where it doesn't, but nobody confirmed it
+	 * stopped, as a process can be cut off from storage for a while; `none` where there is no record.
 	 */
-	acknowledge(attempt: string): Promise<"acknowledged" | "running" | "none">;
+	acknowledge(
+		attempt: string,
+		stopped?: boolean,
+	): Promise<"acknowledged" | "running" | "unconfirmed" | "none">;
 	/**
 	 * An operator's acknowledgement that the earlier release's claims on login `sessionId` are
 	 * resolved, as its process is gone: they go. How many went.

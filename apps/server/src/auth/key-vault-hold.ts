@@ -31,8 +31,17 @@ export type HeldValue = {
 /** What trying to store a held value came to: `retry` while Key Vault or storage doesn't answer. */
 export type HeldOutcome = "stored" | "gone" | "retry";
 
+/**
+ * A renewal's place under the bound, taken before its provider is asked (`KeyVaultHold.admit`):
+ * kept while it may yet have to be held, and handed to `hold` where it is. Released, as often as
+ * its holder likes, once what it got is stored or let go of.
+ */
+export type HoldPlace = { release(): void };
+
 export class KeyVaultHold {
 	readonly #held = new Set<{ since: number }>();
+	/** The renewals under way that may yet have to be held, each with its place. */
+	readonly #places = new Set<object>();
 	readonly #now: () => number;
 	readonly #wait: (ms: number) => Promise<void>;
 	readonly #log: (line: string) => void;
@@ -50,24 +59,33 @@ export class KeyVaultHold {
 	}
 
 	/**
-	 * Whether a renewal whose new access token would live `lifetimeMs` may ask its provider now:
-	 * not once `HELD_AT_MOST` values are held, nor once the oldest has waited for Key Vault longer
-	 * than that token would live.
+	 * A place for a renewal whose new access token would live `lifetimeMs`, which may then ask its
+	 * provider; none once `HELD_AT_MOST` renewals are held or under way, as each under way may yet
+	 * have to be held, nor once the oldest held has waited for Key Vault longer than that token would
+	 * live.
 	 */
-	admits(lifetimeMs: number): boolean {
-		if (this.#held.size >= HELD_AT_MOST) return false;
+	admit(lifetimeMs: number): HoldPlace | undefined {
+		if (this.#held.size + this.#places.size >= HELD_AT_MOST) return undefined;
 		let oldest = this.#oldest();
-		return oldest === undefined || this.#now() - oldest < lifetimeMs;
+		if (oldest !== undefined && this.#now() - oldest >= lifetimeMs) return undefined;
+		let place = {};
+		this.#places.add(place);
+		return { release: () => this.#places.delete(place) };
 	}
 
 	/**
 	 * Holds `value` until `store` stores it, or answers that its row is gone: tried again after 1 s,
 	 * then after twice as long each time, up to a minute, while it answers `retry`. Logs one line as
-	 * it begins.
+	 * it begins. It takes over `place`, the renewal's, where it has one.
 	 */
-	async hold(value: HeldValue, store: () => Promise<HeldOutcome>): Promise<"stored" | "gone"> {
+	async hold(
+		value: HeldValue,
+		store: () => Promise<HeldOutcome>,
+		place?: HoldPlace,
+	): Promise<"stored" | "gone"> {
 		let entry = { since: this.#now() };
 		this.#held.add(entry);
+		place?.release();
 		let { oldestSeconds } = this.status();
 		let row = value.table === "web_sessions" ? `${value.row.slice(0, 8)}…` : value.row;
 		this.#log(

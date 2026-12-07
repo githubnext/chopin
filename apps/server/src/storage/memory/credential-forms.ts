@@ -80,6 +80,10 @@ export class MemoryCredentialFormStore implements CredentialFormStore {
 		return this.#custody.delete(attempt);
 	}
 
+	async standing(attempt: string) {
+		return this.#custody.has(attempt);
+	}
+
 	async unknown(attempt: string) {
 		let record = this.#custody.get(attempt);
 		if (record && !record.unknownAt) record.unknownAt = new Date();
@@ -136,7 +140,7 @@ export class MemoryCredentialFormStore implements CredentialFormStore {
 		return census;
 	}
 
-	async acknowledge(attempt: string) {
+	async acknowledge(attempt: string, _stopped = false) {
 		let record = this.#custody.get(attempt);
 		if (!record) return "none" as const;
 		if (!record.unknownAt) return "running" as const;

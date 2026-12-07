@@ -220,6 +220,7 @@ BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=5 exec bun apps/server/src/main.ts
 
 - `GET /api/health/live`: `200 live` (or `200 standby` with `HANDOVER=wait`). In-memory only.
 - `GET /api/health/ready`: `200 ready` when it holds the writer lease with startup complete and built UI present; else `503`. Route traffic only to ready slots.
+- `GET /api/health/credentials`: `200` with `{"heldForKeyVault":{"count":0,"oldestSeconds":0}}`, unauthenticated and never cached. `count` is how many renewed tokens the process that answers holds in memory only, because a credential retirement refused their store while Key Vault didn't answer, and `oldestSeconds` is how long the oldest has waited. A process holds at most 32, and asks for no renewal it might have to hold past that. Through the proxy it is the ready slot that answers; a standby answers zeros. Renewals an earlier process held before a handover or restart show only in the retirement's census, which is what a retirement waits on; this route explains why. Check it with `curl -s https://chopin.example.com/api/health/credentials`.
 
 After deploy: check startup admission logs, sign in, install the App on a test repo, test two-tab live editing, send `@chopin`, run `/research`, and optionally test `list_documents` over `/mcp`.
 

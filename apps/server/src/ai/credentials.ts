@@ -16,6 +16,7 @@ import {
 	warmAll,
 } from "../auth/sealing";
 import { KeyVaultHold } from "../auth/key-vault-hold";
+import type { HoldPlace } from "../auth/key-vault-hold";
 import { SUPERSEDED, whileStill } from "../external-calls";
 import { CredentialFormFenced, StorageError } from "../storage/errors";
 import { WriterLeaseLost } from "../storage/errors";
@@ -612,11 +613,13 @@ type UnsavedTokens = {
 	attempt?: string;
 	form?: string;
 	holding?: boolean;
+	/** The renewal's place under the hold's bound, while that renewal is under way. */
+	place?: HoldPlace;
 };
 
 /**
  * How long a renewed subscription's access token is taken to live, as one whose answer states none
- * is: no renewal is asked for once Key Vault has gone unanswered longer (`KeyVaultHold.admits`).
+ * is: no renewal is asked for once Key Vault has gone unanswered longer (`KeyVaultHold.admit`).
  */
 const AI_ACCESS_LIFETIME_MS = 60 * 60_000;
 
@@ -862,6 +865,7 @@ export class AiCredentials {
 				table: "ai_credentials",
 				row: key,
 				form: sealing.form,
+				...this.#leaseHeld(),
 			});
 			let tokens: SubscriptionTokens;
 			try {
@@ -871,12 +875,13 @@ export class AiCredentials {
 					endpoints: this.#signInEndpoints,
 				});
 			} catch (err) {
+				// The provider answered that it took nothing; otherwise what it gave, if anything, is
+				// nobody's, as its answer was lost or unusable.
+				if (err instanceof SignInFailed && err.refused) this.#settleAttempt(custody);
+				else this.#unknownAttempt(custody);
 				if (err instanceof SignInFailed) {
-					this.#settleAttempt(custody);
 					throw new AiCredentialError(err.message, err.status, true);
 				}
-				// Its answer lost: what the provider gave, if anything, is nobody's.
-				this.#unknownAttempt(custody);
 				throw err;
 			}
 			let save = async (sealed: Uint8Array) => {
@@ -2214,10 +2219,27 @@ export class AiCredentials {
 		if (!tokens) return undefined;
 		if (seen !== tokens.access && this.#current(tokens)) return tokens;
 		if (!this.#writer()) return "unavailable";
-		// Nothing this process might have to hold is asked for while it holds as many as it may, or once
-		// Key Vault has gone unanswered longer than a renewed token would live (`KeyVaultHold`): the
-		// sign-in keeps the pair it has.
-		if (!this.#held.admits(AI_ACCESS_LIFETIME_MS)) return "unavailable";
+		// Nothing this process might have to hold is asked for while it holds as many as it may, each
+		// renewal under way counted, or once Key Vault has gone unanswered longer than a renewed token
+		// would live (`KeyVaultHold`): the sign-in keeps the pair it has.
+		let place = this.#held.admit(AI_ACCESS_LIFETIME_MS);
+		if (!place) return "unavailable";
+		try {
+			return await this.#renewIn(place, record, identity, current, tokens);
+		} finally {
+			// Stored, let go of, or held, which took its place over: its place is free.
+			place.release();
+		}
+	}
+
+	/** `#renew`'s ask and save, from `current`'s `tokens`, with its `place` under the hold's bound. */
+	async #renewIn(
+		place: HoldPlace,
+		record: AiCredentialRecord,
+		identity: string,
+		current: AiCredentialRecord,
+		tokens: SubscriptionTokens,
+	): Promise<Renewed> {
 		// Ready to seal before the provider is asked: once it has rotated the refresh token, only
 		// local work is left, so no Key Vault outage can lose the renewed pair. Where Key Vault fails
 		// here, the provider was asked nothing.
@@ -2249,6 +2271,7 @@ export class AiCredentials {
 				table: "ai_credentials",
 				row: `${record.userId}\n${record.provider}`,
 				form: sealing.form,
+				...this.#leaseHeld(),
 			});
 			return intended = true;
 		};
@@ -2293,12 +2316,23 @@ export class AiCredentials {
 			sealed: await sealing.seal(aad(record.userId, record.provider), { tokens: renewed }),
 			attempt,
 			form: sealing.form,
+			place,
 		};
 		this.#hold(identity, pending);
 		if (await this.#save(current, identity, pending) !== "lost") return renewed;
 		// The connection changed before the renewed pair was stored: it is nobody's now.
 		this.#unknownAttempt(attempt);
 		return undefined;
+	}
+
+	/** The writer lease this process holds now, as a custody record names it; none where it holds none. */
+	#leaseHeld(): { lease?: { name: string; fencing: number } } {
+		try {
+			let { name, fencing } = this.#lease();
+			return { lease: { name, fencing } };
+		} catch {
+			return {};
+		}
 	}
 
 	/** Settles `attempt`'s custody record: its outcome is known, and nothing of it waits to be stored. */
@@ -2384,7 +2418,7 @@ export class AiCredentials {
 					if (saved === "kept") return "retry";
 					this.#unknownAttempt(pending.attempt);
 					return "gone";
-				});
+				}, pending.place);
 			}
 			return "kept";
 		}

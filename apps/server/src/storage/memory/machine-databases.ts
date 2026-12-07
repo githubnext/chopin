@@ -27,8 +27,14 @@ export class MemoryMachineDatabaseStore implements MachineDatabaseStore {
 		private deps: {
 			machineExists: (id: string) => boolean;
 			machineRevoked: (id: string) => boolean;
+			/** Throws where a value about to be written is sealed under a fenced form. */
+			admit?: (bytes: Uint8Array | undefined, kept: readonly (Uint8Array | undefined)[]) => void;
 		},
 	) {}
+	/** Every login kept, for a census. */
+	all(): StoredMachineDatabase[] {
+		return [...this.#records.values()].map(copy);
+	}
 	async get(machineId: string) {
 		let found = this.#records.get(machineId);
 		return found && copy(found);
@@ -42,12 +48,17 @@ export class MemoryMachineDatabaseStore implements MachineDatabaseStore {
 		if ([...this.#records.values()].some(value => value.role === record.role)) {
 			throw conflict(`role ${record.role} is another machine's`);
 		}
+		this.deps.admit?.(record.ciphertext, []);
+		this.deps.admit?.(record.candidate?.ciphertext, []);
 		this.#records.set(record.machineId, copy(record));
 		return copy(record);
 	}
 	async put(record: StoredMachineDatabase) {
 		let existing = this.#records.get(record.machineId);
 		if (!existing || existing.role !== record.role) return false;
+		let before = [existing.ciphertext, existing.candidate?.ciphertext];
+		this.deps.admit?.(record.ciphertext, before);
+		this.deps.admit?.(record.candidate?.ciphertext, before);
 		let { connectorProblem: _, ...kept } = copy(record);
 		this.#records.set(record.machineId, {
 			...kept,

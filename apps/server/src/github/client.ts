@@ -230,11 +230,17 @@ export class GitHubError extends Error {
 
 export class GitHubTokenError extends GitHubError {
 	readonly terminal: boolean;
+	/**
+	 * GitHub answered with an OAuth error of its own, such as a code it doesn't take: it gave nothing.
+	 * Otherwise, as for a server error or an answer Chopin can't use, it may have.
+	 */
+	readonly refused: boolean;
 
-	constructor(message: string, status = 502, terminal = false) {
+	constructor(message: string, status = 502, terminal = false, refused = terminal) {
 		super(message, status);
 		this.name = "GitHubTokenError";
 		this.terminal = terminal;
+		this.refused = refused;
 	}
 }
 
@@ -723,6 +729,8 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 				refreshing ? "GitHub rejected the token refresh" : "GitHub rejected the OAuth exchange",
 				terminal ? 401 : response.status === 429 ? 429 : 502,
 				terminal,
+				// An OAuth error GitHub named, not a server's failure: it gave nothing.
+				typeof value?.error === "string" && response.status < 500 && response.status !== 429,
 			);
 		}
 		if (
