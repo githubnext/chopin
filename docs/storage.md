@@ -103,7 +103,7 @@ The second table lists the other tables:
 Keep these additional schema details in mind:
 
 - **Pool runner columns on `machines`:** Migrations `064`, `066`, `068`, `069`, `070`, `071`, `074`, and `076` track pool kind, capabilities, attestation resource ID, drain state, token rotation, one-pool cleanup (`071` dropped `machine_choices`, `machine_favorites`, and `machines.shared`), runner lease, spend, and save state (`074`), and revocation of legacy user machines (`076_person_machines_revoked`). Migration `080` adds the paired VM's UUID, its image helper's public key, and `superseded_resource_id`, the resource ID a revoked machine gave up to a new VM at that resource.
-- **Inbox and Chat performance:** JavaScript maintains `channel_state.unanswered_decisions`, `open_cards` (`058`), and `decision_history` (`061`) (sanitizing NULs and lone surrogates for `JSONB`) so the Decisions inbox never reads sidecars. `chat_entries` (`062`) updates only changed transcript rows and keeps `sidecar_core` without the transcript; document edits preserve existing Chat (`transcriptKept`) and move `transcript_revision` forward without rewriting rows unless behind. Unrepresentable transcripts stay in the sidecar. To roll back past migration `062`, see [Roll back past migration 062](#rolling-back-past-migration-062).
+- **Inbox and Chat performance:** JavaScript maintains `channel_state.unanswered_decisions`, `open_cards` (`058`), and `decision_history` (`061`) (sanitizing NULs and lone surrogates for `JSONB`) so the Decisions inbox never reads sidecars. `chat_entries` (`062`) updates only changed transcript rows and keeps `sidecar_core` without the transcript; document edits preserve existing Chat (`transcriptKept`) and move `transcript_revision` forward without rewriting rows unless behind. Unrepresentable transcripts stay in the sidecar. To roll back past migration `062`, see [Rolling back past migration 062](#rolling-back-past-migration-062).
 - **Typing:** Each comment thread is a row in `channel_threads` (`117`), and `channel_state` stores `plan_revision`, `document_seq`, and `threads_revision`. Whole-sidecar saves write changed threads and both counters while leaving the sidecar's `threads` list empty (unrepresentable threads remain in the sidecar). Typing batches that move only threads and advance those two counters commit alone (`CommitChannel.anchors`) if `threads_revision` matches the prior revision; loads use the rows when current and fall back to the sidecar otherwise.
 - **Hierarchy and resets:** `channels.parent_channel_id` enforces one-level, same-repository nesting; `channels.archive_generation` fences AI launches on archive; `channels.planner_reset_at` (`052`) discards stale Planner workspaces; `channels.os_fixed` (`077`) marks a document whose runner OS can no longer change.
 - **Image thumbnails:** Originals store once and resize on demand in memory (`?w=WIDTH`, widths `64`–`1024`; animated GIFs remain untouched).
@@ -152,9 +152,7 @@ The Docker image runs migrations automatically at startup unless its command is 
 bun run test:postgres
 ```
 
-<a id="rolling-back-past-migration-062"></a>
-
-## Roll back past migration 062
+## Rolling back past migration 062
 
 A Chopin release older than migration `062_chat_entries` refuses to start on a database where migration `062` ran and can't read documents whose sidecars omit the transcript.
 
@@ -186,9 +184,7 @@ COMMIT;
 
 Checkpoints need no changes, and upgrading again later re-applies migration `062` cleanly.
 
-<a id="rolling-back-past-migration-117"></a>
-
-## Roll back past migration 117
+## Rolling back past migration 117
 
 Migration `117_channel_threads` only adds a table and columns. A document's comment threads are kept in their rows, and its sidecar keeps none of them: the sidecar's `threads` is an empty list, its last field. Typing moves threads in their rows and leaves the sidecar's `revision` and `documentSeq` as of the last whole save. A whole save happens on every Chat save, comment, and Planner change, and a server that stops cleanly saves every open document whole.
 
