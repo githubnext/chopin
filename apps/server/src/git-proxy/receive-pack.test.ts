@@ -1064,4 +1064,337 @@ describe("git proxy receive-pack revalidation, quota reservation, and deadline r
 		);
 		expect(res.status).toBe(503);
 	});
+
+	it("excludes CAS holds that expire or fall below minimum remaining lifetime while later checks run, and refuses stale check windows", async () => {
+		// Case 1: ref1 renews at t=0 (expires at t=100), ref2 renews at t=75 (expires at t=175);
+		// at dispatch (t=75), ref1 has 25ms < minHoldRemainingMs(30ms) so ref1 is dropped while ref2 proceeds.
+		let clock = 1_000;
+		let forwardedRefs: string[] = [];
+		let limits = new PushLimits({ maxBranchesPerLaunch: 2 });
+		let ctx = baseContext({ workflowEdits: true });
+		let { receivePack } = createReceivePackHandlers({
+			access: { check: async () => ({ ok: true, context: ctx }) },
+			tokens: {
+				get: async () => ({
+					token: "ghs_tok",
+					expiresAt: Date.now() + 60_000,
+					workflowEdits: true,
+				}),
+				forget() {},
+			},
+			upstream: {
+				fullName: async () => REPO_NAME,
+				git: async (
+					_repo: string,
+					_ep: string,
+					_tok: string,
+					init?: { body?: ReadableStream<Uint8Array> },
+				) => {
+					let text = await new Response(init?.body).text();
+					let refs = [...text.matchAll(/refs\/[A-Za-z0-9/._-]+/g)].map(m => m[0]);
+					for (let ref of refs) {
+						if (ref.startsWith("refs/heads/")) forwardedRefs.push(ref);
+					}
+					return stageOkResponse(refs);
+				},
+			} as unknown as GitHubUpstream,
+			refs: {
+				owner: async () => undefined,
+				inPullRequestBranches: async () => false,
+				take: async h => ({ taken: true, operationToken: `op-${h.ref}` }),
+				renew: async h => {
+					if (h.ref === "refs/heads/chopin/b1") clock += 75;
+					return { renewed: true, operationToken: `op-${h.ref}-r` };
+				},
+				release: async () => {},
+				created: async () => ({ documentId: "D_1", sha: NEW_SHA2, epoch: 1 }),
+				updated: async () => true,
+				deleted: async () => {},
+				unknown: async () => {},
+				recordStaging: async ({ index }) => ({
+					ref: `refs/chopin/staging/h/1-${index}`,
+					stagingToken: `st-${index}`,
+				}),
+				deleteStaging: async () => {},
+				sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+			},
+			api: {
+				defaultBranch: async () => "main",
+				branch: async () => ({ exists: false, protected: false, classicProtection: false }),
+				branchRules: async () => [],
+				workflowsTreeId: async () => null,
+				descends: async () => true,
+				patchRefForceFalse: async () => ({ ok: true }),
+				deleteStagingRef: async () => {},
+			},
+			pushLimits: limits,
+			holdTtlMs: 100,
+			holdRenewMs: 60_000,
+			maxCheckWindowMs: 80,
+			minHoldRemainingMs: 30,
+			now: () => clock,
+			log: () => {},
+		});
+
+		let res = await receivePack(
+			pushRequest(
+				pushBody([
+					{ old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/b1" },
+					{ old: ZERO_OID, new: NEW_SHA2, ref: "refs/heads/chopin/b2" },
+				]),
+			),
+			ctx,
+		);
+		expect(res.status).toBe(200);
+		let text = await res.text();
+		expect(forwardedRefs).toEqual(["refs/heads/chopin/b2"]);
+		expect(text).toContain("ng refs/heads/chopin/b1 refused: branch hold expired");
+		expect(text).toContain("ok refs/heads/chopin/b2");
+		expect(limits.branchesRemaining("M_1\nrun\nR_reg")).toBe(1);
+
+		// Case 2: check window exceeds maxCheckWindowMs during final check -> entire stale batch refused.
+		let staleClock = 2_000;
+		let staleForwarded = 0;
+		let { receivePack: receiveStale } = createReceivePackHandlers({
+			access: {
+				check: async () => {
+					staleClock += 90;
+					return { ok: true, context: ctx };
+				},
+			},
+			tokens: {
+				get: async () => ({
+					token: "ghs_tok",
+					expiresAt: Date.now() + 60_000,
+					workflowEdits: true,
+				}),
+				forget() {},
+			},
+			upstream: {
+				fullName: async () => REPO_NAME,
+				git: async () => {
+					staleForwarded++;
+					return stageOkResponse(["refs/chopin/staging/h/1-0"]);
+				},
+			} as unknown as GitHubUpstream,
+			refs: {
+				owner: async () => undefined,
+				inPullRequestBranches: async () => false,
+				take: async () => ({ taken: true, operationToken: "op-s" }),
+				renew: async () => ({ renewed: true, operationToken: "op-s-r" }),
+				release: async () => {},
+				created: async () => undefined,
+				updated: async () => true,
+				deleted: async () => {},
+				unknown: async () => {},
+				recordStaging: async () => ({
+					ref: "refs/chopin/staging/h/1-0",
+					stagingToken: "st-0",
+				}),
+				deleteStaging: async () => {},
+				sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+			},
+			api: {
+				defaultBranch: async () => "main",
+				branch: async () => ({ exists: false, protected: false, classicProtection: false }),
+				branchRules: async () => [],
+				workflowsTreeId: async () => null,
+				descends: async () => true,
+				patchRefForceFalse: async () => ({ ok: true }),
+				deleteStagingRef: async () => {},
+			},
+			holdTtlMs: 1_000,
+			holdRenewMs: 60_000,
+			maxCheckWindowMs: 80,
+			minHoldRemainingMs: 30,
+			now: () => staleClock,
+			log: () => {},
+		});
+		let staleRes = await receiveStale(
+			pushRequest(pushBody([{ old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/stale" }])),
+			ctx,
+		);
+		expect(staleRes.status).toBe(200);
+		expect(await staleRes.text()).toContain("push checks timed out");
+		expect(staleForwarded).toBe(1); // staging only, never CAS forward
+	});
+
+	it("blocks PATCH and CAS dispatch when background renewal refuses a hold during the awaited final launch check", async () => {
+		for (let mode of ["patch", "cas"] as const) {
+			let renewCount = 0;
+			let bgRefused = Promise.withResolvers<void>();
+			let patched = 0;
+			let casForwards = 0;
+			let ctx = baseContext({ workflowEdits: true });
+			let { receivePack } = createReceivePackHandlers({
+				access: {
+					check: async () => {
+						// Hold the final launch check until background renewal returns renewed:false!
+						await bgRefused.promise;
+						return { ok: true, context: ctx };
+					},
+				},
+				tokens: {
+					get: async () => ({
+						token: "ghs_tok",
+						expiresAt: Date.now() + 60_000,
+						workflowEdits: true,
+					}),
+					forget() {},
+				},
+				upstream: {
+					fullName: async () => REPO_NAME,
+					git: async (
+						_repo: string,
+						_ep: string,
+						_tok: string,
+						init?: { body?: ReadableStream<Uint8Array> },
+					) => {
+						let text = await new Response(init?.body).text();
+						if (text.includes("refs/heads/")) casForwards++;
+						return stageOkResponse(["refs/chopin/staging/h/1-0"]);
+					},
+				} as unknown as GitHubUpstream,
+				refs: {
+					owner: async () => undefined,
+					inPullRequestBranches: async () => mode === "patch",
+					take: async () => ({ taken: true, operationToken: "op-1" }),
+					renew: async () => {
+						renewCount++;
+						if (renewCount === 1) return { renewed: true, operationToken: "op-1-r" };
+						bgRefused.resolve();
+						return { renewed: false };
+					},
+					release: async () => {},
+					created: async () => undefined,
+					updated: async () => true,
+					deleted: async () => {},
+					unknown: async () => {},
+					recordStaging: async () => ({
+						ref: "refs/chopin/staging/h/1-0",
+						stagingToken: "st-0",
+					}),
+					deleteStaging: async () => {},
+					sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+				},
+				api: {
+					defaultBranch: async () => "main",
+					branch: async () => ({
+						exists: mode === "patch",
+						...(mode === "patch" ? { sha: OLD_SHA1 } : {}),
+						protected: false,
+						classicProtection: false,
+					}),
+					branchRules: async () => [],
+					workflowsTreeId: async () => null,
+					descends: async () => true,
+					patchRefForceFalse: async () => {
+						patched++;
+						return { ok: true };
+					},
+					deleteStagingRef: async () => {},
+				},
+				holdTtlMs: 60_000,
+				holdRenewMs: 15,
+				log: () => {},
+			});
+
+			let cmd = mode === "patch"
+				? { old: OLD_SHA1, new: NEW_SHA1, ref: "refs/heads/pr-bg-lost" }
+				: { old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/cas-bg-lost" };
+			let res = await receivePack(pushRequest(pushBody([cmd])), ctx);
+			expect(res.status).toBe(200);
+			let text = await res.text();
+			expect(text).toContain("branch hold expired");
+			expect(patched).toBe(0);
+			expect(casForwards).toBe(0);
+		}
+	});
+
+	it("finalizes branch quota and protects holds for all confirmed CAS refs even when an earlier storage settlement throws", async () => {
+		let limits = new PushLimits({ maxBranchesPerLaunch: 2 });
+		let createdRecorded: string[] = [];
+		let releasedRefs: string[] = [];
+		let unknownRefs: string[] = [];
+		let ctx = baseContext({ workflowEdits: true });
+		let { receivePack } = createReceivePackHandlers({
+			access: { check: async () => ({ ok: true, context: ctx }) },
+			tokens: {
+				get: async () => ({
+					token: "ghs_tok",
+					expiresAt: Date.now() + 60_000,
+					workflowEdits: true,
+				}),
+				forget() {},
+			},
+			upstream: {
+				fullName: async () => REPO_NAME,
+				git: async (
+					_repo: string,
+					_ep: string,
+					_tok: string,
+					init?: { body?: ReadableStream<Uint8Array> },
+				) => {
+					let text = await new Response(init?.body).text();
+					let refs = [...text.matchAll(/refs\/[A-Za-z0-9/._-]+/g)].map(m => m[0]);
+					return stageOkResponse(refs);
+				},
+			} as unknown as GitHubUpstream,
+			refs: {
+				owner: async () => undefined,
+				inPullRequestBranches: async () => false,
+				take: async h => ({ taken: true, operationToken: `op-${h.ref}` }),
+				renew: async h => ({ renewed: true, operationToken: `op-${h.ref}-r` }),
+				release: async h => {
+					releasedRefs.push(h.ref);
+				},
+				created: async h => {
+					if (h.ref === "refs/heads/chopin/c1") throw new Error("transient storage failure");
+					createdRecorded.push(h.ref);
+					return { documentId: "D_1", sha: h.sha, epoch: 1 };
+				},
+				updated: async () => true,
+				deleted: async () => {},
+				unknown: async h => {
+					unknownRefs.push(h.ref);
+				},
+				recordStaging: async ({ index }) => ({
+					ref: `refs/chopin/staging/h/1-${index}`,
+					stagingToken: `st-${index}`,
+				}),
+				deleteStaging: async () => {},
+				sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+			},
+			api: {
+				defaultBranch: async () => "main",
+				branch: async () => ({ exists: false, protected: false, classicProtection: false }),
+				branchRules: async () => [],
+				workflowsTreeId: async () => null,
+				descends: async () => true,
+				patchRefForceFalse: async () => ({ ok: true }),
+				deleteStagingRef: async () => {},
+			},
+			pushLimits: limits,
+			log: () => {},
+		});
+
+		await expect(
+			receivePack(
+				pushRequest(
+					pushBody([
+						{ old: ZERO_OID, new: NEW_SHA1, ref: "refs/heads/chopin/c1" },
+						{ old: ZERO_OID, new: NEW_SHA2, ref: "refs/heads/chopin/c2" },
+					]),
+				),
+				ctx,
+			),
+		).rejects.toThrow("transient storage failure");
+
+		// Second confirmed creation still recorded ownership, neither confirmed hold was released,
+		// first failed creation fell back to unknown(), and BOTH branch slots stay charged!
+		expect(createdRecorded).toEqual(["refs/heads/chopin/c2"]);
+		expect(releasedRefs).toEqual([]);
+		expect(unknownRefs).toEqual(["refs/heads/chopin/c1"]);
+		expect(limits.branchesRemaining("M_1\nrun\nR_reg")).toBe(0);
+	});
 });
