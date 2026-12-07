@@ -674,7 +674,9 @@ type Turn = {
 	applied: number;
 	/**
 	 * Being handed to the next process, or handed: its frames are neither applied nor answered, and
-	 * nothing of it reaches its client from here.
+	 * nothing of it reaches its client from here, but for a refusal decided before. An armed turn's is
+	 * told once its row holds it (`#refuseHostCall`), which can be after the hand-over began, and with
+	 * the output `decided` carries to the next process: its client keeps the first answer it gets.
 	 */
 	suspended?: true;
 	/** Its hand-over failed and it is being cut: its client's `turn-end` still ends it. */
