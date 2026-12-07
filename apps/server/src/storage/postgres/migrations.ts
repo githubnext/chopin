@@ -363,6 +363,21 @@ const MIGRATIONS = [{
 }, {
 	id: "129_snapshot_memory_write_keys",
 	path: join(import.meta.dir, "migrations/129_snapshot_memory_write_keys.sql"),
+}, {
+	id: "130_snapshot_base_keys",
+	path: join(import.meta.dir, "migrations/130_snapshot_base_keys.sql"),
+}, {
+	id: "131_machine_deleted",
+	path: join(import.meta.dir, "migrations/131_machine_deleted.sql"),
+}, {
+	id: "132_fork_copies",
+	path: join(import.meta.dir, "migrations/132_fork_copies.sql"),
+}, {
+	id: "133_pool_vm_scale_sets",
+	path: join(import.meta.dir, "migrations/133_pool_vm_scale_sets.sql"),
+}, {
+	id: "134_builder_lease_ended",
+	path: join(import.meta.dir, "migrations/134_builder_lease_ended.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */
