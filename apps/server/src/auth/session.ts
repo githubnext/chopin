@@ -2372,9 +2372,15 @@ export class Sessions {
 	 * memory: what it hands over is `#handOver`'s to decide.
 	 */
 	async #resolve(current: MemorySession): Promise<MemorySession | undefined> {
-		if (this.#refusedNow(current.session.id)) return undefined;
+		if (
+			this.#sessions.get(current.session.id) !== current
+			|| this.#refusedNow(current.session.id)
+		) return undefined;
 		let fresh = await this.#fresh(current);
-		if (!fresh || this.#refusedNow(fresh.session.id)) return undefined;
+		if (
+			!fresh || this.#sessions.get(fresh.session.id) !== fresh
+			|| this.#refusedNow(fresh.session.id)
+		) return undefined;
 		let authorize = this.#options.authorize;
 		if (authorize) {
 			let allowed: boolean;
@@ -2555,6 +2561,7 @@ export class Sessions {
 			sealing = this.#key ? await this.#sealer!.prepare() : undefined;
 			let stampedAt = await this.stamp();
 			await this.#options.beforeRefresh?.(id, current.revision);
+			if (this.#refusedNow(id)) return undefined;
 			if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			// GitHub isn't asked while this person's pending refusal is being recorded (`settlePending`).
 			if (this.#agingOut.has(current.session.userId)) {
@@ -2605,7 +2612,7 @@ export class Sessions {
 				writer: () => this.#refreshing && this.#options.writer?.() !== false,
 				current: () =>
 					this.#sessions.get(id) === current && !this.#agingOut.has(current.session.userId)
-					&& this.#renewable(id),
+					&& !this.#refusedNow(id) && this.#renewable(id),
 			}, () => {
 				this.#renewals.set(id, renewal.promise);
 				this.#presented.set(id, digest(current.refreshToken));
@@ -2617,6 +2624,7 @@ export class Sessions {
 				});
 			});
 			if (grant === SUPERSEDED) {
+				if (this.#refusedNow(id)) return undefined;
 				if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 				// Another writer rotated it since: what it stored is the login now, and GitHub is asked
 				// nothing with a refresh token that writer spent. One it ended is gone here too, and one
@@ -3511,9 +3519,11 @@ export class Sessions {
 			if (rejectedRevision === undefined && current.accessExpiresAt > this.#clock()) return current;
 			throw err;
 		}
+		if (this.#refusedNow(id)) return undefined;
 		if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 		if (access.token === current.accessToken) return current;
 		await this.#options.beforeRefresh?.(id, current.revision);
+		if (this.#refusedNow(id)) return undefined;
 		if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 		let replacement: MemorySession = {
 			...current,

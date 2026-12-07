@@ -707,6 +707,93 @@ describe("encrypted hosted sessions", () => {
 		expect(next.isLive(issued.id)).toBe(false);
 	});
 
+	it("never calls authorize after refresh when a refusal retired the sign-in before freshness returned", async () => {
+		let { storage, clock } = await fixture();
+		let authorized: string[] = [];
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			authorize: async (_user, token) => {
+				authorized.push(token);
+				return true;
+			},
+			refresh: async () => ({
+				...grant,
+				accessToken: "ghu_rotated_then_retired",
+				refreshToken: "ghr_rotated_then_retired",
+			}),
+		});
+		let issued = await sessions.issue("U_test", {
+			...grant,
+			accessToken: "ghu_expiring",
+			accessExpiresIn: 60,
+		});
+		// Right before #rotateOnce returns the replacement, a refusal retires the login from memory.
+		let settle = storage.githubRefusals.settle.bind(storage.githubRefusals);
+		storage.githubRefusals.settle = async (...args) => {
+			storage.githubRefusals.settle = settle;
+			let result = await settle(...args);
+			let at = clock();
+			expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+			await sessions.revokedAtGitHub("U_test", at, at);
+			return result;
+		};
+		expect(await sessions.resolve(issued.id)).toBeUndefined();
+		expect(authorized).toEqual([]);
+		expect(sessions.isLive(issued.id)).toBe(false);
+	});
+
+	it("never dispatches a provider refresh when a refusal delete begins after the refresh claimed its token", async () => {
+		let { storage, clock } = await fixture();
+		let refreshed = 0;
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			refresh: async () => {
+				refreshed++;
+				return { ...grant, accessToken: "ghu_should_not_dispatch" };
+			},
+		});
+		let issued = await sessions.issue("U_test", {
+			...grant,
+			accessToken: "ghu_expiring",
+			accessExpiresIn: 60,
+		});
+		// Pause right after the refresh records its claim, before whileStill's final check dispatches.
+		let present = storage.sessions.present.bind(storage.sessions);
+		let claimed = Promise.withResolvers<void>();
+		let resumeClaim = Promise.withResolvers<void>();
+		storage.sessions.present = async (...args) => {
+			storage.sessions.present = present;
+			let ok = await present(...args);
+			claimed.resolve();
+			await resumeClaim.promise;
+			return ok;
+		};
+		let resolving = sessions.resolve(issued.id);
+		await claimed.promise;
+		// A refusal delete starts while the claim answer is in flight, leaving the person denied.
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		let remove = storage.sessions.deleteRefusedOf.bind(storage.sessions);
+		let deleting = Promise.withResolvers<void>();
+		let finishDelete = Promise.withResolvers<void>();
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			storage.sessions.deleteRefusedOf = remove;
+			deleting.resolve();
+			await finishDelete.promise;
+			return remove(...args);
+		};
+		let ending = sessions.revokedAtGitHub("U_test", at, at);
+		await deleting.promise;
+		// The claim resolves while the refusal delete is still in flight: no refresh may dispatch.
+		resumeClaim.resolve();
+		expect(await resolving).toBeUndefined();
+		expect(refreshed).toBe(0);
+		expect(await storage.credentialForms.custody()).toEqual([]);
+		finishDelete.resolve();
+		await ending;
+		expect(sessions.isLive(issued.id)).toBe(false);
+	});
+
 	it("serves nothing of a sign-in stored while an end of its person was already deleting, once that delete removed it", async () => {
 		let { storage, clock } = await fixture();
 		let sessions = new Sessions(storage, true, clock, { persistence });
