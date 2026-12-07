@@ -90,7 +90,8 @@ test("an instruction sent while its machine starts waits in line, says so, and s
 	await until(() => h.prompts.length === 1);
 	await Bun.sleep(10);
 	expect(h.prompts).toEqual(["@ana: draft it"]);
-	expect(asked).toEqual([["U_ana", "session", CALLER]]);
+	// Asked as the line starts it, and again just before its prompt goes out.
+	expect(asked).toEqual([["U_ana", "session", CALLER], ["U_ana", "session", CALLER]]);
 	expect(entryOf(h, "e1").queued?.position).toBeUndefined();
 });
 
@@ -201,6 +202,47 @@ test("a machine that didn't start ends it as failed, and no Planner that attache
 	expect(h.chat.entries.at(-1)).toMatchObject({
 		turnFailure: { kind: "error", code: "machine-didnt-start", request: "e1" },
 	});
+	attach(h);
+	await Bun.sleep(20);
+	expect(h.prompts).toEqual([]);
+});
+
+test("a caller whose grant ended while the turn's session opened gets no prompt sent, and Chat says why", async () => {
+	let h = harness();
+	starting(h);
+	let asked = 0;
+	// It still stands as the line starts it, and no longer as its prompt would go out.
+	h.context.callerStands = async () => ++asked === 1;
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	attach(h);
+	await until(() => asked === 2);
+	await Bun.sleep(20);
+	expect(h.prompts).toEqual([]);
+	expect([...h.line.rows.values()]).toEqual([]);
+	expect(
+		h.chat.entries.some(entry =>
+			entry.text
+				=== "chopin did not read @ana's message: its sender's Chopin sign-in, or the access "
+					+ "of the MCP client that sent it, ended while it waited for the Planner's machine."
+		),
+	).toBe(true);
+});
+
+test("before the Planner is asked for again, a kept instruction whose caller ended is let go, saying so, and one whose caller can't be told about stays", async () => {
+	let h = harness();
+	starting(h);
+	let answers = new Map<string, boolean | undefined>([["U_ana", undefined]]);
+	h.context.callerStands = async userId => answers.get(userId);
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	await Chat.letGoEndedCallers(h.context);
+	expect(h.chat.queue.map(item => item.entry)).toEqual(["e1"]);
+	expect([...h.line.rows.keys()]).toHaveLength(1);
+	answers.set("U_ana", false);
+	await Chat.letGoEndedCallers(h.context);
+	expect(h.chat.queue).toEqual([]);
+	expect(entryOf(h, "e1").queued?.position).toBeUndefined();
+	expect([...h.line.rows.values()]).toEqual([]);
+	expect(h.chat.entries.at(-1)?.text).toContain("ended while it waited for the Planner's machine.");
 	attach(h);
 	await Bun.sleep(20);
 	expect(h.prompts).toEqual([]);

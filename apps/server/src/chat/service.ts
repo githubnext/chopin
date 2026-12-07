@@ -340,6 +340,12 @@ type MemberRequest = Pick<ActiveMemberRequest, "entryId" | "userId" | "focus"> &
 	 * just before its prompt goes out, after every wait of the turn's start.
 	 */
 	sentBack?: true;
+	/**
+	 * An MCP caller's instruction kept while a machine started the Planner (`KeptCaller`): whether its
+	 * caller still stands is asked again just before its prompt goes out, after every wait of the
+	 * turn's start, its session's opening included.
+	 */
+	caller?: KeptCaller;
 };
 
 /** How a turn started by an instruction finished, for whoever started it. */
@@ -3010,6 +3016,36 @@ export function holdRunningTurn(chat: Chat, hold: () => () => void): void {
 }
 
 /**
+ * Lets go of the MCP callers' instructions kept in line for their machine whose caller no longer
+ * stands (`callerStands` says so), each saying why, as their start would: called before the Planner
+ * is asked for them, so a caller who ended asks for no machine. One whose caller can't be told about
+ * now stays, and is asked about again as it would start.
+ */
+export async function letGoEndedCallers(context: Room): Promise<void> {
+	let { chat, room, server } = context;
+	for (let item of chat.queue.filter(waiting => waiting.caller)) {
+		let stands = context.callerStands
+			? await context.callerStands(item.userId, item.sessionId, item.caller!).catch(() => undefined)
+			: false;
+		// Started, or let go, by another call meanwhile.
+		if (stands !== false || chat.closed || !chat.queue.includes(item)) continue;
+		chat.queue.splice(chat.queue.indexOf(item), 1);
+		let entry = chat.entries.find(value => value.id === item.entry);
+		if (entry) {
+			leave(entry);
+			announce(server, room, entry);
+		}
+		item.delivered?.("access");
+		settleItem(item);
+		reline(context);
+		await postNotice(context, unread(item.handle, CALLER_ENDED), undefined, ulid()).catch(err =>
+			console.error("[chat] could not say that a waiting message was not read:", err)
+		);
+		await forgetRow(context, item.entry);
+	}
+}
+
+/**
  * Starts the line of a Chat that was opened again, or whose machine came back, if nothing holds
  * it: what waited before a restart, or while no machine could take it, starts now.
  */
@@ -3494,6 +3530,13 @@ const GITHUB_REFUSED_SINCE =
  */
 const CALLER_ENDED = "its sender's Chopin sign-in, or the access of the MCP client that sent it, "
 	+ "ended while it waited for the Planner's machine.";
+
+/**
+ * Why an MCP caller's instruction kept for its machine is let go just before its prompt goes out,
+ * when whether its caller still stands can't be told then.
+ */
+const CALLER_UNCONFIRMED = "whether its sender's Chopin sign-in, and the access of the MCP client "
+	+ "that sent it, still stand couldn't be confirmed as its turn started.";
 
 /**
  * Why a message a restart sent back is let go when, just before its prompt goes out, whether its
@@ -6460,6 +6503,24 @@ async function run(
 				throw new Error("The sender of a message a restart sent back is no longer signed in.");
 			}
 		}
+		// So does a kept MCP caller's instruction, only while its caller still stands: its grant or
+		// login may have ended while the turn's session opened. Where that can't be told now, it isn't
+		// sent either.
+		if (member?.caller) {
+			let stands = context.callerStands
+				? await context.callerStands(member.userId, claimantSessionId, member.caller).catch(() =>
+					undefined
+				)
+				: false;
+			if (stands !== true) {
+				skipped = true;
+				turnController.abort();
+				let reason = stands === false ? CALLER_ENDED : CALLER_UNCONFIRMED;
+				await postNotice(context, unread(handle, reason), undefined, ulid())
+					.catch(err => console.error("[chat] could not say that a message was not read:", err));
+				throw new Error("The caller of a kept instruction no longer stands.");
+			}
+		}
 		// Recorded as sending first, so a restart never sends it again; one that can't be is not sent.
 		if (about?.sending && !await about.sending()) {
 			refused = true;
@@ -7162,6 +7223,7 @@ async function startQueued(
 				...(picked.continued ? { continued: picked.continued } : {}),
 				...(rowKept ? { rowKept: true as const } : {}),
 				...(sentBack ? { sentBack: true as const } : {}),
+				...(item.caller ? { caller: item.caller } : {}),
 			},
 			item.references ?? [],
 		] as const;
