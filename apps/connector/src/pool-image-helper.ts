@@ -36,12 +36,13 @@ export function plainCode(code: unknown) {
 const MAX_SHOWN_WORDS = 300;
 
 /**
- * The helper's own words, where they are one plain line a person can be shown: printable ASCII, no
- * path separator, at most {@link MAX_SHOWN_WORDS} characters; undefined for anything else.
+ * The helper's own words, where they are one plain line a person can be shown: printable ASCII, not
+ * only spaces, no path separator, at most {@link MAX_SHOWN_WORDS} characters; undefined for anything
+ * else.
  */
 function plainWords(message: unknown) {
 	return typeof message === "string" && message.length <= MAX_SHOWN_WORDS
-			&& /^[\x20-\x7e]+$/.test(message) && !/[/\\]/.test(message)
+			&& /^[\x20-\x7e]+$/.test(message) && /\S/.test(message) && !/[/\\]/.test(message)
 		? message
 		: undefined;
 }
@@ -130,13 +131,13 @@ export async function askImageHelper(
 				"The pool image helper couldn't reach Azure metadata. Check the VM's managed identity and the helper's service logs.",
 			);
 		}
-		// An image larger than the helper can check (its size, or the data its digest would read) stays
-		// so however often it is asked: its own error, in the helper's words, which name the size and
-		// the limit.
-		if (reply.code === "too-large") {
+		// An image whose digest would read more than the helper can check in time stays so however
+		// often it is asked: its own error, in the helper's words, which name the size and the limit.
+		// (`too-large` is a request or signed object over its length, and stays the generic refusal.)
+		if (reply.code === "image-too-large") {
 			throw helperError(
 				plainWords(reply.message)
-					?? "The pool image helper found the image too large to check (too-large). Check the helper's service logs.",
+					?? "The pool image helper found the image too large to check (image-too-large). Check the helper's service logs.",
 				"pool-image-too-large",
 			);
 		}
