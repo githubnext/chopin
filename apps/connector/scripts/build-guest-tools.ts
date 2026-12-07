@@ -12,7 +12,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { AGENTS } from "@chopin/protocol/agents";
 import { downloadChecked } from "../src/download";
 import { NODE_RELEASE } from "../src/images";
@@ -49,6 +49,38 @@ export function pinnedAtomic(agents = AGENTS) {
 	return pinned;
 }
 
+/**
+ * Refuses a lock the guest's Atomic shouldn't install from: its package must ask for exactly the
+ * Atomic chopin's agents pin, the lock must lock that version, and every package it installs must
+ * come from npm's registry with a sha512 integrity hash. The build checks it before it installs.
+ */
+export async function checkAtomicLock(folder = ATOMIC_LOCK, pin = pinnedAtomic()) {
+	let manifest = JSON.parse(await readFile(join(folder, "package.json"), "utf8"));
+	let lock = JSON.parse(await readFile(join(folder, "package-lock.json"), "utf8"));
+	let wrong = (why: string) => new Error(`${folder}: ${why}`);
+	let asked = manifest?.dependencies;
+	if (JSON.stringify(asked) !== JSON.stringify({ "@bastani/atomic": pin })) {
+		throw wrong(`package.json must ask for exactly @bastani/atomic ${pin}.`);
+	}
+	if (JSON.stringify(lock?.packages?.[""]?.dependencies) !== JSON.stringify(asked)) {
+		throw wrong("package-lock.json was locked for other dependencies than package.json asks for.");
+	}
+	if (lock.packages["node_modules/@bastani/atomic"]?.version !== pin) {
+		throw wrong(`package-lock.json doesn't lock @bastani/atomic ${pin}.`);
+	}
+	let installed = Object.entries(lock.packages as Record<string, Record<string, unknown>>)
+		.filter(([path]) => path);
+	for (let [path, entry] of installed) {
+		if (
+			typeof entry.resolved !== "string"
+			|| !entry.resolved.startsWith("https://registry.npmjs.org/")
+			|| typeof entry.integrity !== "string" || !entry.integrity.startsWith("sha512-")
+		) {
+			throw wrong(`${path} isn't locked to npm's registry with a sha512 integrity hash.`);
+		}
+	}
+}
+
 /** One file of the asset, as its manifest lists it: a regular file, or a link within the asset. */
 export type GuestToolsFile =
 	| { path: string; bytes: number; mode: string; sha256: string }
@@ -56,9 +88,9 @@ export type GuestToolsFile =
 
 /**
  * Every regular file under `root`, by its root-relative path with `/`, sorted: its size, its
- * permission bits and its SHA-256; and every link, by what it names, where that is a relative path
- * inside `root` (Node's `bin/npm`, a package's `.bin`). A link that leads out of `root`, or anything
- * else that isn't a regular file or folder, refuses: the disk holds nothing that points elsewhere.
+ * permission bits and its SHA-256; and every link, by what it names (Node's `bin/npm`, a package's
+ * `.bin`), where `linkInside` takes it. Anything else that isn't a regular file or folder refuses:
+ * the disk holds nothing that points elsewhere, wherever the archive is unpacked.
  */
 export async function guestToolsManifest(root: string): Promise<GuestToolsFile[]> {
 	let files: GuestToolsFile[] = [];
@@ -69,9 +101,10 @@ export async function guestToolsManifest(root: string): Promise<GuestToolsFile[]
 			if (stat.isDirectory()) await walk(path);
 			else if (stat.isSymbolicLink()) {
 				let link = await readlink(path);
-				let target = resolve(dirname(path), link);
-				if (link.startsWith("/") || (target !== root && !target.startsWith(`${root}${sep}`))) {
-					throw new Error(`${path} links to ${link}, outside the guest's tools.`);
+				if (!(await linkInside(root, path, link))) {
+					throw new Error(
+						`${path} links to ${link}, which isn't a file or folder inside the guest's tools.`,
+					);
 				}
 				files.push({ path: relative(root, path).split(sep).join("/"), link });
 			} else if (stat.isFile()) {
@@ -103,6 +136,33 @@ export async function plainModes(root: string) {
 		}
 	};
 	await walk(root);
+}
+
+/**
+ * Whether link `path` under `root`, naming `link`, leads only inside `root` wherever `root` is put:
+ * a relative path, walked one name at a time from the link's folder, that never steps above `root`,
+ * passes through real folders only (never another link), and ends at a regular file or a real
+ * folder that is there.
+ */
+export async function linkInside(root: string, path: string, link: string) {
+	if (isAbsolute(link)) return false;
+	let at = relative(root, dirname(path)).split(sep).filter(Boolean);
+	let names = link.split("/").filter(name => name && name !== ".");
+	for (let [index, name] of names.entries()) {
+		if (name === "..") {
+			if (!at.length) return false;
+			at.pop();
+			continue;
+		}
+		at.push(name);
+		let stat = await lstat(join(root, ...at)).catch(() => undefined);
+		if (!stat || stat.isSymbolicLink()) return false;
+		// Every name but the last is a folder it passes through; the last is what it names.
+		let last = index === names.length - 1;
+		if (last ? !stat.isFile() && !stat.isDirectory() : !stat.isDirectory()) return false;
+	}
+	// Ending on `..`: a folder of the tools, which is real, as each it passed through was.
+	return true;
 }
 
 /** The guest's launcher, bundled for Node, at `guest/launcher.mjs` under `root`. */
@@ -152,6 +212,7 @@ export async function buildGuestTools(out: string) {
 		// Atomic for Linux x64, each package as the committed lock has it, and no install script run.
 		let atomic = join(root, "atomic");
 		await mkdir(atomic);
+		await checkAtomicLock();
 		for (let file of ["package.json", "package-lock.json"]) {
 			await copyFile(join(ATOMIC_LOCK, file), join(atomic, file));
 		}
