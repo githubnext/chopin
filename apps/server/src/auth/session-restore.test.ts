@@ -175,3 +175,57 @@ describe("a browser's restore of a login this process opened meanwhile", () => {
 		expect((await login.next.resolve(login.id))?.access.token).toBe("ghu_1");
 	});
 });
+
+/**
+ * A login one process signed in, and the next writer, which restores it (`restoreSealed`) while its
+ * read of GitHub's refusals, the last before it holds what it opened, waits at `refusals`.
+ */
+async function takingOver() {
+	let storage = new MemoryStorage();
+	let now = new Date("2026-08-13T12:00:00.000Z");
+	await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+	let revoked: string[] = [];
+	let process = () =>
+		new Sessions(storage, true, () => now, {
+			persistence: PERSISTENCE,
+			revokeToken: async (token: string) => {
+				revoked.push(token);
+			},
+		});
+	let issued = await process().issue("U_test", GRANT);
+	let request = new Request(`${PERSISTENCE.origin}/api/session`, {
+		headers: { cookie: issued.cookie.split(";", 1)[0]! },
+	});
+	let next = process();
+	let refusals = holdNext(storage.githubRefusals, "lastRefusedAmong");
+	let restoring = next.restoreSealed();
+	await refusals.entered;
+	return { storage, next, id: issued.id, request, refusals, restoring, clock: () => now, revoked };
+}
+
+describe("the next writer's restore of every stored login", () => {
+	it("doesn't hold a login its browser signed out of after the restore read it", async () => {
+		let login = await takingOver();
+		// The browser's request restores the login here, and it signs out.
+		expect((await login.next.authenticate(login.request))?.access.token).toBe("ghu_signed_in");
+		expect(await login.next.revoke(login.request)).toBe(login.id);
+		expect(await login.storage.sessions.get(login.id, login.clock())).toBeUndefined();
+		login.refusals.open();
+		expect(await login.restoring).toBe(0);
+		expect(login.next.held(login.id)).toBe(false);
+		expect(await login.next.resolve(login.id)).toBeUndefined();
+	});
+
+	it("doesn't hold a login GitHub's refusal of its person ended after the restore read it", async () => {
+		let login = await takingOver();
+		expect((await login.next.authenticate(login.request))?.access.token).toBe("ghu_signed_in");
+		let at = new Date(login.clock().getTime() + 1);
+		expect(await login.storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		await login.next.revokedAtGitHub("U_test", at);
+		expect(await login.storage.sessions.get(login.id, login.clock())).toBeUndefined();
+		login.refusals.open();
+		expect(await login.restoring).toBe(0);
+		expect(login.next.held(login.id)).toBe(false);
+		expect(await login.next.resolve(login.id)).toBeUndefined();
+	});
+});

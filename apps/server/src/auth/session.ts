@@ -32,6 +32,11 @@ import type {
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 /** How many stored logins a takeover opens, or checks again, at once. */
 const RESTORE_AT_ONCE = 16;
+/**
+ * At most this many logins ended while a restore of every stored login runs are told apart
+ * (`#endedHere`): past it, that restore holds none of those it opened, as any may have ended.
+ */
+const ENDED_KEPT = 10_000;
 /** How long a restored login whose admission GitHub couldn't check waits first, then at most. */
 const VET_FIRST_WAIT_MS = 30_000;
 const VET_MAX_WAIT_MS = 10 * 60_000;
@@ -709,6 +714,18 @@ export class Sessions {
 	readonly #signingOut = new Set<string>();
 	/** How many times this process has finished signing someone out everywhere. */
 	#everywhereCount = 0;
+	/** How many logins this process has ended (`#forget`). */
+	#endings = 0;
+	/**
+	 * The logins ended here while a restore of every stored login runs (`restoreSealed`), each by the
+	 * number of its ending (`#endings`), so that restore doesn't hold one ended after it read it. Kept
+	 * only while one runs that began before it ended, and at most `ENDED_KEPT` at once.
+	 */
+	readonly #endedHere = new Map<string, number>();
+	/** The `#endings` each restore that runs now began at. */
+	readonly #restoring: number[] = [];
+	/** The `#endings` at which `#endedHere` was full, after which no login ended here is told apart. */
+	#endedLost = -1;
 	/**
 	 * Each person signed out everywhere here: which of those times was their last, how many of
 	 * their sign-outs everywhere are under way, and how many this process is still finishing.
@@ -1289,6 +1306,23 @@ export class Sessions {
 	 */
 	async restoreSealed(only?: ReadonlySet<string>): Promise<number> {
 		if (!this.#key) return 0;
+		let began = this.#endings;
+		this.#restoring.push(began);
+		try {
+			return await this.#restoreSealed(only, began);
+		} finally {
+			this.#restoring.splice(this.#restoring.indexOf(began), 1);
+			// Endings no restore that runs began before are forgotten.
+			let first = Math.min(...this.#restoring);
+			for (let [id, ending] of this.#endedHere) if (ending <= first) this.#endedHere.delete(id);
+		}
+	}
+
+	/**
+	 * `restoreSealed`, begun when this process had ended `began` logins: one ended here since isn't
+	 * held, as storage may have kept it when it was read.
+	 */
+	async #restoreSealed(only: ReadonlySet<string> | undefined, began: number): Promise<number> {
 		let clampTo = await this.#clampAhead(!only);
 		let read = this.#everywhereCount;
 		// Oldest first, so `forUser` finds each person's newest login first, as a browser's would be.
@@ -1401,6 +1435,8 @@ export class Sessions {
 			let present = this.#sessions.get(id);
 			if (present && present !== current) continue;
 			if (this.#pendingDeletes.has(id) || this.#revocations.has(id)) continue;
+			// It ended here since it was read, as its browser signed out: it is gone.
+			if ((this.#endedHere.get(id) ?? -1) > began || this.#endedLost > began) continue;
 			// Its person was signed out everywhere since it was read: it is gone.
 			if (this.#endedSince(current.session.userId, read)) continue;
 			// In the order storage gave, oldest first, whatever order they were opened in.
@@ -2096,8 +2132,16 @@ export class Sessions {
 		await this.#deleteRegistry(id, ended, true);
 	}
 
-	/** Forgets what this process kept of a login besides its credentials: its sign-out and its rests. */
+	/**
+	 * Forgets what this process kept of a login besides its credentials: its sign-out and its rests.
+	 * Every login that ends here passes through it in the same step as it leaves memory.
+	 */
 	#forget(id: string): void {
+		let ending = ++this.#endings;
+		if (this.#restoring.length) {
+			if (this.#endedHere.size >= ENDED_KEPT) this.#endedLost = ending;
+			else this.#endedHere.set(id, ending);
+		}
 		this.#held.delete(id);
 		this.#signingOut.delete(id);
 		this.#owedSignOuts.delete(id);
