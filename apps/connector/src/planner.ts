@@ -866,8 +866,22 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			asked.catch(() => {});
 			askedGit?.catch(() => {});
 			askedFull?.catch(() => {});
+			let gitEnded = false;
+			let heldGitToken: MemoryGitToken | undefined;
+			let heldFullGithub: MemoryGitHubToken | undefined;
+			let endGitRelay = () => {
+				gitEnded = true;
+				relayedGit?.close();
+				heldGitToken?.revokeNow();
+				heldFullGithub?.revokeNow();
+			};
 			let openedRelay = askedGit
 				? askedGit.then(heldGit => {
+					heldGitToken = heldGit;
+					if (gitEnded) {
+						heldGit.revokeNow();
+						throw new Error("This Planner's credentials ended before its git relay opened.");
+					}
 					let relay = options.sandbox.aiRelay?.openGit
 						? options.sandbox.aiRelay
 						: (ownRelay ??= startAiRelay());
@@ -883,6 +897,11 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					return relayedGit;
 				})
 				: askedFull?.then(heldFull => {
+					heldFullGithub = heldFull;
+					if (gitEnded) {
+						heldFull.revokeNow();
+						throw new Error("This Planner's credentials ended before its git relay opened.");
+					}
 					let relay = options.sandbox.aiRelay?.openGit
 						? options.sandbox.aiRelay
 						: (ownRelay ??= startAiRelay());
@@ -945,15 +964,24 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							: (ownRelay ??= startAiRelay()),
 					sessions,
 					askedGit,
+					endGitRelay,
 				)
-				: credentialFiles(options, id, tokenDirectory, credential, sessions, askedGit);
+				: credentialFiles(
+					options,
+					id,
+					tokenDirectory,
+					credential,
+					sessions,
+					askedGit,
+					endGitRelay,
+				);
 			// Not yet read where a failure stops the launch first.
 			resolved.catch(() => {});
 			files.catch(() => {});
 			/** The launch stops before it starts: what was made for it meanwhile is let go. */
 			let abandon = async () => {
 				await prepared;
-				relayedGit?.close();
+				endGitRelay();
 				let made = await files.catch(() => undefined);
 				if (made && "relayedMcp" in made) {
 					made.relayedMcp.close();
@@ -1207,6 +1235,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				} else if (ended?.aborted && !signal.aborted) {
 					outcome = { how: (ended.reason as Error).message };
 				}
+				endGitRelay();
 				relayedMcp?.close();
 				relayedPlanner?.close();
 				await tokens?.stop();
@@ -1312,6 +1341,7 @@ async function relayedCredentialFiles(
 	getRelay: () => AiRelay,
 	sessions?: Promise<SessionStore | undefined>,
 	gitToken?: Promise<MemoryGitToken | undefined>,
+	onGitEnded?: () => void,
 ) {
 	let relay = getRelay();
 	let mcpFile = join(folder, "mcp");
@@ -1352,6 +1382,7 @@ async function relayedCredentialFiles(
 				relayedPlanner.close();
 				relayedMcp.close();
 				memoryMcp?.revokeNow();
+				onGitEnded?.();
 			},
 			renewed: async token => {
 				await memoryMcp!.renew({ planner: token });
@@ -1380,6 +1411,8 @@ async function credentialFiles(
 	sessions?: Promise<SessionStore | undefined>,
 	/** The launch's memory-only git proxy token, renewed alongside the Planner credential. */
 	gitToken?: Promise<MemoryGitToken | undefined>,
+	/** Synchronously closes the launch's git relay and revokes its git token on terminal Planner decisions. */
+	onGitEnded?: () => void,
 ) {
 	let mcp = await mcpTokenFile({
 		url: options.url,
@@ -1394,6 +1427,7 @@ async function credentialFiles(
 		document,
 		file: join(folder, "planner"),
 		first: credential,
+		...(onGitEnded ? { onEnded: onGitEnded } : {}),
 		renewed: async token => {
 			await mcp.renew({ planner: token });
 			let heldGit = await gitToken?.catch(() => undefined);

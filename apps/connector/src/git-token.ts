@@ -34,6 +34,8 @@ export type MemoryGitToken = {
 	refreshOnUnauthorized(): void;
 	/** Every `chopin_git_` token handed out so far, for log/failure masking (never `scan.json`). */
 	secrets(): string[];
+	/** Synchronously clears memory, cancels timers, and aborts any renewal in flight. */
+	revokeNow(): void;
 	/** Stops renewing and clears the token from memory. */
 	stop(): Promise<void>;
 };
@@ -152,6 +154,7 @@ export async function memoryGitToken(options: MemoryGitTokenOptions): Promise<Me
 					let wait = retryDelay(Math.min(retryMs * 2 ** failures++, RETRY_MAX_MS));
 					schedule(wait);
 				} else if (isOver) {
+					stopped = true;
 					clearTimeout(timer);
 					clearTimeout(expiry);
 					active = undefined;
@@ -196,6 +199,13 @@ export async function memoryGitToken(options: MemoryGitTokenOptions): Promise<Me
 			background("renew a git proxy token after 401", () => runRenew());
 		},
 		secrets: () => [...seen],
+		revokeNow() {
+			stopped = true;
+			clearTimeout(timer);
+			clearTimeout(expiry);
+			active = undefined;
+			asking.abort();
+		},
 		async stop() {
 			stopped = true;
 			clearTimeout(timer);

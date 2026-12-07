@@ -148,6 +148,8 @@ export type MemoryGitHubToken = {
 	expired: AbortSignal;
 	/** Every token handed out so far, to mask wherever they might be printed. */
 	secrets(): string[];
+	/** Synchronously clears memory, cancels timers, and starts token revocation without awaiting. */
+	revokeNow(): void;
 	/** Stops renewing, clears the token from memory, and revokes unexpired tokens when configured. */
 	stop(): Promise<void>;
 };
@@ -278,24 +280,28 @@ export async function memoryGitHubToken(
 	};
 	watch(first.expiresAt);
 	schedule(first.expiresAt);
+	let stopNow = () => {
+		if (stopped) return;
+		stopped = true;
+		active = undefined;
+		clearTimeout(timer);
+		clearTimeout(expiry);
+		if (options.revoke) {
+			later("stop asking for a relay GitHub token", REVOKE_MS, () => asking.abort()).unref?.();
+		} else asking.abort();
+		for (let { token, expiresAt } of handed) {
+			if (Date.now() < expiresAt) background("revoke a GitHub token", revoking(token, expiresAt));
+		}
+	};
 	return {
 		current: () => stopped ? undefined : active,
 		identity: first.identity,
 		...(first.starter ? { starter: first.starter } : {}),
 		expired: lapsed.signal,
 		secrets: () => [...seen],
+		revokeNow: stopNow,
 		async stop() {
-			if (stopped) return;
-			stopped = true;
-			active = undefined;
-			clearTimeout(timer);
-			clearTimeout(expiry);
-			if (options.revoke) {
-				later("stop asking for a relay GitHub token", REVOKE_MS, () => asking.abort()).unref?.();
-			} else asking.abort();
-			for (let { token, expiresAt } of handed) {
-				if (Date.now() < expiresAt) background("revoke a GitHub token", revoking(token, expiresAt));
-			}
+			stopNow();
 		},
 	};
 }

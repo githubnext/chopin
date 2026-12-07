@@ -442,8 +442,9 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		if (missing.length > 0) {
 			throw new Error(
 				`GIT_PROXY_PUSH=on needs ${missing.join(" and ")}: pushes route through Chopin's git `
-					+ "proxy and mint write installation tokens as the App. Set them, or set "
-					+ "GIT_PROXY_PUSH=off",
+					+ `proxy and mint write installation tokens as the App. ${
+						missing.length === 1 ? "Set it" : "Set them"
+					}, or set GIT_PROXY_PUSH=off`,
 			);
 		}
 	}
