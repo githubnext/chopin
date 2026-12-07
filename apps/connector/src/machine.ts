@@ -63,6 +63,7 @@ import {
 	imageChallenge,
 	imageDocument,
 	imageHelperPath,
+	plainCode,
 	PoolImageReplacement,
 } from "./pool-image-helper";
 import { snapshotGrant, type SnapshotGrantResult } from "./snapshot-grant";
@@ -1390,6 +1391,41 @@ export async function plannerCredential(
 		// This Chopin takes a failed start's `lines`, which an older one refuses.
 		...(value.takesLines === true ? { takesLines: true as const } : {}),
 	};
+}
+
+/**
+ * Chopin's answer to whether a Planner's guest machine may have the network (the server's
+ * `runnerFence`): yes, or not yet, with what it waits on, as a plain code, and when to ask again.
+ */
+export type PlannerFence =
+	| { open: true }
+	| { open: false; waiting: string; retryAfterMs: number };
+
+/**
+ * Asks Chopin, as this machine, whether the guest machine of `document`'s Planner may have the
+ * network: only once every earlier runner of its key is spent and every GitHub token it was handed is
+ * known ended. Only the runner leased for the document may ask; anything but one of the two answers
+ * refuses, and the guest stays fenced.
+ */
+export async function askPlannerFence(
+	url: string,
+	machine: string,
+	document: string,
+	signal: AbortSignal,
+): Promise<PlannerFence> {
+	let value = await post(url + "/api/connector/planner/fence", { document }, machine, signal);
+	if (value.open === true) return { open: true };
+	let { waiting, retryAfterMs } = value;
+	if (
+		value.open === false && typeof waiting === "string" && typeof retryAfterMs === "number"
+		&& Number.isSafeInteger(retryAfterMs) && retryAfterMs >= 0
+	) {
+		return { open: false, waiting: plainCode(waiting), retryAfterMs };
+	}
+	throw new ConnectorError(
+		"planner-fence-invalid",
+		"Chopin answered whether the Planner's machine may reach the network with something this connector doesn't read. Check the server and connector releases.",
+	);
 }
 
 /** Why a document's Planner backend keeps failing to start, as the connector tells Chopin. */
