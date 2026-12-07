@@ -23,6 +23,32 @@ export function summarize(values: number[]): Summary {
 	};
 }
 
+/**
+ * What hand-over `position` brought back of the Planner links: how long after its release (or its
+ * start) each link resumed, and how many links it closed came back to none. A link resumes after
+ * the hand-over's own steps have ended (`to`), often seconds later, so a hand-over's links are its
+ * until the next hand-over is told, or the run ends.
+ */
+export function plannerReturns(
+	backends: Array<{ closes: Array<{ at: number }>; resumes: Array<{ at: number }> }>,
+	handOvers: Array<{ from: number; to: number; releasedAt?: number }>,
+	position: number,
+): { resumes: number[]; missed: number } {
+	let { from } = handOvers[position]!;
+	let released = handOvers[position]!.releasedAt ?? from;
+	let until = handOvers[position + 1]?.from ?? Infinity;
+	let resumes = backends.flatMap(backend =>
+		backend.resumes.filter(resume => resume.at >= released && resume.at < until)
+			.map(resume => resume.at - released)
+	);
+	let missed =
+		backends.filter(backend =>
+			backend.closes.some(close => close.at >= from && close.at < until)
+			&& !backend.resumes.some(resume => resume.at >= from && resume.at < until)
+		).length;
+	return { resumes, missed };
+}
+
 export type CutLog = {
 	/** The phases the old process reported for its cut, in milliseconds. */
 	phases: Record<string, number>;

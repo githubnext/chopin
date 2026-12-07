@@ -9,6 +9,7 @@ import {
 	outcomeOf,
 	parseCut,
 	parseReady,
+	plannerReturns,
 	summarize,
 } from "./analysis";
 
@@ -227,6 +228,38 @@ describe("how a build ended", () => {
 			"task connect was never reported",
 		);
 		expect(outcomeOf({}, ["connect"]).state).toBe("missing");
+	});
+});
+
+/** A Planner backend's link: when it closed and when it resumed. */
+function link(closes: number[], resumes: number[]) {
+	return { closes: closes.map(at => ({ at })), resumes: resumes.map(at => ({ at })) };
+}
+
+describe("the Planner links a hand-over brought back", () => {
+	// The first hand-over was told at 500 and released at 1,000; its own steps ended at 2,000, before
+	// its links came back. The next was told at 60,000.
+	let handOvers = [{ from: 500, to: 2_000, releasedAt: 1_000 }, { from: 60_000, to: 62_000 }];
+
+	it("counts a link that comes back after the hand-over's own steps have ended as resumed, not missed", () => {
+		expect(plannerReturns([link([900], [4_000])], handOvers, 0)).toEqual({
+			resumes: [3_000],
+			missed: 0,
+		});
+	});
+
+	it("counts a link closed in the hand-over that isn't back before the next is told as missed", () => {
+		expect(plannerReturns([link([900], [61_000])], handOvers, 0)).toEqual({
+			resumes: [],
+			missed: 1,
+		});
+	});
+
+	it("counts the last hand-over's links until the run ends, and leaves out a link it never closed", () => {
+		expect(plannerReturns([link([60_500], [70_000]), link([], [])], handOvers, 1)).toEqual({
+			resumes: [70_000 - 60_000],
+			missed: 0,
+		});
 	});
 });
 
