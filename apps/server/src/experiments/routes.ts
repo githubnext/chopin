@@ -302,9 +302,10 @@ const BASE_REFRESH_CHECK_MS = 60 * 60_000;
 type Options = {
 	/**
 	 * This process's monotonic clock, in milliseconds, for when base builds may start or be asked
-	 * again (`BaseBuilds`), for each pool runner's waits (`runner-machine.ts`), and, with the wall
-	 * clock, for how long GitHub's answers are relied on (`reach`, `roles`, `admittedByApp`);
-	 * `performance.now()` unless a test gives another.
+	 * again (`BaseBuilds`), for each pool runner's waits (`runner-machine.ts`), for how long documents
+	 * go unused (`inUse`, `lastWork`, `typingWakes`, `poolIdle`), and, with the wall clock, for how
+	 * long GitHub's answers are relied on (`reach`, `roles`, `admittedByApp`); `performance.now()`
+	 * unless a test gives another.
 	 */
 	monotonic?: () => number;
 	/** GitHub's pull request endpoints for `/mcp`'s pull request tools; GitHub's own unless a test gives another. */
@@ -1967,7 +1968,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * open, every Planner; while half-open, every one but its try.
 	 */
 	function breakerHolding(documentId: string) {
-		if (typingWakeSpent(documentId, auth.clock().getTime())) return undefined;
+		if (typingWakeSpent(documentId, monotonic())) return undefined;
 		let item = poolQueue.waiting().find(value =>
 			value.kind === "planner" && value.documentId === documentId
 		);
@@ -2058,7 +2059,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function plannerCanLease(item: PoolItem) {
 		return plannerRequests.has(item.documentId)
 			&& plannerLeasable(item.documentId, osOf(item.needs))
-			&& !typingWakeSpent(item.documentId, auth.clock().getTime())
+			&& !typingWakeSpent(item.documentId, monotonic())
 			&& auth.sessions.signedIn(item.userId);
 	}
 
@@ -2477,7 +2478,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * The documents whose Planner a person asked a machine to start again now, by machine id, with
 	 * when. The next answer to that machine's Planner poll lists them, once, and one nobody polled
-	 * for within `RETRY_FRESH_MS` is forgotten: it was asked for then, not now. Forgotten with a
+	 * for within `RETRY_FRESH_MS` is forgotten: it was asked for then, not now. Timed on this
+	 * process's monotonic clock, as every wait below that only this process keeps. Forgotten with a
 	 * restart.
 	 */
 	let retryAsked = new Map<string, Map<string, number>>();
@@ -2485,7 +2487,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function takeRetries(machineId: string, listed: Set<string>) {
 		let asked = retryAsked.get(machineId);
 		if (!asked) return [];
-		let now = auth.clock().getTime();
+		let now = monotonic();
 		let ids: string[] = [];
 		for (let [id, at] of asked) {
 			if (now - at > RETRY_FRESH_MS) asked.delete(id);
@@ -2508,7 +2510,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Documents someone uses, by id, with when they last were seen in use: open in Chopin, their
 	 * Planner asked for, or their Planner waiting on a question. A machine the line placed it on
-	 * runs their Planner until one goes PLANNER_IDLE_MS unused. Forgotten with a restart.
+	 * runs their Planner until one goes PLANNER_IDLE_MS unused. On the monotonic clock, so a step of
+	 * the wall clock neither puts a document in use to sleep nor keeps an unused one's Planner past its
+	 * time. Forgotten with a restart.
 	 */
 	let inUse = new Map<string, number>();
 	/**
@@ -2653,7 +2657,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Since when each Planner the line placed has been idle (no turn running, no question it waits
-	 * on), by line item, so one idle `POOL_PLANNER_YIELD_MS` may give its room to what waits.
+	 * on), by line item, on the monotonic clock, so one idle `POOL_PLANNER_YIELD_MS` may give its room
+	 * to what waits.
 	 */
 	let poolIdle = new Map<string, number>();
 	/**
@@ -3085,7 +3090,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	async function useDocument(documentId: string) {
 		let channel = await documentOf(documentId);
-		if (channel) inUse.set(channel.id, auth.clock().getTime());
+		if (channel) inUse.set(channel.id, monotonic());
 		return channel;
 	}
 
@@ -3104,8 +3109,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let channel = await documentOf(documentId);
 		if (!channel) return;
 		let id = channel.id;
-		if (!focusKeepsAwake(id, auth.clock().getTime())) return;
-		inUse.set(id, auth.clock().getTime());
+		let now = monotonic();
+		if (!focusKeepsAwake(id, now)) return;
+		inUse.set(id, now);
 		await connections.locked("pool", async () => {
 			for (let [runner, state] of Array.from(runnerStates ?? [])) {
 				if (runnerDocument(state) === id) await runnerEvent(runner, { type: "focused" });
@@ -3114,13 +3120,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * When each document last had real work: a request that may lease other than typing (a message, a
-	 * Build, a retry, a Decision answer, an investigation run), or a turn running. Forgotten with a
-	 * restart, after which focus keeps nothing awake until the next.
+	 * Build, a retry, a Decision answer, an investigation run), or a turn running, on the monotonic
+	 * clock. Forgotten with a restart, after which focus keeps nothing awake until the next.
 	 */
 	let lastWork = new Map<string, number>();
 	/**
-	 * Wakes typing started that no message followed yet, by document, with when: one at a time, each
-	 * let go after `TYPING_WAKE_EXPIRY_MS` (`typingWakesExpired`).
+	 * Wakes typing started that no message followed yet, by document, with when on the monotonic
+	 * clock: one at a time, each let go after `TYPING_WAKE_EXPIRY_MS` (`typingWakesExpired`).
 	 */
 	let typingWakes = new Map<string, number>();
 	/**
@@ -3143,7 +3149,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function typingWakeExpired(documentId: string, now: number): boolean {
 		let at = typingWakes.get(documentId);
-		return at !== undefined && (now - at >= TYPING_WAKE_EXPIRY_MS || now < at);
+		return at !== undefined && now - at >= TYPING_WAKE_EXPIRY_MS;
 	}
 	/**
 	 * Whether `documentId`'s request is a wake typing started that may take no runner now: past its
@@ -3174,7 +3180,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let typing = cause === "composer-typing";
 		let channel = typing ? await documentOf(documentId) : await useDocument(documentId);
 		if (!channel) return;
-		let now = auth.clock().getTime();
+		let now = monotonic();
 		if (typing) {
 			// Typing never retries a failed start, adds nothing to a request already made, wakes a
 			// document one time until a message follows or the wake lets go, and asks nothing of a
@@ -3221,7 +3227,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let starting = await plannerStarting(channel.id);
 			if (starting) {
 				let asked = retryAsked.get(starting.machineId) ?? new Map<string, number>();
-				asked.set(channel.id, auth.clock().getTime());
+				asked.set(channel.id, now);
 				retryAsked.set(starting.machineId, asked);
 			}
 		}
@@ -3344,7 +3350,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * (`POOL_RUNNER_UNSAVED_MS`), so nothing it hadn't saved goes unsaid.
 	 */
 	async function plannersIdle() {
-		let now = auth.clock().getTime();
+		let now = monotonic();
 		typingWakesExpired(now);
 		for (let [documentId, seen] of inUse) {
 			let attached = options.attachments?.();
@@ -3768,7 +3774,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!item) yielding.delete(id);
 			else return await finishYield(machineId, item, begun.dropped);
 		}
-		let now = auth.clock().getTime();
+		let now = monotonic();
 		let attachments = options.attachments?.();
 		let planners = poolQueue.admittedTo(machineId).filter(item => item.kind === "planner");
 		let idleFor = (item: PoolItem) => now - (poolIdle.get(item.id) ?? now);
@@ -3991,7 +3997,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					let attached = options.attachments?.();
 					if (attached?.busy(item.documentId) || attached?.waiting(item.documentId)) {
 						poolIdle.delete(item.id);
-					} else if (!poolIdle.has(item.id)) poolIdle.set(item.id, auth.clock().getTime());
+					} else if (!poolIdle.has(item.id)) poolIdle.set(item.id, monotonic());
 				}
 				continue;
 			}
@@ -4418,7 +4424,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			needs: channel.needs ?? [],
 		}, machineId);
 		defaults.set(lease.document, machineId);
-		inUse.set(lease.document, auth.clock().getTime());
+		inUse.set(lease.document, monotonic());
 	}
 	/**
 	 * The Planners found at start (`poolUnclaimed`): adopted where their machine came back within
@@ -8168,7 +8174,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * needs, its OS (the pool's default where it names none) and the pool's size for it.
 	 */
 	function runnerWaits() {
-		let now = auth.clock().getTime();
+		let now = monotonic();
 		let found = new Map<string, { item: PoolItem; os: RunnerOs; needs: string[] }>();
 		// The OSes whose half-open start breaker already has a Planner asking for a VM as its one try.
 		let trying = new Set<RunnerOs>();

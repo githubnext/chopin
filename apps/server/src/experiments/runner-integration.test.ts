@@ -2967,6 +2967,45 @@ describe("a runner's release, against its document going unused", () => {
 		},
 		60_000,
 	);
+
+	it(
+		"a step of the wall clock forward doesn't put a document in use to sleep: it goes unused after its time",
+		async () => {
+			let env = await poolServer();
+			try {
+				let m1 = await attached(env);
+				await quarter(env, "sweep-first");
+				// The wall clock steps an hour on, with no time passing.
+				env.stepWall(60 * 60_000);
+				await quarter(env, "sweep-first");
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", planner: "idle" });
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBeUndefined();
+				for (let i = 0; i < PLANNER_IDLE_MS / 15_000 + 4; i++) await quarter(env, "sweep-first");
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"a step of the wall clock back doesn't keep a document nobody uses past its time: its runner goes as it goes unused",
+		async () => {
+			// An operator's release time longer than a document's idle time, so only its going unused
+			// releases the runner by the half hour.
+			let env = await poolServer({ poolRunnerReleaseMs: 45 * 60_000 });
+			try {
+				let m1 = await attached(env);
+				env.stepWall(-2 * 60 * 60_000);
+				for (let i = 0; i < PLANNER_IDLE_MS / 15_000 + 4; i++) await quarter(env, "sweep-first");
+				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
 });
 
 describe("an unused document's Planner with files it hasn't saved", () => {

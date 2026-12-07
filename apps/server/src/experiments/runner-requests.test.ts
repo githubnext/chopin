@@ -174,6 +174,28 @@ test("a wake typing started lets go five minutes later if no message follows, an
 	}
 });
 
+test("a wake typing started lets go after five minutes of time, however the wall clock steps", async () => {
+	let env = await poolServer();
+	try {
+		let doc = env.channel.id;
+		// Only a machine of another OS is connected, so the Planner waits in the line.
+		await env.connectPool("pool-windows", "os:windows,arch:x64,size:8");
+		await env.runtime.plannerAsked(doc, "composer-typing", "U_member");
+		// The wall clock steps an hour back, then an hour and a half on: no time passes.
+		env.stepWall(-60 * 60_000);
+		await env.runtime.sweep();
+		expect(await env.runtime.plannerStarting(doc)).toMatchObject({ waiting: expect.any(Number) });
+		env.stepWall(90 * 60_000);
+		await env.runtime.sweep();
+		expect(await env.runtime.plannerStarting(doc)).toMatchObject({ waiting: expect.any(Number) });
+		env.advance(TYPING_WAKE_EXPIRY_MS);
+		await env.runtime.sweep();
+		expect(await env.runtime.plannerStarting(doc)).toBeUndefined();
+	} finally {
+		await env.cleanup();
+	}
+});
+
 test("a wake typing started takes one machine: one it missed moves to no other, and a message asks again", async () => {
 	let env = await poolServer();
 	try {
