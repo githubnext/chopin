@@ -317,7 +317,13 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 	moved(
 		lease: Lease,
 		read: AiCredentialRecord,
-		next: { ciphertext?: Uint8Array; tokens?: Uint8Array; account: string; accountMac: Uint8Array },
+		next: {
+			ciphertext?: Uint8Array;
+			tokens?: Uint8Array;
+			account: string;
+			accountMac: Uint8Array;
+			tokensBound: boolean;
+		},
 	) {
 		return this.run(
 			"move an AI credential to another form",
@@ -329,7 +335,8 @@ export class PostgresAiCredentialStore implements AiCredentialStore {
 					let rows = await transaction<{ provider: string }[]>`
 					UPDATE ai_credentials
 					SET ciphertext = ${next.ciphertext ?? null}, tokens = ${next.tokens ?? null},
-						account = ${next.account}, account_mac = ${next.accountMac}
+						account = ${next.account}, account_mac = ${next.accountMac},
+						tokens_bound = ${next.tokensBound}
 					WHERE user_id = ${read.userId} AND provider = ${read.provider}
 						AND updated_at = ${read.updatedAt}
 						AND ciphertext IS NOT DISTINCT FROM ${read.ciphertext ?? null}

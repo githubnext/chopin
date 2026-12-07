@@ -146,7 +146,13 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 	async moved(
 		lease: Lease,
 		read: AiCredentialRecord,
-		next: { ciphertext?: Uint8Array; tokens?: Uint8Array; account: string; accountMac: Uint8Array },
+		next: {
+			ciphertext?: Uint8Array;
+			tokens?: Uint8Array;
+			account: string;
+			accountMac: Uint8Array;
+			tokensBound: boolean;
+		},
 	) {
 		this.deps.assertLease(lease);
 		let found = this.#records.get(`${read.userId}\n${read.provider}`);
@@ -156,13 +162,14 @@ export class MemoryAiCredentialStore implements AiCredentialStore {
 			|| found.account !== read.account || !sameBytes(found.accountMac, read.accountMac)
 		) return false;
 		this.#admit({ ...found, ...next }, found);
-		// Its lineage, time and `tokensBound` stay.
+		// Its lineage and time stay.
 		found.ciphertext = next.ciphertext && new Uint8Array(next.ciphertext);
 		found.tokens = next.tokens && new Uint8Array(next.tokens);
 		if (!found.ciphertext) delete found.ciphertext;
 		if (!found.tokens) delete found.tokens;
 		found.account = next.account;
 		found.accountMac = new Uint8Array(next.accountMac);
+		found.tokensBound = next.tokensBound;
 		return true;
 	}
 	/**

@@ -205,6 +205,64 @@ it("a sign-in replaces only the connection it began from: a rewrite made meanwhi
 	expect((await signIn.stored()).ciphertext).toEqual(rewritten.ciphertext);
 });
 
+it("a move reseals only what is under a retiring form, and only while the value the job listed is still there", async () => {
+	let signIn = await signedIn();
+	// Renewed under key version 2: its tokens are sealed under it, its secret still under version 1.
+	signIn.state.current = V2;
+	signIn.due();
+	await signIn.use();
+	let read = await signIn.stored();
+	let retiring = [`kv:${KEY}/${V1}`];
+	expect([credentialForm(read.ciphertext!), credentialForm(read.tokens!)])
+		.toEqual([retiring[0], `kv:${KEY}/${V2}`]);
+	// Listed by the job before a write since: nothing moves.
+	expect(
+		await signIn.credentials.moveStored("U_mona", "claude", {
+			column: "ciphertext",
+			bytes: crypto.getRandomValues(new Uint8Array(8)),
+		}, retiring),
+	).toBe("lost");
+	expect(
+		await signIn.credentials.moveStored(
+			"U_mona",
+			"claude",
+			{ column: "ciphertext", bytes: read.ciphertext! },
+			retiring,
+		),
+	).toBe("moved");
+	let moved = await signIn.stored();
+	expect(credentialForm(moved.ciphertext!)).toBe(`kv:${KEY}/${V2}`);
+	expect(moved.tokens).toEqual(read.tokens);
+	expect([accountOf(ACCOUNT_KEY, moved), bindingVerifies(ACCOUNT_KEY, moved)])
+		.toEqual([accountOf(ACCOUNT_KEY, read), true]);
+	// Nothing of it is under a retiring form any more.
+	expect(
+		await signIn.credentials.moveStored(
+			"U_mona",
+			"claude",
+			{ column: "ciphertext", bytes: moved.ciphertext! },
+			retiring,
+		),
+	).toBe("lost");
+});
+
+it("a move binds a pair whose binding doesn't verify as no pair, though its row says bound", async () => {
+	let signIn = await signedIn();
+	let read = await signIn.stored();
+	expect(read.tokensBound).toBe(true);
+	await signIn.storage.aiCredentials.put(signIn.lease, {
+		...read,
+		accountMac: crypto.getRandomValues(new Uint8Array(32)),
+	});
+	let edited = await signIn.stored();
+	let account = accountOf(ACCOUNT_KEY, edited);
+	signIn.state.current = V2;
+	expect(await signIn.credentials.moveStored("U_mona", "claude")).toBe("moved");
+	let moved = await signIn.stored();
+	expect([moved.account, bindingVerifies(ACCOUNT_KEY, moved), moved.tokensBound])
+		.toEqual([account, true, false]);
+});
+
 it("a row written before connections were bound keeps the account its bytes gave it across a move, bound to it, never as a pair", async () => {
 	let signIn = await signedIn();
 	let { account: _, accountMac: __, tokensBound: ___, ...legacy } = await signIn.stored();

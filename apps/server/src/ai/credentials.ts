@@ -26,6 +26,7 @@ import {
 	withNewAccount,
 } from "./credential-binding";
 import { SUPERSEDED, whileStill } from "../external-calls";
+import { coveredBy, credentialForm } from "../storage/credential-forms";
 import { CredentialFormFenced, StorageError } from "../storage/errors";
 import { WriterLeaseLost } from "../storage/errors";
 import {
@@ -69,7 +70,7 @@ import type { CopilotModelList, CopilotToken, CopilotTokenCheck } from "./copilo
 import type { MachineMay } from "../experiments/machine-may";
 import type { AiLaunchClaims } from "../experiments/mcp-token";
 import type { PendingSignIn, SignInEndpoints, SubscriptionTokens } from "./subscriptions";
-import type { StorageAdapter } from "../storage/port";
+import type { CredentialForm, StorageAdapter } from "../storage/port";
 
 const CREDENTIAL_CONTEXT = "chopin:ai-credential:v1";
 const PLACEHOLDER_PREFIX = "chopin_ai_";
@@ -2258,20 +2259,24 @@ export class AiCredentials {
 		}
 		if (current.rejectedAt) return "ended";
 		let unsaved = this.#unsaved.get(identity);
+		// A pair storage still couldn't take, which is the sign-in's until it does.
+		let held: SubscriptionTokens | undefined;
 		if (unsaved) {
 			let saved = await this.#save(current, identity, unsaved);
 			if (saved === "lost") return undefined;
-			// Read again as stored, with the lineage and binding storage keeps now.
+			if (saved === "kept") held = unsaved.tokens;
+			// Read again as stored, with the pair, lineage and binding storage keeps now.
 			if (saved === "saved") {
 				let stored = await this.#record(record.userId, record.provider);
 				if (!stored || this.#identity(stored) !== identity) {
 					this.#forget(identity);
 					return undefined;
 				}
+				if (stored.rejectedAt) return "ended";
 				current = stored;
 			}
 		}
-		let tokens = unsaved?.tokens ?? await this.#tokens(current);
+		let tokens = held ?? await this.#tokens(current);
 		if (!tokens) return undefined;
 		if (seen !== tokens.access && this.#current(tokens)) return tokens;
 		if (!this.#writer()) return "unavailable";
@@ -2554,22 +2559,30 @@ export class AiCredentials {
 
 	/**
 	 * Moves `userId`'s credential for `provider` to the form new values are sealed under, as the job
-	 * that retires a form does. Each sealed value is opened under the row's own AAD, which verifies
-	 * it, and sealed afresh under the same AAD; the row is bound to the account it was read as, over
-	 * the new bytes, with `tokensBound` as found, so one written before connections were bound keeps
-	 * its account and is bound to it, never as a pair. Stored only while the row is exactly as read,
-	 * keeping its lineage, so a renewal of it under way still stores: `lost` where it changed since,
-	 * for the next pass; `gone` where there is none to move; `unopenable` where a value doesn't open
-	 * under the row's AAD, which is never moved. Throws where Key Vault can't seal or open now.
+	 * that retires a form does: each sealed value under a `retiring` form (every one, where none are
+	 * named) is opened under the row's own AAD, which verifies it, and sealed afresh under the same
+	 * AAD; the other is kept as it is. The row is bound to the account it was read as, over the
+	 * values it then holds, with `tokensBound` as found where its binding verified and false
+	 * otherwise, so one written before connections were bound keeps its account and is bound to it,
+	 * never as a pair. Stored only while the row is exactly as read, keeping its lineage, so a
+	 * renewal of it under way still stores. `lost` where it changed since: since it was read, or,
+	 * with `listed`, since the job listed that value, or where nothing of it is under a retiring
+	 * form any more; `gone` where there is none to move; `unopenable` where a value to move doesn't
+	 * open under the row's AAD, which is never moved. Throws where Key Vault can't seal or open now.
 	 */
 	async moveStored(
 		userId: string,
 		provider: AiProvider,
+		listed?: { column: "ciphertext" | "tokens"; bytes: Uint8Array },
+		retiring?: readonly CredentialForm[],
 	): Promise<"moved" | "lost" | "gone" | "unopenable"> {
 		let read = await this.#storage.aiCredentials.get(userId, provider);
 		if (!read || (!read.ciphertext && !read.tokens)) return "gone";
+		if (listed && !sameBytes(read[listed.column], listed.bytes)) return "lost";
+		let moving = (value: Uint8Array) =>
+			!retiring || retiring.some(form => coveredBy(credentialForm(value), form));
 		let again = async (value: Uint8Array | undefined) => {
-			if (!value) return undefined;
+			if (!value || !moving(value)) return value;
 			let opened: unknown;
 			try {
 				opened = await this.#sealer.open(aad(userId, provider), value);
@@ -2582,20 +2595,23 @@ export class AiCredentials {
 		let ciphertext = await again(read.ciphertext);
 		let tokens = await again(read.tokens);
 		if (ciphertext === null || tokens === null) return "unopenable";
-		let account = accountOf(this.#accountKey, read);
-		let accountMacOf = accountMac(this.#accountKey, {
-			userId,
-			provider,
-			account,
-			...(ciphertext ? { ciphertext } : {}),
-			...(tokens ? { tokens } : {}),
-			tokensBound: read.tokensBound ?? false,
-		});
+		if (ciphertext === read.ciphertext && tokens === read.tokens) return "lost";
+		let key = this.#accountKey;
+		let account = accountOf(key, read);
+		let tokensBound = bindingVerifies(key, read) && (read.tokensBound ?? false);
 		let moved = await this.#storage.aiCredentials.moved(this.#lease(), read, {
 			...(ciphertext ? { ciphertext } : {}),
 			...(tokens ? { tokens } : {}),
 			account,
-			accountMac: accountMacOf,
+			accountMac: accountMac(key, {
+				userId,
+				provider,
+				account,
+				...(ciphertext ? { ciphertext } : {}),
+				...(tokens ? { tokens } : {}),
+				tokensBound,
+			}),
+			tokensBound,
 		});
 		return moved ? "moved" : "lost";
 	}
