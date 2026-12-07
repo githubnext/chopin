@@ -874,7 +874,11 @@ test("an instruction given to a turn whose session is still opening as its Chat 
 	Chat.resume(next.context);
 	await Bun.sleep(10);
 	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toEqual([]);
-	// Its caller asks again, with its key, and it runs once there.
+	// Chat says it may not have been read, as nothing read it.
+	let id = call.posted()[0]!.id;
+	expect(next.chat.entries.find(entry => entry.id === id)?.unconfirmed).toBe(true);
+	// Its caller asks again, with its key, and it runs once there; Chat no longer says it may not have
+	// been read.
 	call.reopen(next);
 	call.restart();
 	await until(() => !next.chat.busy);
@@ -883,6 +887,12 @@ test("an instruction given to a turn whose session is still opening as its Chat 
 	await Bun.sleep(10);
 	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toHaveLength(1);
 	expect(call.posted()).toHaveLength(1);
+	expect(next.chat.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
+	let shown = next.frames
+		.filter(frame => frame.kind === "chat:message")
+		.map(frame => frame.entry as Wire.Entry)
+		.filter(entry => entry.id === id);
+	expect(shown.at(-1)?.unconfirmed).toBeUndefined();
 });
 
 /**
