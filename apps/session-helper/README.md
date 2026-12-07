@@ -25,7 +25,7 @@ Every pipe request operates within these security boundaries:
 
 The following rules govern the eight pipe operations:
 
-- **`attach`:** Acts only on an agent account that Windows recorded for the installed owner under a Chopin app (`RegistrationId` and `SID` in `HKLM\SYSTEM\CurrentControlSet\Services\IsolationSession\Data2\Users`), signed in to one session matching the token Security Identifier (SID). It refuses if the account's SID is missing, if a prior record is still deleting, or if any required endpoint block fails (rolling back all partial steps). The relay forwards only to a port where every listener belongs to the owner, rechecked on every connection.
+- **`attach`:** Acts only on an agent account that Windows recorded for the installed owner under a Chopin app (`RegistrationId` and `SID` in `HKLM\SYSTEM\CurrentControlSet\Services\IsolationSession\Data2\Users`), signed in to one session matching the token Security Identifier (SID). It refuses if the account's SID is missing, if a prior record is still deleting, or if any required endpoint block fails (rolling back all partial steps). The relay forwards only to a port where every listener belongs to the owner, rechecked on every connection. It answers `{"ok":true,"compartment":7,"sessionId":3}`: `sessionId` is the Windows session the helper recorded for the account and mapped to the compartment. With `"endWithOwner": true`, the launch ends with the process that sent the request (see [Ending with the launcher](#ending-with-the-launcher)).
 - **`detach` and `sweep`:** Act only on sessions the helper itself recorded for the owner, never touching another app's network namespaces. A record stays until both its endpoint deny entries and its HNS namespace are removed.
 - **`join` and `drop`:** Manage only `chopin-HEX8-HEX16` local groups scoped to the requesting Chopin instance (`HEX8` is the 8-character app ID suffix and `HEX16` is the 16-character Planner ID).
 - **`pool`:** Sets combined memory (`memoryMib`) and optional CPU (`cpus`) limits for all launches belonging to an `appId` and reports current committed memory and launch count. With `"sharedBudget": true`, the launches share the pool as one budget (see [Shared runner budget](#shared-runner-budget)). The answer includes `"sharedBudget": true` once the helper has held every job to that pool, and while every live launch of the pool is held by a job and attached with its `kind`. An older helper that doesn't know the field refuses the request as `malformed`.
@@ -50,6 +50,16 @@ The helper is installed once when a pool VM image is built and stays with the VM
 - Refuses to install if the binary or any ancestor directory up to the volume root is writable by non-administrators (expects an administrator-only path such as `C:\Program Files\Chopin`).
 - Protects the service object with a DACL granting control and stop rights (including user-defined controls) only to `SYSTEM` and `Administrators`, while allowing unprivileged users to read status and configuration.
 - Configures Service Control Manager (SCM) restart recovery for crashes and non-zero exits, and updates and restarts any existing install.
+
+### Ending with the launcher
+
+A launcher that attaches with `"endWithOwner": true` gets a launch that can't outlive it. The helper watches the process that sent the request, the pipe's client, never a process a request names. The answer then includes `"endWithOwner": true`.
+
+- **When that process exits:** The helper stops the launch's relay at once. It records that the account ended with its owner. It then ends every process of the account, wherever it runs, until a whole list of the machine's processes holds none of them, and only then detaches the session, which lifts its isolation. An account that still runs something stays isolated, and the helper keeps trying, one pass after another, until it can detach the session.
+- **No attach again this boot:** Once its launch ended with its owner, the account's `attach` is refused with `owner-ended` until Windows restarts. A repeated `attach` of a launch that ends with its owner answers the same attachment only to that same process, while the helper watches it. Otherwise, and while the launch is on its way to its end, it's refused with `attached`.
+- **`detach` and `sweep`:** End such a launch the same way, without the `owner-ended` mark. While its account still runs something, `detach` answers `detach-pending`, and the helper keeps ending the launch until it can detach it.
+- **When the helper starts again:** It no longer knows the process, so it ends every launch attached with `endWithOwner` as if that process had exited.
+- **When it can't:** The launcher asks `status` once at its start: `"endWithOwner": true` says the helper watches processes. An `attach` with `endWithOwner` is refused with `owner-watch-down` while it doesn't, and with `owner-gone` if the process has already exited. Every `attach` is refused with `state-unreadable` while the helper can't read which accounts ended with their owner.
 
 ## Threats it defends against
 
