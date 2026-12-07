@@ -93,6 +93,14 @@ function encodeServerTextFrame(payload: Buffer): Buffer {
 	return Buffer.concat([header, payload]);
 }
 
+function encodeClientTextFrame(text: string): Buffer {
+	let payload = Buffer.from(text, "utf8");
+	let mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+	let masked = Buffer.alloc(payload.length);
+	for (let i = 0; i < payload.length; i++) masked[i] = payload[i]! ^ mask[i % 4]!;
+	return Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]);
+}
+
 describe("launch relay credential custody (bridge, mcp, planner)", () => {
 	test("bridge relay injects runToken to /connector/mcp, strips untrusted headers, refuses bad routes and aborts on close", async () => {
 		let seen: Array<
@@ -1045,9 +1053,10 @@ ws.addEventListener("error", () => process.exit(1));
 			if (pauseUpstream) {
 				socket.pause();
 			} else if (isFlood) {
-				socket.on("data", () => {});
-				// Send individually permitted 4 KiB text frames (well below 16 KiB maxQueueBytes)
-				// until the stalled client triggers cumulative slow-consumer backpressure!
+				// Wait for the client's post-101 "go" frame so entry.client is guaranteed attached
+				// (exercising the post-open slow-consumer path rather than pre-open queueing), then
+				// blast individually permitted 4 KiB frames (< 16 KiB maxQueueBytes).
+				let started = false;
 				let frame = encodeServerTextFrame(Buffer.alloc(4 * 1024, 0x79));
 				let pump = () => {
 					while (!socket.destroyed && floodFramesSent < 4096) {
@@ -1058,7 +1067,11 @@ ws.addEventListener("error", () => process.exit(1));
 						}
 					}
 				};
-				setTimeout(pump, 10);
+				socket.on("data", () => {
+					if (started) return;
+					started = true;
+					pump();
+				});
 			} else {
 				socket.on("data", () => {});
 			}
@@ -1178,7 +1191,7 @@ ws.addEventListener("error", () => process.exit(1));
 				closeTimeoutMs: 5_000,
 			});
 			let slowTarget = new URL(pDownstream.hostUrl);
-			let slowResult = await new Promise<{ statusLine: string; framesSent: number }>(
+			let slowResult = await new Promise<{ statusLine: string; framesSent: number; tail: Buffer }>(
 				(resolve, reject) => {
 					let sock = tcpConnect(Number(slowTarget.port), slowTarget.hostname, () => {
 						openSockets.push(sock);
@@ -1197,6 +1210,8 @@ ws.addEventListener("error", () => process.exit(1));
 					let headerBuf = "";
 					let statusLine = "";
 					let upgraded = false;
+					let draining = false;
+					let tail = Buffer.alloc(0);
 					let settled = false;
 					let finish = (err?: Error) => {
 						if (settled) return;
@@ -1205,31 +1220,46 @@ ws.addEventListener("error", () => process.exit(1));
 						clearTimeout(deadline);
 						sock.destroy();
 						if (err) reject(err);
-						else resolve({ statusLine, framesSent: floodFramesSent });
+						else resolve({ statusLine, framesSent: floodFramesSent, tail });
 					};
 					sock.on("data", chunk => {
-						if (upgraded) return;
-						headerBuf += chunk.toString("latin1");
-						let headerEnd = headerBuf.indexOf("\r\n\r\n");
-						if (headerEnd === -1) return;
-						statusLine = headerBuf.slice(0, headerBuf.indexOf("\r\n"));
-						if (!statusLine.startsWith("HTTP/1.1 101 ")) {
-							finish(new Error(`expected HTTP 101 upgrade, got "${statusLine}"`));
+						if (!upgraded) {
+							headerBuf += chunk.toString("latin1");
+							let headerEnd = headerBuf.indexOf("\r\n\r\n");
+							if (headerEnd === -1) return;
+							statusLine = headerBuf.slice(0, headerBuf.indexOf("\r\n"));
+							if (!statusLine.startsWith("HTTP/1.1 101 ")) {
+								finish(new Error(`expected HTTP 101 upgrade, got "${statusLine}"`));
+								return;
+							}
+							upgraded = true;
+							// Signal upstream that the relay's client WebSocket is open, then pause reading so
+							// outbound frames accumulate past maxQueueBytes and trigger 1008 "slow-consumer".
+							sock.write(encodeClientTextFrame("go"));
+							sock.pause();
 							return;
 						}
-						upgraded = true;
-						// Stop draining the TCP socket so relay's outbound buffer accumulates past maxQueueBytes!
-						sock.pause();
+						tail = Buffer.concat([tail.subarray(Math.max(0, tail.length - 64)), chunk]);
+					});
+					sock.once("end", () => {
+						if (draining) finish();
 					});
 					sock.once("close", () => {
 						if (!upgraded) finish(new Error("downstream socket closed before HTTP 101 upgrade"));
+						else if (draining) finish();
 					});
 					sock.once("error", err => {
 						if (!upgraded) finish(err);
+						else if (draining) finish();
 					});
-					// Wait specifically for THIS upgraded client's paired upstream socket to be destroyed by slow-consumer!
+					// Wait specifically for THIS upgraded client's paired upstream socket to be destroyed by slow-consumer,
+					// then resume the client socket to read the relay's exact WebSocket close frame (1008 "slow-consumer").
 					let poll = setInterval(() => {
-						if (upgraded && floodUpstreamClosed) finish();
+						if (upgraded && floodUpstreamClosed && !draining) {
+							draining = true;
+							clearInterval(poll);
+							sock.resume();
+						}
 					}, 15);
 					let deadline = setTimeout(
 						() => finish(new Error("expected upstream->client cumulative backpressure close")),
@@ -1240,6 +1270,11 @@ ws.addEventListener("error", () => process.exit(1));
 			expect(slowResult.statusLine).toMatch(/^HTTP\/1\.1 101 /);
 			expect(slowResult.framesSent).toBeGreaterThanOrEqual(5);
 			expect(floodUpstreamClosed).toBe(true);
+			let expectedCloseFrame = Buffer.concat([
+				Buffer.from([0x88, 15, 0x03, 0xf0]),
+				Buffer.from("slow-consumer", "utf8"),
+			]);
+			expect(slowResult.tail.includes(expectedCloseFrame)).toBe(true);
 			floodClient = false;
 			await Bun.sleep(50);
 			let afterUpstreamBackpressure = await rawUpgrade(pDownstream.hostUrl, {
