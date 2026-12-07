@@ -676,11 +676,15 @@ export class Sessions {
 	/** The turns resting on each login (`rest`), each with the id of its latest write. */
 	readonly #rests = new Map<string, LoginRest[]>();
 	/**
-	 * The turn each agent session is starting (`rest`), from before its write until it is known
-	 * here: storage may already have let go of the session's earlier turns' rests, so those serve
-	 * and renew nothing meanwhile (`#movedOn`).
+	 * The turn each agent session is starting (`rest`), from before its write until storage has
+	 * answered it: storage may already have let go of the session's earlier turns' rests, so those
+	 * serve and renew nothing meanwhile (`#movedOn`). A write whose answer never came (`#unanswered`)
+	 * keeps its turn here, so they stay denied, until a later start of that session is answered or
+	 * the sweep finds none of them left.
 	 */
 	readonly #startingTurns = new Map<string, string>();
+	/** Agent sessions whose start's write may have landed though no answer came (`rest`). */
+	readonly #unanswered = new Set<string>();
 	/** Since when this process has seen each rest's turn not running (`sweep`), by its write. */
 	readonly #quiet = new Map<string, number>();
 	#refreshing = true;
@@ -1619,6 +1623,7 @@ export class Sessions {
 		// The session's earlier turns are over from here: its write may let go of their rests before
 		// it comes back, and nothing renews or serves them meanwhile (`#movedOn`).
 		this.#startingTurns.set(turn.session, turn.turn);
+		let answered = false;
 		try {
 			let rested = await this.#storage.sessions.rest(
 				id,
@@ -1627,6 +1632,7 @@ export class Sessions {
 				this.#clock(),
 				this.#fence(),
 			);
+			answered = true;
 			// Kept here as storage now keeps them, before anything else is awaited.
 			if (rested.restId) {
 				for (let [other, rests] of this.#rests) {
@@ -1646,7 +1652,12 @@ export class Sessions {
 			return !!rested.restId;
 		} finally {
 			if (this.#startingTurns.get(turn.session) === turn.turn) {
-				this.#startingTurns.delete(turn.session);
+				// One storage answered is known here; one it didn't may have let go of the earlier turns
+				// all the same, so they stay denied.
+				if (answered) {
+					this.#startingTurns.delete(turn.session);
+					this.#unanswered.delete(turn.session);
+				} else this.#unanswered.add(turn.session);
 			}
 		}
 	}
@@ -1727,6 +1738,17 @@ export class Sessions {
 			}
 		}
 		for (let key of this.#quiet.keys()) if (!seen.has(key)) this.#quiet.delete(key);
+		// A start whose write was never answered denies nothing once none of the session's earlier
+		// turns rests here any more.
+		for (let session of this.#unanswered) {
+			let starting = this.#startingTurns.get(session);
+			let earlier = [...this.#rests.values()].some(rests =>
+				rests.some(rest => rest.turn.session === session && rest.turn.turn !== starting)
+			);
+			if (earlier) continue;
+			this.#unanswered.delete(session);
+			if (this.#startingTurns.get(session) === starting) this.#startingTurns.delete(session);
+		}
 		// And what storage owes for ended logins, one pass at a time, beside the rests.
 		if (!this.#owing) {
 			let owing: Promise<void> = this.revokeOwed().then(() => {}, error => {
