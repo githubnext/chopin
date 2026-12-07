@@ -2694,7 +2694,9 @@ export class AiCredentials {
 				let token: CopilotToken | undefined;
 				if (restored) {
 					token = restoredToken(restored, githubToken);
-					entry.at = restored.answeredAt.getTime();
+					// When the process that kept it was answered, by its own clock: never later than now by this
+					// one's, so one whose clock ran ahead doesn't keep an answer Copilot refused standing longer.
+					entry.at = Math.min(restored.answeredAt.getTime(), this.#clock().getTime());
 				} else {
 					// Storage's own time, read before Copilot is asked, which what is kept of the answer
 					// is dated from (`#keep`).
