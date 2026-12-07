@@ -172,6 +172,47 @@ export function content(page: Page) {
 }
 
 /**
+ * Wait until the editor has read the page's selection. Lexical takes a selection the browser made (a
+ * click, Home, End, a selected range, one a test set) from the `selectionchange` that follows, a
+ * task later; on a slow runner the next key can arrive first and act where the selection was before.
+ */
+export async function selectionRead(page: Page): Promise<void> {
+	await expect.poll(() =>
+		page.evaluate(() => {
+			type Point = { key: string; offset: number; type: string };
+			type Read = { anchor?: Point; focus?: Point; getTextContent?(): string } | null;
+			let root = document.querySelector<HTMLElement>(".plan-content");
+			let editor = (root as unknown as {
+				__lexicalEditor?: {
+					getEditorState(): { _selection: Read; read<T>(fn: () => T): T };
+					getElementByKey(key: string): HTMLElement | null;
+				};
+			} | null)?.__lexicalEditor;
+			let dom = getSelection();
+			let state = editor?.getEditorState();
+			let selection = state?._selection;
+			if (!editor || !state || !dom?.anchorNode || !dom.focusNode) return false;
+			// Blocks selected as blocks have no caret to agree on.
+			if (!selection?.anchor || !selection.focus) return true;
+			let agrees = (point: Point, node: Node, offset: number) => {
+				let element = editor.getElementByKey(point.key);
+				if (!element?.contains(node)) return false;
+				return point.type !== "text" || point.offset === offset;
+			};
+			if (
+				agrees(selection.anchor, dom.anchorNode, dom.anchorOffset)
+				&& agrees(selection.focus, dom.focusNode, dom.focusOffset)
+			) return true;
+			// A range the browser holds around whole elements (selectText's) the editor keeps in its text:
+			// it has read it once it holds the same text.
+			let text = dom.toString();
+			return !dom.isCollapsed && text !== ""
+				&& state.read(() => selection?.getTextContent?.() ?? "") === text;
+		})
+	).toBe(true);
+}
+
+/**
  * Wait until the channel has synchronized and can be typed into, or, on a phone, has opened for
  * reading. Call `edit` before typing into a document opened on a phone.
  */
