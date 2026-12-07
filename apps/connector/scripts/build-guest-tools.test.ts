@@ -5,6 +5,7 @@ import {
 	mkdir,
 	mkdtemp,
 	readdir,
+	readFile,
 	rm,
 	stat,
 	symlink,
@@ -320,6 +321,9 @@ test.skipIf(!Bun.which("node"))(
 					}
 					expect(answered).toBe(true);
 					expect(started.exitCode).toBeNull();
+					// It writes down the launch ids it accepts in its own folder, one folder per boot.
+					let boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+					expect((await lstat(join(cwd, "accepted", boot))).isDirectory()).toBe(true);
 				} finally {
 					started.kill();
 					await started.exited;

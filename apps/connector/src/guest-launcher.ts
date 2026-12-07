@@ -901,5 +901,10 @@ if (import.meta.main) {
 		console.error(`launcher.mjs won't serve on ${socket}, where something already is.`);
 		process.exit(1);
 	}
-	serveLauncher({ socket, log: line => console.error(line) });
+	// The service's /run/chopin goes at each restart, so the launch ids it accepts are written down
+	// beside it on /run; a launcher serving in a folder of its own writes them down there.
+	let accepted = dirname(socket) === CREDENTIALS_ROOT
+		? ACCEPTED_ROOT
+		: join(dirname(socket), "accepted");
+	serveLauncher({ socket, accepted, log: line => console.error(line) });
 }
