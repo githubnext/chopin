@@ -11,7 +11,10 @@ let { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048
 type Call = { method: string; path: string; bearer: string; body?: unknown };
 
 /** A GitHub API that answers each `METHOD /path` from `answers`, and 404 otherwise. */
-function github(answers: Record<string, [number, unknown?]>) {
+function github(
+	answers: Record<string, [number, unknown?]>,
+	clocks: { clock: () => number; monotonic?: () => number } = { clock: () => NOW },
+) {
 	let calls: Call[] = [];
 	let fetch = async (input: string | URL | Request, init?: RequestInit) => {
 		let url = new URL(String(input));
@@ -28,7 +31,7 @@ function github(answers: Record<string, [number, unknown?]>) {
 	};
 	let client = new GitHubAppClient(
 		{ id: "4242", key: fileAppKey(privateKey) },
-		{ fetch, api: "https://api.github.test", clock: () => NOW },
+		{ fetch, api: "https://api.github.test", ...clocks },
 	);
 	return { client, calls };
 }
@@ -130,6 +133,62 @@ describe("the GitHub App acting as itself", () => {
 		await client.installation("octo-org", "score");
 		expect(asked(score)).toBe(2);
 	});
+
+	/**
+	 * Time passing as the App client's clocks see it: `ms` on both after the wall clock was set back
+	 * an hour, or `ms` of a suspend, which the monotonic clock doesn't count and the wall clock does.
+	 */
+	const PASSES = [
+		[
+			"when the wall clock is set back an hour",
+			(clocks: { wall: number; steady: number }, ms: number) => {
+				if (clocks.wall >= NOW) clocks.wall -= 60 * 60_000;
+				clocks.wall += ms;
+				clocks.steady += ms;
+			},
+		],
+		[
+			"across a suspend, which only the wall clock counts",
+			(clocks: { wall: number; steady: number }, ms: number) => {
+				clocks.wall += ms;
+			},
+		],
+	] as const;
+
+	for (let [how, pass] of PASSES) {
+		it(`remembers an installation for no more than 5 minutes ${how}`, async () => {
+			let clocks = { wall: NOW, steady: 0 };
+			let { client, calls } = github({
+				"GET /repos/octo-org/score/installation": [200, {
+					id: 77,
+					suspended_at: null,
+					permissions: {},
+				}],
+			}, { clock: () => clocks.wall, monotonic: () => clocks.steady });
+			let asked = () =>
+				calls.filter(call => call.path === "/repos/octo-org/score/installation").length;
+			await client.installation("octo-org", "score");
+			pass(clocks, 5 * 60_000 - 1);
+			await client.installation("octo-org", "score");
+			expect(asked()).toBe(1);
+			pass(clocks, 1);
+			await client.installation("octo-org", "score");
+			expect(asked()).toBe(2);
+		});
+
+		it(`signs a new JWT once one has been used for 8 minutes ${how}, so GitHub isn't sent one it no longer takes`, async () => {
+			let clocks = { wall: NOW, steady: 0 };
+			let { client } = github({}, { clock: () => clocks.wall, monotonic: () => clocks.steady });
+			let first = await client.jwt();
+			pass(clocks, 8 * 60_000 - 1);
+			expect(await client.jwt()).toBe(first);
+			pass(clocks, 1);
+			let next = await client.jwt();
+			expect(next).not.toBe(first);
+			// Its claims are the wall clock's, as GitHub reads them.
+			expect(claims(next).payload.iat).toBe(Math.floor(clocks.wall / 1000) - 60);
+		});
+	}
 
 	it("mints a token that only reads for one repository by name, and none that writes", async () => {
 		let { client, calls } = github({

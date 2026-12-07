@@ -5,6 +5,7 @@
  */
 
 import { GitHubError } from "./client";
+import { TwoClockMoment } from "../two-clocks";
 
 import type { AppCredentials } from "../auth/config";
 import type { GitHubTeamIds, Repository } from "./client";
@@ -101,12 +102,18 @@ type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Resp
 const REQUEST_TIMEOUT_MS = 15_000;
 /** GitHub accepts an App JWT for at most ten minutes; this one is made for nine and reused for eight. */
 const JWT_LIFETIME_S = 9 * 60;
+/**
+ * How long a JWT is reused, by both the wall clock and this process's monotonic clock
+ * (`TwoClockMoment`): GitHub judges its `exp` by real time, so a wall clock set back doesn't stretch
+ * its reuse, nor does a suspend.
+ */
 const JWT_REUSE_MS = 8 * 60_000;
 /** A key that can't sign is reported at most this often, however many requests fail on it. */
 const SIGNING_LOG_MS = 60_000;
 /**
- * How long the App's installation on a repository is remembered: every launch on a paired machine
- * asks for it, and it changes only when someone installs, suspends or removes the App.
+ * How long the App's installation on a repository is remembered, by both the wall clock and this
+ * process's monotonic clock: every launch on a paired machine asks for it, and it changes only when
+ * someone installs, suspends or removes the App.
  */
 export const INSTALLATION_CACHE_MS = 5 * 60_000;
 
@@ -137,21 +144,28 @@ export class GitHubAppClient implements GitHubApp {
 	readonly #fetch: Fetch;
 	readonly #api: string;
 	readonly #clock: () => number;
+	readonly #monotonic: () => number;
 	readonly #log: (line: string) => void;
-	#jwt: { value: Promise<string>; until: number } | undefined;
+	#jwt: { value: Promise<string>; signed: TwoClockMoment } | undefined;
 	#signingLogged = Number.NEGATIVE_INFINITY;
 	/** Installations found, by `owner/name` in lowercase: asked once however many ask at once. */
 	#installations = new Map<
 		string,
-		{ until: number; found: Promise<AppInstallation | undefined> }
+		{ asked: TwoClockMoment; found: Promise<AppInstallation | undefined> }
 	>();
 
+	/**
+	 * `clock` is the wall clock, which a JWT's claims are made from; `monotonic` is this process's
+	 * monotonic clock, in milliseconds, which with it bounds how long a JWT or an installation is
+	 * relied on: `Date.now` and `performance.now()` unless a test gives others.
+	 */
 	constructor(
 		credentials: AppCredentials,
 		options: {
 			fetch?: Fetch;
 			api?: string;
 			clock?: () => number;
+			monotonic?: () => number;
 			log?: (line: string) => void;
 		} = {},
 	) {
@@ -160,6 +174,12 @@ export class GitHubAppClient implements GitHubApp {
 		this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
 		this.#api = options.api ?? "https://api.github.com";
 		this.#clock = options.clock ?? Date.now;
+		this.#monotonic = options.monotonic ?? (() => performance.now());
+	}
+
+	/** Now, on the wall clock and the monotonic clock at once. */
+	#moment(): TwoClockMoment {
+		return new TwoClockMoment(this.#clock, this.#monotonic);
 	}
 
 	/**
@@ -167,8 +187,9 @@ export class GitHubAppClient implements GitHubApp {
 	 * signed at a time however many ask at once, and a failed signing is asked again next time.
 	 */
 	jwt(): Promise<string> {
+		if (this.#jwt && this.#jwt.signed.left(JWT_REUSE_MS) > 0) return this.#jwt.value;
+		let signed = this.#moment();
 		let now = this.#clock();
-		if (this.#jwt && this.#jwt.until > now) return this.#jwt.value;
 		let seconds = Math.floor(now / 1000);
 		let header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
 		let payload = base64url(
@@ -180,7 +201,7 @@ export class GitHubAppClient implements GitHubApp {
 		);
 		let input = `${header}.${payload}`;
 		let entry = {
-			until: now + JWT_REUSE_MS,
+			signed,
 			value: this.#credentials.key.signRs256(Buffer.from(input)).then(
 				signature => `${input}.${base64url(signature)}`,
 				error => {
@@ -218,13 +239,12 @@ export class GitHubAppClient implements GitHubApp {
 	 */
 	async installation(owner: string, name: string): Promise<AppInstallation | undefined> {
 		let key = `${owner}/${name}`.toLowerCase();
-		let now = this.#clock();
 		for (let [held, entry] of this.#installations) {
-			if (entry.until <= now) this.#installations.delete(held);
+			if (entry.asked.left(INSTALLATION_CACHE_MS) <= 0) this.#installations.delete(held);
 		}
 		let known = this.#installations.get(key);
 		if (known) return known.found;
-		let entry = { until: now + INSTALLATION_CACHE_MS, found: this.#installation(owner, name) };
+		let entry = { asked: this.#moment(), found: this.#installation(owner, name) };
 		this.#installations.set(key, entry);
 		let forget = () => {
 			if (this.#installations.get(key) === entry) this.#installations.delete(key);
