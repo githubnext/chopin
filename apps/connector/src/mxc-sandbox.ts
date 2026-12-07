@@ -2,9 +2,14 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
+	constants,
 	existsSync,
+	fchmodSync,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
 	readlinkSync,
 	realpathSync,
@@ -178,13 +183,11 @@ export function mxcRequest(spec: VmSpec, proxy: string, reads: readonly string[]
  * the sandbox's own root to `work`, its host folder for them, so every path a launch is told of (in
  * its environment, its command and its prompts) means the same in its sandbox.
  */
-export function inWork(command: string[], work: string, createScratch = false): string[] {
+export function inWork(command: string[], work: string): string[] {
 	return [
 		"/bin/sh",
 		"-c",
-		createScratch
-			? 'ln -s "$1" "$2" && (mkdir -m 0700 -- "$2/.tmp" 2>/dev/null || { [ ! -L "$2/.tmp" ] && [ -d "$2/.tmp" ] && chmod 0700 -- "$2/.tmp"; }) || exit 125; shift 2; exec "$@"'
-			: 'ln -s "$1" "$2" || exit 125; shift 2; exec "$@"',
+		'ln -s "$1" "$2" || exit 125; shift 2; exec "$@"',
 		"mxc-work",
 		work,
 		GUEST_WORK,
@@ -192,7 +195,32 @@ export function inWork(command: string[], work: string, createScratch = false): 
 	];
 }
 
-function snapshotShares(snapshot: NonNullable<Launch["snapshot"]>) {
+export type SnapshotShareFacts = {
+	lstat(path: string): { uid: number; mode: number; dev: number; isDirectory(): boolean };
+	realpath(path: string): string;
+	uid: number;
+};
+
+const HOST_SHARE_FACTS: SnapshotShareFacts = {
+	lstat: path => lstatSync(path),
+	realpath: path => realpathSync(path),
+	get uid() {
+		return process.getuid!();
+	},
+};
+
+function rootsOnly(path: string, facts: SnapshotShareFacts) {
+	for (let folder = path;; folder = dirname(folder)) {
+		let entry = facts.lstat(folder);
+		if (!entry.isDirectory() || entry.uid !== 0 || (entry.mode & 0o022) !== 0) return false;
+		if (dirname(folder) === folder) return true;
+	}
+}
+
+export function snapshotShares(
+	snapshot: NonNullable<Launch["snapshot"]>,
+	facts: SnapshotShareFacts = HOST_SHARE_FACTS,
+) {
 	let { exportsDirectory, slot } = snapshot;
 	let refused = () =>
 		new SandboxRefused("Not run: the pool image helper didn't prepare safe work and home folders.");
@@ -200,19 +228,76 @@ function snapshotShares(snapshot: NonNullable<Launch["snapshot"]>) {
 	let work = join(exportsDirectory, `${slot}.work`);
 	let home = join(exportsDirectory, `${slot}.home`);
 	try {
-		let directory = lstatSync(exportsDirectory);
-		let mount = lstatSync(work);
-		let homeMount = lstatSync(home);
 		if (
-			!directory.isDirectory() || directory.uid !== 0 || (directory.mode & 0o022) !== 0
-			|| realpathSync(exportsDirectory) !== resolve(exportsDirectory)
-			|| !mount.isDirectory() || !homeMount.isDirectory()
+			!rootsOnly(exportsDirectory, facts)
+			|| facts.realpath(exportsDirectory) !== resolve(exportsDirectory)
+		) throw refused();
+		let directory = facts.lstat(exportsDirectory);
+		let mount = facts.lstat(work);
+		let homeMount = facts.lstat(home);
+		if (
+			!mount.isDirectory() || !homeMount.isDirectory()
+			|| mount.uid !== facts.uid || (mount.mode & 0o7777) !== 0o700
+			|| homeMount.uid !== facts.uid || (homeMount.mode & 0o7777) !== 0o700
 			|| mount.dev === directory.dev || mount.dev !== homeMount.dev
 		) throw refused();
+		return { work, home, dev: mount.dev };
+	} catch (error) {
+		if (error instanceof SandboxRefused) throw error;
+		throw refused();
+	}
+}
+
+/**
+ * Ensures `work/.tmp` exists as a private `0700` directory on the same device as `work`, using
+ * checked `O_NOFOLLOW | O_DIRECTORY` descriptors and `fchmodSync` rather than pathname `chmod`.
+ */
+export function ensurePrivateScratch(
+	work: string,
+	expectedDev?: number,
+	uid: number = process.getuid!(),
+) {
+	let refused = () =>
+		new SandboxRefused(
+			"Not run: the launch's scratch folder isn't a private directory on its work disk.",
+		);
+	let openFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+		| constants.O_NONBLOCK;
+	let workFd: number;
+	try {
+		workFd = openSync(work, openFlags);
 	} catch {
 		throw refused();
 	}
-	return { work, home };
+	try {
+		let workStat = fstatSync(workFd);
+		if (
+			!workStat.isDirectory() || workStat.uid !== uid
+			|| (workStat.mode & 0o7777) !== 0o700
+			|| (expectedDev !== undefined && workStat.dev !== expectedDev)
+		) throw refused();
+		let scratch = join(work, ".tmp");
+		try {
+			mkdirSync(scratch, { mode: 0o700 });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw refused();
+		}
+		let scratchFd: number;
+		try {
+			scratchFd = openSync(scratch, openFlags);
+		} catch {
+			throw refused();
+		}
+		try {
+			let stat = fstatSync(scratchFd);
+			if (!stat.isDirectory() || stat.uid !== uid || stat.dev !== workStat.dev) throw refused();
+			if ((stat.mode & 0o7777) !== 0o700) fchmodSync(scratchFd, 0o700);
+		} finally {
+			closeSync(scratchFd);
+		}
+	} finally {
+		closeSync(workFd);
+	}
 }
 
 /** What lxc-exec says this machine can run, as far as Chopin's launches need it. */
@@ -435,7 +520,7 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			// its singleton's, has a path that can't be 108 bytes long, which one under the state
 			// directory's launches can be.
 			spec.environment.TMPDIR = join(GUEST_WORK, ".tmp");
-			spec.command = inWork(spec.command, work, !!snapshot);
+			spec.command = inWork(spec.command, work);
 			let request = mxcRequest(spec, proxy.url, [
 				...reads,
 				bridge,
@@ -443,22 +528,34 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			]);
 			let { kind, what } = launch;
 			let run = (admission: Admission) => {
-				if (!snapshot) mkdirSync(join(work, ".tmp"), { recursive: true, mode: 0o700 });
-				// The request names the launch's environment, its tokens among them: it is never on a
-				// command line, is the connector's alone (0600), and goes when the launch ends.
-				let file = join(launches, `${randomBytes(8).toString("hex")}.json`);
-				writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+				let file: string | undefined;
 				/** Lets go of what the launch holds, once, however it ends. */
 				let finished = false;
 				let finish = () => {
 					if (finished) return;
 					finished = true;
 					admission.ended();
-					background("remove a launch's request", rm(file, { force: true }));
+					if (file) background("remove a launch's request", rm(file, { force: true }));
 					if (!lasting) {
 						background("remove a run's folder", rm(work, { recursive: true, force: true }));
 					}
 				};
+				try {
+					if (given.snapshot) {
+						let live = snapshotShares(given.snapshot);
+						ensurePrivateScratch(live.work, live.dev);
+					} else {
+						mkdirSync(work, { recursive: true, mode: 0o700 });
+						ensurePrivateScratch(work);
+					}
+					// The request names the launch's environment, its tokens among them: it is never on a
+					// command line, is the connector's alone (0600), and goes when the launch ends.
+					file = join(launches, `${randomBytes(8).toString("hex")}.json`);
+					writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+				} catch (error) {
+					finish();
+					throw error;
+				}
 				// Its own share of the pool where the machine gives each launch one, else the pool's.
 				let share = pool.share?.(kind);
 				/** Its share goes once its processes have, saying first whether memory ended them. */
