@@ -5254,13 +5254,9 @@ buildHoldService = plannerAttachments && config.agent
 		ask: (channelId, userId) =>
 			experiments?.plannerAsked(channelId, "build", userId) ?? Promise.resolve(),
 		writes: hold => memberWrites(hold.repository, hold.userId, undefined, hold.handle),
-		// The very login a kept agent request was asked under: signed out, it never comes back.
-		sessionLive: async sessionId => {
-			if (!hostedAuth.sessions.isLive(sessionId)) return false;
-			let resolved = await hostedAuth.sessions.resolve(sessionId);
-			// Its browser may have signed out while it was read.
-			return !!resolved && hostedAuth.sessions.isLive(sessionId);
-		},
+		// The very login a kept agent request was asked under: signed out, it never comes back. One
+		// storage keeps signed in that this process hasn't opened yet can't be told about, and waits.
+		sessionLive: sessionId => hostedAuth.sessions.standing(sessionId),
 		channel: channelId => storage.channels.get(channelId),
 		start: input => implementations!.startPlanBuild(input),
 		built: hold =>

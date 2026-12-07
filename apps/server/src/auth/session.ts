@@ -1880,6 +1880,23 @@ export class Sessions {
 		return !!current && current.session.expiresAt > this.#clock();
 	}
 
+	/**
+	 * Whether login `id` is still signed in, as far as can be told now: true while it is open here
+	 * (`isLive`) and resolves; false once it has begun to end here, or storage has it deleted, expired
+	 * or signed out by its browser; undefined while storage keeps it signed in but this process hasn't
+	 * opened it, as a login Key Vault couldn't open yet (`restoreSealed`). Ask again later then, rather
+	 * than take it for signed out.
+	 */
+	async standing(id: string): Promise<boolean | undefined> {
+		let ending = () => this.#pendingDeletes.has(id) || this.#revocations.has(id);
+		if (ending()) return false;
+		// Its browser may have signed out while it was read.
+		if (this.isLive(id) && await this.resolve(id) && this.isLive(id)) return true;
+		if (ending()) return false;
+		let stored = await this.#storage.sessions.get(id, this.#clock());
+		return !stored || stored.signedOutAt ? false : undefined;
+	}
+
 	/** Read current credentials without triggering rotation from inside an active agent callback. */
 	async inspect(id: string): Promise<AuthenticatedSession | undefined> {
 		if (this.#refreshes.has(id) || this.#revocations.has(id)) return undefined;

@@ -11,6 +11,7 @@ import { userAndChannel } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import {
 	BUILD_HOLD_MS,
+	BUILD_HOLD_RETRY_MS,
 	buildHolds,
 	builtAfter,
 	DRAFT_STOPPED,
@@ -48,6 +49,8 @@ async function world() {
 		writes: true as boolean | undefined,
 		/** The Chopin logins signed in now, by id: an agent's requests ask under `login-1`. */
 		logins: new Set(["login-1"]),
+		/** Logins storage keeps signed in that this process hasn't opened yet, as after a restart. */
+		unopened: new Set<string>(),
 		archived: false,
 		/** The document's build history, by id, in the order builds were asked for. */
 		builds: [] as string[],
@@ -78,7 +81,8 @@ async function world() {
 			asks.push({ channelId: id, userId });
 		},
 		writes: async () => state.writes,
-		sessionLive: async sessionId => state.logins.has(sessionId),
+		sessionLive: async sessionId =>
+			state.unopened.has(sessionId) ? undefined : state.logins.has(sessionId),
 		channel: async id =>
 			({
 				id,
@@ -1012,6 +1016,26 @@ describe("an agent's build request while the Planner sleeps", () => {
 			"Build didn’t start: @ana signed out of Chopin, so nothing new starts for them. "
 			+ "They can sign in again and ask again.",
 		]);
+	});
+
+	test("waits while its caller's login can't be told about, as after a restart that hasn't opened it, and starts once it can", async () => {
+		let w = await world();
+		w.state.answer = notAttached;
+		await w.holds.startOrKeep(request(w), around(() => 4));
+		await settled();
+		let next = w.restart();
+		w.state.unopened.add("login-1");
+		w.state.attached = true;
+		w.state.answer = () => ({ status: "drafting", planRevision: 4 });
+		await next.run(w.channelId);
+		expect(w.starts).toHaveLength(1);
+		expect((await next.view(w.channelId))?.state).toBe("waiting");
+		expect(w.notices).toEqual([]);
+		// Its login opens: the hold's own retry starts it.
+		w.state.unopened.delete("login-1");
+		await w.pass(BUILD_HOLD_RETRY_MS);
+		expect(w.starts).toHaveLength(2);
+		expect(w.notices).toEqual([]);
 	});
 
 	test("refuses a request on other terms than the kept one of its revision, rather than claim it", async () => {
