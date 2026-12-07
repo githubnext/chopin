@@ -806,6 +806,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						at: Date.now(),
 					});
 					report(reportedAs, { attempts: 1, ...toldChopin(error.message), at: Date.now() });
+					// Nothing of this launch stays while it waits, but its document's disk.
+					await endGuestLaunch(own).catch(() => {});
+					place.launch = undefined;
 					// Started again only once someone asks for it, as GitHub access may have changed then.
 					if (!resumed || !(await resumed)) return;
 					if (signal.aborted || options.withdrawn?.() || options.yielded?.()) return;

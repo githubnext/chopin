@@ -2426,10 +2426,17 @@ test.skipIf(process.platform === "win32")(
 				output: createOutput(sink, sink, {}),
 				signal: abort.signal,
 			});
+			/** Its launches' folders left on the host, apart from its document's disk. */
+			let launches = async () =>
+				(await readdir(join(directory, "guests")).catch(() => [] as string[])).filter(name =>
+					name !== "planners"
+				);
 			try {
 				let poked = planners.changed();
 				planners.assign([{ id: "D_1", url: "D_1" }]);
 				await until(async () => planners.held().includes("D_1"), 10_000);
+				// Nothing of its launch is left while it waits.
+				await until(async () => (await launches()).length === 0, 10_000);
 				expect(said).toContain("Stopped the Planner for D_1");
 				// Still what it names, as Chopin still assigns it here; the poll is asked again at once.
 				expect(planners.running()).toEqual(["D_1"]);
@@ -2444,6 +2451,12 @@ test.skipIf(process.platform === "win32")(
 				planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
 				await until(async () => asked[refused] === 2, 10_000);
 				await until(async () => planners.held().includes("D_1"), 10_000);
+				await until(async () => (await launches()).length === 0, 10_000);
+				// And again: no retry leaves a launch's folder behind.
+				planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
+				await until(async () => asked[refused] === 3, 10_000);
+				await until(async () => planners.held().includes("D_1"), 10_000);
+				await until(async () => (await launches()).length === 0, 10_000);
 			} finally {
 				abort.abort();
 				await planners.stop();

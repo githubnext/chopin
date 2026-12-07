@@ -1060,64 +1060,97 @@ test("the Planner poll names the withdrawn Planners still leaving, hands on thos
 	await serving;
 });
 
-test("the Planner poll names the Planners stopped for good as held only over a connection to a Chopin that takes them, and as running otherwise", async () => {
-	let newer = scripted();
-	let older = scripted();
-	// The first Chopin takes `held`; it restarts as one from before, which refuses it.
-	let opened = [{ ...newer.api, takesHeld: true }, older.api];
+/** The Planner polls `chopin` was asked, with what each named. */
+function plannerPolls(chopin: ReturnType<typeof scripted>) {
+	return chopin.calls.filter(([name, args]) => name === "wait_for_work" && !!args.planners)
+		.map(([, args]) => args);
+}
+
+/** What a Chopin from before answers a Planner poll naming `held`, its strict schema's refusal. */
+const HELD_REFUSED = `[
+  {
+    "code": "unrecognized_keys",
+    "keys": [
+      "held"
+    ],
+    "path": [],
+    "message": "Unrecognized key: \\"held\\""
+  }
+]`;
+
+/** A machine running D_1 and D_2, D_2 stopped for good there, served over each of `opened` in turn. */
+function heldPlanners(opened: Array<Awaited<ReturnType<typeof remote>> & { takesHeld?: boolean }>) {
 	let abort = new AbortController();
 	let serving = serveWork({
-		connect: async () => opened.shift() ?? older.api,
+		connect: async () => opened.length > 1 ? opened.shift()! : opened[0]!,
 		signal: abort.signal,
 		output: terminal().output,
 		run: async () => {},
+		random: () => 0,
 		planners: {
 			running: () => ["D_1", "D_2"],
 			held: () => ["D_2"],
 			assign: () => {},
 		},
 	});
-	let plannerPolls = (chopin: ReturnType<typeof scripted>) =>
-		chopin.calls.filter(([name, args]) => name === "wait_for_work" && !!args.planners)
-			.map(([, args]) => args);
-	await until(() => plannerPolls(newer).length === 1);
-	expect(plannerPolls(newer)[0]).toEqual({ planners: ["D_1"], held: ["D_2"] });
-	// It restarts: the poll in flight fails, and the next goes over a connection made again.
-	newer.tell(new TypeError("fetch failed"));
+	return { serving, abort };
+}
+
+test("the Planner poll names held Planners apart over each connection made, as that connection's Chopin takes them, and as running otherwise", async () => {
+	let first = scripted();
+	let again = scripted();
+	let older = scripted();
+	// A Chopin that takes `held`; restarted as one that does too; then as one from before.
+	let { serving, abort } = heldPlanners([
+		{ ...first.api, takesHeld: true },
+		{ ...again.api, takesHeld: true },
+		older.api,
+	]);
+	await until(() => plannerPolls(first).length === 1);
+	expect(plannerPolls(first)[0]).toEqual({ planners: ["D_1"], held: ["D_2"] });
+	// It restarts: the poll in flight fails, and the next one is made for the connection made again,
+	// which takes them too, so the held Planner is never named running to it.
+	first.tell(new TypeError("fetch failed"));
+	await until(() => plannerPolls(again).length === 1);
+	expect(plannerPolls(again)[0]).toEqual({ planners: ["D_1"], held: ["D_2"] });
+	// Restarted as one from before: it hears them as running, as before.
+	again.tell(new TypeError("fetch failed"));
 	await until(() => plannerPolls(older).length === 1);
 	expect(plannerPolls(older)[0]).toEqual({ planners: ["D_1", "D_2"] });
 	abort.abort();
 	await serving;
 });
 
-test("a Planner poll naming held Planners that Chopin refuses is asked again at once naming them as running", async () => {
-	let chopin = scripted();
-	let abort = new AbortController();
-	let serving = serveWork({
-		connect: async () => ({ ...chopin.api, takesHeld: true }),
-		signal: abort.signal,
-		output: terminal().output,
-		run: async () => {},
-		planners: {
-			running: () => ["D_1", "D_2"],
-			held: () => ["D_2"],
-			assign: () => {},
-		},
-	});
-	let plannerPolls = () =>
-		chopin.calls.filter(([name, args]) => name === "wait_for_work" && !!args.planners)
-			.map(([, args]) => args);
-	await until(() => plannerPolls().length === 1);
-	// As a Chopin from before refuses a field it doesn't know.
-	chopin.tell(new ConnectorError("invalid-request", 'Unrecognized key: "held"'));
-	await until(() => plannerPolls().length === 2);
-	expect(plannerPolls()[1]).toEqual({ planners: ["D_1", "D_2"] });
-	// The same connection goes on: no other connection was made.
-	chopin.tell({ waiting: true });
-	await until(() => plannerPolls().length === 3);
-	expect(plannerPolls()[2]).toEqual({ planners: ["D_1", "D_2"] });
+test("a Chopin that refuses `held` as a field it doesn't know is asked again at once with them as running, over that connection only", async () => {
+	let refusing = scripted();
+	let later = scripted();
+	let { serving, abort } = heldPlanners([
+		{ ...refusing.api, takesHeld: true },
+		{ ...later.api, takesHeld: true },
+	]);
+	await until(() => plannerPolls(refusing).length === 1);
+	refusing.tell(new ConnectorError(refusalCode(HELD_REFUSED), HELD_REFUSED));
+	await until(() => plannerPolls(refusing).length === 2);
+	expect(plannerPolls(refusing)[1]).toEqual({ planners: ["D_1", "D_2"] });
+	// The same connection goes on, naming them as running.
+	refusing.tell({ waiting: true });
+	await until(() => plannerPolls(refusing).length === 3);
+	expect(plannerPolls(refusing)[2]).toEqual({ planners: ["D_1", "D_2"] });
+	// A connection made again is asked as its own answer says.
+	refusing.tell(new TypeError("fetch failed"));
+	await until(() => plannerPolls(later).length === 1);
+	expect(plannerPolls(later)[0]).toEqual({ planners: ["D_1"], held: ["D_2"] });
 	abort.abort();
 	await serving;
+});
+
+test("any other refusal of a Planner poll naming `held` ends serving as it would without it", async () => {
+	let chopin = scripted();
+	let { serving } = heldPlanners([{ ...chopin.api, takesHeld: true }]);
+	await until(() => plannerPolls(chopin).length === 1);
+	chopin.tell(new ConnectorError("document-locked", "document-locked: The document is locked."));
+	expect(await serving.then(() => "served", error => (error as Error).name)).not.toBe("served");
+	expect(plannerPolls(chopin)).toHaveLength(1);
 });
 
 test("a count the Planner poll brings is left, and the work poll's next answer brings it", async () => {
