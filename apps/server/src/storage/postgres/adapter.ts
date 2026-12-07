@@ -54,6 +54,7 @@ import { PostgresDocumentRefStore } from "./document-refs";
 import { PostgresGitHubRefusalStore } from "./github-refusals";
 import { PostgresCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
+import { notifyWithin } from "../../handover/lease-wait";
 import { PostgresChatThreadStore } from "./chat-threads";
 import { PostgresPlannerLinkHoldStore } from "./planner-holds";
 import { PostgresPlannerCatalogStore } from "./planner-catalogs";
@@ -3788,18 +3789,10 @@ export class PostgresStorage implements StorageAdapter {
 			// Best-effort advisory wakeup strictly AFTER the release commits, bounded to
 			// `LEASE_NOTIFY_TIMEOUT_MS` so a notification failure never rolls back release and a stalled
 			// reply delays `cut.closeClients` by at most 200 ms.
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			let notifying = this.#sql`SELECT pg_notify(${LEASE_NOTIFY_CHANNEL}, ${held.name})`.then(
-				() => {},
-				() => {},
+			await notifyWithin(
+				() => this.#sql`SELECT pg_notify(${LEASE_NOTIFY_CHANNEL}, ${held.name})`,
+				LEASE_NOTIFY_TIMEOUT_MS,
 			);
-			await Promise.race([
-				notifying,
-				new Promise<void>(resolve => {
-					timer = setTimeout(resolve, LEASE_NOTIFY_TIMEOUT_MS);
-				}),
-			]);
-			clearTimeout(timer);
 			return true;
 		});
 	}

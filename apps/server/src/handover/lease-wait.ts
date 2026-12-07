@@ -201,6 +201,28 @@ export function writerRefusal(found: LeasePeek | undefined, ttlMs: number): stri
 }
 
 /**
+ * Runs an advisory best-effort notification after a durable lease release, waiting at most
+ * `boundMs` so a stalled reply delays shutdown by at most `boundMs` and any rejection is swallowed.
+ */
+export async function notifyWithin(
+	notify: () => Promise<unknown>,
+	boundMs: number,
+): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let sent = Promise.resolve().then(notify).then(
+		() => {},
+		() => {},
+	);
+	await Promise.race([
+		sent,
+		new Promise<void>(resolve => {
+			timer = setTimeout(resolve, boundMs);
+		}),
+	]);
+	clearTimeout(timer);
+}
+
+/**
  * A failed read of the lease as a log line gives it: storage's own words for what failed, never the
  * driver's error it wraps, which can name the database's address and user.
  */
