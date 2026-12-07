@@ -2,9 +2,10 @@
 //! list, so the memory a host is about to save holds that much less cache. It is meant to run in the
 //! guest as SYSTEM just before the save; nothing in this repository runs it.
 //!
-//! It does nothing while the standby list holds less than 1.5 GiB. Otherwise it purges the list and
-//! reads the lists every 100 ms until free and zeroed memory stops rising, taking no new reading 5 s
-//! after it started; the purge call itself has no time limit. It prints one JSON line, with "error"
+//! It does nothing while the standby list holds less than 1.5 GiB. Otherwise it purges the list, then
+//! waits 100 ms and reads the lists, again and again, until free and zeroed memory stops rising. It
+//! starts no new round once 5 s have passed since it started, so the last reading can end a little
+//! later; the purge call itself has no time limit. It prints one JSON line, with "error"
 //! set when something went wrong, and exits 0 when it purged or had nothing to do, 1 when Windows
 //! refused the purge, and 2 when it couldn't run (no SeProfileSingleProcessPrivilege, or a reading of
 //! the lists failed). The host should log the line and save the guest's memory whatever the code is,
