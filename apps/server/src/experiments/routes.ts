@@ -10752,6 +10752,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// it runs, or holds stopped for good (`held`), which it still takes as assigned. Never work,
 				// which its own poll without `planners` waits for.
 				let running = new Set(args.planners as string[]);
+				// A document named in both is taken as running, as `planners` says: a connector never names
+				// one twice, and one that did only adds what it runs.
 				let named = new Set([...running, ...(args.held as string[] | undefined) ?? []]);
 				// Only what runs is adopted: a held Planner runs nowhere.
 				await connections.locked("pool", () => adoptReported(connection.machineId, running));

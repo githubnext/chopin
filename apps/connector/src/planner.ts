@@ -242,6 +242,9 @@ export function dispatchedPlanners(options: {
 		// what it assigns, where it would answer one that leaves it out at once, again and again.
 		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
 		// Those of them stopped for good, which a Chopin that takes them hears apart, as running nowhere.
+		// Each is among `running`'s: a backend waits either on Chopin's answer once it exited by itself
+		// (`exited`) or on a person's asking once it stopped for good (`halted`), one at a time, as its
+		// launch loop asks one and then the other.
 		held: () => [...running].filter(([, backend]) => backend.halted).map(([id]) => id),
 		leaving: () => [...departing].filter(([, backend]) => backend.yielded).map(([id]) => id),
 		changed: () => changes.signal,
