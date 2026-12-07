@@ -209,6 +209,9 @@ describe("recovery", () => {
 		let document = await room.create("# Title\n");
 		let checkpoint = Y.encodeStateAsUpdate(document.doc);
 		let destroy = spyOn(Y.Doc.prototype, "destroy");
+		// Another document let go of while the restoration settles, as one an earlier test opened may be.
+		let other = new Y.Doc();
+		setTimeout(() => other.destroy(), 0);
 		try {
 			await expect(
 				room.restore(document.epoch, checkpoint, "# Title\n", [{
@@ -216,7 +219,11 @@ describe("recovery", () => {
 					update: new Uint8Array([255]),
 				}]),
 			).rejects.toThrow();
-			expect(destroy).toHaveBeenCalledTimes(1);
+			// Only documents restored from this checkpoint hold this document's own edits.
+			let restorations = destroy.mock.contexts.filter(doc =>
+				(doc as Y.Doc).store.clients.has(document.doc.clientID)
+			);
+			expect(restorations).toHaveLength(1);
 		} finally {
 			destroy.mockRestore();
 			document.doc.destroy();
