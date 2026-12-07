@@ -97,6 +97,20 @@ export function refusalWhy(refusal: Refusal): string {
 	return end === -1 ? refusal.message : refusal.message.slice(0, end);
 }
 
+/**
+ * A refusal's words for a Retry, which retries a reply rather than sending a message: why, that the
+ * reply wasn't retried, and what to do, with Retry to press where a message would be sent again.
+ */
+export function retryRefusalWords(refusal: Refusal): string {
+	let end = refusal.message.indexOf(NOT_SENT);
+	if (end === -1) return refusal.message;
+	let todo = refusal.message.slice(end + NOT_SENT.length).replace(
+		/^Send it again/,
+		"Select Retry again",
+	);
+	return `${refusal.message.slice(0, end)}, so the reply wasn't retried. ${todo}`;
+}
+
 /** The refusal `reason`, in its words. */
 export function refusal<C extends RefusalCode>(
 	reason: C,

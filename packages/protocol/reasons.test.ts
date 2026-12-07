@@ -10,6 +10,7 @@ import {
 	refusal,
 	REFUSALS,
 	refusalWhy,
+	retryRefusalWords,
 	RUN_REASONS,
 	START_REASONS,
 } from "./reasons";
@@ -338,5 +339,27 @@ describe("a refusal's why alone", () => {
 	test("is all of its words when they don't say the message wasn't sent, as a machine's own may not", () => {
 		let words = "Its machine is being replaced";
 		expect(refusalWhy({ reason: "cant-start", message: words })).toBe(words);
+	});
+});
+
+describe("a refusal's words for a Retry", () => {
+	test("say the reply wasn't retried, and to select Retry again where a message would be sent again", () => {
+		expect(retryRefusalWords(refusal("offline"))).toBe(
+			"This session's machine is offline, so the reply wasn't retried. Select Retry again once it's back.",
+		);
+		expect(retryRefusalWords(refusal("start-stalled"))).toBe(
+			"This session didn't start on 2 machines in a row, so the reply wasn't retried. Select Retry again to try once more.",
+		);
+	});
+
+	test("keep a fix that isn't to send it again as it is", () => {
+		expect(retryRefusalWords(refusal("no-machine"))).toBe(
+			"No machine for this session yet, so the reply wasn't retried. Ask whoever runs this Chopin server to add runners.",
+		);
+	});
+
+	test("are all of a refusal's words when they don't say the message wasn't sent", () => {
+		let words = "Its machine is being replaced";
+		expect(retryRefusalWords({ reason: "cant-start", message: words })).toBe(words);
 	});
 });
