@@ -1591,7 +1591,7 @@ test("phase 5: github-tools declarations require relay-git, serverHostedCapabili
 		gitPush: false,
 	});
 
-	// Protocol-8 cache entry (without services suffix in fingerprint) misses on protocol 9 and re-probes.
+	// Earlier cache entry (without services suffix in fingerprint) misses when HOSTED_SERVICES changes and re-probes.
 	let dir = await scratch("chopin-p5-cache-");
 	let bin = join(dir, "agent.sh");
 	await writeFile(bin, "#!/bin/sh\necho v1\n");
