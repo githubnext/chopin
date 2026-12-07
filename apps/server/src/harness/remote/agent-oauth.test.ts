@@ -101,7 +101,7 @@ async function setup(
 	let issued = grants(options.checkMs);
 	let auth = Object.assign(base.auth, {
 		oauth: issued.oauth,
-		config: { ...base.auth.config, ...(options.deny ? { refuseAgentGitHubBearer: true } : {}) },
+		config: { ...base.auth.config, ...(options.deny ? { refuseGitHubBearer: true } : {}) },
 	});
 	let granted = new GrantedLinks();
 	let server = linkServer(
@@ -792,7 +792,7 @@ describe("the agent link as a protected resource", () => {
 		await raw.closed;
 	});
 
-	it("takes a person's GitHub token while allowed, and refuses it under AGENT_GITHUB_BEARER=deny", async () => {
+	it("takes a person's GitHub token while allowed, and refuses it under GITHUB_BEARER=deny", async () => {
 		let allowed = await setup();
 		let raw = await attached(allowed.server.url, MEMBER_TOKEN, allowed.channel.id);
 		raw.socket.close();

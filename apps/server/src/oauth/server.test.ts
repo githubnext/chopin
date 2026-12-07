@@ -915,7 +915,7 @@ describe("Chopin's OAuth authorization server for /mcp", () => {
 		}
 	});
 
-	it("refuses a person's GitHub token at /mcp once MCP_GITHUB_BEARER is deny", async () => {
+	it("refuses a person's GitHub token at /mcp once GITHUB_BEARER is deny", async () => {
 		let { mcp } = setup({ ...CONFIG, refuseGitHubBearer: true });
 		expect((await mcp("ghu_alice_1", LIST)).status).toBe(401);
 		let allowed = setup();

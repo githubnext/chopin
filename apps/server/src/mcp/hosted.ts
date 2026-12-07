@@ -580,7 +580,7 @@ function deprecatedBearer(user: GitHubUser): void {
 	deprecationsLogged.set(user.id, now);
 	console.warn(
 		`[mcp] ${user.login} reached /mcp with a GitHub token, which is deprecated: their MCP client `
-			+ "should sign in with OAuth (MCP_GITHUB_BEARER=deny refuses it)",
+			+ "should sign in with OAuth (GITHUB_BEARER=deny refuses it)",
 	);
 }
 

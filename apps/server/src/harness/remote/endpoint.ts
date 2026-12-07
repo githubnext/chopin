@@ -13,7 +13,7 @@
  * its grant: every new session and turn, and a check every five minutes, reads
  * the grant again, and an ended grant closes the link.
  *
- * Until AGENT_GITHUB_BEARER=deny, the bearer may still be a person's GitHub
+ * Until GITHUB_BEARER=deny, the bearer may still be a person's GitHub
  * token, checked as hosted MCP checks it and logged as deprecated. It may also be
  * a paired machine's Planner credential, which attaches only the document it was
  * issued for, with the machine's own GitHub token and no browser sign-in (see
@@ -337,7 +337,7 @@ function deprecatedBearer(user: GitHubUser): void {
 	deprecationsLogged.set(user.id, now);
 	console.warn(
 		`[agent] ${user.login} attached with a GitHub token, which is deprecated: their client should `
-			+ "sign in to Chopin instead (AGENT_GITHUB_BEARER=deny refuses it)",
+			+ "sign in to Chopin instead (GITHUB_BEARER=deny refuses it)",
 	);
 }
 
@@ -468,7 +468,7 @@ export async function admitAgent(
 				`This token can't attach to ${host}. Sign in to Chopin and try again.`,
 			);
 		}
-		if (auth.config.refuseAgentGitHubBearer) {
+		if (auth.config.refuseGitHubBearer) {
 			return invalidToken(
 				auth,
 				`${host} no longer takes a GitHub token here. Update your client, then sign in to Chopin with it.`,

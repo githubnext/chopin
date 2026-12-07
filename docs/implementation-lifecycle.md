@@ -119,7 +119,7 @@ The following table lists the MCP task lifecycle tools:
 | `report_verification`         | Submits whole-graph verification evidence; failures reopen named tasks.                                                                                  |
 | `request_revision`            | Unlocks the document so the plan can be revised.                                                                                                         |
 
-Every call after `start_implementation` requires a unique `idempotencyKey` and the permanent document UUID. Queuing or starting a build locks the document against planning edits, Planner writes, and Decision changes until the build ends. External `/mcp` callers sign in with OAuth (`documents:read` and repository read access to inspect; `work:start` and repository write access to start builds, claim a graph, or report lifecycle updates); a GitHub bearer token remains accepted as a deprecated fallback unless `MCP_GITHUB_BEARER=deny` is set (see [Connect a coding agent over MCP](local-agent-mcp.md)).
+Every call after `start_implementation` requires a unique `idempotencyKey` and the permanent document UUID. Queuing or starting a build locks the document against planning edits, Planner writes, and Decision changes until the build ends. External `/mcp` callers sign in with OAuth (`documents:read` and repository read access to inspect; `work:start` and repository write access to start builds, claim a graph, or report lifecycle updates); a GitHub bearer token remains accepted as a deprecated fallback unless `GITHUB_BEARER=deny` is set (see [Connect a coding agent over MCP](local-agent-mcp.md)).
 
 ## When a model provider asks to wait
 

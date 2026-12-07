@@ -59,19 +59,16 @@ describe("DEMO_PERSONAS", () => {
 	});
 });
 
-describe("MCP_GITHUB_BEARER and AGENT_GITHUB_BEARER", () => {
-	test("let a GitHub bearer in by default, and refuse it at /mcp or the agent link only when set to deny", () => {
-		for (let key of ["MCP_GITHUB_BEARER", "AGENT_GITHUB_BEARER"]) delete process.env[key];
-		let open = loadAuth(8787, "127.0.0.1");
-		expect([open.refuseGitHubBearer, open.refuseAgentGitHubBearer]).toEqual([undefined, undefined]);
-		base({ MCP_GITHUB_BEARER: "deny" });
-		let mcp = loadAuth(8787, "127.0.0.1");
-		expect([mcp.refuseGitHubBearer, mcp.refuseAgentGitHubBearer]).toEqual([true, undefined]);
-		base({ MCP_GITHUB_BEARER: "allow", AGENT_GITHUB_BEARER: "deny" });
-		let agent = loadAuth(8787, "127.0.0.1");
-		expect([agent.refuseGitHubBearer, agent.refuseAgentGitHubBearer]).toEqual([undefined, true]);
-		base({ MCP_GITHUB_BEARER: "no" });
-		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("MCP_GITHUB_BEARER must be allow or deny");
+describe("GITHUB_BEARER", () => {
+	test("lets a GitHub bearer in by default, and refuses it at /mcp and the agent link when set to deny", () => {
+		delete process.env.GITHUB_BEARER;
+		expect(loadAuth(8787, "127.0.0.1").refuseGitHubBearer).toBeUndefined();
+		base({ GITHUB_BEARER: "allow" });
+		expect(loadAuth(8787, "127.0.0.1").refuseGitHubBearer).toBeUndefined();
+		base({ GITHUB_BEARER: "deny" });
+		expect(loadAuth(8787, "127.0.0.1").refuseGitHubBearer).toBe(true);
+		base({ GITHUB_BEARER: "no" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("GITHUB_BEARER must be allow or deny");
 	});
 });
 
@@ -495,27 +492,23 @@ describe("the pool signing key", () => {
 	});
 });
 
-describe("GIT_PROXY", () => {
-	test("is off unless it says on, and on needs a secret of its own", () => {
-		delete process.env.GIT_PROXY;
+describe("GIT_PROXY_SECRET", () => {
+	test("turns the git proxy's routes on when set, and must be a secret of its own", () => {
+		delete process.env.GIT_PROXY_SECRET;
 		expect(loadAuth(8787, "127.0.0.1").gitProxy).toBeUndefined();
-		base({ GIT_PROXY: "off", GIT_PROXY_SECRET: "a".repeat(40) });
+		base({ GIT_PROXY_SECRET: "" });
 		expect(loadAuth(8787, "127.0.0.1").gitProxy).toBeUndefined();
-		base({ GIT_PROXY: "on", GIT_PROXY_SECRET: "a".repeat(40) });
+		base({ GIT_PROXY_SECRET: "a".repeat(40) });
 		expect(loadAuth(8787, "127.0.0.1").gitProxy).toEqual({ secret: "a".repeat(40) });
-		base({ GIT_PROXY: "yes" });
-		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("GIT_PROXY must be on or off");
-		base({ GIT_PROXY: "on", GIT_PROXY_SECRET: "short" });
+		base({ GIT_PROXY_SECRET: "short" });
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("at least 32 characters");
-		base({ GIT_PROXY: "on", GIT_PROXY_SECRET: "0".repeat(64) });
+		base({ GIT_PROXY_SECRET: "0".repeat(64) });
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("must not be SESSION_ENCRYPTION_KEY");
 	});
 
 	test("is listed in .env.example", () => {
 		let example = readFileSync(new URL("../../../../.env.example", import.meta.url), "utf8");
-		for (let setting of ["GIT_PROXY", "GIT_PROXY_SECRET"]) {
-			expect(new RegExp(`^#?${setting}=`, "m").test(example)).toBe(true);
-		}
+		expect(/^#?GIT_PROXY_SECRET=/m.test(example)).toBe(true);
 	});
 });
 

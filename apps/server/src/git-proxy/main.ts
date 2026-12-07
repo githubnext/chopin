@@ -1,5 +1,5 @@
 /**
- * The git proxy's process: `bun apps/server/src/git-proxy/main.ts`, with GIT_PROXY=on. It is given
+ * The git proxy's process: `bun apps/server/src/git-proxy/main.ts`. It is given
  * only what it needs (see `docs/git-proxy.md`): the public origin, Chopin's server's address, the
  * secret the two share, and where it listens. It reads the git audience's public keys from Chopin's
  * server and refreshes them, so a rotated key verifies without a restart. It refuses to start with
@@ -59,9 +59,6 @@ function plainAddress(value: string | undefined): string | undefined {
 
 /** The proxy's settings from `env`, or an error that names what to set. */
 export function proxySettings(env: Record<string, string | undefined>): ProxySettings {
-	if (env.GIT_PROXY !== "on") {
-		throw new Error("The git proxy runs only with GIT_PROXY=on.");
-	}
 	let given = FORBIDDEN_ENV.filter(name => env[name] !== undefined && env[name] !== "");
 	if (given.length) {
 		throw new Error(
@@ -149,7 +146,7 @@ export async function readGitKeys(
 	if (answer.status === 404) {
 		throw new Error(
 			`Chopin's server at ${at} (GIT_PROXY_SERVER) doesn't serve the git proxy's routes. Set `
-				+ "GIT_PROXY=on and GIT_PROXY_SECRET on the server, and restart it.",
+				+ "GIT_PROXY_SECRET on the server, and restart it.",
 		);
 	}
 	if (answer.status === 403) {
