@@ -9,13 +9,15 @@
  *   (cd ATOMIC_CHECKOUT && bun install && bun run build)
  *   bun scripts/snapshot-encryption-vectors.ts ATOMIC_CHECKOUT
  *
- * It refuses a checkout that isn't at that tag, or whose snapshot storage code differs from it. The
- * keys are made here from fixed labels for these vectors alone; no real key is ever used.
+ * It refuses a checkout that isn't at that tag. It doesn't import the checkout's files, whatever its
+ * working tree holds: it exports the tag's `packages/coding-agent/src` afresh into a folder inside the
+ * checkout and imports the engine from there, so the checkout gives only the installed dependencies.
+ * The keys are made here from fixed labels for these vectors alone; no real key is ever used.
  */
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 
 const ROOT = dirname(import.meta.dir);
@@ -36,16 +38,12 @@ let installed: string = JSON.parse(readFileSync(join(packageRoot, "package.json"
 
 let git = (...args: string[]) =>
 	execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
-let atomicPackage = JSON.parse(
-	readFileSync(join(checkout, "packages/coding-agent/package.json"), "utf8"),
-);
 let commit = git("rev-parse", `refs/tags/${installed}^{commit}`);
+let atomicPackage = JSON.parse(git("show", `${commit}:packages/coding-agent/package.json`));
 let refusal = atomicPackage.name !== "@bastani/atomic" || atomicPackage.version !== installed
-	? `its packages/coding-agent is ${atomicPackage.name} ${atomicPackage.version}`
+	? `its tag ${installed} has ${atomicPackage.name} ${atomicPackage.version} in packages/coding-agent`
 	: git("rev-parse", "HEAD") !== commit
-	? `it isn't at tag ${installed} (${commit})`
-	: git("status", "--porcelain", "--", ENCRYPTION)
-	? `its ${ENCRYPTION} differs from tag ${installed}`
+	? `it isn't at tag ${installed} (${commit}), so its installed dependencies aren't that tag's`
 	: undefined;
 if (refusal) {
 	console.error(
@@ -54,8 +52,16 @@ if (refusal) {
 	process.exit(1);
 }
 
-let engine = await import(join(checkout, ENCRYPTION, "encryption.ts"));
-let errors = await import(join(checkout, ENCRYPTION, "errors.ts"));
+// The tag's own bytes, never the working tree's: inside the checkout, so its dependencies resolve.
+let exported = mkdtempSync(join(checkout, ".chopin-vectors-"));
+process.on("exit", () => rmSync(exported, { recursive: true, force: true }));
+execFileSync("tar", ["-x", "-C", exported], {
+	input: execFileSync("git", ["-C", checkout, "archive", commit, "packages/coding-agent/src"], {
+		maxBuffer: 1 << 30,
+	}),
+});
+let engine = await import(join(exported, ENCRYPTION, "encryption.ts"));
+let errors = await import(join(exported, ENCRYPTION, "errors.ts"));
 
 /** A 32-byte key made for these vectors alone, from `label`. */
 let testKey = (label: string) =>
