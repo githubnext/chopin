@@ -155,11 +155,9 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is unavailable for the live 
 
 python3 -I - "$root/dev/vsock" "$root/proc/config.gz" <<'PY_EOF'
 import errno
-import fcntl
 import gzip
 import os
 import socket
-import struct
 import sys
 import zlib
 
@@ -169,11 +167,8 @@ has_dev_vsock = os.path.lexists(dev_vsock)
 AF_VSOCK = getattr(socket, "AF_VSOCK", 40)
 VMADDR_CID_LOCAL = getattr(socket, "VMADDR_CID_LOCAL", 1)
 VMADDR_PORT_ANY = getattr(socket, "VMADDR_PORT_ANY", 0xFFFFFFFF)
-VMADDR_CID_ANY = 0xFFFFFFFF
-IOCTL_VM_SOCKETS_GET_LOCAL_CID = 0x07B9
 
 BIND_ABSENT = {errno.EADDRNOTAVAIL, errno.ENODEV, errno.ENETUNREACH}
-CONNECT_ABSENT = {errno.ENETUNREACH, errno.ENODEV, errno.EADDRNOTAVAIL}
 
 
 def fail(msg):
@@ -190,7 +185,6 @@ if os.path.lexists(proc_cfg):
 	except (OSError, EOFError, zlib.error) as exc:
 		fail(f"failed to read /proc/config.gz: {exc}")
 
-
 try:
 	s = socket.socket(AF_VSOCK, socket.SOCK_STREAM)
 except OSError as exc:
@@ -201,6 +195,8 @@ except OSError as exc:
 		sys.exit(0)
 	fail(f"unexpected error opening AF_VSOCK socket: {exc}")
 
+# Synchronous local check: __vsock_bind -> vsock_find_cid(VMADDR_CID_LOCAL) succeeds iff
+# transport_local (vsock_loopback) is registered, without sending any packet over virtio-vsock.
 try:
 	try:
 		s.bind((VMADDR_CID_LOCAL, VMADDR_PORT_ANY))
@@ -212,38 +208,6 @@ try:
 		fail("AF_VSOCK bind(VMADDR_CID_LOCAL) succeeded; vsock_loopback is active (loaded or built in).")
 finally:
 	s.close()
-
-
-def probe_connect(cid, label):
-	c = socket.socket(AF_VSOCK, socket.SOCK_STREAM)
-	try:
-		c.settimeout(0.5)
-		try:
-			c.connect((cid, 1))
-		except OSError as exc:
-			if exc.errno not in CONNECT_ABSENT:
-				name = errno.errorcode.get(exc.errno, exc.errno)
-				fail(
-					f"AF_VSOCK connect({label}={cid}) did not fail as unreachable: {name}: {exc.strerror}"
-				)
-		else:
-			fail(f"AF_VSOCK connect({label}={cid}) succeeded; vsock_loopback is active.")
-	finally:
-		c.close()
-
-
-probe_connect(VMADDR_CID_LOCAL, "VMADDR_CID_LOCAL")
-
-if has_dev_vsock:
-	try:
-		with open(dev_vsock, "rb") as f:
-			buf = bytearray(4)
-			fcntl.ioctl(f.fileno(), IOCTL_VM_SOCKETS_GET_LOCAL_CID, buf, True)
-			local_cid = struct.unpack("=I", buf)[0]
-	except OSError as exc:
-		fail(f"failed to read local vsock CID from {dev_vsock}: {exc}")
-	if 3 <= local_cid < VMADDR_CID_ANY:
-		probe_connect(local_cid, "local_cid")
 PY_EOF
 
 # Re-check after opening AF_VSOCK in case socket creation autoloaded vsock_loopback.
