@@ -277,9 +277,11 @@ const OPENING_READ_WAIT_MS = 5_000;
 async function openedPlan(
 	id: string,
 	signal: AbortSignal | undefined,
-): Promise<Plan.Plan | undefined> {
+): Promise<{ plan?: Plan.Plan; waited: boolean }> {
 	let room = Rooms.get(id);
-	if (room?.plan || !room?.opening) return room?.plan;
+	if (room?.plan || !room?.opening) {
+		return { ...(room?.plan ? { plan: room.plan } : {}), waited: false };
+	}
 	let bound = AbortSignal.timeout(OPENING_READ_WAIT_MS);
 	let until = signal ? AbortSignal.any([signal, bound]) : bound;
 	let opened = await new Promise<boolean>(resolve => {
@@ -291,7 +293,7 @@ async function openedPlan(
 			resolve(value);
 		});
 	});
-	return opened ? room.plan : undefined;
+	return { ...(opened && room.plan ? { plan: room.plan } : {}), waited: true };
 }
 
 /** A document's approved graph as `read_implementation` gives it, from its open room or storage. */
@@ -300,9 +302,9 @@ async function readExposed(
 	storage: Parameters<typeof Plan.loadStored>[0],
 	now: Date,
 	signal?: AbortSignal,
-): Promise<Implementation | undefined> {
-	let live = await openedPlan(channel.id, signal);
-	if (signal?.aborted) return undefined;
+): Promise<{ read: Implementation | undefined; waited: boolean }> {
+	let { plan: live, waited } = await openedPlan(channel.id, signal);
+	if (signal?.aborted) return { read: undefined, waited };
 	if (live) {
 		let read = await Plan.exclusive(live, async () =>
 			// A document closed meanwhile is read from storage, which its close wrote.
@@ -320,10 +322,10 @@ async function readExposed(
 						planSources: live.planSources,
 					}),
 				});
-		if (!("closed" in read)) return read.read;
+		if (!("closed" in read)) return { read: read.read, waited };
 	}
 	let stored = await Plan.loadStored(storage, channel.id, now);
-	return stored ? exposed(channel, await Plan.readStored(stored)) : undefined;
+	return { read: stored ? exposed(channel, await Plan.readStored(stored)) : undefined, waited };
 }
 
 function exposed(
@@ -1924,16 +1926,26 @@ export function hosted(
 						if (located === "forbidden") return "forbidden" as const;
 						if (!located) return undefined;
 						let { channel } = located;
-						let implementation = await readExposed(
+						let { read: implementation, waited } = await readExposed(
 							channel,
 							auth.storage,
 							auth.clock(),
 							caller.signal,
 						);
+						if (caller.signal?.aborted) return undefined;
 						// A build waiting in the pool's line says where it stands, and for what.
 						let waiting = implementation && await callbacks.buildWaiting?.(channel.id);
 						if (implementation && waiting) implementation = { ...implementation, waiting };
 						let buildHeld = await callbacks.heldBuild?.(channel.id);
+						// Whoever asked may have lost access to the document while the read waited for its
+						// open: asked again, last, before anything of it is answered.
+						if (waited) {
+							if (await caller.standing?.() === "ended") return "forbidden" as const;
+							let again = await locatedChannel(caller, channel.id);
+							if (typeof again !== "object" || again.channel.id !== channel.id) {
+								return "forbidden" as const;
+							}
+						}
 						if (!buildHeld) return implementation;
 						return implementation
 							? { ...implementation, buildHeld }

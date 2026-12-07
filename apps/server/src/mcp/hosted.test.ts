@@ -1577,6 +1577,55 @@ describe("the hosted MCP adapter", () => {
 		}
 	});
 
+	it("refuses a read whose caller lost access to the document while it waited for its open", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		opened.plan.creation = {
+			brief: creation.brief,
+			origin: {
+				idempotencyKey: creation.idempotencyKey,
+				fingerprint: creation.fingerprint,
+				repository: creation.repository,
+				baseBranch: creation.baseBranch,
+				baseCommit: creation.baseCommit,
+				title: "Created",
+			},
+		};
+		expect(
+			(await implementationGraphs().revise(opened.plan, {
+				planRevision: 0,
+				graphRevision: 0,
+				operations: [{ op: "add", task: claimTask }],
+			})).ok,
+		).toBe(true);
+		expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+		// The caller's repository access ends as the read gathers the last of its answer.
+		let adapter = hosted(context.auth, { lease: () => opened.lease }, {
+			heldBuild: async () => {
+				context.github.accessible = false;
+				return undefined;
+			},
+		});
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.implementations) throw new Error("implementation adapter unavailable");
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			await Bun.sleep(10);
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toBe("forbidden");
+		} finally {
+			context.github.accessible = true;
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
 	it("reads a document from storage when the open it waited for failed", async () => {
 		let context = setup();
 		let opened = await plan(context);
