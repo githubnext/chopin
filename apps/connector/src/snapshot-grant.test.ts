@@ -298,3 +298,145 @@ test("a restore's report names the saved point it restored, asks again while Cho
 		await server.stop(true);
 	}
 });
+
+test("a wake grant carries runner compatibility, memory keys, and memoryRefused fallback", async () => {
+	let memoryKey = Buffer.alloc(32, 0x3a).toString("base64url");
+	let writeKey = Buffer.alloc(32, 0x7c).toString("base64url");
+	let runner = {
+		cpuFeatures: "1".repeat(64),
+		vmm: "2".repeat(64),
+		snapshotFormat: 1,
+		firmware: "3".repeat(64),
+		toolsDisk: "4".repeat(64),
+		devices: "5".repeat(64),
+		memoryBytes: 8 * 1024 * 1024 * 1024,
+	};
+	let received: unknown[] = [];
+	let server = origin(async request => {
+		let body = await request.json() as Record<string, unknown>;
+		received.push(body);
+		if (body.memoryRefused) {
+			return Response.json({
+				...grant(),
+				memory: {
+					resume: "disk",
+					reason: { code: "consumed" },
+					writeKey: { version: 2, key: writeKey, snapshotId: `mem-${"e".repeat(32)}` },
+				},
+			});
+		}
+		return Response.json({
+			...grant(),
+			record: record({
+				document,
+				generation: 4,
+				digest,
+				helperKeyId,
+				attested: {
+					document,
+					terminal: true,
+					memoryDigest: "6".repeat(64),
+					memoryBytes: 4096,
+					stateDigest: "7".repeat(64),
+					stateBytes: 512,
+					configDigest: "8".repeat(64),
+					configBytes: 256,
+					compat: runner,
+					padding: "x".repeat(1600),
+				},
+			}),
+			memory: {
+				resume: "memory",
+				key: { version: 1, key: memoryKey },
+				snapshotId: `mem-${"d".repeat(32)}`,
+				writeKey: { version: 2, key: writeKey, snapshotId: `mem-${"e".repeat(32)}` },
+			},
+		});
+	});
+	try {
+		let signal = new AbortController().signal;
+		let first = await requestSnapshotGrant(
+			server.url.origin,
+			"machine-credential",
+			"planner-credential",
+			document,
+			signal,
+			{ runner },
+		);
+		expect(first.kind).toBe("image");
+		if (first.kind !== "image") throw new Error("expected image");
+		expect(first.grant.memory).toEqual({
+			resume: "memory",
+			key: { version: 1, key: memoryKey, snapshotId: `mem-${"d".repeat(32)}` },
+			writeKey: { version: 2, key: writeKey, snapshotId: `mem-${"e".repeat(32)}` },
+		});
+
+		let fallback = await requestSnapshotGrant(
+			server.url.origin,
+			"machine-credential",
+			"planner-credential",
+			document,
+			signal,
+			{ runner, memoryRefused: { generation: 4, code: "restore-timeout" } },
+		);
+		expect(fallback.kind).toBe("image");
+		if (fallback.kind !== "image") throw new Error("expected image");
+		expect(fallback.grant.memory).toEqual({
+			resume: "disk",
+			reason: { code: "consumed" },
+			writeKey: { version: 2, key: writeKey, snapshotId: `mem-${"e".repeat(32)}` },
+		});
+		expect(received).toEqual([
+			{ planner: "planner-credential", runner },
+			{
+				planner: "planner-credential",
+				runner,
+				memoryRefused: { generation: 4, code: "restore-timeout" },
+			},
+		]);
+	} finally {
+		await server.stop(true);
+	}
+});
+
+test("malformed memory grant fields are refused and stale memoryRefused reports snapshot-generation-stale", async () => {
+	let shortKey = Buffer.alloc(16, 1).toString("base64url");
+	let goodKey = Buffer.alloc(32, 2).toString("base64url");
+	for (
+		let bad of [
+			{ resume: "memory", key: { version: 1, key: shortKey }, snapshotId: `mem-${"a".repeat(32)}` },
+			{ resume: "memory", key: { version: 0, key: goodKey }, snapshotId: `mem-${"a".repeat(32)}` },
+			{ resume: "memory", key: { version: 1, key: goodKey }, snapshotId: "bad-id" },
+			{ resume: "disk", reason: { code: "BAD CODE" } },
+			{
+				resume: "disk",
+				reason: { code: "no-memory" },
+				writeKey: { version: 1, key: shortKey, snapshotId: `mem-${"a".repeat(32)}` },
+			},
+			{ resume: "other" },
+		]
+	) {
+		let server = origin(() => Response.json({ ...grant(), memory: bad }));
+		try {
+			await expect(ask(server.url)).rejects.toMatchObject({ code: "snapshot-grant-invalid" });
+		} finally {
+			await server.stop(true);
+		}
+	}
+
+	let stale = origin(() => Response.json({ error: "snapshot-generation-stale" }, { status: 409 }));
+	try {
+		await expect(
+			requestSnapshotGrant(
+				stale.url.origin,
+				"machine-credential",
+				"planner-credential",
+				document,
+				new AbortController().signal,
+				{ memoryRefused: { generation: 4, code: "restore-failed" } },
+			),
+		).rejects.toMatchObject({ code: "snapshot-generation-stale", status: 409 });
+	} finally {
+		await stale.stop(true);
+	}
+});

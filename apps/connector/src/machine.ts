@@ -66,7 +66,12 @@ import {
 	plainCode,
 	PoolImageReplacement,
 } from "./pool-image-helper";
-import { snapshotGrant, type SnapshotGrantResult } from "./snapshot-grant";
+import {
+	type MemoryRefusalCode,
+	type RestoreCompatibility,
+	snapshotGrant,
+	type SnapshotGrantResult,
+} from "./snapshot-grant";
 import { readSnapshotJson, snapshotObject } from "./snapshot-json";
 import { nullFile } from "./null-file";
 
@@ -733,6 +738,7 @@ async function snapshotPairingEnabled(url: string, signal: AbortSignal) {
 const IMAGE_REQUEST_MS = 30_000;
 const IMAGE_CHALLENGE_WAIT_MS = 120_000;
 const IMAGE_REPLY_BYTES = 16 * 1024;
+const SNAPSHOT_GRANT_REPLY_BYTES = 32 * 1024;
 
 async function imageRequest(
 	url: string,
@@ -820,13 +826,21 @@ export async function requestSnapshotGrant(
 	planner: string,
 	document: string,
 	signal: AbortSignal,
+	memory?: {
+		runner?: RestoreCompatibility;
+		memoryRefused?: { generation: number; code: MemoryRefusalCode };
+	},
 ): Promise<SnapshotGrantResult> {
 	let requestSignal = AbortSignal.any([signal, AbortSignal.timeout(IMAGE_REQUEST_MS)]);
 	let response: Response;
 	try {
 		response = await postResponse(
 			`${url}/api/connector/snapshot-store`,
-			JSON.stringify({ planner }),
+			JSON.stringify({
+				planner,
+				...(memory?.runner ? { runner: memory.runner } : {}),
+				...(memory?.memoryRefused ? { memoryRefused: memory.memoryRefused } : {}),
+			}),
 			machine,
 			requestSignal,
 			undefined,
@@ -839,7 +853,7 @@ export async function requestSnapshotGrant(
 			"Can't reach Chopin to restore saved files.",
 		);
 	}
-	let value = await readSnapshotJson(response.body, IMAGE_REPLY_BYTES, requestSignal);
+	let value = await readSnapshotJson(response.body, SNAPSHOT_GRANT_REPLY_BYTES, requestSignal);
 	signal.throwIfAborted();
 	if (response.ok) {
 		let grant = snapshotGrant(value, document);
@@ -854,6 +868,13 @@ export async function requestSnapshotGrant(
 		(response.status === 404 && (code === "not-found" || code === "snapshot-unsupported-os"))
 		|| (response.status === 409 && code === "snapshot-launch-legacy")
 	) return { kind: "legacy" };
+	if (memory?.memoryRefused && response.status === 409 && code === "snapshot-generation-stale") {
+		throw new ConnectorError(
+			"snapshot-generation-stale",
+			"The generation whose memory wasn't restored isn't the one Chopin restores now.",
+			409,
+		);
+	}
 	if (response.status === 503) {
 		let reason = code === "snapshot-settlement-pending"
 			? "settlement-pending" as const

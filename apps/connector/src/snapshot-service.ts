@@ -12,12 +12,19 @@ const TURN_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export type SnapshotSaveRequest = { session: string; turn: string; kind: "turn" | "job" };
 type Omission = { reason: string; path?: string; bytes?: number };
+export type SnapshotSavedMemory = {
+	reseeds: boolean;
+	keyVersion: number;
+	snapshotId: string;
+	keyId: string;
+};
 export type SnapshotServiceResult =
 	| {
 		saved: true;
 		generation: number;
 		snapshot: string;
 		attestation: unknown;
+		memory?: SnapshotSavedMemory;
 		omitted?: Omission[];
 	}
 	| { saved: false; reason: string; message?: string; omitted?: Omission[] };
