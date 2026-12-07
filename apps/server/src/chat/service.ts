@@ -3518,12 +3518,17 @@ async function lineUpSaved(
 			// Let go meanwhile, for another reason, which said so.
 			if (entry.queued?.started === undefined) return "unread";
 			// Started from the line meanwhile: with its own place saved it is kept either way, else only
-			// once that turn has begun, its start saved.
-			return placeKept || await began.promise === true ? "reached" : "unread";
+			// once that turn has begun, its start saved. A start whose turn didn't begin is undone, and
+			// the message let go, as nothing saved would keep or answer it.
+			if (placeKept || await began.promise === true) return "reached";
+			if (entry.queued) delete entry.queued.started;
+			delete (entry as MemberEntry).turnRunning;
+			delete (entry as MemberEntry).turnWrote;
+		} else {
+			if (placeKept) return "reached";
+			chat.queue.splice(at, 1);
+			reline(context);
 		}
-		if (placeKept) return "reached";
-		chat.queue.splice(at, 1);
-		reline(context);
 	}
 	leave(entry);
 	settleItem(item);

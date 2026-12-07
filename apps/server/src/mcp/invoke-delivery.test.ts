@@ -12,6 +12,7 @@ import {
 	installJobCleanup,
 	JOB,
 	member,
+	reopened,
 	savedLine,
 	socket,
 	until,
@@ -55,6 +56,10 @@ function keyed(h: ReturnType<typeof harness>, instruction: string) {
 		/** A new process over the same storage and Chat, holding none of the calls' memory. */
 		restart: () => {
 			invocations = process();
+		},
+		/** Delivers to `next`, the Chat a new process opened, from now on. */
+		reopen: (next: ReturnType<typeof harness>) => {
+			h = next;
 		},
 		record: () => store.get(scope),
 		posted: () => h.chat.entries.filter(entry => entry.text === instruction),
@@ -723,6 +728,18 @@ test("an instruction whose turn the line started while its place there was being
 		logged.mockRestore();
 	}
 	expect(h.prompts).toHaveLength(1);
+	// The process that opens what the close left finds it let go, said once, with nothing waiting or
+	// running for it; a retry with its key there delivers it, once, without posting it again.
+	let next = await reopened(h);
+	expect(next.chat.entries.filter(entry => entry.text === LINE_UNSAVED)).toHaveLength(1);
+	expect(next.chat.entries.at(-1)?.turnFailure).toBeUndefined();
+	expect(next.chat.queue).toEqual([]);
+	call.reopen(next);
+	call.restart();
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toContain(instruction);
+	expect(call.posted()).toHaveLength(1);
 });
 
 /**
