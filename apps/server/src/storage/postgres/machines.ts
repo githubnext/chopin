@@ -917,20 +917,20 @@ export class PostgresMachineStore implements MachineStore {
 	}
 	baseTooLarge(key: { repositoryId: string; os: PoolOs; image: string }, commit: string) {
 		return this.run("read whether a base was too large to check", async () => {
-			let [row] = await this.sql<{ large: boolean }[]>`
-				SELECT EXISTS (
-					SELECT 1 FROM builder_leases b
-					WHERE b.repository_id = ${key.repositoryId} AND b.os = ${key.os}
-						AND b.image = ${key.image} AND b.commit_sha = ${commit}
-						AND b.ended_reason = 'too-large'
-						AND NOT EXISTS (
-							SELECT 1 FROM builder_leases l JOIN snapshot_bases s ON s.builder_lease_id = l.id
-							WHERE l.repository_id = b.repository_id AND l.os = b.os AND l.image = b.image
-								AND l.commit_sha = b.commit_sha AND l.leased_at > b.leased_at
-						)
-				) AS large
+			// Each attested pool VM counts once, however often it was paired again.
+			let [row] = await this.sql<{ vms: number | string }[]>`
+				SELECT count(DISTINCT m.vm_id) AS vms
+				FROM builder_leases b JOIN machines m ON m.id = b.machine_id
+				WHERE b.repository_id = ${key.repositoryId} AND b.os = ${key.os}
+					AND b.image = ${key.image} AND b.commit_sha = ${commit}
+					AND b.ended_reason = 'too-large' AND m.vm_id IS NOT NULL
+					AND NOT EXISTS (
+						SELECT 1 FROM builder_leases l JOIN snapshot_bases s ON s.builder_lease_id = l.id
+						WHERE l.repository_id = b.repository_id AND l.os = b.os AND l.image = b.image
+							AND l.commit_sha = b.commit_sha AND l.leased_at > b.leased_at
+					)
 			`;
-			return !!row?.large;
+			return Number(row?.vms ?? 0) >= 2;
 		});
 	}
 	recordBase(lease: Lease, recorded: SnapshotBase, _now: Date, tokenHash: Uint8Array) {

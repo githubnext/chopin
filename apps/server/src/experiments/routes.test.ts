@@ -3745,7 +3745,7 @@ test("a setup that doesn't finish in time leaves a plain clone, and its document
 		]]);
 	}));
 
-test("a base the pool image helper found too large to check isn't built again at that commit and image, and each document that waited is told why", () =>
+test("a base builders on two pool VMs found too large to check isn't built again at that commit and image, and each document that waited is told why", () =>
 	withImds(async fixture => {
 		let notices: Array<[string, string]> = [];
 		let { context, builder } = await builderPool(fixture, { notices });
@@ -3753,9 +3753,13 @@ test("a base the pool image helper found too large to check isn't built again at
 			+ "found it too large to check. New sessions start from a plain clone of the repository until "
 			+ "its default branch moves to another commit or the machine image changes. The log of the "
 			+ "machine that built it has the size and the limit.";
+		// Each builder is a pool VM of its own, used once.
 		let first = await builder("vm-builder", crypto.randomUUID());
-		let next = await builder("vm-builder-2", crypto.randomUUID());
-		let other = await builder("vm-builder-3", crypto.randomUUID(), "2026.1206.0900");
+		let second = await builder("vm-builder-2", crypto.randomUUID());
+		let third = await builder("vm-builder-3", crypto.randomUUID());
+		let fourth = await builder("vm-builder-4", crypto.randomUUID());
+		let fifth = await builder("vm-builder-5", crypto.randomUUID());
+		let other = await builder("vm-builder-6", crypto.randomUUID(), "2026.1206.0900");
 		await context.runtime.requestBase(first.machine.id, context.documentId);
 		let job = await (await first.ask("/api/connector/base-build")).json();
 		expect(job.commit).toBe("c".repeat(40));
@@ -3767,32 +3771,56 @@ test("a base the pool image helper found too large to check isn't built again at
 				reason: "the image is 9 GiB",
 			})).status,
 		).toBe(400);
+		let tooLarge = { failed: true, reason: "too-large" };
 		expect(
-			(await first.ask("/api/connector/base-build/result", {
-				lease: job.leaseId,
-				failed: true,
-				reason: "too-large",
-			})).status,
+			(await first.ask("/api/connector/base-build/result", { lease: job.leaseId, ...tooLarge }))
+				.status,
 		).toBe(204);
-		expect(notices).toEqual([[context.documentId, line]]);
-		// An hour on, another document's Planner asks: the head is the same commit, so no builder is
-		// leased for it, and that document is told why.
+		// One VM's word is retried, as any build that left no base is, an hour on, and tells no one.
+		expect(notices).toEqual([]);
 		context.clock.offset += 60 * 60_000;
-		let second = await context.document();
-		await context.runtime.requestBase(next.machine.id, second);
-		expect((await next.ask("/api/connector/base-build")).status).toBe(204);
-		expect(context.runtime.runnerState(next.machine.id)).toMatchObject({ vm: "spare" });
-		expect(notices).toEqual([[context.documentId, line], [second, line]]);
+		let waiting = await context.document();
+		await context.runtime.requestBase(second.machine.id, waiting);
+		let retried = await (await second.ask("/api/connector/base-build")).json();
+		expect(retried.commit).toBe("c".repeat(40));
+		// A second VM's says so too: it is final, and the document that waited is told why.
+		expect(
+			(await second.ask("/api/connector/base-build/result", {
+				lease: retried.leaseId,
+				...tooLarge,
+			}))
+				.status,
+		).toBe(204);
+		expect(notices).toEqual([[waiting, line]]);
+		// An hour on, the first document's Planner asks again: the head is the same commit, so no
+		// builder is leased for it, and that document is told.
+		context.clock.offset += 60 * 60_000;
+		await context.runtime.requestBase(third.machine.id, context.documentId);
+		expect((await third.ask("/api/connector/base-build")).status).toBe(204);
+		expect(context.runtime.runnerState(third.machine.id)).toMatchObject({ vm: "spare" });
+		expect(notices).toEqual([[waiting, line], [context.documentId, line]]);
+		// A push back to that commit is built as far as it can be: no builder, and it is wanted no more.
+		let repository = { id: "repo", owner: "org", name: "repo" };
+		expect(await context.runtime.recordBasePush(repository, PUSH)).toBe(1);
+		let wanted = async () =>
+			(await context.storage.machines.wantedBases(new Date())).filter(value =>
+				value.repositoryId === "repo" && value.image === IMAGE
+			);
+		expect(await wanted()).toHaveLength(1);
+		context.clock.offset += 15 * 60_000;
+		expect((await fourth.ask("/api/connector/base-build")).status).toBe(204);
+		for (let tries = 0; (await wanted()).length && tries < 100; tries++) await Bun.sleep(5);
+		expect(await wanted()).toEqual([]);
 		// Another pool image builds that commit again.
-		await context.runtime.requestBase(other.machine.id, second);
+		await context.runtime.requestBase(other.machine.id, waiting);
 		let rebuilt = await other.ask("/api/connector/base-build");
 		expect(rebuilt.status).toBe(200);
 		expect((await rebuilt.json()).commit).toBe("c".repeat(40));
 		// Once the default branch moves on, the first image builds the new commit.
 		context.clock.offset += 60 * 60_000;
 		context.auth.github.branchHead = async () => "d".repeat(40);
-		await context.runtime.requestBase(next.machine.id, second);
-		let moved = await next.ask("/api/connector/base-build");
+		await context.runtime.requestBase(fifth.machine.id, waiting);
+		let moved = await fifth.ask("/api/connector/base-build");
 		expect(moved.status).toBe(200);
 		expect((await moved.json()).commit).toBe("d".repeat(40));
 	}));

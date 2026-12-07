@@ -845,8 +845,9 @@ export interface MachineStore {
 		reason?: "too-large",
 	): Promise<boolean>;
 	/**
-	 * Whether the build of `key`'s base at `commit` ended as its pool image helper found the base too
-	 * large to check (`endBuilder`), and no builder lease at that commit leased since recorded a base.
+	 * Whether builders on two distinct attested pool VMs (`vmId`) said `key`'s base at `commit` was
+	 * too large for their pool image helper to check (`endBuilder`), and no builder lease at that
+	 * commit leased since recorded a base. One VM's word, however often it is paired again, never is.
 	 */
 	baseTooLarge(
 		key: { repositoryId: string; os: PoolOs; image: string },

@@ -1366,7 +1366,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		it("says a commit's base was too large to check once the builder of a lease at it ends so, until a later lease at it records a base", async () => {
+		it("says a commit's base was too large to check once builders on two distinct pool VMs end leases at it so, until a later lease at it records a base", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let userId = await owner(storage);
@@ -1374,13 +1374,21 @@ export function machineContract(name: string, factory: StorageFactory) {
 				let tokens = new Map<string, Uint8Array>();
 				let key = { repositoryId: id("repository"), os: "linux" as const, image: "2026.1205.1345" };
 				let a = "a".repeat(40);
-				/** A builder lease at `commit`, `ms` after the first, its machine's helper key bound. */
-				let leased = async (commit: string, ms: number, image = key.image) => {
+				/**
+				 * A builder lease at `commit`, `ms` after the first, on pool VM `vmId` (a new one unless
+				 * given), its machine's helper key bound.
+				 */
+				let leased = async (
+					commit: string,
+					ms: number,
+					image = key.image,
+					vmId: string = crypto.randomUUID(),
+				) => {
 					let input = machine(userId, {
 						owner: { kind: "pool" },
 						repositories: [],
 						autoRun: false,
-						vmId: crypto.randomUUID(),
+						vmId,
 					});
 					delete input.credentials;
 					await storage.machines.create(input);
@@ -1439,10 +1447,18 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(await storage.machines.baseTooLarge(key, a)).toBe(false);
 				// Only the builder that holds its lease, with its machine's token now, says so.
 				let large = await leased(a, 1);
+				let vm = (await storage.machines.get(large.machineId))!.vmId!;
 				expect(await end(large, "too-large", tokens.get(plain.machineId))).toBe(false);
-				expect(await storage.machines.baseTooLarge(key, a)).toBe(false);
 				expect(await end(large, "too-large")).toBe(true);
 				expect(await end(large, "too-large")).toBe(false);
+				// One VM's word is retried, however often that VM is paired again.
+				expect(await storage.machines.baseTooLarge(key, a)).toBe(false);
+				let again = await leased(a, 2, key.image, vm);
+				expect(await end(again, "too-large")).toBe(true);
+				expect(await storage.machines.baseTooLarge(key, a)).toBe(false);
+				// A second VM's says so too.
+				let second = await leased(a, 3);
+				expect(await end(second, "too-large")).toBe(true);
 				expect(await storage.machines.baseTooLarge(key, a)).toBe(true);
 				// Only of that repository, OS, image and commit.
 				expect(await storage.machines.baseTooLarge(key, "b".repeat(40))).toBe(false);
@@ -1452,7 +1468,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(await storage.machines.baseTooLarge({ ...key, repositoryId: id("repository") }, a))
 					.toBe(false);
 				// A later lease at it that records a base, as one an earlier release made may: it fits now.
-				let fits = await leased(a, 2);
+				let fits = await leased(a, 4);
 				expect(await storage.machines.baseTooLarge(key, a)).toBe(true);
 				expect(
 					await storage.machines.recordBase(
