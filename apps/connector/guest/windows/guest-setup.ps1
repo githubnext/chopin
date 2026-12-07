@@ -1,8 +1,10 @@
-# Set a Planner's Windows guest up for its pool user at a cold boot: chopin's setup, the guest's bridge and launcher,
+# Set a Planner's Windows guest up for its pool user at a boot: chopin's setup, the guest's bridge and launcher,
 # the pool user signed in at the console, and the launcher running there.
 #
-# The host runs it from the guest's tools disk through the guest agent (guest-exec), as SYSTEM, once per boot, before
-# anything of the Planner runs. The pool image helper's `guest-setup` step runs it from the root of the one volume
+# The host runs it from the guest's tools disk through the guest agent (guest-exec), as SYSTEM, once at each boot that
+# hasn't passed its step yet, before anything of the Planner runs: a cold boot, or a boot after Windows restarted inside
+# the guest. Run again on a guest it already set up, it installs the same programs again and starts the bridge and the
+# launcher again; a pool user already signed in keeps its sign-in and password. The pool image helper's `guest-setup` step runs it from the root of the one volume
 # labelled CHOPINTOOLS on the disk whose serial is chopin-tools, for the pool user its guest base's manifest names:
 #
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<tools volume>\guest\windows\guest-setup.ps1" -Owner USER
@@ -28,7 +30,8 @@
 #      ActivateInstance, access denied, measured on Windows 11 26H2), so the launcher runs in USER's console sign-in,
 #      as on a Windows pool machine.
 #   7. The bridge started, then the launcher, by the scheduled task "Chopin guest launcher" in that sign-in, which
-#      starts it again if it ends; its log (its standard error) goes to C:\ProgramData\chopin-guest\launcher\launcher.log.
+#      starts it again if it ends; its log (its standard error) goes to C:\ProgramData\chopin-guest\launcher\launcher.log,
+#      which is moved to launcher.log.1 at a boot that finds it past 1 MiB.
 #   8. The vsock lock checked again, after everything this did: the host relays to the guest's vsock for the rest of
 #      the boot on this script's exit 0.
 #
@@ -204,6 +207,7 @@ if (-not (Test-SignedIn)) {
 # 7. The bridge, then the launcher in the pool user's sign-in.
 Start-Service -Name $BridgeService
 $Log = Join-Path $State 'launcher\launcher.log'
+if ((Test-Path -LiteralPath $Log) -and (Get-Item -LiteralPath $Log).Length -gt 1MB) { Move-Item -LiteralPath $Log -Destination "$Log.1" -Force }
 $Action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') -Argument "/c `"`"$Launcher`" 2>> `"$Log`"`""
 $Principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$Owner" -LogonType Interactive -RunLevel Limited
 $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
