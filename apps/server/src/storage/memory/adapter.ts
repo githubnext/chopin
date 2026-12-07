@@ -1185,7 +1185,7 @@ export class MemoryStorage implements StorageAdapter {
 		get: id => Promise.resolve(this.#channels.get(id)).then(value => value && channel(value)),
 		getMany: ids => {
 			let found = new Map<string, ChannelRecord>();
-			for (let id of ids) {
+			for (let id of new Set(ids)) {
 				let value = this.#channels.get(id);
 				if (value) found.set(id, channel(value));
 			}

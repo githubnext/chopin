@@ -11916,6 +11916,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 
 	/**
+	 * A document was archived: nobody asks for its Planner any more, and no answer to a machine's poll
+	 * that read the document before the archive offers it, as its stop epoch moves on for every machine
+	 * told of it or placed for it. The next poll reads it archived and withdraws it.
+	 */
+	function documentArchived(documentId: string): void {
+		forgetPlannerRequest(documentId);
+		let placed = poolQueue.machineOf(plannerItem(documentId));
+		if (placed !== undefined) bumpStopEpoch(placed, documentId);
+		for (let [machineId, told] of dispatched) {
+			if (told.has(documentId) && machineId !== placed) bumpStopEpoch(machineId, documentId);
+		}
+	}
+
+	/**
 	 * Documents were deleted for good: each machine running one's Planner stops it and is told who
 	 * deleted it, and once that Planner has exited its connector asks `planner/kept`, which says to
 	 * forget the document's disk.
@@ -11989,6 +12003,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		plannerFocused,
 		plannerAsked,
 		forgetPlannerRequest,
+		documentArchived,
 		plannerStarting,
 		setNeeds,
 		fixOs,

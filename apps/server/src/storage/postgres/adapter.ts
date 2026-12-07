@@ -1716,7 +1716,9 @@ export class PostgresStorage implements StorageAdapter {
 				let wanted = [...new Set(ids)];
 				if (wanted.length === 0) return found;
 				let rows = await this.#sql<ChannelRow[]>`
-					SELECT ${this.#sql.unsafe(CHANNEL_COLUMNS)} FROM channels WHERE id IN ${this.#sql(wanted)}
+					SELECT ${
+					this.#sql.unsafe(CHANNEL_COLUMNS)
+				} FROM channels WHERE id = ANY(${wanted}::text[])
 				`;
 				for (let row of rows) {
 					let record = channel(row);

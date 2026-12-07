@@ -1372,7 +1372,8 @@ export interface ChannelStore {
 	get(id: string): Promise<ChannelRecord | undefined>;
 	/**
 	 * The channels of `ids` that exist, archived ones included, as `get` reads each, in one read. An
-	 * id named twice is read once; one that doesn't exist is missing from the answer.
+	 * id named twice is read once; one that doesn't exist is missing from the answer. Look channels up
+	 * by id: the answer's order is not that of `ids`.
 	 */
 	getMany(ids: readonly string[]): Promise<Map<string, ChannelRecord>>;
 	/** Unarchived direct children of one channel, oldest first, at most `limit`. */

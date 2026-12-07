@@ -241,6 +241,123 @@ describe("an unused document's Planner stop, racing a turn", () => {
 		60_000,
 	);
 
+	it(
+		"doesn't offer the Planner of a document archived while the poll made its answer",
+		async () => {
+			let env = await poolServer({ snapshotImages: true });
+			try {
+				let machine = await env.connectPool("pool-1", LINUX);
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+				// The poll lists the Planner, then reads the machine once more (`connector`) before it answers.
+				let channels = env.storage.channels;
+				let getMany = channels.getMany.bind(channels);
+				let listed = false;
+				channels.getMany = (async (ids: readonly string[]) => {
+					if (ids.includes(env.channel.id)) listed = true;
+					return getMany(ids);
+				}) as never;
+				let machines = env.storage.machines;
+				let getMachine = machines.get.bind(machines);
+				let reached!: () => void;
+				let held = new Promise<void>(resolve => {
+					reached = resolve;
+				});
+				let release!: () => void;
+				let gate = new Promise<void>(resolve => {
+					release = resolve;
+				});
+				let armed = true;
+				machines.get = (async (id: string) => {
+					if (
+						armed && listed && id === machine.id && /\bconnector\b/.test(new Error().stack ?? "")
+					) {
+						armed = false;
+						reached();
+						await gate;
+					}
+					return getMachine(id);
+				}) as never;
+				let polled = machine.poll([], 5_000);
+				await held;
+				// Meanwhile the document is archived, as main.ts archives one.
+				await env.storage.channels.archive({
+					id: env.channel.id,
+					now: new Date(),
+					lease: env.lease,
+				});
+				env.runtime.documentArchived(env.channel.id);
+				await env.server.attachments.documentEnded(env.channel.id);
+				release();
+				expect((await polled).planners ?? []).toEqual([]);
+				// The next poll reads it archived, and offers it no more.
+				expect((await machine.poll([], 200)).planners ?? []).toEqual([]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"cancels the waiting Planner of a document archived before any machine took it, and tells no machine",
+		async () => {
+			let env = await poolServer({ snapshotImages: true });
+			try {
+				// Asked for while no machine is connected: it only waits in the line.
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+				await env.storage.channels.archive({
+					id: env.channel.id,
+					now: new Date(),
+					lease: env.lease,
+				});
+				env.runtime.documentArchived(env.channel.id);
+				await env.server.attachments.documentEnded(env.channel.id);
+				let machine = await env.connectPool("pool-1", LINUX);
+				// Nothing is offered, and no machine is told of a stop it never had.
+				expect(await machine.poll([], 200)).toEqual({ waiting: true });
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"offers the Planner again once its archived document is restored and asked for",
+		async () => {
+			let env = await poolServer({ snapshotImages: true });
+			try {
+				let machine = await env.connectPool("pool-1", LINUX);
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+				expect((await machine.poll([])).planners).toEqual([
+					expect.objectContaining({ id: env.channel.id }),
+				]);
+				await env.storage.channels.archive({
+					id: env.channel.id,
+					now: new Date(),
+					lease: env.lease,
+				});
+				env.runtime.documentArchived(env.channel.id);
+				await env.server.attachments.documentEnded(env.channel.id);
+				expect((await machine.poll([env.channel.id], 200)).planners ?? []).toEqual([]);
+				await env.storage.channels.restore({
+					id: env.channel.id,
+					now: new Date(),
+					lease: env.lease,
+				});
+				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
+				let offered: unknown[] | undefined;
+				for (let attempt = 0; attempt < 5 && !offered?.length; attempt++) {
+					offered = (await machine.poll([], 200)).planners;
+				}
+				expect(offered).toEqual([expect.objectContaining({ id: env.channel.id })]);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
+
 	for (let timing of ["during-withdrawal", "after-withdrawal"] as const) {
 		it(
 			`doesn't offer the Planner in a poll whose answer was being read (${timing}), and says why it stopped`,
