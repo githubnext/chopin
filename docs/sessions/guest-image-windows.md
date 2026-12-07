@@ -6,7 +6,7 @@ You prepare a Windows machine with one PowerShell script, shut it down cleanly, 
 
 ## What the image holds
 
-A Planner's Windows guest requires **Windows 11 Enterprise 26H2, build 26300.9550 or later** — the release that creates the Windows isolation sessions `chopin` runs each launch in (see [Windows pool sessions (MXC)](windows.md)). Build `26300.9974` is tested; the conversion refuses earlier builds.
+A Planner's Windows guest requires **Windows 11 Enterprise 26H2, build 26300.9550 or later** — the release that creates the Windows isolation sessions `chopin` runs each launch in (see [Windows pool sessions (MXC)](windows.md)). Build `26300.9974` is tested; the conversion refuses builds earlier than `26300.9550`.
 
 The steps in [Prepare the Windows machine](#prepare-the-windows-machine) configure the following items, and the conversion verifies each one:
 
