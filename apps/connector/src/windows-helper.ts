@@ -87,6 +87,28 @@ export class HelperRefused extends Error {
  */
 export type Attached = { compartment: number; job?: { name: string; launcher: string } };
 
+/** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
+const LAUNCH_ENV = "CHOPIN_LAUNCH";
+
+/**
+ * `command`, with `env`, as it runs in a launch's session: through the launcher, which joins it to
+ * the launch's `job` before it starts it, so it and everything it starts are held to the launch's
+ * share from their first instruction (`chopin-session-helper launch`); as it is, for a launch with
+ * no job. The program's words go to the launcher in `LAUNCH_ENV`, never on its command line, which
+ * the session's runner may hand to cmd.exe, whose quoting would change them.
+ */
+export function inJob(
+	job: Attached["job"],
+	command: string[],
+	env: Record<string, string | undefined>,
+): { command: string[]; env: Record<string, string | undefined> } {
+	if (!job) return { command, env };
+	return {
+		command: [job.launcher, "launch", job.name],
+		env: { ...env, [LAUNCH_ENV]: JSON.stringify(command) },
+	};
+}
+
 export type SessionHelper = {
 	/**
 	 * Gives the session of `agentUserName` a network of its own whose only way out is the proxy on

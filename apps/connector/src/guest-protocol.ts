@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { posix } from "node:path";
 
 /**
@@ -75,6 +76,11 @@ export type Request =
 		cwd: string;
 		/** Whether the process gets a stdin the host writes with `input`; without it, none. */
 		stdin: "pipe" | "ignore";
+		/**
+		 * Where a Windows guest's launcher sends the launch's network connections: the host's proxy
+		 * for its slot. A Linux guest's launches reach it themselves, and its launcher ignores this.
+		 */
+		proxy?: { host: string; port: number };
 	}
 	| { id: number; op: "attach"; launch: string; from: Offsets }
 	| { id: number; op: "input"; launch: string; offset: number; data: string }
@@ -238,11 +244,32 @@ function bad(message: string): never {
 	throw new GuestProtocolError(message);
 }
 
+/** Whether `path` is an absolute path a Linux guest starts a launch in. */
+export function linuxWorkPath(path: string) {
+	return path.startsWith("/");
+}
+
 /**
- * The request on `line`, checked field by field. A line that isn't a request at all throws a
- * `GuestProtocolError`; one with an `id` but a bad field throws a `BadRequest` the launcher answers.
+ * Whether `path` is an absolute path a Windows guest starts a launch in: on a drive (`C:\…`), never
+ * a share or a device, with no `..` part, no stream named after a colon, and no part that ends in a
+ * dot or a space, which Windows drops, so the path names exactly the folder it spells.
  */
-export function parseRequest(line: Buffer): Request {
+export function windowsWorkPath(path: string) {
+	if (!/^[A-Za-z]:\\/.test(path) || path.includes("\0")) return false;
+	let parts = path.slice(3).split(/[\\/]/);
+	return !path.slice(2).includes(":")
+		&& parts.every(part => part !== ".." && !/[. ]$/.test(part));
+}
+
+/**
+ * The request on `line`, checked field by field, its `cwd` by `workPath`, the guest's rule for where
+ * a launch may start. A line that isn't a request at all throws a `GuestProtocolError`; one with an
+ * `id` but a bad field throws a `BadRequest` the launcher answers.
+ */
+export function parseRequest(
+	line: Buffer,
+	workPath: (path: string) => boolean = linuxWorkPath,
+): Request {
 	let message = object(line);
 	let id = message.id;
 	if (!Number.isSafeInteger(id) || (id as number) < 0) bad("A request has no id.");
@@ -264,11 +291,20 @@ export function parseRequest(line: Buffer): Request {
 				refuse("Its argv holds a NUL.");
 			}
 			if (!environment(message.env)) refuse("Its env isn't a map of strings.");
-			if (typeof message.cwd !== "string" || !message.cwd.startsWith("/")) {
-				refuse("Its cwd isn't an absolute path.");
+			if (typeof message.cwd !== "string" || !workPath(message.cwd)) {
+				refuse("Its cwd isn't an absolute path this guest starts launches in.");
 			}
 			if (message.stdin !== undefined && message.stdin !== "pipe" && message.stdin !== "ignore") {
 				refuse("Its stdin is neither pipe nor ignore.");
+			}
+			let proxy = message.proxy as { host?: unknown; port?: unknown } | undefined;
+			if (
+				proxy !== undefined
+				&& (!proxy || typeof proxy !== "object" || typeof proxy.host !== "string"
+					|| !isIP(proxy.host) || !Number.isInteger(proxy.port) || (proxy.port as number) < 1
+					|| (proxy.port as number) > 65_535)
+			) {
+				refuse("Its proxy isn't an IP address and a port.");
 			}
 			return {
 				id: id as number,
@@ -278,6 +314,7 @@ export function parseRequest(line: Buffer): Request {
 				env: message.env as Record<string, string>,
 				cwd: message.cwd as string,
 				stdin: message.stdin === "pipe" ? "pipe" : "ignore",
+				...proxy ? { proxy: { host: proxy.host as string, port: proxy.port as number } } : {},
 			};
 		}
 		case "input": {

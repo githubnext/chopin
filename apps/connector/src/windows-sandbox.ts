@@ -35,6 +35,7 @@ import { WINDOWS_PREPARE } from "./windows-prepare";
 import {
 	type Attached,
 	HelperRefused,
+	inJob,
 	PROJECTION_PROGRAM,
 	type SessionHelper,
 	sessionHelper,
@@ -370,28 +371,6 @@ type Held = {
 
 /** How long a launch's end waits for the helper to say whether it ended the launch for memory. */
 export const ENDED_ASK_MS = 3_000;
-
-/** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
-const LAUNCH_ENV = "CHOPIN_LAUNCH";
-
-/**
- * `command`, with `env`, as it runs in a launch's session: through the launcher, which joins it to
- * the launch's `job` before it starts it, so it and everything it starts are held to the launch's
- * share from their first instruction (`chopin-session-helper launch`); as it is, for a launch with
- * no job. The program's words go to the launcher in `LAUNCH_ENV`, never on its command line, which
- * the session's runner may hand to cmd.exe, whose quoting would change them.
- */
-export function inJob(
-	job: Attached["job"],
-	command: string[],
-	env: Record<string, string | undefined>,
-): { command: string[]; env: Record<string, string | undefined> } {
-	if (!job) return { command, env };
-	return {
-		command: [job.launcher, "launch", job.name],
-		env: { ...env, [LAUNCH_ENV]: JSON.stringify(command) },
-	};
-}
 
 /**
  * What the sandbox records of a Planner's folder: whose disk it is, its group's SID (recorded before

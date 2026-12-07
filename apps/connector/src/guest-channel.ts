@@ -385,6 +385,7 @@ export class GuestLauncher {
 			env: Record<string, string>;
 			cwd: string;
 			stdin?: "pipe" | "ignore";
+			proxy?: { host: string; port: number };
 		},
 	) {
 		let reply = await this.#ask({ op: "start", launch, stdin: "ignore", ...process });
