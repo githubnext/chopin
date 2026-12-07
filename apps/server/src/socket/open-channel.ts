@@ -15,6 +15,7 @@ export const MAX_TRACKED_CHANNELS = 10_000;
 export type SocketOpenChannel = {
 	channel: ChannelRecord;
 	epoch: number;
+	parentEpoch?: number;
 	at: number;
 };
 
@@ -107,6 +108,22 @@ export function freshOpenChannel(
 		return undefined;
 	}
 	if (check.epochs.epoch(channelId) !== carried.epoch) return undefined;
+	let parentId = carried.channel.parentChannelId;
+	if (parentId !== undefined) {
+		if (
+			check.deleting(parentId)
+			|| check.recentlyDeleted(parentId)
+			|| check.epochs.busy(parentId)
+		) {
+			return undefined;
+		}
+		if (
+			carried.parentEpoch !== undefined
+			&& check.epochs.epoch(parentId) !== carried.parentEpoch
+		) {
+			return undefined;
+		}
+	}
 	let now = check.now?.() ?? performance.now();
 	if (now - carried.at > OPEN_CHANNEL_MAX_AGE_MS || now < carried.at) return undefined;
 	return carried.channel;
