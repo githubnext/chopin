@@ -123,4 +123,38 @@ describe.skipIf(!url)("GitHub refusals kept on the database's clock", () => {
 			await storage.close();
 		}
 	});
+
+	it("never moves a kept time back on an ordinary write, so a cutoff a clock set back left ahead stands until it is repaired", async () => {
+		let storage = new PostgresStorage(url!);
+		let sql = new SQL(url!);
+		await storage.migrate();
+		try {
+			let refusals = storage.githubRefusals;
+			let id = await person(storage);
+			// GitHub last refused them at a time the database's clock, set back an hour since, reads as
+			// ahead: written with the rule switched off, as storage kept it before the clock moved.
+			let cutoff = new Date(Date.now() + HOUR_MS);
+			await sql.begin(async transaction => {
+				await transaction`ALTER TABLE github_refusals DISABLE TRIGGER github_refusals_database_clock`;
+				await transaction`
+					INSERT INTO github_refusals (user_id, refused_at, last_refused_at, signed_in_at)
+					VALUES (${id}, NULL, ${cutoff}, NULL)
+				`;
+				await transaction`ALTER TABLE github_refusals ENABLE TRIGGER github_refusals_database_clock`;
+			});
+			// A sign-in, which keeps the cutoff as it was, and a refusal, which keeps the later of it and
+			// its own time, leave it where it was.
+			await refusals.signedIn(id, await storage.now());
+			expect(await refusals.lastRefusedAt(id)).toEqual(cutoff);
+			let now = await nowAfterWrites(storage);
+			expect(await refusals.refuse(id, now, now)).toBe(true);
+			expect(await refusals.lastRefusedAt(id)).toEqual(cutoff);
+			// A time given later still is kept no later than the cutoff already kept.
+			await refusals.refuse(id, new Date(cutoff.getTime() + HOUR_MS), now);
+			expect(await refusals.lastRefusedAt(id)).toEqual(cutoff);
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
 });
