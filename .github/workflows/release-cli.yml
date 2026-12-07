@@ -174,7 +174,7 @@ jobs:
           "$GITHUB_WORKSPACE/windows-guest-tools/chopin-standby-purge.exe"
           "$GITHUB_WORKSPACE/windows-guest-bridge/chopin-guest-bridge.exe"
 
-      - name: Check the Windows guest tools hold this release's chopin, standby purge, launcher, bridge and Node
+      - name: Check the Windows guest tools hold this release's chopin, standby purge, launcher, bridge, setup and Node
         run: |
           tools="$(mktemp -d)"
           unzip -q apps/connector/dist/chopin-guest-tools-windows-x64.zip -d "$tools"
@@ -190,6 +190,7 @@ jobs:
           check chopin.exe apps/connector/dist/chopin-windows-x64.exe
           check chopin-standby-purge.exe windows-guest-tools/chopin-standby-purge.exe
           check guest/windows/chopin-guest-bridge.exe windows-guest-bridge/chopin-guest-bridge.exe
+          check guest/windows/guest-setup.ps1 apps/connector/guest/windows/guest-setup.ps1
           # The launcher is compiled in the build itself: listed with its own SHA-256, and a Windows program.
           launcher="$tools/guest/windows/chopin-guest-launcher.exe"
           listed="$(jq -r '.files[] | select(.path == "guest/windows/chopin-guest-launcher.exe") | .sha256' "$tools/manifest.json")"

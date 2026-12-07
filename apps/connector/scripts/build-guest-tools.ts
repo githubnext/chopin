@@ -376,6 +376,9 @@ export async function plainZip(root: string, asset: string) {
  *                               Windows from this commit
  *   guest\windows\chopin-guest-bridge.exe
  *                               the guest's bridge to the host's vsock (`bridge`, apps/guest-bridge)
+ *   guest\windows\guest-setup.ps1
+ *                               what sets the guest up for its pool user at a cold boot, installing the
+ *                               launcher and bridge (guest/windows/guest-setup.ps1)
  *   node\                       Node.js for Windows at the version chopin pins (`NODE_WINDOWS_RELEASE`)
  *   manifest.json               every other file's path, size, mode and SHA-256, and the commit it
  *                               was built from (`commit`), whose pins a tools disk made from it reads
@@ -392,6 +395,10 @@ export async function buildWindowsGuestTools(
 		await copyFile(given.purge, join(root, "chopin-standby-purge.exe"));
 		await windowsLauncher(scratch, join(root, "guest", "windows", "chopin-guest-launcher.exe"));
 		await copyFile(given.bridge, join(root, "guest", "windows", "chopin-guest-bridge.exe"));
+		await copyFile(
+			join(PACKAGE, "guest", "windows", "guest-setup.ps1"),
+			join(root, "guest", "windows", "guest-setup.ps1"),
+		);
 		let archive = join(scratch, NODE_WINDOWS_RELEASE.file);
 		await downloadChecked(
 			`https://nodejs.org/dist/v${NODE_WINDOWS_RELEASE.version}/${NODE_WINDOWS_RELEASE.file}`,
