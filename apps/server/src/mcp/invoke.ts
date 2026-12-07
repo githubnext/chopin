@@ -117,12 +117,19 @@ export function mayInvokeSystem(
 export function keptCallerStands(
 	auth: Pick<HostedAuth, "sessions" | "oauth" | "storage" | "clock">,
 ) {
-	/** Whether that very login is signed in: open here, else as storage keeps it. */
+	/**
+	 * Whether that very login's browser still reaches it: ended where storage has it deleted, expired,
+	 * another person's or signed out of; signed in where it is open here and its browser still
+	 * reaches it (`Sessions.browsing`), read last; ended where it is open here only for work resting on
+	 * it, or signing out; and not to be told where storage keeps it signed in but this process hasn't
+	 * opened it.
+	 */
 	let login = async (userId: string, sessionId: string | undefined) => {
 		if (sessionId === undefined) return false;
-		if (auth.sessions.isLive(sessionId)) return true;
 		let stored = await auth.storage.sessions.get(sessionId, auth.clock());
-		return !stored || stored.userId !== userId || stored.signedOutAt ? false : undefined;
+		if (!stored || stored.userId !== userId || stored.signedOutAt) return false;
+		if (auth.sessions.browsing(sessionId)) return true;
+		return auth.sessions.isLive(sessionId) ? false : undefined;
 	};
 	return async (
 		userId: string,

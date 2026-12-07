@@ -226,7 +226,7 @@ import {
 } from "./ai/launches";
 import * as Edit from "./plan/edit";
 import * as Service from "./plan/service";
-import { askForWaiting as askThroughGate } from "./chat/line-ask";
+import { askForWaiting as askThroughGate, type WaitingAsked } from "./chat/line-ask";
 import * as Inject from "./questions/inject";
 import * as Marks from "./comments/inject";
 import * as Questions from "./questions/service";
@@ -1169,15 +1169,8 @@ function conversation(
 		// through the line's one gate (`askForWaiting`).
 		...(plannerAttachments
 			? {
-				askForWaiting: async (item: Chat.Queued) => {
-					await askForWaiting(
-						room,
-						opened,
-						repository,
-						item,
-						() => opened.chat.queue.includes(item),
-					);
-				},
+				askForWaiting: (item: Chat.Queued) =>
+					askForWaiting(room, opened, repository, item, () => opened.chat.queue.includes(item)),
 			}
 			: {}),
 		persist: chat => Service.persist(opened, chat),
@@ -1501,7 +1494,7 @@ function memberWrites(
 /**
  * Asks for the document's Planner for `item`, waiting in `room`'s line, through the line's one gate
  * (`chat/line-ask.ts`): `current` says whether it still waits where it must. Once it asked, what
- * waits for that Planner may run on it too.
+ * waits for that Planner may run on it too. Says how the gate ended.
  */
 function askForWaiting(
 	room: Rooms.Room,
@@ -1509,7 +1502,7 @@ function askForWaiting(
 	repository: Chat.Room["repository"],
 	item: Chat.Queued,
 	current: () => boolean,
-): Promise<boolean> {
+): Promise<WaitingAsked> {
 	let channelId = room.id;
 	return askThroughGate({
 		attached: () => !plannerAttachments || plannerAttachments.attached(channelId),
@@ -1575,10 +1568,19 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 	);
 	// So does an MCP caller's kept instruction whose caller ended: it asks for no machine.
 	await Chat.letGoEndedCallers(context);
-	first = waiting();
-	if (first) {
-		let asking = first;
-		await askForWaiting(room, opened, repository, asking, () => waiting()?.entry === asking.entry);
+	// The first message the line's gate lets ask for the Planner asks, as its sender's request: one
+	// held, refused, or past its hour asks for nothing, and the next may, so one sender's trouble
+	// leaves no one else's message without a machine.
+	let thread = Threads.waitingMessage(opened.chat);
+	for (let item of [...opened.chat.queue, ...(thread ? [thread] : [])]) {
+		let asked = await askForWaiting(
+			room,
+			opened,
+			repository,
+			item,
+			() => opened.chat.queue.includes(item) || Threads.waitingMessage(opened.chat) === item,
+		);
+		if (asked === "asked" || asked === "attached") break;
 	}
 	Chat.resume(context);
 }

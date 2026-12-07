@@ -280,7 +280,10 @@ test("after a restart, a kept instruction whose caller can't be told about yet i
 	next.context.callerStands = async () => answer;
 	next.context.plannerNotAttached = async () =>
 		asked.length ? refusal("still-starting") : refusal("no-machine");
-	next.context.askForWaiting = async item => void asked.push(item.userId);
+	next.context.askForWaiting = async item => {
+		asked.push(item.userId);
+		return "asked";
+	};
 	/** Waits for `condition` on promises alone, as the timers are fake meanwhile. */
 	let settled = async (condition: () => boolean) => {
 		for (let turn = 0; turn < 10_000 && !condition(); turn++) await Promise.resolve();
@@ -311,4 +314,92 @@ test("after a restart, a kept instruction whose caller can't be told about yet i
 	attach(next);
 	await until(() => next.prompts.length === 1);
 	expect(next.prompts).toEqual(["@ana: draft it"]);
+});
+
+/** Ana's and Bo's kept instructions, waiting in that order, in a process where nothing asked yet. */
+async function twoKept() {
+	let h = harness();
+	starting(h);
+	h.context.callerStands = async () => true;
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	expect(
+		await Chat.invoke(
+			h.context,
+			{ id: "U_bo", login: "bo" },
+			"review it",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{ entryId: "e2", keep: keeping().keep },
+		),
+	).toBeUndefined();
+	await Bun.sleep(10);
+	let next = await reopened(h);
+	let asked: string[] = [];
+	next.context.callerStands = async () => true;
+	next.context.plannerNotAttached = async () =>
+		asked.length ? refusal("still-starting") : refusal("no-machine");
+	return { next, asked };
+}
+
+test("where the line's own ask can't tell whether Ana may still edit, only Ana's instruction is held; Bo's asks for the machine and nothing ends", async () => {
+	let { next, asked } = await twoKept();
+	next.context.askForWaiting = async item => {
+		if (item.userId === "U_ana") return "unknown";
+		asked.push(item.userId);
+		return "asked";
+	};
+	Chat.resume(next.context);
+	await until(() => asked.length === 1 && !next.chat.starting);
+	expect(asked).toEqual(["U_bo"]);
+	expect(entryOf(next, "e1").queued).toMatchObject({ held: true, machine: true });
+	expect(next.chat.queue.map(item => item.entry)).toEqual(["e1", "e2"]);
+	expect(next.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+});
+
+test("where the line's own ask finds Ana may no longer edit, Ana's instruction is let go as unread, not as a failed start, and Bo's waits on", async () => {
+	let { next, asked } = await twoKept();
+	next.context.askForWaiting = async item => {
+		if (item.userId === "U_ana") return "denied";
+		asked.push(item.userId);
+		return "asked";
+	};
+	Chat.resume(next.context);
+	await until(() => asked.length === 1 && !next.chat.starting);
+	expect(next.chat.queue.map(item => item.entry)).toEqual(["e2"]);
+	expect(
+		next.chat.entries.some(entry =>
+			entry.text
+				=== "chopin did not read @ana's message: its sender can no longer edit this document."
+		),
+	).toBe(true);
+	expect(next.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+});
+
+test("where the line's own ask finds Ana's instruction past its hour, it alone ends as unanswered", async () => {
+	let { next, asked } = await twoKept();
+	next.context.askForWaiting = async item => {
+		if (item.userId === "U_ana") return "over";
+		asked.push(item.userId);
+		return "asked";
+	};
+	Chat.resume(next.context);
+	await until(() => asked.length === 1 && !next.chat.starting);
+	expect(next.chat.queue.map(item => item.entry)).toEqual(["e2"]);
+	expect(next.chat.entries.filter(entry => entry.turnFailure).map(entry => entry.turnFailure))
+		.toEqual([expect.objectContaining({ code: "machine-didnt-start", request: "e1" })]);
+});
+
+test("a release from before kept instructions, which reads no kept row, finds its entry waiting with no row and never starts it", async () => {
+	let h = harness();
+	starting(h);
+	h.context.callerStands = async () => true;
+	expect(await invoke(h, "e1", keeping().keep)).toBeUndefined();
+	await Bun.sleep(10);
+	// What such a release reads of the line: the rows of the messages it knows, not the kept one's.
+	let rows = (await h.line.list("room")).filter(row => !row.caller);
+	let restored = Chat.restore(structuredClone(h.chat.entries), false, rows);
+	expect(restored.queue).toEqual([]);
+	expect(restored.entries.find(entry => entry.id === "e1")?.queued?.position).toBeUndefined();
 });

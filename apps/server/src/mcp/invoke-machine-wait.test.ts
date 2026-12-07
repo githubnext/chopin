@@ -7,7 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { refusal } from "@chopin/protocol/reasons";
 
-import { Sessions } from "../auth/session";
+import { plannerWork, Sessions } from "../auth/session";
 import * as Chat from "../chat/service";
 import { INVOKE_WAITING } from "../mcp";
 import { rooted } from "../testing/rooted";
@@ -27,6 +27,7 @@ afterEach(async () => {
 
 const INSTRUCTION = "Summarize the open findings.";
 const GRANT = "grant-ana";
+const turn = { session: "S_planner", turn: "T_1" };
 
 async function served() {
 	let fixture = await rooted({ root: "# Root\n\nRoot prose.\n", child: "# Child\n\nFinding.\n" });
@@ -177,4 +178,21 @@ test("after a restart that hasn't opened the caller's stored login yet, a kept i
 	await auth.sessions.signOutEverywhere(user.id);
 	expect(await restarted(user.id, row!.sessionId, row!.caller!)).toBe(false);
 	expect(await keptCallerStands(auth)(user.id, row!.sessionId, row!.caller!)).toBe(false);
+});
+
+test("a browser signing out of the very login the call was sent from ends its caller, though that login stays open for work resting on it and the grant still stands", async () => {
+	let { auth, invoke, login, root, storage, user } = await served();
+	expect(await invoke({ id: root.channel.id, instruction: INSTRUCTION }))
+		.toMatchObject({ kind: "invoked", waiting: true });
+	let [row] = await storage.chatQueue.list(root.channel.id);
+	let stands = keptCallerStands(auth);
+	expect(await stands(user.id, row!.sessionId, row!.caller!)).toBe(true);
+	// A Planner turn rests on that login, and its browser signs out: the login stays open for that
+	// turn alone.
+	expect(await auth.sessions.rest(login.id, plannerWork("D_planning"), turn)).toBe(true);
+	let cookie = login.cookie.split(";", 1)[0]!;
+	let signOut = new Request("http://localhost:8795/api/session", { headers: { cookie } });
+	expect(await auth.sessions.revoke(signOut)).toBe(login.id);
+	expect(auth.sessions.held(login.id)).toBe(true);
+	expect(await stands(user.id, row!.sessionId, row!.caller!)).toBe(false);
 });
