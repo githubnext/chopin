@@ -535,6 +535,16 @@ describe("a thread whose words stay put while their spans change", () => {
 		expect(plan.threads.get(id)!.status).toBe("resolved");
 	});
 
+	it("is resolved, as before, where a merge leaves its words one of two the same", async () => {
+		let { plan, id, browser, bo } = await commented("# Title\n\nfoo and bar.\n", "foo", 0);
+
+		// Recovering the thread would find the nearer "foo", the one put before, so neither is taken.
+		await send(plan, bo, browser, () => prefix(browser, "foo and", "x foo "));
+
+		expect(Service.source(plan)).toContain("x foo foo and bar.");
+		expect(plan.threads.get(id)!.status).toBe("resolved");
+	});
+
 	it("is still removed when taking its words out and writing them again reads like an addition", async () => {
 		let { plan, id, browser, bo } = await commented("# Title\n\nKeep foo here.\n", "foo", 5);
 

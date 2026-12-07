@@ -1862,11 +1862,13 @@ function whole(text: string, passage: Passage, start: number, end: number): numb
  * Where a passage's words are now, when the edit from `before` only moved them.
  *
  * Text typed just before them can merge their node with a new one, writing every word again, so
- * their positions come back short or empty though nothing was taken out. Text alone cannot say
- * which of two equal words an edit kept: words count as moved only where the edit wrote every node
- * that held them again (none of them is in the document now), and did nothing to the run but add
- * text, at one place no later than where they start. The run as it read before is then the run now
- * less that text, and the words moved by its length.
+ * their positions come back short or empty though nothing was taken out: the thread was resolved,
+ * and recovered on the next edit where its quote is found again (`recoverPassage`). Text alone
+ * cannot say which of two equal words an edit kept, so this answers only where that recovery would
+ * find the words, where the edit wrote again every node that held them (none of them is in the
+ * document now), and where it did nothing to the run but add text, at one place no later than where
+ * they start. The run as it read before is then the run now less that text, and the words moved by
+ * its length.
  */
 function shifted(
 	target: Document,
@@ -1898,9 +1900,12 @@ function shifted(
 	while (tail < old.length && old[old.length - 1 - tail] === text[text.length - 1 - tail]) tail++;
 	// Every place the added text could have gone lies between the old run's last `tail` characters'
 	// start and its first `head`: the words moved only if they start after all of them.
-	return head + tail >= old.length && offset >= head
+	let at = head + tail >= old.length && offset >= head
 		? offset + text.length - old.length
 		: undefined;
+	// And only to where recovering the thread on the next edit would find them anyway: this keeps it
+	// open through the edit rather than resolving it and opening it again.
+	return at !== undefined && seek(text, passage.quote, offset) === at ? at : undefined;
 }
 
 /**
