@@ -51,6 +51,19 @@ function helperError(message: string, code = "pool-image-helper") {
 	return new ConnectorError(code, message);
 }
 
+/**
+ * An image whose digest would read more than the helper can check in time, which stays so however
+ * often it is asked: its own error, in the helper's words (`message`), which name the size and the
+ * limit, or else in its code's.
+ */
+export function imageTooLarge(message: unknown, code: string) {
+	return helperError(
+		plainWords(message)
+			?? `The pool image helper found the image too large to check (${code}). Check the helper's service logs.`,
+		"pool-image-too-large",
+	);
+}
+
 export function imageHelperPath(path: string | undefined) {
 	if (process.platform !== "linux") {
 		throw helperError(
@@ -131,16 +144,8 @@ export async function askImageHelper(
 				"The pool image helper couldn't reach Azure metadata. Check the VM's managed identity and the helper's service logs.",
 			);
 		}
-		// An image whose digest would read more than the helper can check in time stays so however
-		// often it is asked: its own error, in the helper's words, which name the size and the limit.
 		// (`too-large` is a request or signed object over its length, and stays the generic refusal.)
-		if (reply.code === "image-too-large") {
-			throw helperError(
-				plainWords(reply.message)
-					?? "The pool image helper found the image too large to check (image-too-large). Check the helper's service logs.",
-				"pool-image-too-large",
-			);
-		}
+		if (reply.code === "image-too-large") throw imageTooLarge(reply.message, reply.code);
 		if (reply.code === "caller-refused") {
 			throw helperError(
 				"The pool image helper refused this connector. Run the connector in the boot unit or service allowed by the helper.",

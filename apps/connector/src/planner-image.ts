@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { readOwn, writeOwn } from "./ai-agent";
 import { FAST_FORWARD_FOLDER } from "./launch-spec";
-import { askImageHelper, plainCode } from "./pool-image-helper";
+import { askImageHelper, imageTooLarge, plainCode } from "./pool-image-helper";
 import { type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
 import type { SnapshotGrant } from "./snapshot-grant";
 import { snapshotObject } from "./snapshot-json";
@@ -79,6 +79,9 @@ function commandError(value: unknown) {
 
 function problem(value: unknown) {
 	let code = commandError(value)?.code;
+	// The engine's word for the helper's `image-too-large`: a wake that stays refused however often
+	// it is asked, as the helper's own refusal does.
+	if (code === "image-over-limit") return imageTooLarge(commandError(value)?.message, code);
 	if (typeof code === "string" && STORE_ERRORS.has(code)) {
 		return new PlannerSnapshotBlocked(
 			"store-unavailable",
@@ -476,7 +479,8 @@ export class PlannerImage {
 					? "store-unavailable"
 					: code === "chain-conflict"
 					? failure?.conflict === "head-missing" ? "head-missing" : "head-advanced"
-					: code === "image-too-large"
+					// Over the helper's limit, or a full disk on its machine.
+					: code === "image-too-large" || code === "image-over-limit"
 					? "image-too-large"
 					: code === "checkpoint-timeout" || code === "busy" || code === "not-mounted"
 					? "checkpoint-failed"
