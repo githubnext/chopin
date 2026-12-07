@@ -3127,4 +3127,80 @@ describe("a remote turn armed as it started, taken back after a kill and handed 
 		await until(() => !third.context.chat.busy);
 		expect(orchestrated).toBe(1);
 	});
+
+	for (let askedThird of [false, true]) {
+		it(`is answered each write the killed process made once, through two hand-overs${askedThird ? ", the second after its client sent the write again" : " before its client sent the turn again"}`, async () => {
+			let orchestrated = 0;
+			let orchestrate = (context: Chat.Room) => {
+				context.orchestrate = async () => {
+					orchestrated++;
+					return { ok: true, documents: [] } as never;
+				};
+			};
+			let a = await armed({}, orchestrate);
+			a.client.tools();
+			a.client.call("call-orchestrate", "orchestrate", { operation: "list" });
+			let listed = await result(a.raw, "call-orchestrate");
+			await a.first.kill();
+			a.raw.socket.close();
+			await until(() => !a.first.context.chat.busy);
+			// The next process takes it back, and restarts before its client sent any of it again.
+			let rearmed = Promise.withResolvers<void>();
+			let next = await takeOver(a, {
+				holdWritten: hold => {
+					if (hold.sessions.some(session => session.turn?.id === a.turn && session.turn.armed)) {
+						rearmed.resolve();
+					}
+				},
+			});
+			orchestrate(next.context);
+			await next.browserReturns();
+			let raw = await resume(a, next, undefined, MEMBER_TOKEN, ARMED);
+			await raw.next("resumed");
+			await rearmed.promise;
+			expect((await cutProcess(a.linked, next)).handed).toBe(true);
+			await until(() => !next.context.chat.busy);
+			// The one after it restarts too, its client having sent the write again, or not.
+			let third = await takeOver({ linked: a.linked }, { name: "third" });
+			orchestrate(third.context);
+			await third.browserReturns();
+			let again = await resume(a, third, undefined, MEMBER_TOKEN, ARMED);
+			await again.next("resumed");
+			let sent = frames(again, a.session, a.turn, 1);
+			if (askedThird) {
+				sent.tools();
+				sent.call("call-orchestrate", "orchestrate", { operation: "list" });
+				expect(await result(again, "call-orchestrate")).toEqual(listed);
+			} else await taken(again, a.session);
+			expect((await cutProcess(a.linked, third)).handed).toBe(true);
+			await until(() => !third.context.chat.busy);
+
+			let fourth = await takeOver({ linked: a.linked }, { name: "fourth" });
+			orchestrate(fourth.context);
+			await fourth.browserReturns();
+			let back = await resume(a, fourth, undefined, MEMBER_TOKEN, ARMED);
+			expect((await back.next("resumed")).turns).toEqual([{
+				session: a.session,
+				turn: a.turn,
+				after: sent.seq,
+			}]);
+			// A write its client sent again is answered again after the hand-over, as a hand-over's
+			// writes are; one it hasn't, only once it does.
+			await taken(back, a.session);
+			let replayed = back.messages.filter(message => message.type === "host-tool-result");
+			expect(replayed.map(message => message.toolCallId)).toEqual(
+				askedThird ? ["call-orchestrate"] : [],
+			);
+			back.messages.splice(0);
+			if (!askedThird) {
+				let client = frames(back, a.session, a.turn, 1);
+				client.tools();
+				client.call("call-orchestrate", "orchestrate", { operation: "list" });
+				expect(await result(back, "call-orchestrate")).toEqual(listed);
+			}
+			await taken(back, a.session);
+			expect(back.messages.some(message => message.type === "abort")).toBe(false);
+			expect(orchestrated).toBe(1);
+		});
+	}
 });
