@@ -600,6 +600,22 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			let message = error instanceof PlannerSnapshotBlocked || error instanceof ConnectorError
 				? error.message
 				: "Couldn't prepare the Planner's saved files. Check the pool image and machine log.";
+			// An image larger than the pool image helper can check stays so: started again, it would be
+			// refused again, so it stops, in the helper's words, which name its size and the limit.
+			if (error instanceof ConnectorError && error.code === "pool-image-too-large") {
+				output.error(`Stopped the Planner for ${shownText(shown)}: ${shownText(message)}`);
+				await reportSnapshotStatus(options.url, options.machine, credential.token, "ready", signal)
+					.catch(() => {});
+				await options.failures?.failed({
+					kind: "planner",
+					document: shown,
+					how: message,
+					stopped: true,
+					at: Date.now(),
+				});
+				report(reportedAs, { attempts: 1, ...toldChopin(message), at: Date.now() });
+				return;
+			}
 			output.error(`Can't start the Planner for ${shownText(shown)}: ${shownText(message)}`);
 			let storageWait = error instanceof PlannerSnapshotBlocked
 				&& (error.reason === "store-unavailable" || error.reason === "timed-out");

@@ -558,6 +558,161 @@ test.skipIf(process.platform === "win32")(
 	60_000,
 );
 
+test.skipIf(process.platform !== "linux")(
+	"a Planner whose image the pool image helper finds too large to check stops, in the helper's words, and isn't started again",
+	async () => {
+		let state = await mkdtemp(join(scratch, "state-"));
+		let root = await mkdtemp(join(scratch, "image-"));
+		let paths = {
+			engine: join(root, "engine"),
+			helper: join(root, "helper.sock"),
+			images: join(root, "images"),
+			baseCache: join(root, "base"),
+			staging: join(root, "staging"),
+			slotsDirectory: join(root, "slots"),
+			exportsDirectory: join(root, "exports"),
+		};
+		for (let folder of [paths.images, paths.baseCache, paths.staging, paths.slotsDirectory]) {
+			await mkdir(folder);
+		}
+		// The snapshot engine fetches the base; the helper then can't check it.
+		await writeFile(paths.engine, "#!/bin/sh\nprintf '{\"base\":{}}\\n'\n", { mode: 0o700 });
+		let said =
+			"The digest of the base pool-base would read 30.0 GiB of data, more than the 24.0 GiB the helper can check before the connector stops waiting, so it isn't checked.";
+		let adopted = 0;
+		let helper = Bun.listen({
+			unix: paths.helper,
+			socket: {
+				data(socket, data) {
+					let request = JSON.parse(data.toString()) as { op: string };
+					if (request.op === "adopt-base") adopted++;
+					socket.end(
+						`${
+							JSON.stringify(
+								request.op === "status"
+									? { ok: true, op: "status", attached: false }
+									: request.op === "adopt-base"
+									? { ok: false, op: "adopt-base", code: "too-large", message: said }
+									: { ok: true, op: request.op },
+							)
+						}\n`,
+					);
+				},
+			},
+		});
+		let host = "account1.blob.core.windows.net";
+		let digest = "0".repeat(64);
+		let keyId = "a".repeat(16);
+		let expiresAt = Date.now() + 300_000;
+		let record = (fields: Record<string, unknown>) => ({
+			v: 1,
+			keyId: "b".repeat(16),
+			payload: Buffer.from(JSON.stringify({ purpose: "record", expiresAt, ...fields })).toString(
+				"base64url",
+			),
+			signature: "A".repeat(86),
+		});
+		let credential = {
+			type: "azure-sas",
+			sas: "grant",
+			expiresAt: new Date(expiresAt).toISOString(),
+		};
+		let failures: unknown[] = [];
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/planner") {
+					return Response.json({
+						token: `chopin_p_${"P".repeat(43)}`,
+						expiresAt: Date.now() + 15 * 60_000,
+						document: { id: "D_1", repository: "org/repo" },
+						ai: "chopin",
+						guest: true,
+					});
+				}
+				if (path === "/api/connector/snapshot-store") {
+					return Response.json({
+						url: `https://${host}/snapshots/repo/D_1`,
+						host,
+						credential,
+						chain: "planner-0",
+						record: record({ document: "D_1", generation: 0, digest, helperKeyId: keyId }),
+						base: {
+							id: "pool-base",
+							contentId: `base-${"c".repeat(32)}`,
+							rawSha256: digest,
+							compactSha256: digest,
+							url: `https://${host}/snapshots/repo/_bases/pool-base`,
+							host,
+							credential,
+							record: record({ baseId: "pool-base", digest, helperKeyId: keyId }),
+						},
+					});
+				}
+				if (path === "/api/connector/snapshot-store/status") {
+					return new Response(null, { status: 204 });
+				}
+				if (path === "/api/connector/planner/failure") {
+					failures.push(await request.json());
+					return new Response(null, { status: 204 });
+				}
+				return Response.json({ error: "not-found" }, { status: 404 });
+			},
+		});
+		let shown = "";
+		let terminal = {
+			write: (text: string) => {
+				shown += text;
+				return true;
+			},
+		};
+		let abort = new AbortController();
+		try {
+			let failed = startFailures(state, state);
+			let planners = dispatchedPlanners({
+				url: `http://127.0.0.1:${chopin.port}`,
+				machine: `chopin_m_${"M".repeat(43)}`,
+				command: [process.execPath, "-e", ""],
+				checkouts: machineCheckouts((await repositories()).upstream).checkouts,
+				directory: state,
+				output: createOutput(terminal, terminal, {}),
+				signal: abort.signal,
+				sandbox: hostSandbox(),
+				snapshot: paths,
+				failures: failed,
+			});
+			planners.assign([{ id: "D_1", url: "D_1" }]);
+			for (let deadline = Date.now() + 20_000; !shown.includes("the Planner for D_1");) {
+				if (Date.now() > deadline) throw new Error(`It never said so: ${shown}`);
+				await Bun.sleep(50);
+			}
+			expect(shown).toContain(`Stopped the Planner for D_1: ${said}`);
+			// Asked once: a backoff's retry would come within the next few seconds.
+			await Bun.sleep(3_000);
+			expect(adopted).toBe(1);
+			expect(shown).not.toContain("Can't start the Planner");
+			// Chopin is told once, as it is told any start that stopped; its words stay on the machine.
+			expect(failures).toEqual([
+				{ document: "D_1", failure: expect.objectContaining({ attempts: 1, reason: "other" }) },
+			]);
+			// chopin status says it stopped, in the helper's words.
+			let recorded = (await readdir(state)).find(name => name.endsWith(".failures.json"))!;
+			expect(JSON.parse(await readFile(join(state, recorded), "utf8"))).toEqual([
+				expect.objectContaining({ kind: "planner", document: "D_1", how: said, stopped: true }),
+			]);
+			abort.abort();
+			await planners.stop();
+		} finally {
+			abort.abort();
+			helper.stop(true);
+			await chopin.stop(true);
+		}
+	},
+	60_000,
+);
+
 test.skipIf(process.platform === "win32")(
 	"a Planner on a machine whose database for agent sessions couldn't be set up doesn't start, saying why at once where Chopin and chopin status read it",
 	async () => {
