@@ -19,6 +19,7 @@ import {
 	agentUsersOf,
 	appIdFor,
 	BUSY,
+	knownAgentUsers,
 	recordedAgentUsers,
 	sandboxIdOf,
 	type Session,
@@ -557,6 +558,93 @@ test("the registry is read with Windows' own whoami and reg, never ones found on
 		`${windows}\\System32\\reg.exe query HKLM\\SYSTEM\\CurrentControlSet\\Services\\IsolationSession\\Data2\\Users\\S-1-5-21-1-2-3-1001\\AgentUsers /s`,
 	]);
 	expect(users).toEqual([{ name: "Z9-T5", registrationId: "chopin-1" }]);
+});
+
+/** What `reg query` prints of `key`, the key itself first, then a key for each of `under`. */
+function listing(key: string, under: string[]) {
+	return ["", key, "    Start    REG_DWORD    0x3", "", ...under.map(name => `${key}\\${name}`), ""]
+		.join("\r\n");
+}
+
+test("a reading of the agent accounts that must be known tells accounts that aren't there from a registry that couldn't be read", async () => {
+	let windows = process.env.SystemRoot ?? "C:\\Windows";
+	let root = "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\IsolationSession";
+	let me = "S-1-5-21-1-2-3-1001";
+	let accounts =
+		`\r\n${root}\\Data2\\Users\\${me}\\AgentUsers\\Z9-T5\r\n    SID    REG_SZ    S-1-5-21-9-1033\r\n    RegistrationId    REG_SZ    chopin-1\r\n`;
+	/** A reader of a registry holding `keys` (each key's subkeys), failing on `failing`. */
+	let reader =
+		(keys: Record<string, string[]>, failing = "") => async (file: string, args: string[]) => {
+			let asked = `${[file, ...args].join(" ")} `;
+			if (failing && asked.includes(failing)) throw new Error(`${file} failed`);
+			if (file === `${windows}\\System32\\whoami.exe`) return `"workstation\\ada","${me}"\r\n`;
+			let key = args[1]!.replace(/^HKLM\\/, "HKEY_LOCAL_MACHINE\\");
+			if (args[2] === "/s") return accounts;
+			return listing(key, keys[key] ?? []);
+		};
+	let full = {
+		[root]: ["Parameters", "Data2"],
+		[`${root}\\Data2`]: ["Users"],
+		[`${root}\\Data2\\Users`]: [me, "S-1-5-21-1-2-3-1002"],
+		[`${root}\\Data2\\Users\\${me}`]: ["AgentUsers"],
+	};
+	expect(await knownAgentUsers(reader(full))).toEqual([
+		{ name: "Z9-T5", sid: "S-1-5-21-9-1033", registrationId: "chopin-1" },
+	]);
+	// Keys that aren't there say there are no accounts: none were made for this user yet.
+	expect(
+		await knownAgentUsers(reader({ ...full, [`${root}\\Data2\\Users`]: ["S-1-5-21-1-2-3-1002"] })),
+	)
+		.toEqual([]);
+	expect(await knownAgentUsers(reader({ ...full, [root]: ["Parameters"] }))).toEqual([]);
+	// Any reading that fails says nothing of them.
+	for (
+		let failing of [
+			"whoami.exe",
+			`query HKLM\\SYSTEM\\CurrentControlSet\\Services\\IsolationSession `,
+			"\\Data2\\Users ",
+			"AgentUsers /s",
+		]
+	) {
+		await expect(knownAgentUsers(reader(full, failing)), failing).rejects.toThrow();
+	}
+	let nobody = async (file: string) => file.endsWith("whoami.exe") ? "" : listing(root, []);
+	await expect(knownAgentUsers(nobody)).rejects.toThrow(SessionFailed);
+});
+
+test("a complete sweep reads the agent accounts as they must be known: one it can't read fails, where another sweep takes it for none", async () => {
+	if (process.platform === "win32") return;
+	let base = state();
+	let wxc = fakeWxc();
+	expect(await sweepSessions({ state: base, run: wxc.run, probe: probe() })).toEqual([]);
+	await expect(sweepSessions({ state: base, run: wxc.run, probe: probe(), complete: true }))
+		.rejects.toThrow();
+});
+
+test("an account no record names is ended even when a record of a gone session had its name, as it has another SID", async () => {
+	let base = state();
+	let wxc = fakeWxc({ names: ["N1-N1", "N1-N1"] });
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	// A chopin that died ended its session but not its record; Windows gave the name to an account
+	// a chopin then died making, before its record named it.
+	let gone = await sessions.provision();
+	let owner = exited();
+	rewrite(base, gone, record => ({ ...record, owner }));
+	let deadRecord = readFileSync(join(base, "windows", "sessions", `${gone.id}.json`), "utf8");
+	await sessions.end(gone);
+	let unrecorded = await sessions.provision();
+	rmSync(join(base, "windows", "sessions", `${unrecorded.id}.json`));
+	writeFileSync(join(base, "windows", "sessions", `${gone.id}.json`), deadRecord);
+	expect(unrecorded.agentUserName).toBe(gone.agentUserName);
+	let ended = await sweepSessions({
+		state: base,
+		run: wxc.run,
+		probe: probe(),
+		agentUsers: registry(base, wxc),
+	});
+	expect(ended).toEqual([unrecorded.agentUserName]);
+	expect(wxc.accounts.size).toBe(0);
+	expect(sessionRecords(base)).toEqual([]);
 });
 
 test("the sweep ends what a dead chopin left, and nothing of a live one's or another app's", async () => {

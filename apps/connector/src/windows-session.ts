@@ -482,6 +482,45 @@ export async function recordedAgentUsers(read = execText): Promise<AgentUser[]> 
 	);
 }
 
+/** What `file` printed; throws when it failed or didn't finish, as what it printed may be cut. */
+const execFully = (file: string, args: string[]) =>
+	new Promise<string>((resolve, reject) => {
+		execFile(file, args, { timeout: 30_000, windowsHide: true }, (error, stdout) =>
+			error ? reject(error) : resolve(String(stdout)));
+	});
+
+/** Where Windows keeps what it records of isolation sessions, which is there once MXC is. */
+const ISOLATION_KEY = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\IsolationSession";
+
+/** The names of the keys right under `key` in what `reg query KEY` printed. */
+function subkeysOf(shown: string, key: string) {
+	let full = key.replace(/^HKLM\\/i, "HKEY_LOCAL_MACHINE\\").toLowerCase();
+	return shown.split(/\r?\n/).flatMap(line => {
+		let at = line.lastIndexOf("\\");
+		return line.startsWith("HKEY_") && line.slice(0, at).toLowerCase() === full
+			? [line.slice(at + 1)]
+			: [];
+	});
+}
+
+/**
+ * The agent accounts Windows recorded for this process's user, as `recordedAgentUsers` reads them,
+ * telling accounts that aren't there (none) from a record that couldn't be read (throws): each key on
+ * the way to them is looked for in the key above it, from the one MXC's install makes, and any
+ * listing that fails, or doesn't finish, throws.
+ */
+export async function knownAgentUsers(read = execFully): Promise<AgentUser[]> {
+	let sid = sidOf(await read(system32("whoami.exe"), ["/user", "/fo", "csv", "/nh"]));
+	if (!sid) throw new SessionFailed("Windows didn't say which account the launcher runs as.");
+	let key = ISOLATION_KEY;
+	for (let part of ["Data2", "Users", sid, "AgentUsers"]) {
+		let under = subkeysOf(await read(system32("reg.exe"), ["query", key]), key);
+		if (!under.some(name => name.toLowerCase() === part.toLowerCase())) return [];
+		key = `${key}\\${part}`;
+	}
+	return agentUsersOf(await read(system32("reg.exe"), ["query", key, "/s"]));
+}
+
 /**
  * Ends the sessions a chopin of `state` left when it died: each record's whose chopin is gone, while
  * Windows still has that account (by name and SID: a name Windows gives again is another account's),
@@ -522,19 +561,28 @@ export async function sweepSessions(options: {
 				);
 				return done.code === 0 || wxcStale(done);
 			};
-			let users = (await (options.agentUsers ?? recordedAgentUsers)()).filter(user =>
-				user.registrationId === appId
-			);
+			let listed = options.agentUsers ?? (options.complete ? knownAgentUsers : recordedAgentUsers);
+			let users = (await listed()).filter(user => user.registrationId === appId);
 			let { records, unreadable } = readRecords(state);
-			let named = new Set(records.flatMap(record => record.agentUserName ?? []));
 			let ended: string[] = [];
 			/** Sessions it couldn't end, which may still run. */
 			let left = 0;
+			/**
+			 * The accounts the records it keeps name, which it never ends; a record it removes names none,
+			 * as an account of that name now is another (Windows gives a deleted one's name again).
+			 */
+			let kept = new Set<string>();
+			let keep = (record: SessionRecord) => {
+				if (record.agentUserName) kept.add(record.agentUserName);
+			};
+			/** The accounts it ended for their records. */
+			let endedFor = new Set<AgentUser>();
 			for (let record of records) {
 				let owner = { pid: record.owner, processStart: record.ownerStart, started: record.at };
 				if (await holds(owner, probe)) {
 					// Another's, which may still run its session.
 					if (record.owner !== process.pid) left++;
+					keep(record);
 					continue;
 				}
 				// Its account, unless it is gone: Windows may give a deleted account's name, and so
@@ -548,16 +596,18 @@ export async function sweepSessions(options: {
 					// One Windows didn't end keeps its record, for the next sweep.
 					if (!await end(record.sandboxId)) {
 						left++;
+						keep(record);
 						continue;
 					}
 					ended.push(account.name);
+					endedFor.add(account);
 				}
 				rmSync(controlFolder(state, record.id), { recursive: true, force: true });
 				rmSync(join(sessionsFolder(state), `${record.id}.json`), { force: true });
 			}
 			if (!unreadable) {
 				for (let user of users) {
-					if (named.has(user.name)) continue;
+					if (kept.has(user.name) || endedFor.has(user)) continue;
 					if (await end(sandboxIdOf(user.name, appId))) ended.push(user.name);
 					else left++;
 				}
