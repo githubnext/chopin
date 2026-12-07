@@ -3206,6 +3206,29 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				verify?: () => boolean;
 			}
 		> = [];
+		// Every channel this poll may offer is read at once, not one read per document, as each machine's
+		// poll asks after every document in use. Each document's stop epoch is taken before the read it
+		// relies on, so a stop that lands while the channels are read drops the document.
+		let reading = [
+			...new Set([
+				...inUse.keys(),
+				...options.attachments?.()?.parkedForMachine(connection.machineId) ?? [],
+			]),
+		];
+		let epochs = new Map(reading.map(id => [id, stopEpochOf(connection.machineId, id)]));
+		let read = await auth.storage.channels.getMany(reading);
+		/** A document's channel and the stop epoch taken before it was read; read now if it wasn't. */
+		let readChannel = async (documentId: string) => {
+			let found = read.get(documentId);
+			let epoch = epochs.get(documentId);
+			if (found && epoch !== undefined) {
+				return { epoch, channel: found as ChannelRecord | undefined };
+			}
+			epoch = stopEpochOf(connection.machineId, documentId);
+			return { epoch, channel: await auth.storage.channels.get(documentId) };
+		};
+		/** A channel as read with the others, or read now (a parent the poll doesn't offer). */
+		let channelOf = async (id: string) => read.get(id) ?? await auth.storage.channels.get(id);
 		let seen = new Set<string>();
 		/** Ask for a document's Planner, placed here for `requester`. */
 		let add = async (
@@ -3220,7 +3243,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				|| stopEpochOf(connection.machineId, channel.id) !== epoch
 				|| (verify && !verify())
 			) return;
-			let url = new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href;
+			let url = new URL(await documentUrl(channel, { get: channelOf }), auth.config.origin).href;
 			if (
 				seen.has(channel.id) || !offerable(connection.machineId, channel.id)
 				|| stopEpochOf(connection.machineId, channel.id) !== epoch
@@ -3244,8 +3267,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return plannerRequester(connection.machineId, channel);
 		};
 		for (let documentId of inUse.keys()) {
-			let epoch = stopEpochOf(connection.machineId, documentId);
-			let channel = await auth.storage.channels.get(documentId);
+			let { epoch, channel } = await readChannel(documentId);
 			if (
 				!channel || !serves(connection, channel.repositoryId)
 				|| defaultMachine(channel) !== connection.machineId
@@ -3263,8 +3285,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		for (let documentId of options.attachments?.()?.parkedForMachine(connection.machineId) ?? []) {
 			if (seen.has(documentId)) continue;
-			let epoch = stopEpochOf(connection.machineId, documentId);
-			let channel = await auth.storage.channels.get(documentId);
+			let { epoch, channel } = await readChannel(documentId);
 			if (!channel || channel.archivedAt || !serves(connection, channel.repositoryId)) continue;
 			let requester = stillHeldOrPlaced(channel);
 			if (requester === undefined || stopEpochOf(connection.machineId, documentId) !== epoch) {

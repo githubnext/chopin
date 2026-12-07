@@ -2359,6 +2359,29 @@ describe("a document's Planner, placed by the line", () => {
 		});
 	});
 
+	it("reads the channels a machine's poll may offer together, not one read per document", async () => {
+		let { machine, visit, channel, url, storage } = await dispatchServer();
+		let laptop = await machine("laptop");
+		await visit();
+		let get = storage.channels.get.bind(storage.channels);
+		let getMany = storage.channels.getMany.bind(storage.channels);
+		let reads = { one: 0, together: 0 };
+		storage.channels.get = (async (id: string) => {
+			if ((new Error().stack ?? "").includes("plannerDocuments")) reads.one++;
+			return get(id);
+		}) as never;
+		storage.channels.getMany = (async (ids: readonly string[]) => {
+			if ((new Error().stack ?? "").includes("plannerDocuments")) reads.together++;
+			return getMany(ids);
+		}) as never;
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		expect(reads.one).toBe(0);
+		expect(reads.together).toBeGreaterThan(0);
+	});
+
 	it("drops a parked Planner whose hold ends while plannerDocuments reads its channel", async () => {
 		let dispatch = await dispatchServer();
 		let { machine, visit, channel, restart, storage } = dispatch;
@@ -2401,7 +2424,7 @@ describe("a document's Planner, placed by the line", () => {
 		);
 		expect(dispatch.server.attachments.parkedForMachine(laptop.id)).toEqual([channel.id]);
 
-		let origGet = storage.channels.get.bind(storage.channels);
+		let origGetMany = storage.channels.getMany.bind(storage.channels);
 		let release!: () => void;
 		let gate = new Promise<void>(resolve => {
 			release = resolve;
@@ -2411,13 +2434,15 @@ describe("a document's Planner, placed by the line", () => {
 			reached = resolve;
 		});
 		let armed = true;
-		storage.channels.get = (async (id: string) => {
-			if (armed && id === channel.id && (new Error().stack ?? "").includes("plannerDocuments")) {
+		storage.channels.getMany = (async (ids: readonly string[]) => {
+			if (
+				armed && ids.includes(channel.id) && (new Error().stack ?? "").includes("plannerDocuments")
+			) {
 				armed = false;
 				reached();
 				await gate;
 			}
-			return origGet(id);
+			return origGetMany(ids);
 		}) as never;
 
 		// Ensure inUse is empty by letting the test reach the parkedForMachine() loop directly
@@ -2472,14 +2497,14 @@ describe("a document's Planner, placed by the line", () => {
 		);
 		expect(dispatch.server.attachments.parkedForMachine(laptop.id)).toEqual([channel.id]);
 
-		let origChannelGet = storage.channels.get.bind(storage.channels);
+		let origChannelGetMany = storage.channels.getMany.bind(storage.channels);
 		let origMachineGet = storage.machines.get.bind(storage.machines);
 		let sawPlannerDocs = false;
-		storage.channels.get = (async (id: string) => {
-			if (id === channel.id && (new Error().stack ?? "").includes("plannerDocuments")) {
+		storage.channels.getMany = (async (ids: readonly string[]) => {
+			if (ids.includes(channel.id) && (new Error().stack ?? "").includes("plannerDocuments")) {
 				sawPlannerDocs = true;
 			}
-			return origChannelGet(id);
+			return origChannelGetMany(ids);
 		}) as never;
 		let release!: () => void;
 		let gate = new Promise<void>(resolve => {

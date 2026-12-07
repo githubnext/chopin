@@ -1718,6 +1718,20 @@ export class PostgresStorage implements StorageAdapter {
 			`;
 				return found ? channel(found) : undefined;
 			}),
+		getMany: ids =>
+			this.#run("read channels", async () => {
+				let found = new Map<string, ChannelRecord>();
+				let wanted = [...new Set(ids)];
+				if (wanted.length === 0) return found;
+				let rows = await this.#sql<ChannelRow[]>`
+					SELECT ${this.#sql.unsafe(CHANNEL_COLUMNS)} FROM channels WHERE id IN ${this.#sql(wanted)}
+				`;
+				for (let row of rows) {
+					let record = channel(row);
+					found.set(record.id, record);
+				}
+				return found;
+			}),
 		children: (parentId, limit) =>
 			this.#run("list child channels", async () => {
 				let rows = await this.#sql<ChannelRow[]>`

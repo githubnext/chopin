@@ -1183,6 +1183,14 @@ export class MemoryStorage implements StorageAdapter {
 	readonly channels: ChannelStore = {
 		create: async input => this.#createChannel(input),
 		get: id => Promise.resolve(this.#channels.get(id)).then(value => value && channel(value)),
+		getMany: ids => {
+			let found = new Map<string, ChannelRecord>();
+			for (let id of ids) {
+				let value = this.#channels.get(id);
+				if (value) found.set(id, channel(value));
+			}
+			return Promise.resolve(found);
+		},
 		children: (parentId, limit) =>
 			this.#channelsWhere(value => value.parentChannelId === parentId, limit),
 		createdFrom: (sourceId, limit) =>
