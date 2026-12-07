@@ -410,8 +410,8 @@ const HANDOVER_MAX_HELD = 512;
  * Sizing target and hard window ceiling for spreading parked `/ws/handover` upgrades with random
  * full-jitter delays on readiness to reduce simultaneous reconnect contention on the database pool.
  */
-const HANDOVER_RELEASE_RATE_PER_SECOND = 240;
-const HANDOVER_RELEASE_MAX_WINDOW_MS = 500;
+const HANDOVER_RELEASE_RATE_PER_SECOND = 840;
+const HANDOVER_RELEASE_MAX_WINDOW_MS = 150;
 /** Interval between deferred speculative account-model warms once the handover burst window passes. */
 const HANDOVER_ACCOUNT_WARM_STEP_MS = 100;
 /** The paths that need no lease, so a process waiting for it answers them at once. */
