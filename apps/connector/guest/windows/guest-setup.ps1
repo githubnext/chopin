@@ -29,6 +29,8 @@
 #      as on a Windows pool machine.
 #   7. The bridge started, then the launcher, by the scheduled task "Chopin guest launcher" in that sign-in, which
 #      starts it again if it ends; its log (its standard error) goes to C:\ProgramData\chopin-guest\launcher\launcher.log.
+#   8. The vsock lock checked again, after everything this did: the host relays to the guest's vsock for the rest of
+#      the boot on this script's exit 0.
 #
 # A restored memory checkpoint keeps all of it running; the host doesn't run this again for it.
 #
@@ -89,8 +91,11 @@ $Mxc = Join-Path $Guest "mxc\$MxcVersion"
 if ($LASTEXITCODE -ne 0) { Stop-Setup "chopin windows setup --for $Owner exited $LASTEXITCODE$(if ($LASTEXITCODE -in 3010, 194) { ', asking for a restart the guest base should have had when it was built' })." }
 
 # 3. The vsock device shut to SYSTEM and the bridge, before anything listens on it.
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Lock
-if ($LASTEXITCODE -ne 0) { Stop-Setup "The VirtIO socket device isn't shut to all but SYSTEM and $BridgeService (vsock-lock.ps1 exited $LASTEXITCODE), so nothing listens on vsock." }
+function Test-Lock([string]$When) {
+	& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Lock
+	if ($LASTEXITCODE -ne 0) { Stop-Setup "The VirtIO socket device isn't shut to all but SYSTEM and $BridgeService $When (vsock-lock.ps1 exited $LASTEXITCODE)." }
+}
+Test-Lock 'before anything listens on vsock'
 
 # 4. The programs, where only SYSTEM and the administrators can change them; the pool user and the bridge's service
 # run them.
@@ -209,4 +214,6 @@ while (-not @(Get-Process -Name 'chopin-guest-launcher' -ErrorAction SilentlyCon
 	if ((Get-Date) -gt $Deadline) { Stop-Setup "The launcher isn't running in $Owner's sign-in 30 seconds after its task started (task result $((Get-ScheduledTaskInfo -TaskName $LauncherTask).LastTaskResult))." }
 	Start-Sleep -Milliseconds 500
 }
+# 8. The lock again, after all of it.
+Test-Lock 'after the bridge and the launcher started'
 "guest-setup: set up for $Owner"
