@@ -49,7 +49,12 @@ export type {
 	RelayedMcp,
 	RelayedPlanner,
 } from "./credential-relay";
-export type { GitRelayOptions, GitRelayToken, RelayedGit } from "./git-relay";
+export {
+	type GitRelayOptions,
+	type GitRelayToken,
+	type RelayedGit,
+	useGitProxyPush,
+} from "./git-relay";
 
 /**
  * The headers a hop sets for itself, which the relay neither forwards nor passes back. A body the
@@ -413,6 +418,7 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 				hostUrl: `${hostBaseUrl}/${repository}`,
 				hostBaseUrl,
 				key,
+				proxyPush: held.proxyPush,
 				close() {
 					closeHeldGit(held);
 					gitLaunches.delete(key);

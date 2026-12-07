@@ -19,6 +19,12 @@ export type GitRelayToken = {
 export type GitRelayOptions = {
 	repository: string;
 	token: () => GitRelayToken | undefined;
+	/** How the relay authenticates to `upstreamBase`: `"basic"` (GitHub) or `"bearer"` (Chopin git proxy). */
+	authScheme?: "basic" | "bearer";
+	/** True when the relay is opened against Chopin's git proxy with an exchanged `ORIGIN/git` token. */
+	proxyPush?: boolean;
+	/** Called when `upstreamBase` answers `401`, so the caller can renew its token immediately. */
+	onUnauthorized?: () => void;
 	upstreamBase?: string;
 	redirectBase?: string;
 	maxConcurrent?: number;
@@ -34,13 +40,26 @@ export type RelayedGit = {
 	hostUrl: string;
 	hostBaseUrl: string;
 	key: string;
+	/** True only when this relay actually routes pushes through Chopin's git proxy with an exchanged git token. */
+	proxyPush: boolean;
 	close(): void;
 };
+
+/**
+ * Whether `relayed` was opened against Chopin's git proxy with an exchanged `ORIGIN/git` token
+ * (the exact runtime condition required before `github-tools` activates).
+ */
+export function useGitProxyPush(relayed: RelayedGit | undefined): boolean {
+	return relayed?.proxyPush === true;
+}
 
 export type HeldGit = {
 	owner: string;
 	name: string;
 	token: () => GitRelayToken | undefined;
+	authScheme: "basic" | "bearer";
+	proxyPush: boolean;
+	onUnauthorized?: () => void;
 	upstreamBase: string;
 	redirectBase: string;
 	redirectOrigin: string;
@@ -73,6 +92,9 @@ export function createHeldGit(options: GitRelayOptions): HeldGit {
 		owner,
 		name,
 		token: options.token,
+		authScheme: options.authScheme ?? "basic",
+		proxyPush: options.proxyPush === true,
+		...(options.onUnauthorized ? { onUnauthorized: options.onUnauthorized } : {}),
 		upstreamBase,
 		redirectBase,
 		redirectOrigin,
@@ -501,9 +523,13 @@ export async function handleGitRelayRequest(
 				{ "retry-after": "5" },
 			);
 		}
-		headers.authorization = basicAuth(grant.token);
+		headers.authorization = held.authScheme === "bearer"
+			? `Bearer ${grant.token}`
+			: basicAuth(grant.token);
 		let repository = `${held.owner}/${held.name}`;
-		let target = `${held.upstreamBase}/${repository}.git/${classified.upstream}`;
+		let target = held.authScheme === "bearer"
+			? `${held.upstreamBase}/${repository}/${classified.upstream}`
+			: `${held.upstreamBase}/${repository}.git/${classified.upstream}`;
 		let bounds = upstreamBounds(
 			request.signal,
 			held.abort.signal,
@@ -550,12 +576,27 @@ export async function handleGitRelayRequest(
 			return plain(502, `GitHub answered a git request for ${repository} with a redirect.`);
 		}
 		if (response.status === 401) {
+			held.onUnauthorized?.();
 			await response.body?.cancel().catch(() => {});
 			bounds.done();
 			release();
-			return plain(503, `GitHub refused Chopin's token for ${repository}. Try again.`, {
-				"retry-after": "1",
-			});
+			return plain(
+				503,
+				held.authScheme === "bearer"
+					? `Chopin's git token for ${repository} is being renewed. Try again.`
+					: `GitHub refused Chopin's token for ${repository}. Try again.`,
+				{ "retry-after": "1" },
+			);
+		}
+		if (held.authScheme === "bearer" && response.status === 429) {
+			let retryAfter = retryAfterOf(response, held.now()) ?? "5";
+			let text = await readCappedBytes(response.body, 4096, held.abort.signal);
+			bounds.done();
+			release();
+			let msg = text instanceof Uint8Array && text.byteLength > 0
+				? new TextDecoder().decode(text).trim()
+				: `This launch reached its git rate limit for ${repository}. Try again in ${retryAfter} seconds.`;
+			return plain(429, msg, { "retry-after": retryAfter });
 		}
 		if (isRateLimited(response) || response.status >= 500) {
 			let retryAfter = retryAfterOf(response, held.now()) ?? "60";
@@ -569,18 +610,36 @@ export async function handleGitRelayRequest(
 			);
 		}
 		if (!response.ok) {
-			await response.body?.cancel().catch(() => {});
+			let proxyText = held.authScheme === "bearer"
+				? await readCappedBytes(response.body, 4096, held.abort.signal).catch(() => undefined)
+				: undefined;
+			if (!proxyText) await response.body?.cancel().catch(() => {});
 			bounds.done();
 			release();
+			let proxyMessage = proxyText instanceof Uint8Array && proxyText.byteLength > 0
+				? new TextDecoder().decode(proxyText).trim()
+				: undefined;
 			if (classified.kind === "lfs-batch") {
+				let status = response.status === 404
+					? 404
+					: response.status === 413 || response.status === 415 || response.status === 422
+					? response.status
+					: 403;
 				return lfsError(
-					response.status === 404 ? 404 : 403,
-					`GitHub refused a Git LFS download for ${repository} (${response.status}).`,
+					status,
+					proxyMessage
+						?? `GitHub refused a Git LFS download for ${repository} (${response.status}).`,
 				);
 			}
+			let status = response.status === 404
+				? 404
+				: held.authScheme === "bearer"
+						&& (response.status === 400 || response.status === 413 || response.status === 415)
+				? response.status
+				: 403;
 			return plain(
-				response.status === 404 ? 404 : 403,
-				`GitHub refused a git request for ${repository} (${response.status}).`,
+				status,
+				proxyMessage ?? `GitHub refused a git request for ${repository} (${response.status}).`,
 			);
 		}
 		let returned = new Headers();

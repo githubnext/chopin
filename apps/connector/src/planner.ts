@@ -20,6 +20,7 @@ import {
 import { ConnectorError } from "./mcp";
 import { backoff, delay, HEALTHY_MS, transient } from "./reconnect";
 import type { Output } from "./output";
+import { type MemoryGitToken, memoryGitToken } from "./git-token";
 import {
 	githubEnvironment,
 	GitHubRefused,
@@ -748,6 +749,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		let outcome: { how: string; shown?: string; reason?: string; heard?: LaunchLines } | undefined;
 		let github: GitHubToken | undefined;
 		let fullGithub: MemoryGitHubToken | undefined;
+		let gitToken: MemoryGitToken | undefined;
 		let relayedGit: RelayedGit | undefined;
 		let ownRelay: AiRelay | undefined;
 		let handled = false;
@@ -786,6 +788,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				return undefined;
 			});
 		let useGitRelay = false;
+		let useGitProxy = false;
 		let declaresRelayGit = options.plannerUses?.includes(RELAY_GIT) ?? false;
 		let declaresGithubTools = options.plannerUses?.includes(GITHUB_TOOLS) ?? false;
 		let useCredentialRelay = options.plannerUses?.includes(RELAY_CREDENTIALS) ?? false;
@@ -807,6 +810,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					? { gitRelay: await options.gitRelay(signal), githubTools: false, gitPush: false }
 					: await serverHostedCapabilities(options.url, signal);
 				useGitRelay = capabilities.gitRelay;
+				useGitProxy = useGitRelay && capabilities.gitPush;
 			} catch (error) {
 				if (signal.aborted) {
 					await releaseDisk?.();
@@ -838,7 +842,15 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					? {}
 					: { renewBeforeMs: options.renewGitHubBeforeMs }),
 			});
-			let askedFull = useGitRelay
+			let askedGit = useGitProxy
+				? memoryGitToken({
+					url: options.url,
+					machine: options.machine,
+					credential: { planner: credential.token },
+					scheduled: false,
+				})
+				: undefined;
+			let askedFull = useGitRelay && !useGitProxy
 				? memoryGitHubToken({
 					url: options.url,
 					machine: options.machine,
@@ -852,19 +864,36 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				})
 				: undefined;
 			asked.catch(() => {});
+			askedGit?.catch(() => {});
 			askedFull?.catch(() => {});
-			let openedRelay = askedFull?.then(heldFull => {
-				let relay = options.sandbox.aiRelay?.openGit
-					? options.sandbox.aiRelay
-					: (ownRelay ??= startAiRelay());
-				relayedGit = relay.openGit!({
-					repository,
-					token: () => heldFull.current(),
-					...(options.gitUpstreamBase ? { upstreamBase: options.gitUpstreamBase } : {}),
-					...(options.gitRedirectBase ? { redirectBase: options.gitRedirectBase } : {}),
+			let openedRelay = askedGit
+				? askedGit.then(heldGit => {
+					let relay = options.sandbox.aiRelay?.openGit
+						? options.sandbox.aiRelay
+						: (ownRelay ??= startAiRelay());
+					relayedGit = relay.openGit!({
+						repository,
+						token: () => heldGit.current(),
+						authScheme: "bearer",
+						proxyPush: true,
+						upstreamBase: options.gitUpstreamBase ?? `${options.url.replace(/\/$/, "")}/git`,
+						...(options.gitRedirectBase ? { redirectBase: options.gitRedirectBase } : {}),
+						onUnauthorized: () => heldGit.refreshOnUnauthorized(),
+					});
+					return relayedGit;
+				})
+				: askedFull?.then(heldFull => {
+					let relay = options.sandbox.aiRelay?.openGit
+						? options.sandbox.aiRelay
+						: (ownRelay ??= startAiRelay());
+					relayedGit = relay.openGit!({
+						repository,
+						token: () => heldFull.current(),
+						...(options.gitUpstreamBase ? { upstreamBase: options.gitUpstreamBase } : {}),
+						...(options.gitRedirectBase ? { redirectBase: options.gitRedirectBase } : {}),
+					});
+					return relayedGit;
 				});
-				return relayedGit;
-			});
 			openedRelay?.catch(() => {});
 			// What needs no GitHub token is made while Chopin mints it: the files the backend reads its
 			// Chopin credentials from. Its clone waits for the token, which cloning takes.
@@ -915,8 +944,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							? options.sandbox.aiRelay
 							: (ownRelay ??= startAiRelay()),
 					sessions,
+					askedGit,
 				)
-				: credentialFiles(options, id, tokenDirectory, credential, sessions);
+				: credentialFiles(options, id, tokenDirectory, credential, sessions, askedGit);
 			// Not yet read where a failure stops the launch first.
 			resolved.catch(() => {});
 			files.catch(() => {});
@@ -937,11 +967,22 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				await ownRelay?.close().catch(() => {});
 				await stopLaunchStore(await sessions);
 				await asked.then(value => value.stop()).catch(() => {});
+				await askedGit?.then(value => value.stop()).catch(() => {});
 				await askedFull?.then(value => value.stop()).catch(() => {});
 				await releaseDisk?.();
 			};
 			try {
-				if (askedFull) {
+				if (askedGit) {
+					let [narrowedResult, gitResult] = await Promise.allSettled([asked, askedGit]);
+					if (narrowedResult.status === "rejected" || gitResult.status === "rejected") {
+						throw narrowedResult.status === "rejected"
+							? narrowedResult.reason
+							: (gitResult as PromiseRejectedResult).reason;
+					}
+					github = narrowedResult.value;
+					gitToken = gitResult.value;
+					await openedRelay;
+				} else if (askedFull) {
 					let [narrowedResult, fullResult] = await Promise.allSettled([asked, askedFull]);
 					if (narrowedResult.status === "rejected" || fullResult.status === "rejected") {
 						throw narrowedResult.status === "rejected"
@@ -1051,7 +1092,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				await prepared;
 				// A token that lapsed without a renewal stops the backend, which starts again with a new one.
 				let lapsed = github!.expired;
-				let fullLapsed = fullGithub?.expired;
+				let fullLapsed = fullGithub?.expired ?? gitToken?.expired;
 				// Chopin renewed its credential as another kind of launch, or a guest's for good no more.
 				let ended = memoryTokens?.ended ?? tokens?.ended;
 				let store = await sessions;
@@ -1187,6 +1228,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		relayedPlanner?.close();
 		await ownRelay?.close().catch(() => {});
 		await releaseDisk?.();
+		await gitToken?.stop();
 		await fullGithub?.stop();
 		await github?.stop();
 		// What its launch left here was its own: the next one clones again with its own token.
@@ -1205,6 +1247,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
 			...relayedPlanner ? [relayedPlanner.key, relayedPlanner.standIn] : [],
 			...github?.secrets() ?? [],
+			...gitToken?.secrets() ?? [],
 			...fullGithub?.secrets() ?? [],
 			...(await sessions)?.secrets() ?? [],
 			...values,
@@ -1268,6 +1311,7 @@ async function relayedCredentialFiles(
 	credential: Awaited<ReturnType<typeof plannerCredential>>,
 	getRelay: () => AiRelay,
 	sessions?: Promise<SessionStore | undefined>,
+	gitToken?: Promise<MemoryGitToken | undefined>,
 ) {
 	let relay = getRelay();
 	let mcpFile = join(folder, "mcp");
@@ -1311,6 +1355,8 @@ async function relayedCredentialFiles(
 			},
 			renewed: async token => {
 				await memoryMcp!.renew({ planner: token });
+				let heldGit = await gitToken?.catch(() => undefined);
+				if (heldGit) await heldGit.renew({ planner: token });
 				let store = await sessions;
 				if (store instanceof LaunchStore) await store.renew({ planner: token });
 			},
@@ -1332,6 +1378,8 @@ async function credentialFiles(
 	credential: Awaited<ReturnType<typeof plannerCredential>>,
 	/** Where its sessions are kept: a login of its own is asked for again with each new credential. */
 	sessions?: Promise<SessionStore | undefined>,
+	/** The launch's memory-only git proxy token, renewed alongside the Planner credential. */
+	gitToken?: Promise<MemoryGitToken | undefined>,
 ) {
 	let mcp = await mcpTokenFile({
 		url: options.url,
@@ -1348,6 +1396,8 @@ async function credentialFiles(
 		first: credential,
 		renewed: async token => {
 			await mcp.renew({ planner: token });
+			let heldGit = await gitToken?.catch(() => undefined);
+			if (heldGit) await heldGit.renew({ planner: token });
 			let store = await sessions;
 			if (store instanceof LaunchStore) await store.renew({ planner: token });
 		},

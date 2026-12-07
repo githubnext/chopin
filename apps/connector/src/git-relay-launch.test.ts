@@ -1971,3 +1971,252 @@ process.exit(0);
 	},
 	30_000,
 );
+
+test(
+	"phase 3b: gitPush=true switches the relay upstream to ORIGIN/git with an exchanged git token, never mints a full GitHub token, and fails closed when exchange fails",
+	async () => {
+		let gitRoot = await scratch("chopin-p3b-run-git-");
+		let { commit } = await seedBareRepo(gitRoot, "org/repo.git");
+		let gitTokenValue = `chopin_git_${"G".repeat(43)}`;
+		let seenProxyAuth: string[] = [];
+		let seenProxyPaths: string[] = [];
+		let oauthExchanges: Array<Record<string, string>> = [];
+		let failExchange = false;
+		let upstream = await startGitHttpServer(gitRoot, FULL_TOKEN);
+
+		// Serve `/oauth/token` and `/git/org/repo/...` (proxying to git-http-backend after verifying Bearer!).
+		let chopin = fakeChopin({
+			gitRelay: true,
+			gitPush: true,
+			onRoute: (path, request) => {
+				if (path === "/oauth/token" && request.method === "POST") {
+					return (async () => {
+						let params = Object.fromEntries(new URLSearchParams(await request.text()).entries());
+						oauthExchanges.push(params);
+						if (failExchange) {
+							return Response.json(
+								{
+									error: "invalid_grant",
+									chopin_error: "launch-ended",
+									error_description: "Git exchange refused.",
+								},
+								{ status: 403 },
+							);
+						}
+						return Response.json({
+							access_token: gitTokenValue,
+							token_type: "Bearer",
+							expires_in: 3600,
+						});
+					})();
+				}
+				if (path.startsWith("/git/org/repo/")) {
+					return (async () => {
+						let url = new URL(request.url);
+						seenProxyAuth.push(request.headers.get("authorization") ?? "");
+						seenProxyPaths.push(url.pathname + url.search);
+						let suffix = url.pathname.slice("/git/org/repo/".length) + url.search;
+						let forwardedHeaders = new Headers();
+						for (let name of ["content-type", "content-encoding", "accept", "git-protocol"]) {
+							let v = request.headers.get(name);
+							if (v) forwardedHeaders.set(name, v);
+						}
+						forwardedHeaders.set(
+							"authorization",
+							`Basic ${Buffer.from(`x-access-token:${FULL_TOKEN}`).toString("base64")}`,
+						);
+						return await fetch(`${upstream.origin}/org/repo.git/${suffix}`, {
+							method: request.method,
+							headers: forwardedHeaders,
+							...(request.method === "POST" ? { body: await request.arrayBuffer() } : {}),
+						});
+					})();
+				}
+				return undefined;
+			},
+		});
+
+		let state = await scratch("chopin-p3b-run-state-");
+		let capture = join(state, "captured.json");
+		let agentScript = join(state, "p3b-agent.ts");
+		await writeFile(
+			agentScript,
+			`import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { spawnSync } from "node:child_process";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Readable, Writable } from "node:stream";
+
+function readTree(dir: string): Record<string, string> {
+	let out: Record<string, string> = {};
+	for (let entry of readdirSync(dir)) {
+		let full = join(dir, entry);
+		let st = statSync(full);
+		if (st.isDirectory()) Object.assign(out, readTree(full));
+		else if (st.isFile()) out[full] = readFileSync(full, "utf8");
+	}
+	return out;
+}
+
+let cwd = "";
+let app = new AgentApp()
+	.onRequest("initialize", async () => ({
+		protocolVersion: PROTOCOL_VERSION,
+		agentInfo: { name: "Phase3bAgent", version: "1.0.0" },
+		_meta: { "chopin/uses": ["relay-git"] },
+	}))
+	.onRequest("session/new", async ({ params }) => {
+		cwd = params.cwd;
+		return { sessionId: "s-p3b" };
+	})
+	.onRequest("session/prompt", async () => {
+		writeFileSync(join(cwd, "p3b.txt"), "pushed via git proxy\\n");
+		spawnSync("git", ["add", "p3b.txt"], { cwd });
+		spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-m", "p3b"], { cwd });
+		let push = spawnSync("git", ["push", "origin", "HEAD:refs/heads/chopin/p3b-branch"], {
+			cwd,
+			encoding: "utf8",
+			env: process.env,
+		});
+		let tokenDir = process.env.CHOPIN_MCP_TOKEN_FILE
+			? join(process.env.CHOPIN_MCP_TOKEN_FILE, "..")
+			: "";
+		writeFileSync(
+			${JSON.stringify(capture)},
+			JSON.stringify({
+				pushCode: push.status,
+				pushErr: push.stderr,
+				env: process.env,
+				files: tokenDir ? readTree(tokenDir) : {},
+			}),
+		);
+		return { stopReason: "end_turn" as const };
+	});
+app.connect(
+	ndJsonStream(
+		Writable.toWeb(process.stdout),
+		Readable.toWeb(process.stdin) as unknown as ReadableStream<Uint8Array>,
+	),
+);
+`,
+		);
+
+		let aiRelay = startAiRelay();
+		stops.push(() => void aiRelay.close());
+		let calls: Array<[string, Record<string, unknown>]> = [];
+		let api = {
+			call: async (name: string, args: Record<string, unknown> = {}) => {
+				calls.push([name, args]);
+				return {};
+			},
+		};
+		await runWork(
+			api as never,
+			"implementation",
+			{
+				documentId: "doc-p3b",
+				build: {
+					id: "build-p3b-1",
+					repositoryId: "R_p3b",
+					checkout: { repository: "org/repo", commit },
+				},
+				title: "Phase 3b run",
+				runToken: `chopin_r_${"R".repeat(36)}`,
+				modelChoice: {},
+			},
+			{
+				url: chopin.url,
+				machine: MACHINE,
+				command: [process.execPath, agentScript],
+				uses: [RELAY_GIT],
+				revokeGitHub: async () => {},
+				checkouts: checkouts(),
+				directory: state,
+				output: createOutput({ write: () => {} }),
+				signal: new AbortController().signal,
+				heartbeatMs: 60_000,
+				sandbox: hostSandbox({ aiRelay }),
+				ai: RUN_AI,
+			},
+		);
+
+		expect(
+			calls.find(([name]) => name === "report_implementation_build"),
+			JSON.stringify(calls),
+		).toBeDefined();
+		let captured = JSON.parse(await readFile(capture, "utf8")) as {
+			pushCode: number;
+			pushErr: string;
+			env: Record<string, string>;
+			files: Record<string, string>;
+		};
+		expect(captured.pushCode, captured.pushErr).toBe(0);
+		// Every request to `/api/connector/github-token` MUST be narrowed (`uses: ["relay-git"]`);
+		// NO full write GitHub App token was ever minted!
+		expect(chopin.tokenRequests.length).toBeGreaterThanOrEqual(1);
+		expect(
+			chopin.tokenRequests.every(req => Array.isArray(req.uses) && req.uses.includes(RELAY_GIT)),
+		)
+			.toBe(true);
+		// Exchanged `ORIGIN/git` token reached the git proxy with Bearer auth, and NEVER leaked to
+		// sandbox env or token files!
+		expect(oauthExchanges.some(ex => ex.resource === `${chopin.url}/git`)).toBe(true);
+		expect(seenProxyAuth.length).toBeGreaterThanOrEqual(2);
+		expect(seenProxyAuth.every(h => h === `Bearer ${gitTokenValue}`)).toBe(true);
+		expect(seenProxyPaths.some(p => p.endsWith("/git-receive-pack"))).toBe(true);
+		expect(JSON.stringify(captured.env)).not.toContain(gitTokenValue);
+		expect(JSON.stringify(captured.files)).not.toContain(gitTokenValue);
+		expect(JSON.stringify(captured.env)).not.toContain(FULL_TOKEN);
+		expect(JSON.stringify(captured.files)).not.toContain(FULL_TOKEN);
+
+		// Initial exchange failure MUST fail closed (no fallback to full GitHub token!).
+		failExchange = true;
+		let beforeReqs = chopin.tokenRequests.length;
+		let stateFail = await scratch("chopin-p3b-fail-");
+		let failCalls: Array<[string, Record<string, unknown>]> = [];
+		await runWork(
+			{
+				call: async (name: string, args: Record<string, unknown> = {}) => {
+					failCalls.push([name, args]);
+					return {};
+				},
+			} as never,
+			"implementation",
+			{
+				documentId: "doc-p3b-fail",
+				build: {
+					id: "build-p3b-fail-1",
+					repositoryId: "R_p3b",
+					checkout: { repository: "org/repo", commit },
+				},
+				title: "Phase 3b fail closed",
+				runToken: `chopin_r_${"R".repeat(36)}`,
+				modelChoice: {},
+			},
+			{
+				url: chopin.url,
+				machine: MACHINE,
+				command: [process.execPath, agentScript],
+				uses: [RELAY_GIT],
+				revokeGitHub: async () => {},
+				checkouts: checkouts(),
+				directory: stateFail,
+				output: createOutput({ write: () => {} }),
+				signal: new AbortController().signal,
+				heartbeatMs: 60_000,
+				sandbox: hostSandbox({ aiRelay }),
+				ai: RUN_AI,
+			},
+		);
+		let newReqs = chopin.tokenRequests.slice(beforeReqs);
+		expect(newReqs.every(req => Array.isArray(req.uses) && req.uses.includes(RELAY_GIT))).toBe(
+			true,
+		);
+		expect(
+			failCalls.some(([name, args]) =>
+				name === "report_implementation_build" && args.state === "failed"
+			),
+		).toBe(true);
+	},
+	30_000,
+);

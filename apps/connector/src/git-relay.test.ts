@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startAiRelay } from "./ai-relay";
+import { startAiRelay, useGitProxyPush } from "./ai-relay";
 import type { AiRelay } from "./ai-relay";
 import { createHeldGit, handleGitRelayRequest } from "./git-relay";
 import { gitRelayCredentials } from "./github-token";
@@ -680,4 +680,93 @@ test("a download whose upstream connection breaks part way ends the client's bod
 	expect(outcome).toBe("ended");
 	// git finds the advertisement cut short itself: it has no flush packet.
 	expect(received).toBe("0008#ok\n");
+});
+
+test("proxyPush mode authenticates with Bearer, triggers onUnauthorized on 401, preserves proxy refusal wording, and exposes useGitProxyPush", async () => {
+	let seenAuth: string[] = [];
+	let seenPaths: string[] = [];
+	let mode: "ok" | "401" | "403" | "429" = "ok";
+	let proxyUpstream = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			let url = new URL(request.url);
+			seenPaths.push(url.pathname + url.search);
+			seenAuth.push(request.headers.get("authorization") ?? "");
+			if (mode === "401") return new Response("token expired\n", { status: 401 });
+			if (mode === "403") {
+				return new Response("A prototype run only reads its repository, so it can't push.\n", {
+					status: 403,
+				});
+			}
+			if (mode === "429") {
+				return new Response("This launch reached its push rate limit.\n", {
+					status: 429,
+					headers: { "retry-after": "15" },
+				});
+			}
+			return new Response("0000", {
+				headers: { "content-type": "application/x-git-receive-pack-advertisement" },
+			});
+		},
+	});
+	stops.push(() => proxyUpstream.stop(true));
+	let started = relay();
+	let phase4 = started.openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: FULL_TOKEN, expiresAt: Date.now() + 3_600_000 }),
+		upstreamBase: `http://127.0.0.1:${proxyUpstream.port}`,
+	});
+	expect(useGitProxyPush(undefined)).toBe(false);
+	expect(useGitProxyPush(phase4)).toBe(false);
+
+	let unauthorizedCalls = 0;
+	let proxyRelayed = started.openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: "chopin_git_secret", expiresAt: Date.now() + 3_600_000 }),
+		authScheme: "bearer",
+		proxyPush: true,
+		onUnauthorized: () => {
+			unauthorizedCalls++;
+		},
+		upstreamBase: `http://127.0.0.1:${proxyUpstream.port}/git`,
+		redirectBase: "https://github.com",
+	});
+	expect(useGitProxyPush(proxyRelayed)).toBe(true);
+
+	let ok = await fetch(`${proxyRelayed.url}/info/refs?service=git-receive-pack`);
+	expect(ok.status).toBe(200);
+	expect(seenPaths[0]).toBe("/git/octo-org/score/info/refs?service=git-receive-pack");
+	expect(seenAuth[0]).toBe("Bearer chopin_git_secret");
+
+	// Sibling repository still redirects credential-free to github.com.
+	let sibling = await fetch(
+		`${proxyRelayed.baseUrl}/octo-org/other.git/info/refs?service=git-upload-pack`,
+		{
+			redirect: "manual",
+		},
+	);
+	expect(sibling.status).toBe(302);
+	expect(sibling.headers.get("location")).toBe(
+		"https://github.com/octo-org/other.git/info/refs?service=git-upload-pack",
+	);
+
+	// 401 from git proxy triggers onUnauthorized and answers 503 Retry-After: 1.
+	mode = "401";
+	let unauth = await fetch(`${proxyRelayed.url}/info/refs?service=git-receive-pack`);
+	expect(unauth.status).toBe(503);
+	expect(unauth.headers.get("retry-after")).toBe("1");
+	expect(unauthorizedCalls).toBe(1);
+
+	// 403 and 429 preserve the git proxy's own readable message.
+	mode = "403";
+	let spike = await fetch(`${proxyRelayed.url}/info/refs?service=git-receive-pack`);
+	expect(spike.status).toBe(403);
+	expect(await spike.text()).toContain("prototype run only reads");
+
+	mode = "429";
+	let limited = await fetch(`${proxyRelayed.url}/info/refs?service=git-receive-pack`);
+	expect(limited.status).toBe(429);
+	expect(limited.headers.get("retry-after")).toBe("15");
+	expect(await limited.text()).toContain("push rate limit");
 });
