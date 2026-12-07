@@ -453,7 +453,7 @@ function serverEnvironment(options: Options, port: number): Record<string, strin
 		AGENT: "off",
 		BACKGROUND_JOBS: "off",
 		HANDOVER: "wait",
-		HANDOVER_UNREADY_MS: "300",
+		HANDOVER_UNREADY_MS: "150",
 		JEV_API_KEY: "overlap-run-only",
 		APP_ORIGIN: `http://127.0.0.1:${options.port}`,
 		DATABASE_URL: options.database!,

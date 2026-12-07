@@ -119,6 +119,7 @@ import {
 	inTurn,
 	letIn,
 	prepareOpenedPlan,
+	presentAfterAccess,
 	readyPlan,
 	recoverAttachedPlan,
 	restoring,
@@ -2438,36 +2439,31 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 		}
 
 		case "plan:open": {
-			// Answered with the document once it is restored, ahead of its Chat, which is still read.
+			// Answered with the document once it is restored, ahead of its Chat and pictures.
 			let answered: Promise<void> | undefined;
-			let answeredPicturesKey: string | undefined;
+			let earlyPicturesKey: string | undefined;
+			let earlyPictures: ReturnType<typeof pictures> | undefined;
 			let here = () =>
 				!cutting && Rooms.get(room.id) === room && !room.closing && !deletingChannels.has(room.id)
 				&& !ws.data.closed && ws.data.room === room.id && room.members.get(ws.data.client) === ws;
 			try {
 				let opened = await plan(room, server, document => {
+					// Start reading pictures in parallel without delaying `plan:open`, which carries the
+					// document only; `present` runs below once access is applied, ahead of history frames.
 					let earlyWho = { logins: named(document), ids: builders(document) };
-					let earlyKey = `${room.id}\u0000${JSON.stringify(earlyWho)}`;
-					answered = answerOpen(document, ws, frame, here, async () => {
-						let people = await sharedRead(
-							greetingPictures,
-							earlyKey,
-							() => pictures(storage.users, earlyWho),
-						).then(
-							found => {
-								answeredPicturesKey = earlyKey;
-								return found;
-							},
-							err => {
-								console.error(
-									"chopin: could not read the pictures of a document's people -",
-									err,
-								);
-								return [];
-							},
+					earlyPicturesKey = `${room.id}\u0000${JSON.stringify(earlyWho)}`;
+					earlyPictures = sharedRead(
+						greetingPictures,
+						earlyPicturesKey,
+						() => pictures(storage.users, earlyWho),
+					).catch(err => {
+						console.error(
+							"chopin: could not read the pictures of a document's people -",
+							err,
 						);
-						if (here()) present(ws, people);
+						return [];
 					});
+					answered = answerOpen(document, ws, frame, here);
 				});
 				await answered;
 				// The pictures are read beside the channel, and shared with the sockets of this document
@@ -2475,8 +2471,8 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				// channel is this socket's own read, its access applied as soon as it comes.
 				let who = { logins: named(opened), ids: builders(opened) };
 				let key = `${room.id}\u0000${JSON.stringify(who)}`;
-				let reading = answered && key === answeredPicturesKey
-					? undefined
+				let reading = earlyPictures && key === earlyPicturesKey
+					? earlyPictures
 					: sharedRead(
 						greetingPictures,
 						key,
@@ -2490,11 +2486,13 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				announceAlone(room);
 				implementations?.track(room.id);
 				let parent = room.parentChannelId;
-				// Who the document names but the room does not hold, ahead of the frames that name them.
-				let people = reading ? await reading : [];
-				if (people.length && !ws.data.closed && room.members.get(ws.data.client) === ws) {
-					present(ws, people);
-				}
+				// Who the document names but the room does not hold, ahead of the frames that name them,
+				// only while the socket is still here and after its access has been applied.
+				await presentAfterAccess(
+					reading,
+					() => here() && room.plan === opened,
+					people => present(ws, people),
+				);
 				let greeted = await greetJoinedPlan(
 					opened,
 					ws,

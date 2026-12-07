@@ -2,8 +2,8 @@
  * A proxy that does what a deploy needs of one, small enough to run inside a test: it sends each
  * request to the first upstream whose readiness check passes, holds a request while none does,
  * and tries a refused connection again, as `deploy/overlap/Caddyfile` (docs/zero-downtime-deploys.md)
- * asks of Caddy: active health checks of `/api/health/ready` every 250 ms, a request held for up
- * to 5 s, a retry every 100 ms, and a WebSocket kept until one side closes it. It speaks to the
+ * asks of Caddy: active health checks of `/api/health/ready` every 100 ms, a request held for up
+ * to 5 s, a retry every 25 ms, and a WebSocket kept until one side closes it. It speaks to the
  * connections only as far as the first request line and header block: each plain request gets
  * `Connection: close`, so a connection carries one request, which is what lets it be held and
  * sent to whichever upstream is ready when its turn comes.
@@ -84,7 +84,7 @@ export async function startHoldingProxy(
 	upstreams: Record<Slot, number>,
 	options: ProxyOptions = {},
 ): Promise<HoldingProxy> {
-	let { healthMs = 250, tryMs = 5_000, retryMs = 100, healthTimeoutMs = 1_000 } = options;
+	let { healthMs = 100, tryMs = 5_000, retryMs = 25, healthTimeoutMs = 1_000 } = options;
 	let state: Record<Slot, boolean> = { a: false, b: false };
 	let served: Served[] = [];
 	let sockets = new Set<Socket>();

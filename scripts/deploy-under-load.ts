@@ -73,7 +73,7 @@ const USAGE = `usage:
 options: --proxy <caddy|holding, caddy> --port <proxy port, 8810> --documents <3> --editors <6, at least
   the documents> --hand-overs <3> --mcp-clients <2> --held <documents with a turn running at each
   signal, 3> --type-ms <250> --request-ms <1500> --turn-ms <300> --turn-wait-ms <10000>
-  --unready-ms <300> --planner-window-ms <10000> --warm-ms <1500> --settle-ms <2000>
+  --unready-ms <150> --planner-window-ms <10000> --warm-ms <1500> --settle-ms <2000>
   --between-ms <3000> --restart-jitter-ms <as the restart notice says, as a tab does> --max-gap-ms <${BUDGET_MS}> --report <.scratch/deploy-under-load.json>
   --skip-build --keep-database`;
 
@@ -96,7 +96,7 @@ export function parseArguments(argv: string[], env: Record<string, string | unde
 			"request-ms": { type: "string", default: "1500" },
 			"turn-ms": { type: "string", default: "300" },
 			"turn-wait-ms": { type: "string", default: "10000" },
-			"unready-ms": { type: "string", default: "300" },
+			"unready-ms": { type: "string", default: "150" },
 			"planner-window-ms": { type: "string", default: "10000" },
 			"warm-ms": { type: "string", default: "1500" },
 			"settle-ms": { type: "string", default: "2000" },

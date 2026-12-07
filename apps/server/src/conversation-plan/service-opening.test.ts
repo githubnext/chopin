@@ -23,6 +23,7 @@ import {
 	INTAKE_FRAMES,
 	inTurn,
 	letIn,
+	presentAfterAccess,
 	publishOpenedPlan,
 	readyPlan,
 	recoverOpenedPlan,
@@ -486,4 +487,57 @@ describe("conversation-plan open and join ordering", () => {
 			await Service.close(context.plan);
 		});
 	}
+
+	test("answers plan:open while pictures are held, then sends present only after access while here(), and tolerates picture failures", async () => {
+		let context = await openPlan("# Pictures\n\nBody.\n");
+		try {
+			let opener = socket();
+			let holdPictures = Promise.withResolvers<Array<{ login: string; avatarUrl: string }>>();
+			let order: string[] = [];
+
+			// 1. plan:open answers immediately without waiting on the held pictures read.
+			await answerOpen(
+				context.plan,
+				opener.ws,
+				{ kind: "plan:open", ts: 0, rid: "open-pic-1" },
+				() => true,
+			);
+			expect(opener.frames.map(frame => frame.kind)).toEqual(["plan:open"]);
+
+			// 2. Access is applied, then present runs ahead of history frames when pictures resolve.
+			order.push("access-applied");
+			let presenting = presentAfterAccess(
+				holdPictures.promise,
+				() => true,
+				people => {
+					order.push(`present:${people.map(p => p.login).join(",")}`);
+				},
+			);
+			holdPictures.resolve([{ login: "ana", avatarUrl: "https://example.test/ana.png" }]);
+			await presenting;
+			expect(order).toEqual(["access-applied", "present:ana"]);
+
+			// 3. A failed pictures read never fails or delays the open.
+			let failed = Promise.reject(new Error("users store unavailable"));
+			let sentOnFailure = 0;
+			await presentAfterAccess(failed, () => true, () => {
+				sentOnFailure++;
+			});
+			expect(sentOnFailure).toBe(0);
+
+			// 4. A socket no longer here() (closed or cutting) when pictures resolve gets nothing.
+			let late = Promise.withResolvers<Array<{ login: string; avatarUrl: string }>>();
+			let stillHere = true;
+			let sentWhenGone = 0;
+			let latePresent = presentAfterAccess(late.promise, () => stillHere, () => {
+				sentWhenGone++;
+			});
+			stillHere = false;
+			late.resolve([{ login: "ben", avatarUrl: "https://example.test/ben.png" }]);
+			await latePresent;
+			expect(sentWhenGone).toBe(0);
+		} finally {
+			await Service.close(context.plan);
+		}
+	});
 });

@@ -293,7 +293,7 @@ function handover(): Handover {
 	return {
 		wait: mode === "wait",
 		turnWaitMs: duration("HANDOVER_TURN_WAIT_MS", 10_000, 600_000),
-		unreadyMs: duration("HANDOVER_UNREADY_MS", 300, 60_000),
+		unreadyMs: duration("HANDOVER_UNREADY_MS", 150, 60_000),
 		requestWaitMs: duration("HANDOVER_REQUEST_WAIT_MS", 1_000, 60_000),
 		plannerWindowMs: duration("HANDOVER_PLANNER_WINDOW_MS", 10_000, 600_000),
 		holdMs: duration("HANDOVER_HOLD_MS", 20_000, 120_000),

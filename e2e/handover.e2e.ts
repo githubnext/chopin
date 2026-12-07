@@ -113,7 +113,7 @@ const ENV = {
 	DEV_QUESTIONS: "",
 	DEV_COMMENTS: "",
 	HANDOVER: "wait",
-	HANDOVER_UNREADY_MS: "300",
+	HANDOVER_UNREADY_MS: "150",
 	HANDOVER_PLANNER_WINDOW_MS: String(WINDOW_MS),
 	// Time enough for a test to send what it sends during the wait, however slow the machine.
 	HANDOVER_TURN_WAIT_MS: "30000",

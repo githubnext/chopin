@@ -201,20 +201,20 @@ export async function recoverOpenedPlan<P>(
 }
 
 /**
- * Answer an opener with the document as soon as it is restored, while its Chat is still read
- * (`Service.open`), after `present` (who the document names): the rest of the greeting follows once
- * it is open (`greetJoinedPlan`). The answer is awaited only once the plan is open, so an opener that
- * leaves before then has its refusal given there, not left unhandled, which would stop the server.
+ * Answer an opener with the document as soon as it is restored, while its Chat and people's
+ * pictures are still read (`Service.open`). The answer is awaited only once the plan is open, so an
+ * opener that leaves before then has its refusal given there, not left unhandled, which would stop
+ * the server.
  */
 export function answerOpen(
 	restored: Service.Plan,
 	ws: Socket,
 	frame: Request<Wire.Open.Ask>,
 	current: () => boolean,
-	present: () => Promise<void>,
+	present?: () => Promise<void>,
 ): Promise<void> {
 	let answer = (async () => {
-		await present();
+		if (present) await present();
 		await Service.exclusive(restored, async () => {
 			// A document whose open failed meanwhile is closed, and nothing of it is sent.
 			if (!current() || restored.persistence.closing) throw new Error("document is unavailable");
@@ -223,6 +223,19 @@ export function answerOpen(
 	})();
 	answer.catch(() => {});
 	return answer;
+}
+
+/**
+ * Send people's pictures ahead of the history frames that name them, once access has been applied
+ * and only while the socket is still here. A failed read never fails or delays the open.
+ */
+export async function presentAfterAccess<P>(
+	reading: Promise<readonly P[]>,
+	current: () => boolean,
+	send: (people: readonly P[]) => void,
+): Promise<void> {
+	let people = await reading.catch(() => [] as readonly P[]);
+	if (people.length && current()) send(people);
 }
 
 /**
