@@ -7,10 +7,11 @@
  * that changed or moved, and sets `channel_state.threads_revision` to the revision they and the two
  * counters are true at. A commit of anchors (`CommitChannel.anchors`) writes the threads it names
  * and the counters, and moves that revision with the document's, only where they were true at the
- * revision before it. The sidecar itself keeps every thread as an earlier release reads it: such a
- * release, which knows nothing of the rows, reads its threads' content as last written whole, their
- * passages and the counters as of then, and moves the document's revision past the rows', so a later
- * load reads the sidecar's own again.
+ * revision before it. Where the rows hold a sidecar's threads, the sidecar keeps none of its own: it
+ * is stored with an empty list for them, last of its fields (`threadless`), so a release with 117
+ * reads every thread from the rows, and rolling back past 117 puts them back in its place
+ * (`docs/storage.md`). A sidecar whose threads the rows can't hold keeps them itself. A document an
+ * earlier release saved keeps its threads in its sidecar, its rows behind, until its next save here.
  *
  * A record is text, as the sidecar is kept: a `jsonb` object refuses a NUL or a lone surrogate.
  */
@@ -55,6 +56,17 @@ export function threadRows(sidecar: unknown): ThreadRows | undefined {
 	}
 	if (new Set(rows.map(item => item.id)).size !== rows.length) return undefined;
 	return { rows, revision: revision as number, documentSeq: documentSeq as number };
+}
+
+/**
+ * The sidecar as `channel_state` keeps it where the rows hold its threads (`threads`): with none of
+ * its own, an empty list last of its fields (`"threads":[]}` ends it), which rolling back past 117
+ * replaces with the rows. As given where they don't.
+ */
+export function threadless(sidecar: JsonValue, threads: ThreadRows | undefined): JsonValue {
+	if (!threads) return sidecar;
+	let { threads: _threads, ...rest } = sidecar as Record<string, JsonValue>;
+	return { ...rest, threads: [] };
 }
 
 /**

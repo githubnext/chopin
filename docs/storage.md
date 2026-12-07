@@ -96,7 +96,7 @@ Keep these additional schema details in mind:
 
 - **Pool runner columns on `machines`:** Migrations `064`, `066`, `068`, `069`, `070`, `071`, `074`, and `076` track pool kind, capabilities, attestation resource ID, drain state, token rotation, one-pool cleanup (`071` dropped `machine_choices`, `machine_favorites`, and `machines.shared`), runner lease, spend, and save state (`074`), and revocation of legacy user machines (`076_person_machines_revoked`). Migration `080` adds the paired VM's UUID, its image helper's public key, and `superseded_resource_id`, the resource ID a revoked machine gave up to a new VM at that resource.
 - **Inbox and Chat performance:** JavaScript code maintains `channel_state.unanswered_decisions`, `open_cards` (`058`), and `decision_history` (`061`), sanitizing NULs and lone surrogates for `JSONB`, so the Decisions inbox never reads sidecars. `chat_entries` (`062`) updates only changed transcript rows and stores `sidecar_core` without the transcript. A document edit's commit keeps the Chat storage holds (`transcriptKept`): only Chat's own saves change what Chat holds. Where the rows are current, the commit writes the rest of the sidecar alone and moves `transcript_revision` on. Where they are behind (for example, a document no save has written since migration `062`), it writes them from the Chat already saved, unchanged. A transcript the rows can't hold stays in the sidecar. To roll back past migration `062`, see [Rolling back past migration 062](#rolling-back-past-migration-062).
-- **Typing:** Each comment thread is also a row of `channel_threads` (`117`), and `channel_state` keeps the sidecar's `revision` and `documentSeq` (`plan_revision`, `document_seq`) beside `threads_revision`, the revision they're true at. Every save of a whole sidecar writes the threads that changed or moved, and both values. A typing batch that changes only where some threads sit and those two values commits them alone (`CommitChannel.anchors`), and the rest of the sidecar is left as last saved. Storage refuses that commit, writing nothing, unless the rows are true at the revision before it. A load reads the rows and the two values where they're true at the document's revision, and the sidecar's own copies otherwise.
+- **Typing:** Each comment thread is a row of `channel_threads` (`117`), and `channel_state` keeps the sidecar's `revision` and `documentSeq` (`plan_revision`, `document_seq`) beside `threads_revision`, the revision they're true at. Every save of a whole sidecar writes the threads that changed or moved, and both values. The stored sidecar keeps none of the threads the rows hold: its `threads` is an empty list, its last field. A sidecar whose threads the rows can't hold (one without an id, or two with one id) keeps them itself. A typing batch that changes only where some threads sit and those two values commits them alone (`CommitChannel.anchors`), and the rest of the sidecar is left as last saved. Storage refuses that commit, writing nothing, unless the rows are true at the revision before it. A load reads the rows and the two values where they're true at the document's revision, and the sidecar's own copies otherwise.
 - **Hierarchy and resets:** `channels.parent_channel_id` enforces one-level, same-repository nesting; `channels.archive_generation` fences AI launches on archive; `channels.planner_reset_at` (`052`) discards stale Planner workspaces; `channels.os_fixed` (`077`) marks a document whose runner OS can no longer change.
 - **Image thumbnails:** Originals store once and resize on demand in memory (`?w=WIDTH`, widths `64`–`1024`; animated GIFs remain untouched).
 - **AI connections (`126`):** Each `ai_credentials` row carries the account id a launch's grants name it by (`account`), bound to the row's person, provider and sealed values by an HMAC under a key derived from `SESSION_ENCRYPTION_KEY` (`account_mac`). Where the binding doesn't verify, as on a row written before `126`, the account id comes from the sealed bytes, as before. A trigger gives `lineage` a new value on every write that changes the sealed values, except a move to another credential form, so a renewal stores its tokens only over the row it read, and a move in between doesn't stop it.
@@ -174,9 +174,48 @@ Checkpoints need no changes, and upgrading again later re-applies migration `062
 
 ## Rolling back past migration 117
 
-Migration `117_channel_threads` only adds a table and columns. Typing moves threads in their rows and leaves the sidecar's own copy of where they sit, and of the document's `revision` and `documentSeq`, as of the last whole save. A whole save happens on every Chat save, comment, and Planner change, and a server that stops cleanly saves every open document whole. Every thread's content (its notes, status, and who resolved it) is always in the sidecar.
+Migration `117_channel_threads` only adds a table and columns. A document's comment threads are kept in their rows, and its sidecar keeps none of them: the sidecar's `threads` is an empty list, its last field. Typing moves threads in their rows and leaves the sidecar's `revision` and `documentSeq` as of the last whole save. A whole save happens on every Chat save, comment, and Planner change, and a server that stops cleanly saves every open document whole.
 
-A release without 117's code opens every document from its sidecar. It reads thread positions as of the last whole save, and re-anchors threads as it opens. After a crash, the sidecar's `revision` can be behind what agents already read: that release would count up from it and could hand out a revision number again for other content. Before such a release starts, stop every Chopin server and run this transaction. For each document a release with 117 saved, it sets the sidecar's `revision` one past the newer of its own and the one beside the rows, so an agent holding either re-reads the document. It also sets the sidecar's `documentSeq` to the newer of the two, and marks the rows behind it, so a later release reads the sidecar as raised even if no release saves the document in between:
+Rolling back to a release whose own code includes migration `117` needs nothing: it reads every thread from its row. A release that only carries the migration file, as a fallback built from an older release does, reads threads from the sidecar: run the first transaction below before it starts.
+
+A release without 117's code opens every document from its sidecar. Before such a release starts, stop every Chopin server and run these transactions in order.
+
+First, put every document's threads back in its sidecar from its rows, where the rows are true at the document's revision. It replaces the empty list that ends the sidecar, and the copy of the sidecar beside its Chat's rows (`sidecar_core`), with the rows in order, as text, so a thread that a `jsonb` value can't hold is put back as written:
+
+```sql
+BEGIN;
+LOCK TABLE channel_state IN ACCESS EXCLUSIVE MODE;
+WITH held AS (
+	SELECT
+		channel_state.channel_id,
+		'"threads":' || coalesce((
+			SELECT '[' || string_agg(record, ',' ORDER BY ord) || ']'
+			FROM channel_threads
+			WHERE channel_threads.channel_id = channel_state.channel_id
+		), '[]') || '}' AS threads
+	FROM channel_state
+	JOIN channels ON channels.id = channel_state.channel_id
+	WHERE channel_state.threads_revision = channels.revision
+)
+UPDATE channel_state
+SET
+	sidecar = CASE
+		WHEN jsonb_typeof(sidecar) = 'string' AND right(sidecar #>> '{}', 14) = ',"threads":[]}'
+		THEN to_jsonb(left(sidecar #>> '{}', -13) || held.threads)
+		ELSE sidecar
+	END,
+	sidecar_core = CASE
+		WHEN jsonb_typeof(sidecar_core) = 'string'
+			AND right(sidecar_core #>> '{}', 14) = ',"threads":[]}'
+		THEN to_jsonb(left(sidecar_core #>> '{}', -13) || held.threads)
+		ELSE sidecar_core
+	END
+FROM held
+WHERE channel_state.channel_id = held.channel_id;
+COMMIT;
+```
+
+Then raise revisions. A release without 117's code reads thread positions as of the last whole save, and re-anchors threads as it opens. After a crash, the sidecar's `revision` can be behind what agents already read: that release would count up from it and could hand out a revision number again for other content. For each document a release with 117 saved, this transaction sets the sidecar's `revision` one past the newer of its own and the one beside the rows, so an agent holding either re-reads the document. It also sets the sidecar's `documentSeq` to the newer of the two, and marks the rows behind it, so a later release reads the sidecar as raised even if no release saves the document in between:
 
 ```sql
 BEGIN;

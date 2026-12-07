@@ -72,7 +72,8 @@ import { SIGN_OUT_PENDING } from "../sign-out-pending";
 import type { TransactionSQL } from "bun";
 import type { OpenCard } from "../../questions/open-cards";
 import type { TranscriptRows } from "./chat-entries";
-import { readThreads, threadRows, writeAnchors, writeThreads } from "./thread-rows";
+import { readThreads, threadless, threadRows, writeAnchors, writeThreads } from "./thread-rows";
+import type { ThreadRows } from "./thread-rows";
 import type { HistoryRows } from "./decision-history";
 import type {
 	AgentState,
@@ -289,6 +290,9 @@ function validJson(value: unknown): value is JsonValue {
  * transaction holds the writer's lock and the channel's row.
  */
 type SidecarWrite = {
+	/** The sidecar's threads, where the rows hold them, and the sidecar as stored (`threadless`). */
+	threads: ThreadRows | undefined;
+	sidecar: JsonValue;
 	transcript: TranscriptRows | undefined;
 	/**
 	 * The sidecar less its transcript, for a commit whose transcript storage holds
@@ -302,12 +306,16 @@ type SidecarWrite = {
 };
 
 function sidecarWrite(sidecar: JsonValue, openCards?: OpenCard[], kept = false): SidecarWrite {
-	let core = kept ? transcriptCore(sidecar) : undefined;
-	let transcript = core === undefined ? transcriptRows(sidecar) : undefined;
+	let threads = threadRows(sidecar);
+	let stored = threadless(sidecar, threads);
+	let core = kept ? transcriptCore(stored) : undefined;
+	let transcript = core === undefined ? transcriptRows(stored) : undefined;
 	return {
+		threads,
+		sidecar: stored,
 		transcript,
 		...(core !== undefined ? { kept: core } : {}),
-		stored: core ?? storedSidecar(sidecar, transcript),
+		stored: core ?? storedSidecar(stored, transcript),
 		unanswered: sidecarUnansweredDecisions(sidecar),
 		cards: JSON.stringify(openCards ?? sidecarOpenCards(sidecar)),
 		history: historyRows(sidecar),
@@ -3253,11 +3261,11 @@ export class PostgresStorage implements StorageAdapter {
 					&& integer(rows.revision, "transcript revision") === current;
 				let transcript = written.kept === undefined || kept
 					? written.transcript
-					: transcriptRows(input.sidecar);
+					: transcriptRows(written.sidecar);
 				// Worked out before the lock, but for a kept Chat whose rows are behind.
 				let stored = written.kept === undefined || kept
 					? written.stored
-					: storedSidecar(input.sidecar, transcript);
+					: storedSidecar(written.sidecar, transcript);
 				await transaction`
 					UPDATE channel_state
 					SET
@@ -3276,7 +3284,7 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE channel_id = ${input.channelId}
 					`;
 				} else await writeTranscript(transaction, input.channelId, transcript, revision);
-				threads = threadRows(input.sidecar);
+				threads = written.threads;
 				await writeThreads(transaction, input.channelId, threads, revision);
 			} else {
 				// Typing moves some threads and the counters: written where the rows were true, before
@@ -3585,7 +3593,7 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 				await writeHistory(transaction, input.channelId, written.history);
 				await writeTranscript(transaction, input.channelId, written.transcript, revision);
-				let threads = threadRows(input.sidecar);
+				let threads = written.threads;
 				await writeThreads(transaction, input.channelId, threads, revision);
 				await transaction`
 					INSERT INTO channel_snapshots (
