@@ -8165,15 +8165,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// A revision a wait or a build carries is under way; one asked for before that none carries
 			// now, as its repository couldn't be read, is asked for again after the hour's wait.
 			if (baseBuilds.carries(key, wanted.revision)) continue;
-			let again = wantedSeen.get(text) === wanted.revision;
-			wantedSeen.set(text, wanted.revision);
-			// A build at this very revision already left no base, on a writer that stopped before storage
-			// stopped wanting it: it waits out the rest of the hour, as one asked for again here does.
+			// A build at this very revision may already have left no base, on a writer that stopped
+			// before storage stopped wanting it: it waits out the rest of the hour, as one asked for again
+			// here does.
 			let ended = await auth.storage.machines.baseRetryLeft(key, BASE_RETRY_MS, now);
+			// Decided after the read: a push and a sweep may both be here for the same revision.
+			if (baseBuilds.carries(key, wanted.revision)) continue;
+			let again = wantedSeen.get(text) === wanted.revision;
 			if (ended?.wantedRevision === wanted.revision) {
 				baseBuilds.leftNoBase(key, ended.leftMs);
 				again = true;
 			}
+			wantedSeen.set(text, wanted.revision);
 			baseBuilds.rebuild(
 				key,
 				{ owner: wanted.repositoryOwner, name: wanted.repositoryName },
