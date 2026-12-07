@@ -30,7 +30,7 @@ The proxy holds the git audience's public keys and the installation tokens it fe
 
 ## Before you begin
 
-- Chopin's server runs with the GitHub App's key (`GITHUB_APP_ID` and one of `GITHUB_APP_KEY_VAULT_KEY`, `GITHUB_APP_PRIVATE_KEY_FILE` or `GITHUB_APP_PRIVATE_KEY`), with which its signer mints the proxy's installation tokens.
+- Chopin's server runs with durable machine storage (`STORAGE_DRIVER=postgres`, where machines hold their own GitHub authorization) and the GitHub App's key (`GITHUB_APP_ID` and one of `GITHUB_APP_KEY_VAULT_KEY`, `GITHUB_APP_PRIVATE_KEY_FILE` or `GITHUB_APP_PRIVATE_KEY`), with which its signer mints the proxy's installation tokens.
 - Your reverse proxy can send `/git/` paths to a different upstream from the rest of `APP_ORIGIN`.
 - `openssl` is installed, or you have another way to generate 32 random bytes.
 
@@ -103,7 +103,7 @@ The proxy holds the git audience's public keys and the installation tokens it fe
    GIT_PROXY_PUSH=on
    ```
 
-   The server's startup log says `git proxy pushes: on`, and `GET /api/connector/version` includes `"gitPush": true` (unless `GIT_RELAY=off`, which drops `gitPush` along with `gitRelay`). New declaring launches then route fetches, pushes, and LFS downloads through `/git/OWNER/REPO` with an exchanged `APP_ORIGIN/git` token instead of holding a full GitHub App token on the VM.
+   The server's startup log says `git proxy pushes: on`, and `GET /api/connector/version` includes `"gitPush": true` when durable machines are configured and `GIT_RELAY` isn't `off` (which drops `gitPush` along with `gitRelay`). New declaring launches then route fetches, pushes, and LFS downloads through `/git/OWNER/REPO` with an exchanged `APP_ORIGIN/git` token instead of holding a full GitHub App token on the VM.
 
    Don't set `GIT_PROXY_PUSH=on` while an older fetch-only proxy still serves `/git/`: declaring launches switch to the proxy and fail closed on pushes (`403` from the old proxy). To roll back, reverse the order: set `GIT_PROXY_PUSH=off` (or unset it; `GIT_RELAY=off` also drops `gitPush` with the relay) on Chopin's server and restart it first, wait for active launches to finish, and only then roll back or stop the push-capable proxy.
 
