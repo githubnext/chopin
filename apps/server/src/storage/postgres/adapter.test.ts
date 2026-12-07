@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { type AddressInfo, connect, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 
@@ -21,34 +21,41 @@ import { sidecarOpenCards } from "../../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { UNANSWERED_SIDECARS } from "../../questions/unanswered.test-fixtures";
 
+const shared = process.env.TEST_DATABASE_URL;
+/** The database the tests use: once they start, one of this run's own on TEST_DATABASE_URL's server. */
+let url = shared ?? "";
+
 /**
- * A database of this run's own on TEST_DATABASE_URL's server, dropped once the file is done. A database runs share
- * keeps what earlier runs and other files left in it, such as a pool size an operator set or a machine's token, and
- * these tests read the database as a fresh one, as CI gives them.
+ * A database runs share keeps what earlier runs and other files left in it, such as a pool size an operator set or a
+ * machine's token, and these tests read the database as a fresh one, as CI gives them. So once any of them is to run,
+ * the file creates a database of its own, and drops it once they're done. A run that selects none of them touches
+ * PostgreSQL not at all.
  */
-async function runDatabase(shared: string): Promise<string> {
-	let name = `adapter_run_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
-	let admin = new SQL(shared);
-	try {
-		await admin.unsafe(`CREATE DATABASE ${name}`);
-	} finally {
-		await admin.close();
-	}
-	afterAll(async () => {
-		let dropping = new SQL(shared);
+if (shared) {
+	let created: string | undefined;
+	beforeAll(async () => {
+		let name = `adapter_run_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+		let admin = new SQL(shared);
 		try {
-			await dropping.unsafe(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+			await admin.unsafe(`CREATE DATABASE ${name}`);
 		} finally {
-			await dropping.close();
+			await admin.close();
+		}
+		created = name;
+		let own = new URL(shared);
+		own.pathname = `/${name}`;
+		url = own.toString();
+	});
+	afterAll(async () => {
+		if (!created) return;
+		let admin = new SQL(shared);
+		try {
+			await admin.unsafe(`DROP DATABASE IF EXISTS ${created} WITH (FORCE)`);
+		} finally {
+			await admin.close();
 		}
 	});
-	let own = new URL(shared);
-	own.pathname = `/${name}`;
-	return own.toString();
 }
-
-let shared = process.env.TEST_DATABASE_URL;
-let url = shared ? await runDatabase(shared) : undefined;
 
 function digest(source: string): string {
 	return new Bun.CryptoHasher("sha256").update(source).digest("hex");
@@ -172,7 +179,7 @@ function card(id: string, status: string) {
 	};
 }
 
-if (url) {
+if (shared) {
 	storageContract("postgres", () => new PostgresStorage(url));
 	it("writes no Chat row for a commit that keeps the Chat storage holds, and keeps the rows true", async () => {
 		let storage = new PostgresStorage(url);
