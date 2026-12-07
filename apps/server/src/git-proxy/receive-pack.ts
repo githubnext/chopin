@@ -6,6 +6,7 @@
  * `document_refs` strictly from GitHub's confirmed `report-status`, and cleans up staging refs.
  */
 
+import { TwoClockMoment } from "../two-clocks";
 import { type AccessContext, type GitAccessCheck, isPlainBranchName } from "./access";
 import type { ProxyInstallationTokens } from "./installation-tokens";
 import { readCapped } from "./internal";
@@ -67,6 +68,7 @@ export type ReceivePackDeps = {
 	upstreamHeadersMs?: number;
 	upstreamTotalMs?: number;
 	now?: () => number;
+	monotonic?: () => number;
 	log?: (line: string) => void;
 };
 
@@ -77,8 +79,8 @@ type HeldCommand = {
 	operation: PushRefOperation;
 	epoch?: number;
 	operationToken: string;
-	/** Conservative local lower bound on when this ref's server hold expires (`now()` before take/renew + holdTtlMs). */
-	holdExpiresAt: number;
+	/** Conservative two-clock moment captured before take/renew so neither wall rollback nor suspend stretches holds. */
+	holdAcquiredAt: TwoClockMoment;
 	settled: boolean;
 	holdLost: boolean;
 	reservation?: BranchReservation;
@@ -181,6 +183,8 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 	let headersMs = deps.upstreamHeadersMs ?? UPSTREAM_HEADERS_MS;
 	let totalMs = deps.upstreamTotalMs ?? UPSTREAM_TOTAL_MS;
 	let now = deps.now ?? Date.now;
+	let monotonic = deps.monotonic ?? (() => performance.now());
+	let moment = () => new TwoClockMoment(now, monotonic);
 	let log = deps.log ?? console.info;
 
 	async function resolveRepo(
@@ -392,7 +396,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 
 		const renewOne = async (h: HeldCommand) => {
 			if (h.settled || h.holdLost) return;
-			let startedAt = now();
+			let startedAt = moment();
 			try {
 				let renewed = await deps.refs.renew({
 					token,
@@ -408,7 +412,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				if (h.settled) return;
 				if (renewed.renewed) {
 					h.operationToken = renewed.operationToken;
-					h.holdExpiresAt = startedAt + holdTtlMs;
+					h.holdAcquiredAt = startedAt;
 				} else {
 					h.holdLost = true;
 				}
@@ -540,7 +544,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 			// Acquire holds in sorted ref order (deadlock-free) + M6 post-take recheck.
 			candidates.sort((a, b) => (a.cmd.ref < b.cmd.ref ? -1 : a.cmd.ref > b.cmd.ref ? 1 : 0));
 			for (let cand of candidates) {
-				let takeStartedAt = now();
+				let takeStartedAt = moment();
 				let takeRes = await deps.refs.take({
 					token,
 					repositoryId: context.repository.id,
@@ -563,7 +567,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				let entry: HeldCommand = {
 					...cand,
 					operationToken: takeRes.operationToken,
-					holdExpiresAt: takeStartedAt + holdTtlMs,
+					holdAcquiredAt: takeStartedAt,
 					settled: false,
 					holdLost: false,
 				};
@@ -831,14 +835,14 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				);
 				if (batch.length === 0) continue;
 
-				let checkStartedAt = now();
+				let checkStartedAt = moment();
 				let currentDefaultBranch: string;
 				let casProtectedChecked: HeldCommand[] = [];
 				try {
 					currentDefaultBranch = await readDefaultBranch();
 					for (let h of batch) {
 						if (h.settled) continue;
-						if (now() - checkStartedAt > maxCheckWindowMs) {
+						if (checkStartedAt.left(maxCheckWindowMs) < 0) {
 							await releaseHold(h);
 							results[h.index] = {
 								ref: h.cmd.ref,
@@ -893,10 +897,9 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				}
 
 				// Final synchronous freshness gate right before dispatch: reject stale protection checks
-				// and any hold whose remaining lifetime dropped below minHoldRemainingMs while later checks
-				// or renewals ran.
-				let dispatchAt = now();
-				if (dispatchAt - checkStartedAt > maxCheckWindowMs) {
+				// and any hold whose remaining lifetime (on either wall or monotonic clock) dropped below
+				// minHoldRemainingMs while later checks or renewals ran.
+				if (checkStartedAt.left(maxCheckWindowMs) < 0) {
 					for (let h of casProtectedChecked) {
 						if (h.settled) continue;
 						await releaseHold(h);
@@ -913,7 +916,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				let expiredHolds: HeldCommand[] = [];
 				for (let h of casProtectedChecked) {
 					if (h.settled) continue;
-					if (h.holdLost || h.holdExpiresAt - dispatchAt < minHoldRemainingMs) {
+					if (h.holdLost || h.holdAcquiredAt.left(holdTtlMs) < minHoldRemainingMs) {
 						h.holdLost = true;
 						h.settled = true;
 						h.reservation?.release();
@@ -1156,7 +1159,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				let h = patchGroup[p]!;
 				if (h.settled) continue;
 
-				let patchCheckStartedAt = now();
+				let patchCheckStartedAt = moment();
 				let patchDefaultBranch: string;
 				let patchProtection: Awaited<ReturnType<typeof isBranchProtected>>;
 				try {
@@ -1199,8 +1202,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 					}
 					break;
 				}
-				let patchDispatchAt = now();
-				if (patchDispatchAt - patchCheckStartedAt > maxCheckWindowMs) {
+				if (patchCheckStartedAt.left(maxCheckWindowMs) < 0) {
 					await releaseHold(h);
 					results[h.index] = {
 						ref: h.cmd.ref,
@@ -1209,7 +1211,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 					};
 					continue;
 				}
-				if (h.holdLost || h.holdExpiresAt - patchDispatchAt < minHoldRemainingMs) {
+				if (h.holdLost || h.holdAcquiredAt.left(holdTtlMs) < minHoldRemainingMs) {
 					h.holdLost = true;
 					await releaseHold(h);
 					results[h.index] = {
