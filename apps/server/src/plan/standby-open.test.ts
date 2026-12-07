@@ -756,4 +756,55 @@ describe("standby pre-read and takeover catch-up", () => {
 			cloneBadEpoch?.doc.destroy();
 		}
 	});
+
+	it("retries prepareStandby once when transcriptEntries misses a concurrent revision bump, without retrying archived skips", async () => {
+		let context = await openPlan("# Plan\n\nTyped.\n", { transcript: notes(2) });
+		await editAndCommit(context.plan, "# Plan\n\nTyped more.\n");
+		await Service.settle(context.plan);
+		await Service.close(context.plan);
+
+		let origEntries = context.storage.collaboration.transcriptEntries!.bind(
+			context.storage.collaboration,
+		);
+		let loadCalls = 0;
+		let entryCalls = 0;
+		let origLoad = context.storage.collaboration.load.bind(context.storage.collaboration);
+		let loadSpy = spyOn(context.storage.collaboration, "load").mockImplementation(
+			async (...args) => {
+				loadCalls++;
+				return origLoad(...args);
+			},
+		);
+		let entriesSpy = spyOn(context.storage.collaboration, "transcriptEntries").mockImplementation(
+			async (id, revision) => {
+				entryCalls++;
+				// First call simulates the active writer bumping channels.revision mid-read.
+				if (entryCalls === 1) return undefined;
+				return origEntries(id, revision);
+			},
+		);
+		let preRead: Service.StandbyPreRead | undefined;
+		try {
+			preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+			expect(preRead).toBeDefined();
+			expect(loadCalls).toBe(2);
+			expect(entryCalls).toBe(2);
+
+			// Archived documents still return undefined immediately on the first read (no retry).
+			await context.storage.channels.archive({
+				id: context.channel.id,
+				now: context.now,
+				lease: context.lease,
+			});
+			loadCalls = 0;
+			expect(
+				await Service.prepareStandby(context.channel.id, context.storage, context.now),
+			).toBeUndefined();
+			expect(loadCalls).toBe(1);
+		} finally {
+			if (preRead) Service.destroyStandby(preRead);
+			loadSpy.mockRestore();
+			entriesSpy.mockRestore();
+		}
+	});
 });
