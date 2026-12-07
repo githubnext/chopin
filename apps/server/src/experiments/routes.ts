@@ -4305,11 +4305,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolRecovery ??= (async () => {
 			// This process's start on storage's clock, which Planner credentials are stamped by: one an
 			// earlier process just handed out is never taken for this one's when the two clocks differ.
-			// The time since it is taken before storage is asked, so the start found is never earlier than
-			// the true one, and one handed out around then counts as the earlier's, as below.
+			// The time since it is taken before storage is asked, and storage's clock reads whole
+			// milliseconds, up to one behind the true time, so one is added: the start found is never
+			// earlier than the true one, and one handed out around then counts as the earlier's, as below.
 			let elapsed = performance.now() - startedMonotonic;
 			let now = await storedNow();
-			let startedAt = now.getTime() - elapsed;
+			let startedAt = now.getTime() + 1 - elapsed;
 			// What the pool itself times, the wait for a machine to come back and each item's place in
 			// line, is on this process's clock, the one `claimPool` and the line read them by.
 			let here = auth.clock().getTime();

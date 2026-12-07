@@ -1683,6 +1683,43 @@ describe("a document's Planner, placed by the line", () => {
 			.toEqual([]);
 	});
 
+	it("after a restart, finds a Planner credential issued a moment before it started, in the millisecond storage's clock still reads", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		let [issued] = await storage.plannerCredentials.forDocument(laptop.id, channel.id, new Date());
+		let stamped = issued!.expiresAt.getTime() - PLANNER_CREDENTIAL_MS;
+		// The next process starts a part of a millisecond after the credential was issued, and the pool
+		// first looks half a millisecond later, while storage's clock, which reads whole milliseconds,
+		// still reads the one the credential was stamped in.
+		let monotonic = 1_000;
+		let elapsed = spyOn(performance, "now").mockImplementation(() => monotonic);
+		let stored = storage as { now?: () => Promise<Date> };
+		stored.now = async () => new Date(stamped);
+		try {
+			await restart();
+			monotonic += 0.5;
+			await desk.reconnect();
+			await visit();
+			// The laptop's Planner is the earlier process's: within its time, the desk starts nothing.
+			expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		} finally {
+			elapsed.mockRestore();
+			stored.now = async () => new Date();
+		}
+		// It comes back only after its time, still running it: its copy there is ended first.
+		skew.ms += POOL_RECOVERY_MS + 1_000;
+		await laptop.reconnect();
+		await laptop.poll([channel.id], 300);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
+	});
+
 	it("after a restart, ends the copy on a machine that came back only after its time, even when the pool first hears of it then", async () => {
 		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
 		let laptop = await machine("laptop");
