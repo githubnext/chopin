@@ -26,6 +26,18 @@ pub const OUT_OF_MEMORY: &str =
 pub const SECRET_GONE: &str =
 	"Stopped: the session helper no longer has this launch's relay secret, so it can't relay for it again.";
 
+/// Why the helper ended a launch an earlier helper attached, whose relay secret, kept on disk then,
+/// it couldn't move into its volatile key: it relays only for a secret it has moved off the disk.
+pub const SECRET_ON_DISK: &str =
+	"Stopped: the session helper couldn't move this launch's relay secret off the disk, so it doesn't relay for it.";
+
+/// Whether the helper ended `record`'s launch over its relay secret (`SECRET_GONE`, `SECRET_ON_DISK`):
+/// such a launch keeps its isolation and its job until its session is gone, and never gets a relay
+/// or an attach again, whatever its secret reads later.
+fn ended_over_secret(record: &Record) -> bool {
+	matches!(record.ended.as_deref(), Some(SECRET_GONE) | Some(SECRET_ON_DISK))
+}
+
 /// The code `status` gives a launch the helper ended for memory (`OUT_OF_MEMORY`).
 pub const OUT_OF_MEMORY_CODE: &str = "out-of-memory";
 
@@ -59,6 +71,9 @@ pub struct Record {
 	/// its session against another attach. No relay starts for it, and its secret is never written
 	/// back.
 	pub secret_unreadable: bool,
+	/// Whether the secret was read from the record itself, where a helper before the volatile key
+	/// kept it on disk. It is moved off the disk before the helper relays for it again.
+	pub secret_on_disk: bool,
 	pub namespace: String,
 	pub session: u32,
 	/// The agent account's SID, which the machine's endpoints deny (see `crate::endpoints`).
@@ -357,6 +372,12 @@ pub fn admit_attach(
 		None => return Err(Response::refused("not-yours", format!("Windows made no account {agent} for you."))),
 	};
 	if let Some(record) = existing {
+		if ended_over_secret(record) {
+			return Err(Response::refused(
+				"attached",
+				format!("{agent}'s launch was ended over its relay secret; it is detached once its session is gone."),
+			));
+		}
 		if !record.deleting
 			&& record.attached
 			&& record.owner == caller
@@ -763,6 +784,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				proxy_port,
 				secret: secret.into(),
 				secret_unreadable: false,
+				secret_on_disk: false,
 				namespace: self.platform.new_namespace_id(),
 				session,
 				sid: Some(sid.clone()),
@@ -1525,6 +1547,18 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		Ok((ports, targets))
 	}
 
+	/// Writes `record` again under `self.lock`, as it is in the store now, which moves a secret an
+	/// earlier helper kept in the record itself into the volatile key. True once the store says it no
+	/// longer holds the secret on disk.
+	fn move_secret_off_disk(&self, record: &Record) -> bool {
+		let _guard = self.lock();
+		let find =
+			|| self.store.records().into_iter().find(|r| r.agent == record.agent && r.namespace == record.namespace);
+		let Some(now) = find() else { return false };
+		matches!(self.store.update_if_match(&now.agent, &now.namespace, &now), Ok(true))
+			&& find().is_some_and(|after| !after.secret_on_disk && after.secret == record.secret)
+	}
+
 	/// Records `reason` on a still-live launch under `self.lock`, never resurrecting a deleted record
 	/// and never overwriting a deleting or newer launch.
 	pub fn mark_ended(&self, agent: &str, namespace: &str, sid: &str, reason: &str) -> bool {
@@ -1586,15 +1620,11 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			let live = !swept(&record, marker.as_ref(), &sessions);
 			match record.compartment {
 				Some(compartment) if live && record.owner == self.owner && record.sid.is_some() => {
-					if record.secret.is_empty() {
-						let sid = record.sid.clone().unwrap_or_default();
-						let _ = self.mark_ended(&record.agent, &record.namespace, &sid, SECRET_GONE);
-						continue;
-					}
 					// Its job outlived the helper with its processes, keeping its limits until the helper
 					// is told its pool again, or is made again at its share for the sweep to fill; never
 					// a process ended for it. The limits it holds now are what the pool's next change
-					// starts from, so no limit rises before the others fall.
+					// starts from, so no limit rises before the others fall. Held whatever becomes of its
+					// relay below, for as long as its session runs.
 					let adopted = match (&record.job, &record.sid) {
 						(Some(job), Some(sid)) => {
 							let limits = Limits::share(job.share, self.platform.host_processors());
@@ -1604,6 +1634,19 @@ impl<P: Platform, S: Store> Helper<P, S> {
 						}
 						_ => Ok(()),
 					};
+					let sid = record.sid.clone().unwrap_or_default();
+					// No secret this boot, one it can't read, or a launch already ended over its secret:
+					// no relay, its isolation and job kept, ended for its connector to stop it.
+					if record.secret.is_empty() || ended_over_secret(&record) {
+						let _ = self.mark_ended(&record.agent, &record.namespace, &sid, SECRET_GONE);
+						continue;
+					}
+					// An earlier helper's secret, on disk: moved into the volatile key before any relay,
+					// or the launch is ended, which its status says.
+					if record.secret_on_disk && !self.move_secret_off_disk(&record) {
+						let _ = self.mark_ended(&record.agent, &record.namespace, &sid, SECRET_ON_DISK);
+						continue;
+					}
 					if adopted.is_err()
 						|| self
 							.platform
@@ -1611,23 +1654,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 							.is_err()
 					{
 						let _ = self.detach(&record);
-					} else {
-						// Written again as it is now, which moves a secret an earlier helper kept in the
-						// record itself into the volatile key, off the disk.
-						let _guard = self.lock();
-						if let Some(now) = self
-							.store
-							.records()
-							.into_iter()
-							.find(|r| r.agent == record.agent && r.namespace == record.namespace)
-						{
-							if let Err(error) = self.store.update_if_match(&now.agent, &now.namespace, &now) {
-								eprintln!(
-									"{}: couldn't write its record again to move its secret off the disk: {error}",
-									now.agent
-								);
-							}
-						}
 					}
 				}
 				_ => {
@@ -2122,7 +2148,10 @@ mod tests {
 			if existing.namespace != namespace {
 				return Ok(false);
 			}
-			guard.0.insert(agent.into(), record.clone());
+			// As the registry's store does: a readable secret written is kept in the volatile key.
+			let mut kept = record.clone();
+			kept.secret_on_disk &= kept.secret_unreadable;
+			guard.0.insert(agent.into(), kept);
 			Ok(true)
 		}
 		fn remove(&self, agent: &str) {
@@ -2488,6 +2517,7 @@ mod tests {
 				proxy_port: 53129,
 				secret: SECRET.into(),
 				secret_unreadable: false,
+				secret_on_disk: false,
 				namespace: "ns-crashed".into(),
 				session: 9,
 				sid: None,
@@ -2527,12 +2557,60 @@ mod tests {
 		assert_eq!(now.len(), 1);
 		assert!(now[0].attached && !now[0].deleting);
 		assert_eq!(now[0].ended.as_deref(), Some(SECRET_GONE));
+		// Its secret readable again while its session runs: still no relay, and no attach again, for a
+		// launch ended over its secret.
+		let mut readable = now[0].clone();
+		readable.secret = SECRET.into();
+		assert!((&memory).update_if_match("E3-M6", &readable.namespace.clone(), &readable).unwrap());
+		helper.recover();
+		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
+		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
 		// Its session gone, as after a reboot, it is detached.
 		fake.lock().sessions.clear();
 		helper.recover();
 		let calls = fake.lock().calls.clone();
 		assert!(!calls.iter().any(|call| call.starts_with("relay ")), "{calls:?}");
 		assert!(calls.contains(&"delete ns-0".to_string()), "{calls:?}");
+	}
+
+	#[test]
+	fn on_start_a_secretless_live_session_keeps_its_job_held() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+		let mut record = (&memory).records().remove(0);
+		record.secret = String::new();
+		record.job = Some(Job { name: "job9".into(), share: Share { memory_mib: 4096, cpus: 2 }, kind: None });
+		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
+		fake.lock().calls.clear();
+		helper.recover();
+		let calls = fake.lock().calls.clone();
+		assert!(calls.iter().any(|call| call.starts_with("adopt job9 for ")), "its job held: {calls:?}");
+		assert!(!calls.iter().any(|call| call.starts_with("relay ")), "{calls:?}");
+	}
+
+	#[test]
+	fn on_start_an_earlier_helpers_secret_on_disk_is_moved_before_any_relay_or_the_launch_gets_none() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+		let mut record = (&memory).records().remove(0);
+		record.secret_on_disk = true;
+		(&memory).create(&record).unwrap();
+		// The store can't be written: the secret stays on disk, so no relay starts.
+		memory.1.store(true, std::sync::atomic::Ordering::SeqCst);
+		fake.lock().calls.clear();
+		helper.recover();
+		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
+		// Written, the secret moves into the volatile key, and the relay starts.
+		memory.1.store(false, std::sync::atomic::Ordering::SeqCst);
+		fake.lock().calls.clear();
+		helper.recover();
+		assert!(fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
+		assert!(!(&memory).records()[0].secret_on_disk);
 	}
 
 	#[test]
@@ -3665,6 +3743,7 @@ mod tests {
 				proxy_port: 53129,
 				secret: SECRET.into(),
 				secret_unreadable: false,
+				secret_on_disk: false,
 				namespace: "ns-9".into(),
 				session: 4,
 				sid: Some("S-1-5-21-1-2-3-1006".into()),

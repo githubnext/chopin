@@ -329,14 +329,15 @@ impl Store for RegistryStore {
 				// Its volatile subkey's; else, from a helper before that subkey, the record's own; else
 				// none, as after a reboot. One that can't be read isn't none: the record is read all the
 				// same, marked so, for everything else of it to stay in force.
-				let (secret, secret_unreadable) =
+				let (secret, secret_unreadable, secret_on_disk) =
 					match read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "Secret") {
-						Ok(Some(secret)) => (secret, false),
+						Ok(Some(secret)) => (secret, false, false),
 						Ok(None) => match read_registry_text(self.root, &key, "Secret") {
-							Ok(found) => (found.unwrap_or_default(), false),
-							Err(_) => (String::new(), true),
+							Ok(Some(secret)) => (secret, false, true),
+							Ok(None) => (String::new(), false, false),
+							Err(_) => (String::new(), true, false),
 						},
-						Err(_) => (String::new(), true),
+						Err(_) => (String::new(), true, false),
 					};
 				let job = match (text("Job"), number("JobMemoryMib"), number("JobCpus")) {
 					(Some(name), Some(memory_mib), Some(cpus)) if is_job_name(&name) => {
@@ -352,6 +353,7 @@ impl Store for RegistryStore {
 					proxy_port: u16::try_from(number("ProxyPort")?).ok()?,
 					secret,
 					secret_unreadable,
+					secret_on_disk,
 					namespace: text("Namespace")?,
 					session: number("Session")?,
 					sid,
@@ -604,6 +606,7 @@ mod tests {
 			proxy_port: 53129,
 			secret: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-".into(),
 			secret_unreadable: false,
+			secret_on_disk: false,
 			namespace: "ns-alpha".into(),
 			session: 4,
 			sid: Some("S-1-5-21-1-2-3-1006".into()),
@@ -659,6 +662,7 @@ mod tests {
 			proxy_port: 53129,
 			secret: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-".into(),
 			secret_unreadable: false,
+			secret_on_disk: false,
 			namespace: "ns-alpha".into(),
 			session: 4,
 			sid: Some("S-1-5-21-1-2-3-1006".into()),
@@ -760,7 +764,9 @@ mod tests {
 		let mut values = record_values(&record);
 		values.push(("Secret", record.secret.clone()));
 		create_and_write(HKEY_CURRENT_USER, &key, &values).unwrap();
-		assert_eq!(store.records(), vec![record.clone()], "an earlier helper's record keeps relaying");
+		let mut on_disk = record.clone();
+		on_disk.secret_on_disk = true;
+		assert_eq!(store.records(), vec![on_disk], "an earlier helper's record is read, its secret marked as on disk");
 		assert!(store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
 		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(), None, "gone from the disk");
 		assert_eq!(
