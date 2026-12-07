@@ -11,6 +11,7 @@
  * never by person.
  */
 
+import { GitHubError } from "./client";
 import { TwoClockMoment } from "../two-clocks";
 
 import type { AppInstallation, AppPermissions, GitHubApp, InstallationToken } from "./app";
@@ -189,15 +190,19 @@ export class AppSigner {
 				}
 				// It came back too late to share, as across a suspend while it was asked for: none of
 				// those waiting for it gets it. One asked for now is theirs instead, and is shared, dated
-				// from this second asking; should that come back too late as well, nobody shares it.
+				// from this second asking. Should that come back too late as well, nobody gets it.
 				let again = new TwoClockMoment(this.#clock, this.#monotonic);
 				let fresh = await this.#mint(repository, permissions);
 				let left = fresh.expiresAt - again.wall - FRESH_MS;
+				if (again.left(left) <= 0) {
+					throw new GitHubError(
+						"GitHub's installation token came back too late to use, twice. Try again.",
+						503,
+					);
+				}
 				if (this.#held.get(key) === entry) {
-					if (again.left(left) > 0) {
-						entry.asked = again;
-						entry.lasts = left;
-					} else this.#held.delete(key);
+					entry.asked = again;
+					entry.lasts = left;
 				}
 				return fresh;
 			}),
