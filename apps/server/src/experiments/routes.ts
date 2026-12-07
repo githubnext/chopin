@@ -5220,6 +5220,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			connection: { id: connection.id, checkouts: [] },
 			...(refused.length ? { refused } : {}),
 			machine: machine.id,
+			// Its Planner poll may name `held`, which a Chopin from before refuses.
+			takesHeld: true,
 			...told(connection, machine),
 		});
 	});
@@ -10239,8 +10241,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				value = { disconnected: true };
 			} else if (name === "wait_for_work" && args.planners) {
 				// A protocol 4 connector's Planner poll: what it should run, once that differs from what
-				// it runs. Never work, which its own poll without `planners` waits for.
+				// it runs, or holds stopped for good (`held`), which it still takes as assigned. Never work,
+				// which its own poll without `planners` waits for.
 				let running = new Set(args.planners as string[]);
+				let named = new Set([...running, ...(args.held as string[] | undefined) ?? []]);
+				// Only what runs is adopted: a held Planner runs nowhere.
 				await connections.locked("pool", () => adoptReported(connection.machineId, running));
 				let changed = async (): Promise<PlannerControl | undefined> => {
 					// A pool machine takes what it can from the pool's line, the Planners it asks for
@@ -10274,8 +10279,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					let untoldStop = [...reasons?.keys() ?? []].some(id => !listed.has(id));
 					let untoldYield = [...yielding ?? []].some(id => !listed.has(id));
 					if (
-						!moved && !untoldStop && !untoldYield && planners.length === running.size
-						&& planners.every(value => running.has(value.id))
+						!moved && !untoldStop && !untoldYield && planners.length === named.size
+						&& planners.every(value => named.has(value.id))
 					) {
 						return asked.length ? { kind: "planners", planners, ...retry } : undefined;
 					}

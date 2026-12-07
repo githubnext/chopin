@@ -28,9 +28,13 @@ import { forgottenMessage } from "./told-chopin";
 import { background, later } from "./background";
 import { shownText } from "./terminal-text";
 
-type Api = Awaited<ReturnType<typeof remote>>;
-/** The calls a run makes; they go to whichever connection is current. */
-export type Link = Pick<Api, "call">;
+/** A connection to Chopin; `takesHeld` where its answer said its Planner poll takes `held`. */
+type Api = Awaited<ReturnType<typeof remote>> & { takesHeld?: boolean };
+/**
+ * The calls a run makes; they go to whichever connection is current. `takesHeld` says whether that
+ * one's Chopin takes `held` in the Planner poll, and no while none is up.
+ */
+export type Link = Pick<Api, "call"> & { takesHeld?(): boolean };
 export type WorkKind = "experiment" | "implementation";
 
 /**
@@ -376,6 +380,7 @@ export async function serveWork(options: {
 	// keeps it, so the stop report and the disconnect that gives back claimed work still go out,
 	// and so does one its caller gave up, as a run ending gives up its heartbeat.
 	let link: Link = {
+		takesHeld: () => current?.takesHeld === true,
 		async call(name, args, callSignal) {
 			let api = current ?? await abandoned(
 				connecting ??= (async () => {
@@ -515,8 +520,13 @@ export async function serveWork(options: {
 
 /** The Planners Chopin asks a connector to run, and how it starts and stops them. */
 export type Planners = {
-	/** The documents whose Planners it runs because Chopin asked, by id. */
+	/** The documents whose Planners it runs because Chopin asked, by id, those held included. */
 	running(): string[];
+	/**
+	 * Those of them stopped for good here, as a start would be refused the same way every time: they
+	 * start again only once a person asks. Named apart (`held`) to a Chopin that takes them.
+	 */
+	held?(): string[];
 	/**
 	 * The documents Chopin withdrew as they yield whose launch here hasn't gone yet: its sandbox, its
 	 * credentials and repository login, or its slot. Only a Chopin that sends `yielded` takes them.
@@ -676,7 +686,8 @@ async function serveBuilder(
 }
 
 /**
- * The Planner poll (protocol 4): `wait_for_work` naming the Planners this connector runs, and the
+ * The Planner poll (protocol 4): `wait_for_work` naming the Planners this connector runs, those
+ * of them stopped for good (`held`) apart where the connection's Chopin takes them, and the
  * withdrawn ones whose launch here hasn't gone yet, which Chopin answers with the ones it should
  * run once they differ, or else, when the wait ends, says it is still waiting: it wants exactly the
  * ones named. It is asked again at once when what it names changes here. A transient failure is
@@ -694,12 +705,21 @@ async function pollPlanners(
 	},
 ) {
 	let attempt = 0;
+	/** A Chopin refused a poll naming `held`: from then on they're named as running. */
+	let heldRefused = false;
 	for (;;) {
 		if (signal.aborted || options.ending()) return;
 		let answer: Partial<PlannerControl>;
 		let asked = planners.running();
+		// Only a Chopin that said it takes them hears which are held; one from before refuses them, and
+		// is told they run, as before.
+		let held = !heldRefused && api.takesHeld?.() ? planners.held?.() ?? [] : [];
 		let leaving = planners.leaving?.() ?? [];
-		let poll: PlannerPoll = { planners: asked, ...leaving.length ? { leaving } : {} };
+		let poll: PlannerPoll = {
+			planners: asked.filter(id => !held.includes(id)),
+			...held.length ? { held } : {},
+			...leaving.length ? { leaving } : {},
+		};
 		let poke = planners.changed?.();
 		try {
 			answer = await (poke
@@ -711,6 +731,11 @@ async function pollPlanners(
 			if (signal.aborted) return;
 			// What it names changed: asked again at once.
 			if (poke?.aborted) continue;
+			// A connection made again since may have reached a Chopin from before, which refuses `held`.
+			if (held.length && !transient(options.classify(error))) {
+				heldRefused = true;
+				continue;
+			}
 			if (!transient(options.classify(error))) throw error;
 			await delay(backoff(attempt++, options.random), signal);
 			continue;

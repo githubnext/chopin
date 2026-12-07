@@ -761,8 +761,10 @@ test.skipIf(process.platform !== "linux")(
 			expect(image.adopted()).toBe(1);
 			expect(image.shown()).not.toContain("Can't start the Planner");
 			// Still what Chopin assigns here, it stays in the Planner poll, which Chopin then holds as it
-			// holds any that matches what it assigns: the poll isn't asked again and again.
+			// holds any that matches what it assigns: the poll isn't asked again and again. A Chopin that
+			// takes `held` hears it there, as running nowhere; this one, from before, as running.
 			expect(image.planners.running()).toEqual(["D_1"]);
+			expect(image.planners.held()).toEqual(["D_1"]);
 			let planned = 0;
 			let polled: unknown[] = [];
 			let held = new AbortController();
@@ -848,6 +850,7 @@ test.skipIf(process.platform !== "linux")(
 			expect(await image.started()).toBe(1);
 			expect(image.shown()).not.toContain("Can't start the Planner");
 			expect(image.planners.running()).toEqual(["D_1"]);
+			expect(image.planners.held()).toEqual(["D_1"]);
 			// Chopin naming it again, unchanged, doesn't start it again.
 			image.planners.assign([{ id: "D_1", url: "D_1" }]);
 			image.planners.unchanged(["D_1"]);

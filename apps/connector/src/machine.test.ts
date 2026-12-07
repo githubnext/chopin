@@ -1057,6 +1057,24 @@ test("connect tells Chopin whether agents run in the sandbox, and for a machine 
 	]);
 });
 
+test("a connection says its Planner poll may name held Planners only where Chopin's answer said it takes them", async () => {
+	let answers: unknown[] = [{ token: "one", takesHeld: true }, { token: "two" }, {
+		token: "three",
+		takesHeld: "yes",
+	}];
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: () => Response.json(answers.shift()),
+	});
+	cleanup.push(() => server.stop(true));
+	let url = `http://127.0.0.1:${server.port}`;
+	let machine = { label: "box", checkouts: [] };
+	expect((await register(url, MACHINE_TOKEN, machine)).takesHeld).toBe(true);
+	expect((await register(url, MACHINE_TOKEN, machine)).takesHeld).toBeUndefined();
+	expect((await register(url, MACHINE_TOKEN, machine)).takesHeld).toBeUndefined();
+});
+
 test("a Planner's credential says when a writer last reset its Planner", async () => {
 	let sent: unknown[] = [];
 	let server = Bun.serve({

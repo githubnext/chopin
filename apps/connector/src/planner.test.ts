@@ -1491,6 +1491,98 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+	"connect --planner-command names a Planner stopped for good as held in its poll to a Chopin whose connection said it takes them",
+	async () => {
+		let { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
+		let { WebStandardStreamableHTTPServerTransport } = await import(
+			"@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
+		);
+		let { CallToolRequestSchema, ListToolsRequestSchema } = await import(
+			"@modelcontextprotocol/sdk/types.js"
+		);
+		let polls: Array<Record<string, unknown>> = [];
+		let document = "";
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request): Promise<Response> {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/pairings") return Response.json({ token: MACHINE });
+				if (path === "/api/connector/connections") {
+					return Response.json({ token: "connection-token", takesHeld: true });
+				}
+				// Chopin refuses the Planner its credential: it stops for good.
+				if (path === "/api/connector/planner") {
+					return Response.json({ error: "document-forbidden" }, { status: 403 });
+				}
+				if (path === "/api/connector/machine") return Response.json({ login: "ada" });
+				if (path !== "/connector/mcp") return new Response(null, { status: 404 });
+				let mcp = new Server({ name: "fake-chopin", version: "1" }, {
+					capabilities: { tools: {} },
+				});
+				mcp.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+				mcp.setRequestHandler(CallToolRequestSchema, async call => {
+					let args = (call.params.arguments ?? {}) as { planners?: string[] };
+					let value: unknown = {};
+					if (call.params.name === "wait_for_work" && args.planners) {
+						polls.push(args);
+						if (polls.length === 1) {
+							value = { kind: "planners", planners: [{ id: "D_1", url: document }] };
+						} else await new Promise(() => {});
+					} else if (call.params.name === "wait_for_work") await new Promise(() => {});
+					return { content: [{ type: "text", text: JSON.stringify(value) }] };
+				});
+				let transport = new WebStandardStreamableHTTPServerTransport({
+					sessionIdGenerator: undefined,
+					enableJsonResponse: true,
+				});
+				await mcp.connect(transport);
+				return transport.handleRequest(request);
+			},
+		});
+		let origin = `http://127.0.0.1:${chopin.port}`;
+		document = `${origin}/octo-org/score/plan`;
+		let { folder: repositories } = await upstream();
+		let state = await mkdtemp(join(scratch, "state-"));
+		let connector = Bun.spawn([
+			process.execPath,
+			"--no-env-file",
+			join(import.meta.dir, "testing", "chopin-on-host.ts"),
+			"connect",
+			"--capability",
+			"size:8",
+			"--planner-command",
+			`${process.execPath} --version`,
+			"--",
+			process.execPath,
+		], {
+			env: {
+				...process.env,
+				CHOPIN_URL: origin,
+				CHOPIN_HOME: state,
+				CHOPIN_POOL_KEY: POOL_KEY,
+				CHOPIN_TEST_REPOSITORIES: repositories,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		try {
+			await until(async () => polls.some(poll => poll.held), 20_000);
+			expect(polls[0]).toEqual({ planners: [] });
+			// Stopped for good and still assigned: named apart, at once, as running nowhere.
+			expect(polls.at(-1)).toEqual({ planners: [], held: ["D_1"] });
+			connector.kill("SIGINT");
+			expect(await Promise.race([connector.exited, Bun.sleep(10_000).then(() => "timed out")]))
+				.toBe(0);
+		} finally {
+			connector.kill("SIGKILL");
+			await chopin.stop(true);
+		}
+	},
+	40_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"connect --planner-command starts a Planner that exited again at once when Chopin's Planner poll says a person asked for it",
 	async () => {
 		let { Server } = await import("@modelcontextprotocol/sdk/server/index.js");
@@ -2286,6 +2378,83 @@ setInterval(() => {}, 1000);
 	40_000,
 );
 
+test.skipIf(process.platform === "win32")(
+	"a Planner stopped for good, as Chopin refused its GitHub token or its credential, is held: named apart, not started again by Chopin naming it unchanged, and started again when a person asks",
+	async () => {
+		for (let refused of ["github", "credential"] as const) {
+			let asked = { github: 0, credential: 0 };
+			let chopin = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(request) {
+					let path = new URL(request.url).pathname;
+					if (path === "/api/connector/github-token") {
+						asked.github++;
+						return Response.json({ error: "repository-forbidden" }, { status: 403 });
+					}
+					if (path === "/api/connector/planner") {
+						asked.credential++;
+						if (refused === "credential") {
+							return Response.json({ error: "document-forbidden" }, { status: 403 });
+						}
+						return Response.json({
+							token: `chopin_p_${"P".repeat(43)}`,
+							expiresAt: Date.now() + 15 * 60_000,
+							document: { id: "D_1", repository: "octo-org/score" },
+						});
+					}
+					return new Response(null, { status: 404 });
+				},
+			});
+			let directory = await mkdtemp(join(scratch, `held-${refused}-`));
+			repository(directory);
+			let said = "";
+			let sink = {
+				write: (text: string) => {
+					said += text;
+					return true;
+				},
+			};
+			let abort = new AbortController();
+			let planners = dispatchedPlanners({
+				sandbox: HOST_SANDBOX,
+				url: `http://127.0.0.1:${chopin.port}`,
+				machine: MACHINE,
+				command: [process.execPath, "-e", ""],
+				checkouts: localCheckouts({ "octo-org/score": directory }),
+				directory,
+				output: createOutput(sink, sink, {}),
+				signal: abort.signal,
+			});
+			try {
+				let poked = planners.changed();
+				planners.assign([{ id: "D_1", url: "D_1" }]);
+				await until(async () => planners.held().includes("D_1"), 10_000);
+				expect(said).toContain("Stopped the Planner for D_1");
+				// Still what it names, as Chopin still assigns it here; the poll is asked again at once.
+				expect(planners.running()).toEqual(["D_1"]);
+				expect(poked.aborted).toBe(true);
+				expect(asked[refused]).toBe(1);
+				// Chopin naming it again, unchanged, doesn't start it: it would be refused the same way.
+				planners.assign([{ id: "D_1", url: "D_1" }]);
+				planners.unchanged(["D_1"]);
+				await Bun.sleep(1_000);
+				expect(asked[refused]).toBe(1);
+				// A person asking for it again does, and it's held again once refused again.
+				planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
+				await until(async () => asked[refused] === 2, 10_000);
+				await until(async () => planners.held().includes("D_1"), 10_000);
+			} finally {
+				abort.abort();
+				await planners.stop();
+				await chopin.stop(true);
+			}
+		}
+	},
+	40_000,
+);
+
+/** A Planner backend that records what it was given for GitHub, then reads its token file again. */
 /** A Planner backend that records what it was given for GitHub, then reads its token file again. */
 const GITHUB_BACKEND = `
 import { spawnSync } from "node:child_process";

@@ -102,8 +102,14 @@ export type PlannerControl = {
  * (`leaving`: its microVM, credentials, repository login or slot), only when there are any, so a
  * Chopin that never sends `yielded` never gets it. A document goes from `leaving` once nothing of
  * its launch is left here, and the poll is asked again then.
+ *
+ * `held` names, apart from `planners`, the documents Chopin still asks it to run whose Planner
+ * stopped for good there (a start that would be refused the same way every time) until a person
+ * asks for it again. Chopin takes them as named, so it holds the poll, but as running nowhere. Only
+ * a connection whose Chopin said `takesHeld` as it connected gets them; another, from before,
+ * refuses the field, and is told they run.
  */
-export type PlannerPoll = { planners: string[]; leaving?: string[] };
+export type PlannerPoll = { planners: string[]; held?: string[]; leaving?: string[] };
 /** The coding agent's name and version from its ACP initialize answer, when it has given one. */
 export const CONNECTOR_AGENT_HEADER = "chopin-connector-agent";
 export const CONNECTOR_AGENT_VERSION_HEADER = "chopin-connector-agent-version";
