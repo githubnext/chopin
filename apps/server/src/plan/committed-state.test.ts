@@ -318,22 +318,52 @@ describe("the committed state of a document", () => {
 		}
 	}, 20_000);
 
-	it("rebuilds a refused batch's document from what was committed before it", async () => {
-		let { plan, type, send } = await typing();
-		try {
-			await type("one");
-			let committed = Service.source(plan);
-			let epoch = plan.document.epoch;
-			// A link nobody may put in a document: the batch is refused, and the document rebuilt.
-			await send(() => {
-				let paragraph = $createParagraphNode();
-				paragraph.append(new LinkNode("//evil.example/x").append($createTextNode("here")));
-				$getRoot().append(paragraph);
-			});
-			expect(plan.document.epoch).not.toBe(epoch);
-			expect(Service.source(plan)).toBe(committed);
-		} finally {
-			await Service.close(plan);
-		}
-	}, 20_000);
+	it(
+		"rebuilds a refused batch's document from what was committed before it, and checkpoints it",
+		async () => {
+			let { plan, type, send, server, storage, channel, now } = await typing();
+			try {
+				await type("one");
+				let committed = Service.source(plan);
+				let epoch = plan.document.epoch;
+				// A link nobody may put in a document: the batch is refused, and the document rebuilt.
+				await send(() => {
+					let paragraph = $createParagraphNode();
+					paragraph.append(new LinkNode("//evil.example/x").append($createTextNode("here")));
+					$getRoot().append(paragraph);
+				});
+				expect(plan.document.epoch).not.toBe(epoch);
+				expect(Service.source(plan)).toBe(committed);
+				// What is committed after the rebuild is checkpointed with it.
+				let vector = Y.encodeStateVector(plan.document.doc);
+				plan.document.editor.update(() => {
+					$getRoot().append($createParagraphNode().append($createTextNode("After the rebuild.")));
+				}, { discrete: true });
+				await Room.settle();
+				await Service.publish(plan, server, plan.id, {
+					update: Y.encodeStateAsUpdate(plan.document.doc, vector),
+					source: Room.project(plan.document),
+				});
+				await Service.settle(plan);
+				let stored = (await storage.collaboration.load(channel.id, now))!;
+				expect(stored.updates).toEqual([]);
+				let restored = await Room.restore(
+					stored.snapshot!.epoch,
+					stored.snapshot!.document,
+					stored.snapshot!.source,
+					[],
+				);
+				try {
+					expect(Room.project(restored)).toBe(
+						"# Release\n\nFirst paragraph.\n\none\n\nAfter the rebuild.\n",
+					);
+				} finally {
+					restored.doc.destroy();
+				}
+			} finally {
+				await Service.close(plan);
+			}
+		},
+		20_000,
+	);
 });
