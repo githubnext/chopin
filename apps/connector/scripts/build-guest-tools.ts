@@ -8,7 +8,9 @@ import {
 	readdir,
 	readFile,
 	readlink,
+	rename,
 	rm,
+	utimes,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,6 +18,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { AGENTS } from "@chopin/protocol/agents";
 import { downloadChecked } from "../src/download";
 import { NODE_RELEASE } from "../src/images";
+import { NODE_WINDOWS_RELEASE } from "../src/windows-tools";
 
 /**
  * Build what a Linux guest machine's read-only tools disk holds, as one release asset the pool image
@@ -36,8 +39,8 @@ const PACKAGE = join(import.meta.dir, "..");
 export const ATOMIC_LOCK = join(PACKAGE, "guest", "tools");
 
 /** The asset's name for a guest OS and architecture. */
-export function guestToolsAsset(os: "linux", arch: "x64") {
-	return `chopin-guest-tools-${os}-${arch}.tar.gz`;
+export function guestToolsAsset(os: "linux" | "windows", arch: "x64") {
+	return `chopin-guest-tools-${os}-${arch}.${os === "windows" ? "zip" : "tar.gz"}`;
 }
 
 /** The Atomic version chopin's agents pin (`atomic@VERSION` in the `atomic` agent's image). */
@@ -92,7 +95,11 @@ export type GuestToolsFile =
  * `.bin`), where `linkInside` takes it. Anything else that isn't a regular file or folder refuses:
  * the disk holds nothing that points elsewhere, wherever the archive is unpacked.
  */
-export async function guestToolsManifest(root: string): Promise<GuestToolsFile[]> {
+export async function guestToolsManifest(
+	root: string,
+	/** Whether the disk can hold links at all: a FAT32 one, as a Windows guest's is, can't. */
+	links = true,
+): Promise<GuestToolsFile[]> {
 	let files: GuestToolsFile[] = [];
 	let walk = async (folder: string) => {
 		for (let name of (await readdir(folder)).sort()) {
@@ -101,6 +108,7 @@ export async function guestToolsManifest(root: string): Promise<GuestToolsFile[]
 			if (stat.isDirectory()) await walk(path);
 			else if (stat.isSymbolicLink()) {
 				let link = await readlink(path);
+				if (!links) throw new Error(`${path} is a link, which the guest's tools disk can't hold.`);
 				if (!(await linkInside(root, path, link))) {
 					throw new Error(
 						`${path} links to ${link}, which isn't a file or folder inside the guest's tools.`,
@@ -292,6 +300,82 @@ export async function buildGuestTools(out: string) {
 	}
 }
 
+/** Every file's time in a Windows asset: the first a zip can say, so no build's own time is in it. */
+const ZIP_TIME = new Date("1980-01-01T00:00:00Z");
+
+/**
+ * Writes the files under `root` into zip `asset`, the same bytes for the same files: names in
+ * order, no folder entries, no owner or extra fields, and every file's time `ZIP_TIME` in UTC.
+ */
+export async function plainZip(root: string, asset: string) {
+	let files = (await guestToolsManifest(root, false)).map(file => file.path);
+	for (let file of files) await utimes(join(root, file), ZIP_TIME, ZIP_TIME);
+	let zipped = Bun.spawnSync(["zip", "-X", "-D", "-q", "-9", asset, "-@"], {
+		cwd: root,
+		env: { ...process.env, TZ: "UTC" },
+		stdin: Buffer.from(`${files.join("\n")}\n`),
+		stdout: "inherit",
+		stderr: "inherit",
+	});
+	if (zipped.exitCode !== 0) throw new Error(`zip failed (${zipped.exitCode}).`);
+}
+
+/**
+ * Builds the Windows x64 asset into `out`, and answers its path: what a Windows guest's FAT32 tools
+ * disk holds at its root, each file at the path a Windows guest runs it by.
+ *
+ *   chopin.exe                  this release's chopin for Windows (`chopin`, its chopin-windows-x64.exe)
+ *   chopin-standby-purge.exe    this release's standby purge (`purge`)
+ *   node\                       Node.js for Windows at the version chopin pins (`NODE_WINDOWS_RELEASE`)
+ *   manifest.json               every other file's path, size, mode and SHA-256
+ *
+ * The guest's launcher isn't in it yet: what runs launches in a Windows guest is still to be built.
+ */
+export async function buildWindowsGuestTools(
+	out: string,
+	given: { chopin: string; purge: string },
+) {
+	let scratch = await mkdtemp(join(tmpdir(), "chopin-guest-tools-"));
+	try {
+		let root = join(scratch, "root");
+		await mkdir(root);
+		await copyFile(given.chopin, join(root, "chopin.exe"));
+		await copyFile(given.purge, join(root, "chopin-standby-purge.exe"));
+		let archive = join(scratch, NODE_WINDOWS_RELEASE.file);
+		await downloadChecked(
+			`https://nodejs.org/dist/v${NODE_WINDOWS_RELEASE.version}/${NODE_WINDOWS_RELEASE.file}`,
+			archive,
+			NODE_WINDOWS_RELEASE.sha256,
+		);
+		let unpacked = join(scratch, "node");
+		run(["unzip", "-q", archive, "-d", unpacked]);
+		await rename(
+			join(unpacked, NODE_WINDOWS_RELEASE.file.replace(/\.zip$/, "")),
+			join(root, "node"),
+		);
+		await plainModes(root);
+		let manifest = await guestToolsManifest(root, false);
+		await writeFile(
+			join(root, "manifest.json"),
+			`${JSON.stringify({ node: NODE_WINDOWS_RELEASE.version, files: manifest }, null, "\t")}\n`,
+		);
+		await chmod(join(root, "manifest.json"), 0o644);
+		await mkdir(out, { recursive: true });
+		let asset = join(out, guestToolsAsset("windows", "x64"));
+		await rm(asset, { force: true });
+		await plainZip(root, asset);
+		return asset;
+	} finally {
+		await rm(scratch, { recursive: true, force: true });
+	}
+}
+
 if (import.meta.main) {
-	console.log(await buildGuestTools(join(PACKAGE, "dist")));
+	let [os, chopin, purge] = process.argv.slice(2);
+	if (os === "windows") {
+		if (!chopin || !purge) {
+			throw new Error("Usage: build-guest-tools.ts windows CHOPIN_EXE STANDBY_PURGE_EXE");
+		}
+		console.log(await buildWindowsGuestTools(join(PACKAGE, "dist"), { chopin, purge }));
+	} else console.log(await buildGuestTools(join(PACKAGE, "dist")));
 }
