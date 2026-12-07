@@ -12,6 +12,7 @@ function base(extra: Record<string, string> = {}) {
 			"DEMO_PERSONAS",
 			"GITHUB_APP_WEBHOOK_SECRET",
 			"GITHUB_TOOLS",
+			"GIT_RELAY",
 			"GITHUB_APP_ID",
 			"GITHUB_APP_PRIVATE_KEY",
 			"POOL_COPIER_SCALE_SET",
@@ -86,6 +87,24 @@ describe("GITHUB_BEARER", () => {
 			expect(loadAuth(8787, "127.0.0.1").refuseGitHubBearer).toBe(true);
 			delete process.env[old];
 		}
+	});
+});
+
+describe("GIT_RELAY", () => {
+	test("is on by default and when on: the version answer advertises the relay", () => {
+		expect(loadAuth(8787, "127.0.0.1").gitRelayOff).toBeUndefined();
+		base({ GIT_RELAY: "on" });
+		expect(loadAuth(8787, "127.0.0.1").gitRelayOff).toBeUndefined();
+	});
+
+	test("off takes the relay back", () => {
+		base({ GIT_RELAY: "off" });
+		expect(loadAuth(8787, "127.0.0.1").gitRelayOff).toBe(true);
+	});
+
+	test("other values refuse startup", () => {
+		base({ GIT_RELAY: "false" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("GIT_RELAY must be on or off");
 	});
 });
 

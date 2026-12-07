@@ -5152,6 +5152,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** What a connector should run: the protocols spoken here and the recommended release. */
 	let versions = { protocol: CONNECTOR_PROTOCOLS, version: recommended ?? null };
+	/** Whether connectors' relays push for their launches here (GIT_RELAY, on unless set off). */
+	let relayed = auth.machines.durable && !auth.config.gitRelayOff;
 	// `ai` says the Planners this Chopin asks machines to run take their sessions' models from
 	// people's AI accounts in it, so a connector starts its spare Planners that way from the start.
 	route("GET", "/api/connector/version", async () =>
@@ -5163,10 +5165,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...(baseBuilds ? { baseBuilds: true } : {}),
 			// A launch whose connector's relay pushes for it asks for a token that writes no code
 			// (`/api/connector/github-token`'s `uses`), which a connector asks only where this says so.
-			...(auth.machines.durable ? { gitRelay: true } : {}),
+			// GIT_RELAY=off takes it back, and everything that rides on the relay with it.
+			...(relayed ? { gitRelay: true } : {}),
 			// Launches that declare `github-tools` use `/mcp`'s pull request tools instead of a GitHub
 			// App token (`GITHUB_TOOLS=on`), which a connector withholds only where this says so.
-			...(auth.machines.durable && auth.config.githubTools && options.app && signer
+			...(relayed && auth.config.githubTools && options.app && signer
 				? { githubTools: true }
 				: {}),
 			// The pool scaler says when a retired pool machine's VM is gone

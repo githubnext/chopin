@@ -825,7 +825,7 @@ A launch that declares nothing is handled as today. The connector probes an agen
 The names on the wire:
 
 - **An agent's declaration:** its ACP `initialize` answer carries `_meta: { "chopin/uses": ["relay-git"] }`.
-- **The server says it takes declarations:** `GET /api/connector/version` answers `gitRelay: true`. A connector sends a declaration only to a server that says so, since an older server refuses a field it doesn't know.
+- **The server says it takes declarations:** `GET /api/connector/version` answers `gitRelay: true`. A connector sends a declaration only to a server that says so, since an older server refuses a field it doesn't know. An operator takes the relay out of use with `GIT_RELAY=off`: the answer then has no `gitRelay`, nor anything that rides on the relay (`githubTools`), and each machine's next launch takes the path before the relay, with no new image.
 - **A declaring launch's token:** `POST /api/connector/github-token` with `uses: ["relay-git"]` answers a token that reads contents only, with no `workflows`. Its pull requests and CI reads stay, and every check the route makes today still runs. The relay's own token is asked for as today, without `uses`.
 - **A git token for phase 3b:** `/oauth/token` exchanges a Planner's or a run's credential for `resource=ORIGIN/git` where the server runs its git proxy.
 
