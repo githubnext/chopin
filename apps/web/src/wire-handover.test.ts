@@ -270,4 +270,32 @@ describe("Wire make-before-break dual-socket handover", () => {
 		expect(srv.requestedUrls.filter(url => url.startsWith("/ws/handover"))).toEqual([]);
 		expect(srv.handoverSockets).toHaveLength(0);
 	});
+
+	it("falls back to ordinary /ws when a speculative /ws/handover socket stalls past handoverFallbackMs after primary closes", async () => {
+		let neverResolves = new Promise<void>(() => {});
+		let srv = startHandoverServer({ holdHandover: () => neverResolves });
+		let wire = new Wire({
+			channelId: "019c1234-1234-4123-8123-123456789abc",
+			handoverFallbackMs: 60,
+		});
+		wires.push(wire);
+		await until(
+			() => wire.status === "connected" && srv.primarySockets.length === 1,
+			"primary open",
+		);
+
+		srv.sendEarly("/ws/handover", 0);
+		await until(
+			() => srv.requestedUrls.some(url => url.startsWith("/ws/handover?")),
+			"stalled handover dial reached server",
+		);
+		// Primary closes with 1012 while /ws/handover stays hung -> fallback timer dials /ws cleanly.
+		srv.closePrimary(1012);
+		await until(
+			() =>
+				srv.requestedUrls.filter(url => url.startsWith("/ws?")).length === 2
+				&& wire.status === "connected",
+			"fallback /ws reconnect after handover deadline",
+		);
+	});
 });

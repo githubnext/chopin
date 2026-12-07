@@ -41,9 +41,7 @@ export class Requests {
 	#sealed = false;
 	#next = 0;
 	#holding = false;
-	#holdingCount = 0;
-	#release = () => {};
-	#released: Promise<void> = Promise.resolve();
+	readonly #waiters = new Set<() => void>();
 	#closing = false;
 	#idle: (() => void) | undefined;
 	#held = 0;
@@ -60,22 +58,21 @@ export class Requests {
 
 	/** Currently parked requests waiting for `release()`. */
 	get heldCount(): number {
-		return this.#holdingCount;
+		return this.#waiters.size;
 	}
 
 	/** Starts holding every request that needs the lease, until `release`. */
 	hold(): void {
 		if (this.#holding) return;
 		this.#holding = true;
-		this.#released = new Promise<void>(resolve => {
-			this.#release = resolve;
-		});
 	}
 
 	/** The process may serve: every held request goes on, and none is held again. */
 	release(): { held: number; expired: number; longestMs: number; rejectedAtCap: number } {
 		this.#holding = false;
-		this.#release();
+		let waiters = Array.from(this.#waiters);
+		this.#waiters.clear();
+		for (let wake of waiters) wake();
 		return {
 			held: this.#held,
 			expired: this.#expired,
@@ -118,7 +115,9 @@ export class Requests {
 		this.#sealed = true;
 		if (this.#holding) {
 			this.#holding = false;
-			this.#release();
+			let waiters = Array.from(this.#waiters);
+			this.#waiters.clear();
+			for (let wake of waiters) wake();
 		}
 		let abandoned = [...this.#running.values()];
 		for (let abandon of this.#abandons.values()) abandon();
@@ -170,7 +169,7 @@ export class Requests {
 
 	/** Waits for release; the answer if capacity was full, the hold ran out, or the client went away. */
 	async #hold(request: Request): Promise<Response | undefined> {
-		if (this.#maxHeld !== undefined && this.#holdingCount >= this.#maxHeld) {
+		if (this.#maxHeld !== undefined && this.#waiters.size >= this.#maxHeld) {
 			this.#rejectedAtCap++;
 			let answer = this.#retryLater?.(request, new URL(request.url))
 				?? { contentType: "text/plain; charset=utf-8", body: "standby" };
@@ -197,27 +196,24 @@ export class Requests {
 				},
 			});
 		}
-		this.#holdingCount++;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		let gone: (() => void) | undefined;
-		let outcome: "released" | "expired" | "gone";
-		try {
-			outcome = await Promise.race([
-				this.#released.then(() => "released" as const),
-				new Promise<"expired">(resolve => {
-					timer = setTimeout(() => resolve("expired"), this.#holdMs);
-				}),
-				new Promise<"gone">(resolve => {
-					gone = () => resolve("gone");
-					if (request.signal.aborted) gone();
-					else request.signal.addEventListener("abort", gone, { once: true });
-				}),
-			]);
-		} finally {
-			this.#holdingCount--;
-			clearTimeout(timer);
-			if (gone) request.signal.removeEventListener("abort", gone);
-		}
+		// Register a removable wake callback instead of attaching permanent reactions to a shared
+		// Promise so cancelled or expired standby holds retain zero memory over long standbys.
+		let outcome = await new Promise<"released" | "expired" | "gone">(resolve => {
+			let settled = false;
+			let finish = (result: "released" | "expired" | "gone") => {
+				if (settled) return;
+				settled = true;
+				this.#waiters.delete(onRelease);
+				clearTimeout(timer);
+				request.signal.removeEventListener("abort", onAbort);
+				resolve(result);
+			};
+			let onRelease = () => finish("released");
+			let onAbort = () => finish("gone");
+			this.#waiters.add(onRelease);
+			let timer = setTimeout(() => finish("expired"), this.#holdMs);
+			request.signal.addEventListener("abort", onAbort, { once: true });
+		});
 		this.#longest = Math.max(this.#longest, performance.now() - started);
 		if (outcome === "released" && !request.signal.aborted && !this.#sealed) return undefined;
 		if (outcome === "expired") this.#expired++;
