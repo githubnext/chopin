@@ -1770,6 +1770,8 @@ ${problemText ? `<p class="warn">${escaped(problemText)}</p>` : ""}
 			issued_token_type: ACCESS_TOKEN_TYPE,
 			token_type: "Bearer",
 			expires_in: left,
+			...(answer.identity ? { identity: answer.identity } : {}),
+			...(answer.starter ? { starter: answer.starter } : {}),
 		});
 	}
 

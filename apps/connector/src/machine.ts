@@ -1158,6 +1158,11 @@ export async function serverHostedCapabilities(
 					`Can't check hosted capabilities at ${url}: invalid version reply (githubTools and gitPush require gitRelay).`,
 				);
 			}
+			if (githubTools && !gitPush) {
+				throw new Error(
+					`Can't check hosted capabilities at ${url}: invalid version reply (githubTools requires gitPush).`,
+				);
+			}
 			return { gitRelay, githubTools, gitPush };
 		}
 		let retryable = response.status === 429 || response.status === 502
@@ -1942,7 +1947,12 @@ export async function machineGitToken(
 	token: string,
 	credential: { planner: string } | { run: string },
 	signal?: AbortSignal,
-): Promise<{ token: string; expiresAt: number }> {
+): Promise<{
+	token: string;
+	expiresAt: number;
+	identity?: GitHubAccount;
+	starter?: GitHubAccount;
+}> {
 	let [subject, type] = "planner" in credential
 		? [credential.planner, PLANNER_CREDENTIAL_TYPE]
 		: [credential.run, RUN_CREDENTIAL_TYPE];
@@ -1986,7 +1996,20 @@ export async function machineGitToken(
 	) {
 		throw new Error("Missing token for Chopin's git proxy.");
 	}
-	return { token: value.access_token, expiresAt: Date.now() + value.expires_in * 1_000 };
+	let identity = value.identity === undefined ? undefined : account(value.identity);
+	if (value.identity !== undefined && !identity) {
+		throw new Error("Chopin's git token answer carried an invalid commit identity.");
+	}
+	let starter = value.starter === undefined ? undefined : account(value.starter);
+	if (value.starter !== undefined && !starter) {
+		throw new Error("Chopin's git token answer carried an invalid starter identity.");
+	}
+	return {
+		token: value.access_token,
+		expiresAt: Date.now() + value.expires_in * 1_000,
+		...(identity ? { identity } : {}),
+		...(starter ? { starter } : {}),
+	};
 }
 
 /**

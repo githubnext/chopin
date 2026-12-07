@@ -8,6 +8,7 @@ import {
 	githubEnvironment,
 	GitHubRefused,
 	githubToken,
+	githubToolsEnvironment,
 	inheritsGitHub,
 	revokeGitHubToken,
 	withoutGitHub,
@@ -525,6 +526,37 @@ test("a launch inherits none of the machine's GitHub setup, and keeps everything
 	expect(inheritsGitHub("chopin_github_token")).toBe(true);
 	expect(inheritsGitHub("chopin_github_token_file")).toBe(true);
 	expect(inheritsGitHub("chopin_github_token_expires_at")).toBe(true);
+});
+
+test("githubToolsEnvironment sets CHOPIN_GITHUB_TOOLS=1, commit identity, and git relay rules without any App token", () => {
+	let env = githubToolsEnvironment(
+		{ identity: BOT, starter: STARTER },
+		"org/repo",
+		"http://127.0.0.1:43210/git/abc",
+	);
+	expect(env).toMatchObject({
+		CHOPIN_GITHUB_TOOLS: "1",
+		GH_PROMPT_DISABLED: "1",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_SSH_COMMAND: "false",
+		GIT_AUTHOR_NAME: BOT.name,
+		GIT_AUTHOR_EMAIL: BOT.email,
+		GIT_COMMITTER_NAME: BOT.name,
+		GIT_COMMITTER_EMAIL: BOT.email,
+		CHOPIN_STARTER_LOGIN: STARTER.login,
+		CHOPIN_STARTER_NAME: STARTER.name,
+		CHOPIN_STARTER_EMAIL: STARTER.email,
+	});
+	expect(env.GH_CONFIG_DIR).toBeUndefined();
+	expect(env.CHOPIN_GITHUB_TOKEN_FILE).toBeUndefined();
+	expect(env.CHOPIN_GITHUB_TOKEN).toBeUndefined();
+	expect(env.CHOPIN_GITHUB_TOKEN_EXPIRES_AT).toBeUndefined();
+	expect(env.GH_TOKEN).toBeUndefined();
+	expect(env.GITHUB_TOKEN).toBeUndefined();
+	expect(
+		Object.values(env).some(value => value.includes("http://127.0.0.1:43210/git/abc/org/repo")),
+	).toBe(true);
+	expect(Object.values(env).some(value => value.includes("x-access-token"))).toBe(false);
 });
 
 test.skipIf(process.platform === "win32")(

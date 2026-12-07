@@ -73,8 +73,18 @@ export type ExchangeRefusal = {
 	reason?: string;
 };
 
+export type ExchangeIdentity = { login: string; id: number; name: string; email: string };
+
 /** What an exchange answers: the token and when it expires (milliseconds since the epoch), or why not. */
-export type ExchangeAnswer = { token: string; expiresAt: number } | { refused: ExchangeRefusal };
+export type ExchangeAnswer =
+	| {
+		token: string;
+		expiresAt: number;
+		/** For `/git` exchanges: the App bot commit identity and verified requester, so `github-tools` launches need no `/api/connector/github-token` call. */
+		identity?: ExchangeIdentity;
+		starter?: ExchangeIdentity;
+	}
+	| { refused: ExchangeRefusal };
 
 /** Mints what an exchange asked for; it never throws. */
 export type TokenExchange = (asked: ExchangeAsked) => Promise<ExchangeAnswer>;

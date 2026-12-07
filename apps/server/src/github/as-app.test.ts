@@ -820,8 +820,14 @@ describe("read_pull_request and read_branch_rules read the launch's repository",
 			}),
 		);
 		let before = done(await github.tools().readPullRequest({ pullNumber: opened.number }));
+		expect(before.headInRepository).toBe(true);
 		expect(before.body).toContain("Task 1 v1");
 		expect(before.body).toContain("Task 2 kept");
+		// A fork PR with the exact same branch name reports headInRepository: false so rebuilds never fetch/push origin/<head>.
+		let forkPr = github.outside.open("chopin/build", FORK_ID, "f1");
+		let forkRead = done(await github.tools().readPullRequest({ pullNumber: forkPr }));
+		expect(forkRead.head).toBe("chopin/build");
+		expect(forkRead.headInRepository).toBe(false);
 		let updatedBody = before.body.replace(
 			/<!-- task:t1 -->[\s\S]*?<!-- \/task:t1 -->/,
 			"<!-- task:t1 -->\nTask 1 v2\n<!-- /task:t1 -->",

@@ -219,6 +219,8 @@ export type PullRequestSummary = {
 
 export type PullRequestReport = PullRequestSummary & {
 	body: string;
+	/** Whether the pull request's head branch lives in this document's repository (false for forks). */
+	headInRepository: boolean;
 	mergeable: boolean | null;
 	mergeableState: string;
 	headSha: string;
@@ -855,6 +857,7 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 					value: {
 						...summary(pull),
 						body: pull.body,
+						headInRepository: pull.head.repositoryId === actor.repository.id,
 						mergeable: pull.mergeable,
 						mergeableState: pull.mergeableState,
 						headSha: sha,

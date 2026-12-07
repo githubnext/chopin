@@ -259,7 +259,12 @@ import type { PoolItem } from "./pool-queue";
 import { AppInstallationTokens, gitAccess, type GitAccessSources, ROLE_MS } from "./git-access";
 import { registerGitProxyRoutes } from "./git-routes";
 import { deleteGitHubStagingRef, sweepStaleStagingRefs } from "./git-staging-sweep";
-import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
+import {
+	botAccount,
+	launchGitHubToken,
+	refuseUnadmitted,
+	toGitHubIdentity,
+} from "./machine-github";
 import { AppSigner, SignerRefusal } from "../github/app-signer";
 import { TwoClockMoment } from "../two-clocks";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
@@ -5177,8 +5182,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				? { gitPush: true }
 				: {}),
 			// Launches that declare `github-tools` use `/mcp`'s pull request tools instead of a GitHub
-			// App token (`GITHUB_TOOLS=on`), which a connector withholds only where this says so.
-			...(relayed && auth.config.githubTools && options.app && signer
+			// App token (`GITHUB_TOOLS=on`), advertised only where the git relay is served (`GIT_RELAY`
+			// not `off`) and pushes route through Chopin's git proxy (`gitPush`, i.e. `GIT_PROXY_PUSH=on`)
+			// so branch ownership is recorded for `open_pull_request`.
+			...(relayed && auth.config.githubTools && auth.config.gitProxy && auth.config.gitProxyPush
+					&& options.app && signer
 				? { githubTools: true }
 				: {}),
 			// The pool scaler says when a retired pool machine's VM is gone
@@ -6382,9 +6390,38 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				asked.subject,
 				asked.audience === "git" ? "git" : "mcp",
 			);
+			let gitIdentities: { identity?: GitHubIdentity; starter?: GitHubIdentity } = {};
+			if (asked.audience === "git" && options.app) {
+				let app = options.app;
+				let channel = await auth.storage.channels.get(minted.documentId);
+				let starterUser = await auth.storage.users.get(minted.userId);
+				if (channel) {
+					let resolved = await withRepositoryReader(
+						app,
+						channel.repositoryOwner,
+						channel.repositoryName,
+						async readerToken => {
+							let actor = await botAccount(app, readerToken, auth.config.appSlug);
+							let account = starterUser
+								? await app.account(readerToken, starterUser.login)
+								: undefined;
+							let credited = account && starterUser && account.nodeId === starterUser.id
+								? toGitHubIdentity(account)
+								: undefined;
+							if (credited && starterUser) identities.set(starterUser.id, credited);
+							return {
+								...(actor ? { identity: toGitHubIdentity(actor) } : {}),
+								...(credited ? { starter: credited } : {}),
+							};
+						},
+					).catch(() => undefined);
+					if (resolved) gitIdentities = resolved;
+				}
+			}
 			await auth.machines.seen(machine);
 			return exchanged(
 				await stillLive(asked.request, minted, undefined, "planner" in asked.subject),
+				gitIdentities,
 			);
 		} catch (error) {
 			return { refused: exchangeRefusal(error) };
@@ -6394,8 +6431,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * An exchange's answer: its end on this process's clock, which `/oauth/token` answers `expires_in`
 	 * by, as much later than now as the token has left on the clock it is timed by.
 	 */
-	function exchanged(live: { minted: { token: string }; left: number }): ExchangeAnswer {
-		return { token: live.minted.token, expiresAt: auth.clock().getTime() + live.left };
+	function exchanged(
+		live: { minted: { token: string }; left: number },
+		extra: { identity?: GitHubIdentity; starter?: GitHubIdentity } = {},
+	): ExchangeAnswer {
+		return {
+			token: live.minted.token,
+			expiresAt: auth.clock().getTime() + live.left,
+			...(extra.identity ? { identity: extra.identity } : {}),
+			...(extra.starter ? { starter: extra.starter } : {}),
+		};
 	}
 	/**
 	 * A launch token as answered: only while the machine still has the token it asked with (and,
