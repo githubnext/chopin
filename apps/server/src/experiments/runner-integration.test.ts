@@ -5433,6 +5433,68 @@ describe("a runner's sleep, as a Devin session's", () => {
 		},
 		60_000,
 	);
+
+	it(
+		"gives previously checked due documents a share of the read budget under sustained first-check bursts",
+		async () => {
+			let env = await poolServer({ snapshotImages: true });
+			try {
+				// 20 Windows documents checked once at 6 min idle (not yet past 30 min threshold).
+				let winDocs: string[] = [];
+				for (let i = 0; i < 20; i++) {
+					let id = await document(env, `Win-recheck-${i}`);
+					await env.storage.channels.setNeeds({ id, needs: ["os:windows"] });
+					winDocs.push(id);
+					await env.runtime.plannerSeen(id);
+					env.advance(1_000);
+				}
+				env.advance(6 * 60_000);
+				await env.runtime.sweep();
+
+				// Sustained load: 40 newly due unchecked documents arrive before sweep 2, and another 40
+				// before sweep 3, while the 20 Windows documents are now past 30 min idle.
+				let orig = env.storage.channels.get.bind(env.storage.channels);
+				let addBurst = async (prefix: string) => {
+					for (let i = 0; i < 40; i++) {
+						let id = await document(env, `${prefix}-${i}`);
+						await env.storage.channels.setNeeds({ id, needs: ["os:windows"] });
+						await env.runtime.plannerSeen(id);
+						env.advance(1_000);
+					}
+					env.advance(6 * 60_000);
+				};
+				env.advance(25 * 60_000);
+				await addBurst("Burst-A");
+				let reads: string[] = [];
+				env.storage.channels.get = async (id: string) => {
+					if ((new Error().stack ?? "").includes("plannerIdleMs")) reads.push(id);
+					return orig(id);
+				};
+				await env.runtime.sweep();
+				expect(reads).toHaveLength(32);
+				// 16 of the 20 previously checked Windows documents are rechecked on sweep 2.
+				let recheckedSweep2 = reads.filter(id => winDocs.includes(id));
+				expect(recheckedSweep2).toHaveLength(16);
+				expect(recheckedSweep2).toEqual(winDocs.slice(0, 16));
+
+				// Another 40 newly due unchecked documents arrive before sweep 3: the remaining 4
+				// Windows documents still get rechecked instead of starving.
+				env.storage.channels.get = orig;
+				await addBurst("Burst-B");
+				reads = [];
+				env.storage.channels.get = async (id: string) => {
+					if ((new Error().stack ?? "").includes("plannerIdleMs")) reads.push(id);
+					return orig(id);
+				};
+				await env.runtime.sweep();
+				expect(reads).toHaveLength(32);
+				for (let id of winDocs.slice(16)) expect(reads).toContain(id);
+			} finally {
+				await env.cleanup();
+			}
+		},
+		60_000,
+	);
 });
 
 /**

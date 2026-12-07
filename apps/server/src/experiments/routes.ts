@@ -3554,6 +3554,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function plannersIdle() {
 		let now = monotonic();
 		typingWakesExpired(now);
+		for (let documentId of idleCheckedOrder.keys()) {
+			if (!inUse.has(documentId)) idleCheckedOrder.delete(documentId);
+		}
 		let attached = () => options.attachments?.();
 		// When an operator override is set or snapshot images are off, every OS shares one fixed idle
 		// time, so no document needs a storage read. Otherwise, only documents already past the shortest
@@ -3587,12 +3590,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			due = dueEntries.map(([documentId]) => documentId);
 			for (let documentId of due) idleTimes.set(documentId, fixedIdleMs);
 		} else {
-			// Least-recently-checked first, oldest-seen first within ties, capped per sweep so a burst of
-			// due documents neither delays recovery/cleanup nor starves short-timeout documents.
-			dueEntries.sort(([aId, aSeen], [bId, bSeen]) =>
-				(idleCheckedOrder.get(aId) ?? 0) - (idleCheckedOrder.get(bId) ?? 0) || aSeen - bSeen
-			);
-			due = dueEntries.slice(0, MAX_IDLE_OS_READS_PER_SWEEP).map(([documentId]) => documentId);
+			// Reserve half the read budget for previously checked documents so sustained bursts of
+			// newly due documents cannot starve threshold rechecks; unused slots flow to the other bucket.
+			let unchecked = dueEntries
+				.filter(([documentId]) => !idleCheckedOrder.has(documentId))
+				.sort(([, aSeen], [, bSeen]) => aSeen - bSeen);
+			let recheck = dueEntries
+				.filter(([documentId]) => idleCheckedOrder.has(documentId))
+				.sort(([aId, aSeen], [bId, bSeen]) =>
+					idleCheckedOrder.get(aId)! - idleCheckedOrder.get(bId)! || aSeen - bSeen
+				);
+			let recheckShare = Math.min(recheck.length, Math.floor(MAX_IDLE_OS_READS_PER_SWEEP / 2));
+			let uncheckedTake = Math.min(unchecked.length, MAX_IDLE_OS_READS_PER_SWEEP - recheckShare);
+			let recheckTake = Math.min(recheck.length, MAX_IDLE_OS_READS_PER_SWEEP - uncheckedTake);
+			due = [
+				...unchecked.slice(0, uncheckedTake),
+				...recheck.slice(0, recheckTake),
+			].map(([documentId]) => documentId);
 			for (let documentId of due) {
 				if (!inUse.has(documentId)) continue;
 				idleCheckedOrder.set(documentId, ++idleCheckSeq);
