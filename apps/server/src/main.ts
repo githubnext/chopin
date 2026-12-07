@@ -209,7 +209,7 @@ import { registerMcpRoutes } from "./mcp/routes";
 import { registerNavigationRoutes } from "./navigation/routes";
 import { answerFromInbox, InboxHolds } from "./questions/inbox-answer";
 import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
-import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
+import { AI_PROXY_PATH, isAiProvider } from "@chopin/protocol/ai-credentials";
 import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { AiCredentials, launchSteps } from "./ai/credentials";
 import { aiAccountRefusal } from "./ai/account-check";
@@ -5983,9 +5983,18 @@ machineWaitSweep = setInterval(() => {
  * the writer, every ten minutes: each store opens its own values for their records. A form new
  * values are sealed under is read from one seal made ready, which is all a sealer of any kind needs.
  */
+/** An AI connection's row, keyed by its person and provider: moving it moves both its values. */
+let movesAi = async ({ key }: { key: string }) => {
+	let [userId, provider] = key.split("\n");
+	return userId && provider && isAiProvider(provider)
+		? await connectedAi.moveStored(userId, provider)
+		: "unopenable" as const;
+};
 let credentialMoves = new CredentialMoves({
 	storage,
 	movers: {
+		"ai_credentials.ciphertext": movesAi,
+		"ai_credentials.tokens": movesAi,
 		"web_sessions.credential_ciphertext": value => hostedAuth.sessions.moveStored(value),
 		"web_sessions.held_ciphertext": value => hostedAuth.sessions.moveStored(value),
 		"revocations_owed.ciphertext": value => hostedAuth.sessions.moveStored(value),
