@@ -535,6 +535,19 @@ describe("a thread whose words stay put while their spans change", () => {
 		expect(plan.threads.get(id)!.status).toBe("resolved");
 	});
 
+	it("is still removed when taking its words out and writing them again reads like an addition", async () => {
+		let { plan, id, browser, bo } = await commented("# Title\n\nKeep foo here.\n", "foo", 5);
+
+		// The node holding the words stays; its text only looks as if "x " were put before them.
+		await send(plan, bo, browser, () => {
+			cut(browser, "foo ");
+			cut(browser, "here", "x foo here");
+		});
+
+		expect(Service.source(plan)).toContain("Keep x foo here.");
+		expect(plan.threads.get(id)!.status).toBe("resolved");
+	});
+
 	it("is still removed when the words it marks go and the same words follow", async () => {
 		let { plan, id, browser, bo } = await commented("# Title\n\nfoo and foo\n", "foo");
 

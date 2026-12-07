@@ -1863,24 +1863,35 @@ function whole(text: string, passage: Passage, start: number, end: number): numb
  *
  * Text typed just before them can merge their node with a new one, writing every word again, so
  * their positions come back short or empty though nothing was taken out. Text alone cannot say
- * which of two equal words an edit kept, so words count as moved only where the edit did nothing to
- * the run but add text, at one place no later than where they start: the run as it read before is
- * then the run now less that text, and the words moved by its length.
+ * which of two equal words an edit kept: words count as moved only where the edit wrote every node
+ * that held them again (none of them is in the document now), and did nothing to the run but add
+ * text, at one place no later than where they start. The run as it read before is then the run now
+ * less that text, and the words moved by its length.
  */
 function shifted(
+	target: Document,
 	before: EditorState,
 	nodes: LexicalNode[],
 	text: string,
 	passage: Passage,
 ): number | undefined {
+	let { offset, length } = passage;
 	let old: string | undefined;
+	let held: string[] = [];
 	before.read(() => {
 		let earlier = nodes.map(node => $getNodeByKey(node.getKey()));
-		if (earlier.every(node => node !== null)) old = runOf(earlier as LexicalNode[]).text;
+		if (!earlier.every(node => node !== null)) return;
+		let run = runOf(earlier as LexicalNode[]);
+		old = run.text;
+		held = run.spans
+			.filter(span => span.start < offset + length && span.start + span.length > offset)
+			.map(span => span.key);
 	});
-	if (old === undefined) return undefined;
-	let { offset, length } = passage;
-	if (text.length < old.length || offset + length > old.length) return undefined;
+	if (old === undefined || held.length === 0) return undefined;
+	let kept = target.editor.getEditorState().read(() =>
+		held.some(key => $getNodeByKey(key) !== null)
+	);
+	if (kept || text.length < old.length || offset + length > old.length) return undefined;
 	let head = 0;
 	while (head < old.length && old[head] === text[head]) head++;
 	let tail = 0;
@@ -1927,7 +1938,7 @@ export function rebasePassage(target: Document, passage: Passage, before?: Edito
 			let end = Math.max(from, to);
 			let kept = end - start < passage.length
 				? whole(run.text, passage, start, end)
-					?? (before ? shifted(before, nodes, run.text, passage) : undefined)
+					?? (before ? shifted(target, before, nodes, run.text, passage) : undefined)
 				: undefined;
 			try {
 				return kept === undefined
