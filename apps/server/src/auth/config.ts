@@ -357,6 +357,15 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	if (demo === "on" && mode !== "local") {
 		throw new Error("DEMO_PERSONAS=on requires AUTH_MODE=local on a loopback bind");
 	}
+	// A setting this server no longer reads would leave a deny or an off behind without a word, so
+	// a server still given one, other than empty, doesn't start until its replacement is chosen.
+	for (let old of ["MCP_GITHUB_BEARER", "AGENT_GITHUB_BEARER"]) {
+		if (process.env[old]) {
+			throw new Error(
+				`${old} is replaced by GITHUB_BEARER, which decides for /mcp and the agent link together: set GITHUB_BEARER=deny or GITHUB_BEARER=allow, and remove ${old}`,
+			);
+		}
+	}
 	let bearer = process.env.GITHUB_BEARER || "allow";
 	if (bearer !== "allow" && bearer !== "deny") {
 		throw new Error("GITHUB_BEARER must be allow or deny");
@@ -526,6 +535,11 @@ function unreadable(error: unknown): string {
 export function gitProxy(
 	env: Record<string, string | undefined>,
 ): Pick<AuthConfig, "gitProxy"> {
+	if (env.GIT_PROXY) {
+		throw new Error(
+			"GIT_PROXY is removed: GIT_PROXY_SECRET alone turns the git proxy on. Remove GIT_PROXY, and unset GIT_PROXY_SECRET to keep the proxy off",
+		);
+	}
 	let secret = env.GIT_PROXY_SECRET ?? "";
 	if (!secret) return {};
 	if (secret.length < 32) {

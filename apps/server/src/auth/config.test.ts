@@ -70,6 +70,22 @@ describe("GITHUB_BEARER", () => {
 		base({ GITHUB_BEARER: "no" });
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("GITHUB_BEARER must be allow or deny");
 	});
+
+	test("refuses to start while a replaced setting is still given, so no deny becomes an allow unsaid", () => {
+		for (let old of ["MCP_GITHUB_BEARER", "AGENT_GITHUB_BEARER"]) {
+			for (let value of ["deny", "allow"]) {
+				base({ [old]: value, GITHUB_BEARER: "allow" });
+				expect(() => loadAuth(8787, "127.0.0.1"), `${old}=${value}`).toThrow(
+					`${old} is replaced by GITHUB_BEARER, which decides for /mcp and the agent link together: set GITHUB_BEARER=deny or GITHUB_BEARER=allow, and remove ${old}`,
+				);
+				delete process.env[old];
+			}
+			// Empty is unset, as it always was.
+			base({ [old]: "", GITHUB_BEARER: "deny" });
+			expect(loadAuth(8787, "127.0.0.1").refuseGitHubBearer).toBe(true);
+			delete process.env[old];
+		}
+	});
 });
 
 describe("GITHUB_TOOLS", () => {
@@ -504,6 +520,19 @@ describe("GIT_PROXY_SECRET", () => {
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("at least 32 characters");
 		base({ GIT_PROXY_SECRET: "0".repeat(64) });
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("must not be SESSION_ENCRYPTION_KEY");
+	});
+
+	test("refuses to start while GIT_PROXY is still given, so a staged secret doesn't turn the proxy on unsaid", () => {
+		for (let [flag, secret] of [["off", "a".repeat(40)], ["on", "a".repeat(40)], ["off", ""]]) {
+			base({ GIT_PROXY: flag!, GIT_PROXY_SECRET: secret! });
+			expect(() => loadAuth(8787, "127.0.0.1"), `GIT_PROXY=${flag}`).toThrow(
+				"GIT_PROXY is removed: GIT_PROXY_SECRET alone turns the git proxy on. Remove GIT_PROXY, and unset GIT_PROXY_SECRET to keep the proxy off",
+			);
+			delete process.env.GIT_PROXY;
+		}
+		// Empty is unset, as it always was.
+		base({ GIT_PROXY: "", GIT_PROXY_SECRET: "a".repeat(40) });
+		expect(loadAuth(8787, "127.0.0.1").gitProxy).toEqual({ secret: "a".repeat(40) });
 	});
 
 	test("is listed in .env.example", () => {
