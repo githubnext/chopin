@@ -276,6 +276,14 @@ describe("the Planner links a hand-over brought back", () => {
 			missed: 0,
 		});
 	});
+
+	it("counts a link that came back before the release as back, without a resume time from before it", () => {
+		// Closed at 600 as the hand-over was told, back at 800 from the old process, before the release.
+		expect(plannerReturns([link([600], [800])], handOvers, 0, end)).toEqual({
+			resumes: [],
+			missed: 0,
+		});
+	});
 });
 
 describe("which failures the cut explains", () => {
