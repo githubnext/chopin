@@ -16,7 +16,13 @@ import { parseArgs } from "node:util";
 import { SQL } from "bun";
 
 import { BUDGET_MS, Probe } from "./overlap";
-import { checkEdits, checkTurns, gates, summarize } from "./deploy-under-load/analysis";
+import {
+	checkEdits,
+	checkTurns,
+	gates,
+	plannerReturns,
+	summarize,
+} from "./deploy-under-load/analysis";
 import { RESTART_QUIET_MS } from "../packages/protocol/restart";
 import { GRACE_MS } from "./deploy-under-load/client";
 import { startEnvironment } from "./deploy-under-load/environment";
@@ -365,17 +371,18 @@ export async function run(options: Options): Promise<{ report: Report; passed: b
 			);
 			let gaps = losses.map(loss => (loss.reopenedAt ?? performance.now()) - loss.lostAt);
 			let attempts = losses.flatMap(loss => loss.attempts);
-			let resumes = planners!.backends.flatMap(backend =>
-				backend.resumes.filter(resume =>
-					resume.at >= (record.moments.releasedAt ?? from) && resume.at < to
-				)
-					.map(resume => resume.at - (record.moments.releasedAt ?? from))
+			// Links come back after the hand-over's own steps have ended: they are its until the next
+			// hand-over is told, or the run ends.
+			let returns = plannerReturns(
+				planners!.backends,
+				intervals.map((interval, at) => {
+					let releasedAt = records[at]?.moments.releasedAt;
+					return releasedAt === undefined ? interval : { ...interval, releasedAt };
+				}),
+				position,
 			);
-			let misses = records[position]!.plannerMissLines
-				+ planners!.backends.filter(backend =>
-					backend.closes.some(close => close.at >= from && close.at < to)
-					&& !backend.resumes.some(resume => resume.at >= from && resume.at < to)
-				).length;
+			let resumes = returns.resumes;
+			let misses = records[position]!.plannerMissLines + returns.missed;
 			let abandoned = record.cut.abandoned.length;
 			let busy = (slot: Slot, begin: number, end: number) => {
 				let points = stats.cpu.filter(point =>
