@@ -205,6 +205,7 @@ import {
 	POOL_BUILDER_LIFE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RECOVERY_MS,
+	POOL_RUNNER_RELEASE_MS,
 	readableBack,
 	releaseMsFor,
 	restore,
@@ -3453,20 +3454,48 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * (`POOL_RUNNER_UNSAVED_MS`), so nothing it hadn't saved goes unsaid.
 	 */
 	async function plannersIdle() {
-		// How long each document may go unused is read first: from here to its Planner's stop, a
-		// document is judged on what holds now, with no wait between its checks and its stop.
-		let idleTimes = new Map<string, number>();
-		for (let documentId of Array.from(inUse.keys())) {
-			// One whose idle time storage can't say now is judged at the next sweep; the others are judged now.
-			let idleMs = await plannerIdleMs(documentId).catch((error: unknown) => {
-				console.error("chopin: could not read how long a document may go unused -", error);
-				return undefined;
-			});
-			if (idleMs !== undefined) idleTimes.set(documentId, idleMs);
-		}
 		let now = monotonic();
 		typingWakesExpired(now);
 		let attached = () => options.attachments?.();
+		// When an operator override is set or snapshot images are off, every OS shares one fixed idle
+		// time, so no document needs a storage read. Otherwise, only documents already past the shortest
+		// OS idle time and not actively used or unsaved need their OS read from storage.
+		let fixedIdleMs = options.poolRunnerReleaseMs
+			?? (auth.config.snapshotImages ? undefined : POOL_RUNNER_RELEASE_MS.windows);
+		let minIdleMs = fixedIdleMs
+			?? Math.min(POOL_RUNNER_RELEASE_MS.linux, POOL_RUNNER_RELEASE_MS.windows);
+		let due: string[] = [];
+		for (let documentId of Array.from(inUse.keys())) {
+			if (idleChecking.has(documentId)) continue;
+			let seen = inUse.get(documentId);
+			if (seen === undefined) continue;
+			if (attached()?.busy(documentId)) lastWork.set(documentId, now);
+			if (
+				options.documentFocused?.(documentId) && focusKeepsAwake(documentId, now)
+				|| attached()?.waiting(documentId) || attached()?.busy(documentId)
+				|| attached()?.starting(documentId)
+			) {
+				inUse.set(documentId, now);
+				continue;
+			}
+			if (now - seen < minIdleMs || unsavedOnRunner(documentId)) continue;
+			due.push(documentId);
+		}
+		// How long each due document may go unused is read first: from here to its Planner's stop, each
+		// is judged on what holds now, with no wait between its checks and its stop.
+		let idleTimes = new Map<string, number>();
+		if (fixedIdleMs !== undefined) {
+			for (let documentId of due) idleTimes.set(documentId, fixedIdleMs);
+		} else {
+			for (let documentId of due) {
+				// One whose idle time storage can't say now is judged at the next sweep; the others are judged now.
+				let idleMs = await plannerIdleMs(documentId).catch((error: unknown) => {
+					console.error("chopin: could not read how long a document may go unused -", error);
+					return undefined;
+				});
+				if (idleMs !== undefined) idleTimes.set(documentId, idleMs);
+			}
+		}
 		// Someone uses the document again: it is focused within its keepalive cap, its Planner waits on
 		// a question, works, or starts a turn, or someone asked for it since it was judged unused. Or a
 		// turn it ran meanwhile left files it hasn't saved, which keep it as they would have at the first
@@ -3478,9 +3507,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				|| !!attached()?.waiting(documentId) || !!attached()?.busy(documentId)
 				|| !!attached()?.starting(documentId) || unsavedOnRunner(documentId);
 		};
-		// The documents in use as the sweep starts, each judged on when it was last used as it is
-		// reached: one kept and put back in use meanwhile isn't judged again in this sweep.
-		for (let documentId of Array.from(inUse.keys())) {
+		// Each due document is judged on when it was last used as it is reached: one kept and put back
+		// in use meanwhile isn't judged again in this sweep.
+		for (let documentId of due) {
 			if (idleChecking.has(documentId)) continue;
 			let seen = inUse.get(documentId);
 			if (seen === undefined) continue;
