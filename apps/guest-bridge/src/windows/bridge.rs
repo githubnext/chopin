@@ -276,18 +276,17 @@ fn write(pipe: HANDLE, mut data: &[u8], io: HANDLE, wake: &[HANDLE]) -> bool {
 }
 
 /// Whether `socket`, non-blocking, can be read (or written, `write`) within `SOCKET_WAIT`: Some(true) when it can,
-/// Some(false) when the wait passed, None on an error.
+/// Some(false) when the wait passed, None on an error. It asks for no exception set: viosock's select with one stops
+/// Windows (a bugcheck in the driver), so a socket's errors are left for the call that reads or writes it to say.
 fn socket_ready(socket: Socket, write: bool) -> Option<bool> {
 	let mut set = FdSet { count: 1, sockets: [0; 64] };
 	set.sockets[0] = socket;
-	let mut errors = FdSet { count: 1, sockets: [0; 64] };
-	errors.sockets[0] = socket;
 	let wait = TimeVal { seconds: 0, microseconds: SOCKET_WAIT.as_micros() as i32 };
 	let (read_set, write_set): (*mut FdSet, *mut FdSet) =
 		if write { (std::ptr::null_mut(), &mut set) } else { (&mut set, std::ptr::null_mut()) };
-	match unsafe { select(0, read_set, write_set, &mut errors, &wait) } {
+	match unsafe { select(0, read_set, write_set, std::ptr::null_mut(), &wait) } {
 		0 => Some(false),
-		n if n > 0 && errors.count == 0 => Some(true),
+		n if n > 0 => Some(true),
 		_ => None,
 	}
 }
