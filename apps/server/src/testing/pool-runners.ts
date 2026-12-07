@@ -347,8 +347,9 @@ export async function poolServer(opts: {
 				draining = value;
 			},
 			/**
-			 * Its connector says from its next request on that it runs launches apart, or, with `false`,
-			 * says nothing of it, as one whose sandbox no longer does after an update.
+			 * Its connector says, on each connection it opens from now on, that it runs launches apart,
+			 * or, with `false`, says nothing of it, as one whose sandbox no longer does after an update.
+			 * Chopin reads it only as a connection opens.
 			 */
 			setLaunchesApart: (value: boolean) => {
 				launchesApart = value;
