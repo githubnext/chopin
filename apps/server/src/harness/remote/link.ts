@@ -23,6 +23,7 @@ import {
 	plannerOutdatedFor,
 } from "../../ai/payer";
 import { READ_TOOLS } from "../../agent/job-scope";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { ChopinTurnError, SteerUnsent } from "../turn-errors";
 import { EDIT_SETTLE_MS } from "../../agent/document-ops";
 
@@ -59,6 +60,7 @@ import type { HandedOn, HandedTurn } from "./handed-turns";
 import type { RemotePlanner } from "./registry";
 import type { Payer } from "../../ai/payer";
 import type { UnsavedThing } from "@chopin/protocol/reasons";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 
 const OPERATION_TIMEOUT_MS = 10_000;
 /** How soon a renewal of a session's AI launch that failed is tried again. */
@@ -75,9 +77,6 @@ const REVALIDATE_EVERY_MS = 5 * 60_000;
  * the client reconnects to it, well inside this.
  */
 export const TURN_REATTACH_MS = 120_000;
-/** Why an armed turn stops when the row that keeps it couldn't record one of its writes in time. */
-const JOURNAL_FAILED =
-	"Chopin couldn't save how far this reply got, so it stopped the reply. Ask again to go on.";
 /** What a write a process that was killed began, and never recorded the end of, is answered as. */
 const WRITE_UNKNOWN =
 	"Chopin stopped while this call ran, so whether it applied isn't known, and it was not run again. "
@@ -387,6 +386,35 @@ export class PlannerDisconnectedError extends Error {
  * dropped, as for `PlannerDisconnectedError`, and its words stay Chopin's own, so a job it cut keeps
  * them as its reason.
  */
+/**
+ * An armed turn (`turn-reattach`) stopped because the row that keeps it couldn't record one of its
+ * writes in time: one about to run, which then never ran, or one that ran (`ran`), whose outcome its
+ * client was never told. Its words say which, and, where a person's message asked for the reply
+ * (`reasonFor`), that its sender can retry it.
+ */
+export class ReplyUnsavedError extends ChopinTurnError {
+	override name = "ReplyUnsavedError";
+	constructor(readonly ran: boolean) {
+		super(
+			ran
+				? "Chopin couldn't save how far this reply got, so it stopped the reply after its last change was made."
+				: "Chopin couldn't save how far this reply got, so it stopped the reply before its next change was made.",
+		);
+	}
+
+	/** Its words for a reply a person's message asked for (`retry`), which its sender may retry. */
+	reasonFor(retry: boolean): ClassifiedReason {
+		let next = this.ran
+			? retry
+				? "Check the document, then whoever sent the message can retry it."
+				: "Check the document."
+			: retry
+			? "Whoever sent the message can retry it."
+			: "";
+		return chopinWords(next ? `${this.message} ${next}` : this.message);
+	}
+}
+
 export class PlannerLinkClosedError extends ChopinTurnError {
 	readonly disconnected = true as const;
 	constructor(message = "The machine disconnected during the turn.") {
@@ -1809,9 +1837,9 @@ class RemoteSession {
 	 * client told to abort it, and nothing it would answer is sent: the row says no more than happened,
 	 * so a process that takes the turn back answers each call as the row says.
 	 */
-	#unkept(turn: Turn): void {
+	#unkept(turn: Turn, ran = false): void {
 		if (turn.ended) return;
-		this.#fail(turn, new Error(JOURNAL_FAILED));
+		this.#fail(turn, new ReplyUnsavedError(ran));
 	}
 
 	#callHost(turn: Turn, id: string, message: ClientMessageOf<"host-tool-call">): void {
@@ -2100,7 +2128,7 @@ class RemoteSession {
 				// An armed turn's write is told to its client only once its row says what it came to: a
 				// process that takes the turn back then answers its call the same way. One whose row says
 				// no more than that it began is not told at all.
-				if (journal && !await this.#keep()) return this.#unkept(turn);
+				if (journal && !await this.#keep()) return this.#unkept(turn, true);
 				// What a write came to while its turn is handed over goes with the turn, and reaches the
 				// client from the process that takes it back.
 				if (!turn.stopped && !turn.suspended) this.#port.send(carried);
