@@ -534,14 +534,21 @@ export class Wire {
 			this.#quietTimer = undefined;
 			this.#attachSocket(next, true);
 			if (previous) {
-				this.#ended();
-				this.#abandon("connection restarted", true);
 				previous.close();
+				let deletion = this.#ended();
+				if (deletion) {
+					this.#deleted(deletion.by);
+					return;
+				}
+				if (this.#disposed || this.#terminal || this.#socket !== next) return;
+				this.#abandon("connection restarted", true);
 				// Transition through reconnecting -> connected without raising an outage so providers
 				// re-open the document on the new socket and replay their outbox.
 				this.#set("reconnecting");
+				if (this.#disposed || this.#terminal || this.#socket !== next) return;
 			} else if (recovered) {
 				this.#options.onOutage?.(undefined);
+				if (this.#disposed || this.#terminal || this.#socket !== next) return;
 			}
 			this.#set("connected");
 		});

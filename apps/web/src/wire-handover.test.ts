@@ -449,4 +449,66 @@ describe("Wire make-before-break dual-socket handover", () => {
 			doc.destroy();
 		}
 	});
+
+	it("preserves terminal deletion or re-entrant dispose during S2-first promotion instead of publishing connected", async () => {
+		// Case 1: held wire has a queued session:deleted on primary when S2 opens -> transitions to deleted, never connected.
+		let releaseHandover = Promise.withResolvers<void>();
+		let srv1 = startHandoverServer({ holdHandover: () => releaseHandover.promise });
+		let statuses1: Status[] = [];
+		let deletedBy: string | undefined;
+		let wire1 = new Wire({
+			channelId: "019c1234-1234-4123-8123-123456789abc",
+			held: true,
+			onStatus: status => statuses1.push(status),
+			onDeleted: by => deletedBy = by,
+		});
+		wires.push(wire1);
+		await until(
+			() => wire1.status === "connected" && srv1.primarySockets.length === 1,
+			"held primary open",
+		);
+
+		srv1.sendEarly("/ws/handover", 0);
+		await until(() => srv1.requestedUrls.some(u => u.startsWith("/ws/handover?")), "S2 parked");
+		// Queue session:deleted on the held primary before S2 opens.
+		for (let ws of srv1.primarySockets) {
+			ws.send(
+				JSON.stringify({
+					kind: "session:deleted",
+					ts: 0,
+					channelId: "019c1234-1234-4123-8123-123456789abc",
+					by: "ana",
+				}),
+			);
+		}
+		await Bun.sleep(20);
+		releaseHandover.resolve();
+		await until(() => wire1.status === "deleted", "terminal deleted preserved");
+		expect(deletedBy).toBe("ana");
+		expect(statuses1.at(-1)).toBe("deleted");
+		expect(srv1.handoverSockets).toHaveLength(0);
+
+		// Case 2: re-entrant dispose() inside onStatus("reconnecting") during S2-first promotion -> stays closed, never connected.
+		let srv2 = startHandoverServer();
+		let statuses2: Status[] = [];
+		let wire2: Wire | undefined;
+		wire2 = new Wire({
+			channelId: "019c1234-1234-4123-8123-123456789abc",
+			onStatus: status => {
+				statuses2.push(status);
+				if (status === "reconnecting") wire2?.dispose();
+			},
+		});
+		wires.push(wire2);
+		await until(
+			() => wire2!.status === "connected" && srv2.primarySockets.length === 1,
+			"primary 2 open",
+		);
+
+		srv2.sendEarly("/ws/handover", 0);
+		await until(() => wire2!.status === "closed", "disposed on reconnecting");
+		await Bun.sleep(30);
+		expect(statuses2.at(-1)).toBe("closed");
+		expect(wire2.status).toBe("closed");
+	});
 });
