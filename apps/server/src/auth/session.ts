@@ -1745,7 +1745,10 @@ export class Sessions {
 		// The session's earlier turns are over from here: its write may let go of their rests before
 		// it comes back, and nothing renews or serves them meanwhile (`#movedOn`).
 		this.#startingTurns.set(turn.session, turn.turn);
-		let answered = false;
+		// Whether storage answered with this turn resting (then this process's memory follows it), or
+		// answered that it can't rest there (then storage changed nothing).
+		let known = false;
+		let refusedCleanly = false;
 		try {
 			let rested = await this.#storage.sessions.rest(
 				id,
@@ -1754,9 +1757,9 @@ export class Sessions {
 				this.#clock(),
 				this.#fence(),
 			);
-			answered = true;
 			// Kept here as storage now keeps them, before anything else is awaited.
 			if (rested.restId) {
+				known = true;
 				for (let [other, rests] of this.#rests) {
 					let left = rests.filter(rest =>
 						rest.turn.session !== turn.session
@@ -1769,17 +1772,25 @@ export class Sessions {
 					...this.#rests.get(id) ?? [],
 					{ work, restId: rested.restId, turn: { ...turn } },
 				]);
-			}
+			} else refusedCleanly = true;
 			for (let ended of rested.ended) await this.#endStored(ended);
 			return !!rested.restId;
 		} finally {
-			if (this.#startingTurns.get(turn.session) === turn.turn) {
-				// One storage answered is known here; one it didn't may have let go of the earlier turns
-				// all the same, so they stay denied.
-				if (answered) {
-					this.#startingTurns.delete(turn.session);
-					this.#unanswered.delete(turn.session);
-				} else this.#unanswered.add(turn.session);
+			// One storage took is known here: the session's earlier turns are gone from memory as from
+			// storage. One it didn't answer may have let go of them all the same: they stay denied until a
+			// start of the session is taken, or the sweep finds none of them resting here. One it refused
+			// changed nothing, so it lifts the denial only where no earlier start went unanswered.
+			let ours = this.#startingTurns.get(turn.session) === turn.turn;
+			if (known) {
+				this.#unanswered.delete(turn.session);
+				if (ours) this.#startingTurns.delete(turn.session);
+			} else if (!refusedCleanly) {
+				this.#unanswered.add(turn.session);
+				if (!this.#startingTurns.has(turn.session)) {
+					this.#startingTurns.set(turn.session, turn.turn);
+				}
+			} else if (ours && !this.#unanswered.has(turn.session)) {
+				this.#startingTurns.delete(turn.session);
 			}
 		}
 	}

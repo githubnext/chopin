@@ -453,7 +453,7 @@ describe("what a held login serves", () => {
 		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 	});
 
-	it("nothing for a turn its session moved on from when that move's answer was lost, until a later start of the session is answered", async () => {
+	it("nothing for a turn its session moved on from when that move's answer was lost, though a later start is refused, until one is taken", async () => {
 		let { storage, issued, request, clock, options, advance } = await fixture();
 		let gh = github();
 		let sessions = new Sessions(
@@ -486,10 +486,16 @@ describe("what a held login serves", () => {
 		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
 		expect(sent).toEqual([]);
 		expect(gh.asked).toEqual([]);
-		// Started again and answered: the earlier turn is still over.
-		expect(await sessions.rest(again.id, planning, { ...turn, turn: "T_3" })).toBe(true);
+		// A later start storage refuses, writing nothing, says nothing of the earlier one's write.
+		spyOn(storage.sessions, "rest").mockImplementationOnce(async () => ({ ended: [] }));
+		expect(await sessions.rest(again.id, planning, { ...turn, turn: "T_3" })).toBe(false);
 		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
 		expect(sent).toEqual([]);
+		// One storage takes: the earlier turn is still over.
+		expect(await sessions.rest(again.id, planning, { ...turn, turn: "T_4" })).toBe(true);
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		expect(sent).toEqual([]);
+		expect(gh.asked).toEqual([]);
 	});
 
 	it("no browser request, nor new work, that was being checked as its browser signed out", async () => {
