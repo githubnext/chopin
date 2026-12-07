@@ -652,22 +652,27 @@ export function checkPins(docs: Map<string, string>, facts: Facts): Problem[] {
 	return problems;
 }
 
-/** Rule 9: every live PostgreSQL migration table is documented in docs/storage.md. */
+/** Rule 9: every live PostgreSQL migration table is documented in a schema table row of docs/storage.md. */
 export function checkStorageTables(docs: Map<string, string>, facts: Facts): Problem[] {
 	let problems: Problem[] = [];
 	let page = docs.get("docs/storage.md");
 	if (page === undefined) return problems;
+	let tabled = new Set<string>();
+	for (let line of linesOf(page)) {
+		if (line.fenced || !line.text.startsWith("| `")) continue;
+		let first = line.text.split("|")[1]!;
+		for (let match of first.matchAll(/`([a-z_][a-z0-9_]*)`/g)) {
+			tabled.add(match[1]!);
+		}
+	}
 	for (let [table, migration] of facts.storageTables) {
-		if (
-			new RegExp(`(?<![a-z0-9_])${escaped(table)}(?![a-z0-9_])`).test(page)
-			|| allowed("storageTablesUndocumented", table)
-		) continue;
+		if (tabled.has(table) || allowed("storageTablesUndocumented", table)) continue;
 		problems.push({
 			file: "docs/storage.md",
 			line: 1,
-			message:
-				`never names \`${table}\`, a live PostgreSQL table created by ${migration}. Document it in `
-				+ "the schema tables, or add it to EXCEPTIONS.storageTablesUndocumented with the reason.",
+			message: `never names \`${table}\` in a schema table row, a live PostgreSQL table created by `
+				+ `${migration}. Document it in the schema tables, or add it to `
+				+ "EXCEPTIONS.storageTablesUndocumented with the reason.",
 		});
 	}
 	return problems;
@@ -830,24 +835,29 @@ function pinFacts(): Facts["pins"] {
 	return pins;
 }
 
+export function parseMigrationTables(migrations: Iterable<[string, string]>): Map<string, string> {
+	let live = new Map<string, string>();
+	for (let [file, raw] of migrations) {
+		let sql = raw.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
+		for (
+			let match of sql.matchAll(
+				/\b(CREATE|DROP)\s+TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:"?[a-z_][a-z0-9_]*"?\.)?"?([a-z_][a-z0-9_]*)"?/gi,
+			)
+		) {
+			let verb = match[1]!.toUpperCase();
+			let name = match[2]!.toLowerCase();
+			if (verb === "CREATE") live.set(name, file);
+			else live.delete(name);
+		}
+	}
+	return live;
+}
+
 function storageTableFacts(files: Set<string>): Map<string, string> {
 	let migrations = [...files]
 		.filter(file => /^apps\/server\/src\/storage\/postgres\/migrations\/[^/]+\.sql$/.test(file))
 		.sort();
-	let live = new Map<string, string>();
-	for (let file of migrations) {
-		let sql = read(file);
-		for (
-			let match of sql.matchAll(/\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)/gi)
-		) {
-			let name = match[1]!.toLowerCase();
-			if (!live.has(name)) live.set(name, file);
-		}
-		for (let match of sql.matchAll(/\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-z_][a-z0-9_]*)/gi)) {
-			live.delete(match[1]!.toLowerCase());
-		}
-	}
-	return live;
+	return parseMigrationTables(migrations.map(file => [file, read(file)] as [string, string]));
 }
 
 export async function readFacts(): Promise<Facts & { read(path: string): string }> {

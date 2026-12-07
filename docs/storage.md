@@ -78,7 +78,7 @@ The second table lists the other tables:
 | `pool_attestations`                                                                               | Fenced or paired Azure VM resource IDs (`068`) ensuring each VM pairs by attestation at most once.                                                                                                                                        |
 | `pool_vm_mappings` / `pool_vm_tombstones`                                                         | Each Linux pool VM's Azure resource ID mapped to its VM UUID by the scaler before the VM pairs, marked used after it pairs, and the UUIDs fenced for good (`080`).                                                                        |
 | `pool_image_challenges` / `pool_pair_nonces`                                                      | Key-registration challenges issued to pool image helpers (payload, purpose, expiry, use timestamp; no signatures) and accepted pairing nonces kept until expiry (`080`).                                                                  |
-| `snapshot_state` / `snapshot_generations`                                                         | Per-document snapshot chain state and pending notices, plus recorded saved generations with digests, manifest SHA-256s, signer keys, and restore alias links (`081`).                                                                     |
+| `snapshot_state` / `snapshot_generations`                                                         | Per-document snapshot chain state and pending notices, plus recorded saved generations with digests, manifest SHA-256s, signer key IDs, and restore alias links (`081`).                                                                  |
 | `builder_leases` / `snapshot_bases`                                                               | Single-use pool builder leases (`084`; `094` adds `started_at` and `wanted_revision`, `134` adds `ended_at`) and immutable recorded repository bases (`blueprint` or `clone-only`, digests, and content IDs).                             |
 | `snapshot_collections` / `snapshot_storage`                                                       | In-flight snapshot store cleanup scopes (`epoch` and deletion plan) and post-cleanup per-document byte and object measurements (`120`).                                                                                                   |
 | `snapshot_keys` / `snapshot_base_keys` / `snapshot_deployment`                                    | Wrapped per-document disk/memory data keys (`127`), wrapped per-repository base keys (`130`), and the singleton deployment ID binding wrapped base keys (`130`).                                                                          |
@@ -185,6 +185,8 @@ COMMIT;
 ```
 
 Checkpoints need no changes, and upgrading again later re-applies migration `062` cleanly.
+
+<a id="rolling-back-past-migration-117"></a>
 
 ## Roll back past migration 117
 

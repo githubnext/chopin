@@ -11,6 +11,7 @@ import {
 	checkScripts,
 	checkStorageTables,
 	type Facts,
+	parseMigrationTables,
 	producedBy,
 	slug,
 	unusedExceptions,
@@ -274,18 +275,42 @@ test("a pinned version is the one the code pins", () => {
 });
 
 test("every live PostgreSQL migration table is named in docs/storage.md", () => {
+	let live = parseMigrationTables([
+		[
+			"001_init.sql",
+			"-- CREATE TABLE commented_out (id text);\n"
+			+ "/* CREATE TABLE block_commented (id text); */\n"
+			+ "CREATE TABLE channels (id text);\n"
+			+ "CREATE TABLE old_table (id text);\n"
+			+ "CREATE TABLE channel_threads (id text);\n",
+		],
+		[
+			"002_replace.sql",
+			"-- DROP TABLE channels;\n"
+			+ "/* DROP TABLE channel_threads; */\n"
+			+ "DROP TABLE old_table;\n"
+			+ "DROP TABLE IF EXISTS rebuilt;\n"
+			+ "CREATE TABLE rebuilt (id text);\n"
+			+ "CREATE TABLE IF NOT EXISTS public.fork_copies (id uuid);\n",
+		],
+	]);
+	expect([...live.keys()]).toEqual(["channels", "channel_threads", "rebuilt", "fork_copies"]);
 	let problems = checkStorageTables(
-		docs(["docs/storage.md", "| `channels` | One row per document. |"]),
-		facts({
-			storageTables: new Map([
-				["channels", "apps/server/src/storage/postgres/migrations/001_init.sql"],
-				["fork_copies", "apps/server/src/storage/postgres/migrations/132_fork_copies.sql"],
-			]),
-		}),
+		docs([
+			"docs/storage.md",
+			[
+				"| `channels` / `rebuilt` | Document and rebuilt tables. |",
+				"Prose mentions `channel_threads` without a schema table row.",
+			].join("\n"),
+		]),
+		facts({ storageTables: live }),
 	);
 	expect(messages(problems)).toEqual([
-		"docs/storage.md:1: never names `fork_copies`, a live PostgreSQL table created by "
-		+ "apps/server/src/storage/postgres/migrations/132_fork_copies.sql. Document it in the schema "
-		+ "tables, or add it to EXCEPTIONS.storageTablesUndocumented with the reason.",
+		"docs/storage.md:1: never names `channel_threads` in a schema table row, a live PostgreSQL "
+		+ "table created by 001_init.sql. Document it in the schema tables, or add it to "
+		+ "EXCEPTIONS.storageTablesUndocumented with the reason.",
+		"docs/storage.md:1: never names `fork_copies` in a schema table row, a live PostgreSQL table "
+		+ "created by 002_replace.sql. Document it in the schema tables, or add it to "
+		+ "EXCEPTIONS.storageTablesUndocumented with the reason.",
 	]);
 });
