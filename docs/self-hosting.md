@@ -31,7 +31,7 @@ Admission does not grant repository access: browser users still need the App ins
 | ------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `copilot-sdk` | Inside the Chopin server through `@github/copilot-sdk` (default)       | Isolated: read-only GitHub/repo tools and doc edits; no shell or host files                                     |
 | `remote`      | On the hosted runner pool (or an external client over `/api/v1/agent`) | Runs in isolated pool VMs; Chopin keeps docs, Decisions, and AI proxy keys                                      |
-| `atomic`      | Inside the Chopin server through Atomic `0.11.0-alpha.2` headless SDK  | **No OS sandbox:** reads host files and loads extensions/MCP as the server user (`bash`/`edit`/`write` blocked) |
+| `atomic`      | Inside the Chopin server through Atomic `0.11.0` headless SDK          | **No OS sandbox:** reads host files and loads extensions/MCP as the server user (`bash`/`edit`/`write` blocked) |
 
 ### `copilot-sdk` (default)
 

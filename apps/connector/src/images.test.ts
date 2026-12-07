@@ -97,11 +97,11 @@ test("atomic-acp installs the native Atomic binary via curl and links it relativ
 	expect(recipe).toBeDefined();
 	expect(recipe!.programs).toEqual(["atomic-acp", "atomic"]);
 	expect(recipe!.install[0]).toContain("bastani-inc/atomic/main/install.sh");
-	expect(recipe!.install[0]).toContain("--ref 0.11.0-alpha.2");
+	expect(recipe!.install[0]).toContain("--ref 0.11.0");
 	expect(recipe!.install[1]).toBe(
 		'ln -sfn ../atomic/current/atomic "$npm_config_prefix/bin/atomic"',
 	);
-	expect(recipe!.install[2]).toBe("npm install -g @bastani/atomic-acp@0.0.31-alpha.1");
+	expect(recipe!.install[2]).toBe("npm install -g @bastani/atomic-acp@0.0.31");
 });
 
 test("powershellWord quotes commas, --, --%, and Unicode single quotes", () => {

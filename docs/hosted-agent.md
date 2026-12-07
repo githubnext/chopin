@@ -4,11 +4,11 @@ This guide explains how Chopin's hosted AI collaborator (the **Planner**) select
 
 The `HARNESS` environment variable selects where the Planner runs (`@ai-sdk/harness`). The following table compares the three supported harnesses:
 
-| `HARNESS`     | Where it runs                                                           | Isolation and access                                                                                                                   |
-| ------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `copilot-sdk` | Inside the Chopin server using `@github/copilot-sdk` (default)          | Read-only GitHub and repository tools plus Chopin document tools; no shell or host files.                                              |
-| `remote`      | On the hosted runner pool, or an external client over `/api/v1/agent`   | Runs in isolated pool VMs; Chopin keeps documents, Decisions, and AI proxy keys.                                                       |
-| `atomic`      | Inside the Chopin server using the Atomic `0.11.0-alpha.2` headless SDK | **Server-user host access:** reads host files and loads extensions and MCP servers as the server user (`bash`/`edit`/`write` blocked). |
+| `HARNESS`     | Where it runs                                                         | Isolation and access                                                                                                                   |
+| ------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `copilot-sdk` | Inside the Chopin server using `@github/copilot-sdk` (default)        | Read-only GitHub and repository tools plus Chopin document tools; no shell or host files.                                              |
+| `remote`      | On the hosted runner pool, or an external client over `/api/v1/agent` | Runs in isolated pool VMs; Chopin keeps documents, Decisions, and AI proxy keys.                                                       |
+| `atomic`      | Inside the Chopin server using the Atomic `0.11.0` headless SDK       | **Server-user host access:** reads host files and loads extensions and MCP servers as the server user (`bash`/`edit`/`write` blocked). |
 
 > [!WARNING]
 > **`HARNESS=atomic` runs every Planner session as the server process's user with no OS sandbox.** Direct write tools stay blocked on Planner turns, while local file reads, operator extensions, Model Context Protocol (MCP) servers, and verified checkout packages use the server user's authority. See [Choose and trust a harness](self-hosting.md#choose-and-trust-a-harness).
@@ -46,7 +46,7 @@ The Planner follows these rules; an item that names a harness applies only to it
 
 ## Full Atomic Planner
 
-Under `HARNESS=atomic`, Planner sessions run Atomic `0.11.0-alpha.2` in-process as the server user (`HARNESS_AUTH=auto` on loopback only, or `ai-gateway` anywhere; see [Choose and trust a harness](self-hosting.md#choose-and-trust-a-harness)):
+Under `HARNESS=atomic`, Planner sessions run Atomic `0.11.0` in-process as the server user (`HARNESS_AUTH=auto` on loopback only, or `ai-gateway` anywhere; see [Choose and trust a harness](self-hosting.md#choose-and-trust-a-harness)):
 
 - **Tools:** Chopin host tools plus `read`, `find`, `search`, Atomic web tools, `ask_user_question`, `codemode`, `tell_chat_planner` (threads only; passes concise decision summaries to the main Chat Planner, up to 20 unread), and read-only `chopin.plannerTools`. Blocks `bash`, `edit`, `write`, `kill`, `subagent`, `todo`, and `intercom`.
 - **Working directory and extensions:** Uses a verified `checkout` from `invoke_planner` or private `$XDG_STATE_HOME/chopin/planner/DOCUMENT_ID` (mode `0700`, where `DOCUMENT_ID` is the document UUID), loading `ATOMIC_CODING_AGENT_DIR`, `HARNESS_EXTENSIONS`, and checkout `.atomic/settings.json` (`projectTrusted: true`). Background workers stay isolated and load none of these.
