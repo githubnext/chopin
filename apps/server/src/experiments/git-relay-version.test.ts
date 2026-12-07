@@ -20,6 +20,7 @@ async function serveVersion(
 		githubTools?: true;
 		gitProxy?: { secret: string };
 		gitProxyPush?: true;
+		gitRelayOff?: true;
 		app?: unknown;
 	} = {},
 ) {
@@ -34,6 +35,7 @@ async function serveVersion(
 		...(extra.githubTools ? { githubTools: true as const } : {}),
 		...(extra.gitProxy ? { gitProxy: extra.gitProxy } : {}),
 		...(extra.gitProxyPush ? { gitProxyPush: true as const } : {}),
+		...(extra.gitRelayOff ? { gitRelayOff: true as const } : {}),
 	};
 	let machines = new Machines(storage, now, {
 		key: durable ? config.encryptionKey : undefined,
@@ -130,6 +132,20 @@ test("serverGitRelay agrees with the real GET /api/connector/version route with 
 		gitRelay: true,
 		gitPush: true,
 		githubTools: true,
+		poolMachineDeleted: true,
+		poolVmScaleSet: true,
+	});
+
+	let relayOffUrl = await serveVersion(true, {
+		githubTools: true,
+		gitProxy: { secret: "g".repeat(40) },
+		gitProxyPush: true,
+		gitRelayOff: true,
+		app: {},
+	});
+	expect(await (await fetch(`${relayOffUrl}/api/connector/version`)).json()).toEqual({
+		protocol: CONNECTOR_PROTOCOLS,
+		version: "0.1.3",
 		poolMachineDeleted: true,
 		poolVmScaleSet: true,
 	});
