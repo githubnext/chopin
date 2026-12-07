@@ -351,6 +351,81 @@ describe("anchored typing commits immediately after open", () => {
 			await Service.close(warm);
 		}
 	});
+
+	it("preserves raw saved Chat pointers across standby delta refresh so the first edit after takeover stays anchor-only", async () => {
+		let source = "# Release\n\n"
+			+ Array.from({ length: 4 }, (_, index) => `Para${index} has some words in it.`).join("\n\n")
+			+ "\n";
+		let pointerEntry: Wire.Entry = {
+			id: "m-ptr",
+			author: { kind: "member", handle: "ana" },
+			text: "See @src/index.ts for details",
+			ts: 1_700_000_010,
+			seq: 1,
+			references: [{
+				kind: "file",
+				id: "01HQ0000000000000000000000",
+				start: 4,
+				end: 17,
+				label: "@src/index.ts",
+				path: "src/index.ts",
+			}],
+		};
+		let context = await openPlan(source, { transcript: [pointerEntry] });
+		seedOpenThread(context.plan, 1);
+		await Service.persist(context.plan);
+		await Service.settle(context.plan);
+
+		// Standby pre-reads the document with the saved file pointer (`pointers` in storage).
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Old writer appends an unrelated Chat entry so the pointer row is unchanged on delta.
+		context.plan.chat.entries.push({
+			id: "m-next",
+			author: { kind: "member", handle: "ana" },
+			text: "Unrelated follow-up",
+			ts: 1_700_000_020,
+			seq: 2,
+		});
+		await Service.persistExclusive(context.plan);
+		await Service.drain(context.plan);
+
+		// First standby delta refresh keeps the unchanged pointer row raw in `transcriptMap`.
+		preRead = await Service.refreshStandby(preRead!, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Another unrelated Chat append before takeover triggers a second delta on open.
+		context.plan.chat.entries.push({
+			id: "m-third",
+			author: { kind: "member", handle: "ana" },
+			text: "Second follow-up",
+			ts: 1_700_000_030,
+			seq: 3,
+		});
+		await Service.persistExclusive(context.plan);
+		await Service.drain(context.plan);
+		await Service.abortOpening(context.plan);
+
+		let reopened = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		let commits = spyOn(context.storage.collaboration, "commit");
+		try {
+			await typeEdit(reopened, 0, "AfterPointerDelta");
+			expect(commits.mock.calls.map(([input]: [CommitChannel]) => !!input.anchors)).toEqual([true]);
+			expect(commits.mock.calls[0]?.[0]?.sidecar).toBeUndefined();
+			expect(reopened.chat.entries[0]?.references).toEqual(pointerEntry.references);
+			await assertReloadMatchesMemory(context.storage, context.channel.id, reopened, context.now);
+		} finally {
+			commits.mockRestore();
+			await Service.close(reopened);
+		}
+	});
 });
 
 describe("graceful cut close without redundant checkpoint", () => {
