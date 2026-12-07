@@ -1572,6 +1572,7 @@ describe("the hosted MCP adapter", () => {
 			expect(loads).toHaveBeenCalledTimes(1);
 			await closing;
 		} finally {
+			busy.resolve();
 			loads.mockRestore();
 			Rooms.forget(live);
 		}
@@ -1786,7 +1787,9 @@ describe("the hosted MCP adapter", () => {
 				await Bun.sleep(10);
 				live.plan = opened.plan;
 				open.resolve(opened.plan);
-				while (opened.plan.flushing === ahead) await Bun.sleep(1);
+				let until = performance.now() + 1_000;
+				while (opened.plan.flushing === ahead && performance.now() < until) await Bun.sleep(1);
+				expect(opened.plan.flushing).not.toBe(ahead);
 				// The caller goes, and the room closes, before the read reaches the document.
 				gone.abort();
 				live.plan = undefined;
@@ -1795,6 +1798,7 @@ describe("the hosted MCP adapter", () => {
 				expect(await reading).toBeUndefined();
 				expect(loads).not.toHaveBeenCalled();
 			} finally {
+				busy.resolve();
 				loads.mockRestore();
 				Rooms.forget(live);
 				await Service.close(opened.plan);
