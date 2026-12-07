@@ -29,16 +29,9 @@ export class MemoryPlannerLinkHoldStore implements PlannerLinkHoldStore {
 			assertLease: (lease: Lease) => void;
 		},
 	) {}
-	#validate(input: PlannerLinkHold): void {
+	#validateShapeAndMachine(input: PlannerLinkHold): void {
 		if ((input.ownerSessionId === undefined) !== (input.machineId !== undefined)) {
 			throw conflict("a Planner hold names a browser login or a paired machine, never both");
-		}
-		if (!this.deps.channelExists(input.channelId)) {
-			throw missing(`channel ${input.channelId} does not exist`);
-		}
-		if (!this.deps.userExists(input.userId)) throw missing(`user ${input.userId} does not exist`);
-		if (input.ownerSessionId !== undefined && !this.deps.sessionExists(input.ownerSessionId)) {
-			throw missing(`session ${input.ownerSessionId} does not exist`);
 		}
 		if (input.machineId !== undefined && !this.deps.machineExists(input.machineId)) {
 			throw missing(`machine ${input.machineId} does not exist`);
@@ -47,9 +40,19 @@ export class MemoryPlannerLinkHoldStore implements PlannerLinkHoldStore {
 			throw conflict(`machine ${input.machineId} is revoked`);
 		}
 	}
+	#validateWrittenRefs(input: PlannerLinkHold): void {
+		if (!this.deps.channelExists(input.channelId)) {
+			throw missing(`channel ${input.channelId} does not exist`);
+		}
+		if (!this.deps.userExists(input.userId)) throw missing(`user ${input.userId} does not exist`);
+		if (input.ownerSessionId !== undefined && !this.deps.sessionExists(input.ownerSessionId)) {
+			throw missing(`session ${input.ownerSessionId} does not exist`);
+		}
+	}
 	async put(lease: Lease, input: PlannerLinkHold) {
 		this.deps.assertLease(lease);
-		this.#validate(input);
+		this.#validateShapeAndMachine(input);
+		this.#validateWrittenRefs(input);
 		this.#holds.set(input.channelId, copy({ ...input, fencing: lease.fencing }));
 	}
 	async putMany(lease: Lease, holds: readonly PlannerLinkHold[]) {
@@ -57,8 +60,11 @@ export class MemoryPlannerLinkHoldStore implements PlannerLinkHoldStore {
 		this.deps.assertLease(lease);
 		let byChannel = new Map<string, PlannerLinkHold>();
 		for (let input of holds) {
-			this.#validate(input);
+			this.#validateShapeAndMachine(input);
 			byChannel.set(input.channelId, input);
+		}
+		for (let input of byChannel.values()) {
+			this.#validateWrittenRefs(input);
 		}
 		for (let [channelId, input] of byChannel) {
 			this.#holds.set(channelId, copy({ ...input, fencing: lease.fencing }));

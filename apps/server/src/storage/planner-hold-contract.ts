@@ -513,6 +513,17 @@ export function plannerHoldContract(name: string, factory: StorageFactory) {
 					),
 				).toBe("conflict");
 				expect(await storage.plannerHolds.get(docC)).toBeUndefined();
+
+				// For duplicate entries on the same channel without revoked/missing machines, last entry
+				// wins and non-machine references are validated on the written row identically on Memory and PG.
+				await storage.plannerHolds.putMany(lease, [
+					hold(docC, id("nobody-user"), id("nobody-session"), { generation: 1 }),
+					hold(docC, userId, sessionId, { generation: 7 }),
+				]);
+				expect(await storage.plannerHolds.get(docC)).toEqual({
+					...hold(docC, userId, sessionId, { generation: 7 }),
+					fencing: lease.fencing,
+				});
 			} finally {
 				await storage.close();
 			}

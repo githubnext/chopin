@@ -1744,8 +1744,10 @@ export interface PlannerLinkHoldStore {
 	/** Replaces the document's hold, recording the lease's fencing token. */
 	put(lease: Lease, hold: PlannerLinkHold): Promise<void>;
 	/**
-	 * Replaces multiple documents' holds in one fenced transaction, checking every named machine
-	 * against revocation before writing.
+	 * Replaces multiple documents' holds in one fenced transaction. Validates every row's ownership
+	 * shape and checks every named machine against existence and revocation across all input rows;
+	 * when `holds` contains multiple entries for the same `channelId`, the last entry wins and its
+	 * channel, user, and browser login references are validated on write.
 	 */
 	putMany(lease: Lease, holds: readonly PlannerLinkHold[]): Promise<void>;
 	/** True only for the call that removed a hold. */
