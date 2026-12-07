@@ -848,6 +848,9 @@ function leaseConnection(url: string): LeaseConnection {
 	return { sql, name };
 }
 
+/** Advisory PostgreSQL NOTIFY channel waking a standby process as soon as a writer lease releases. */
+const LEASE_NOTIFY_CHANNEL = "chopin_writer_lease";
+
 /** The latest time any `PostgresStorage.now` has answered in this process (`latestNow`). */
 let latestNow = 0;
 
@@ -860,6 +863,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly #url: string;
 	// Renewal has its own connection so a busy pool cannot delay it past the lease.
 	#renewal: LeaseConnection;
+	readonly #leaseWatchers = new Set<() => Promise<void>>();
 
 	constructor(url: string, options: { connections?: number } = {}) {
 		this.#url = url;
@@ -1890,6 +1894,7 @@ export class PostgresStorage implements StorageAdapter {
 		acquire: (name, owner, ttlMs) => this.#acquire(name, owner, ttlMs),
 		renew: (held, ttlMs) => this.#renew(held, ttlMs),
 		release: held => this.#release(held),
+		watch: (name, onRelease, signal) => this.#watchLease(name, onRelease, signal),
 	};
 
 	async migrate(): Promise<void> {
@@ -1956,7 +1961,13 @@ export class PostgresStorage implements StorageAdapter {
 	}
 
 	async close(): Promise<void> {
-		await Promise.all([this.#sql.close({ timeout: 5 }), this.#renewal.sql.close({ timeout: 5 })]);
+		let watchers = [...this.#leaseWatchers];
+		this.#leaseWatchers.clear();
+		await Promise.all([
+			...watchers.map(stop => stop().catch(() => {})),
+			this.#sql.close({ timeout: 5 }),
+			this.#renewal.sql.close({ timeout: 5 }),
+		]);
 	}
 
 	detached(): { storage: PostgresStorage; recycle(): Promise<void> } {
@@ -3765,14 +3776,60 @@ export class PostgresStorage implements StorageAdapter {
 
 	#release(held: Lease): Promise<boolean> {
 		return this.#run("release storage lease", async () => {
+			// Signal waiting standbys strictly on commit of a matching release; advisory only.
 			let released = await this.#sql<{ name: string }[]>`
-				UPDATE storage_leases
-				SET expires_at = to_timestamp(0)
-				WHERE name = ${held.name} AND owner = ${held.owner} AND fencing = ${held.fencing}
-				RETURNING name
+				WITH released AS (
+					UPDATE storage_leases
+					SET expires_at = to_timestamp(0)
+					WHERE name = ${held.name} AND owner = ${held.owner} AND fencing = ${held.fencing}
+					RETURNING name
+				)
+				SELECT name, pg_notify(${LEASE_NOTIFY_CHANNEL}, name) FROM released
 			`;
 			return released.length > 0;
 		});
+	}
+
+	async #watchLease(
+		name: string,
+		onRelease: () => void,
+		signal?: AbortSignal,
+	): Promise<() => Promise<void>> {
+		if (signal?.aborted) return async () => {};
+		let tag = `chopin fence-v1 ${PROCESS} watch ${crypto.randomUUID().slice(0, 8)}`;
+		let listener = new SQL(this.#url, {
+			connectionTimeout: 5,
+			idleTimeout: 0,
+			max: 1,
+			connection: fenceTagged(tag),
+		});
+		let closed = false;
+		let sub: { unlisten(): Promise<void> } | undefined;
+		let stop = async () => {
+			if (closed) return;
+			closed = true;
+			this.#leaseWatchers.delete(stop);
+			signal?.removeEventListener("abort", onAbort);
+			await sub?.unlisten().catch(() => {});
+			await listener.close({ timeout: 1 }).catch(() => {});
+		};
+		let onAbort = () => void stop();
+		this.#leaseWatchers.add(stop);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			sub = await listener.listen(LEASE_NOTIFY_CHANNEL, payload => {
+				if (!closed && payload === name) onRelease();
+			});
+			if (closed) {
+				await sub.unlisten().catch(() => {});
+				await listener.close({ timeout: 1 }).catch(() => {});
+				return async () => {};
+			}
+			return stop;
+		} catch (error) {
+			await stop();
+			throw error;
+		}
 	}
 
 	/** What a sign-out, or a rest of work on a login, needs: the writer lease, where one is given. */

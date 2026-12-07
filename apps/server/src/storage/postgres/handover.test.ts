@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { acquireWhenFree } from "../../handover/lease-wait";
 import { PostgresStorage } from "./adapter";
 
 import type { Subprocess } from "bun";
@@ -436,6 +437,54 @@ if (database) {
 				);
 			},
 			60_000,
+		);
+
+		it(
+			"PostgreSQL NOTIFY wakes a standby lease wait immediately on release, and ignores wakeups while held",
+			async () => {
+				await migrate();
+				let leaseName = `chopin:notify-test-${crypto.randomUUID()}`;
+				let holder = new PostgresStorage(database!);
+				let waiter = new PostgresStorage(database!);
+				try {
+					let first = (await holder.leases.acquire(leaseName, "holder-1", 30_000))!;
+					expect(first).toBeDefined();
+					let controller = new AbortController();
+					let waiting = Promise.withResolvers<void>();
+					// Deliberately huge poll interval: only PostgreSQL LISTEN/NOTIFY can wake this in < 500 ms.
+					let acquiring = acquireWhenFree(waiter.leases, {
+						name: leaseName,
+						owner: "standby-2",
+						ttlMs: 30_000,
+						pollMs: 5_000,
+						signal: controller.signal,
+						waiting: () => waiting.resolve(),
+					});
+					await waiting.promise;
+					// Spurious notification while holder-1 still owns the lease must not trigger takeover.
+					await sql`SELECT pg_notify('chopin_writer_lease', ${leaseName})`;
+					let premature = await Promise.race([
+						acquiring,
+						Bun.sleep(100).then(() => "still-waiting"),
+					]);
+					expect(premature).toBe("still-waiting");
+					let peeked = await waiter.leases.peek(leaseName);
+					expect(peeked?.free).toBe(false);
+					expect(peeked?.lease.owner).toBe("holder-1");
+
+					// Actual release fires pg_notify in the same statement and wakes standby-2 immediately.
+					let releasedAt = performance.now();
+					expect(await holder.leases.release(first)).toBe(true);
+					let second = await acquiring;
+					let elapsedMs = performance.now() - releasedAt;
+					expect(second).toMatchObject({ name: leaseName, owner: "standby-2", fencing: 2 });
+					expect(elapsedMs).toBeLessThan(500);
+					await waiter.leases.release(second!);
+				} finally {
+					await Promise.all([holder.close(), waiter.close()]);
+				}
+			},
+			20_000,
 		);
 	});
 }

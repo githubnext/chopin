@@ -3,6 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { Sessions } from "../../auth/session";
 import { PlannerAttachments } from "../../harness/remote/attachments";
 import { contractId } from "../contract-support";
+import { machine } from "../machine-contract";
 import { PostgresStorage } from "./adapter";
 import { holdsMachineMay } from "../../testing/machine-may";
 import { runnerKey } from "../../experiments/runner-key";
@@ -298,6 +299,144 @@ if (url) {
 				}
 			} finally {
 				await second.close();
+			}
+		});
+
+		it("persists healthy holds in the same cut even when another hold names a concurrently revoked machine", async () => {
+			let now = new Date();
+			let name = contractId("lease-batch-isolation");
+			let userId = contractId("user");
+			let healthyDoc = contractId("healthy-doc");
+			let revokedDoc = contractId("revoked-doc");
+			let storage = new PostgresStorage(url);
+			try {
+				await storage.migrate();
+				await storage.users.put({ id: userId, login: "mona", avatarUrl: "", now });
+				let healthyMachine = machine(userId, { label: "live-runner" });
+				let revokedMachine = machine(userId, { label: "revoked-runner" });
+				await storage.machines.create(healthyMachine);
+				await storage.machines.create(revokedMachine);
+				for (let id of [healthyDoc, revokedDoc]) {
+					await storage.channels.create({
+						id,
+						repositoryId: contractId("repo"),
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						title: "Held",
+						createdBy: userId,
+						now,
+					});
+				}
+				let lease = (await storage.leases.acquire(name, "first", 60_000))!;
+				await storage.machines.revoke(lease, revokedMachine.id, userId, now);
+
+				let putManyCalls = 0;
+				let putCalls = 0;
+				let attachments = new PlannerAttachments(
+					{
+						config: { origin: "https://chopin.test" },
+						storage,
+						sessions: new Sessions(storage, false),
+						clock: () => now,
+					} as never,
+					60_000,
+					{
+						machineMay: holdsMachineMay(storage),
+						store: {
+							put: async hold => {
+								putCalls++;
+								await storage.plannerHolds.put(lease, hold);
+							},
+							putMany: async holds => {
+								putManyCalls++;
+								await storage.plannerHolds.putMany(lease, holds);
+							},
+							delete: async id => void await storage.plannerHolds.delete(lease, id),
+						},
+					},
+				);
+				try {
+					// Mixed batch: putMany rejects atomically on the revoked machine, and persist falls back
+					// per-row so the healthy hold still lands while the revoked-machine hold is refused.
+					await attachments.persist([
+						{
+							channelId: healthyDoc,
+							userId,
+							login: "mona",
+							generation: 1,
+							machineId: healthyMachine.id,
+							machine: healthyMachine.label,
+							sessions: [{ id: "s-live", waiting: [], owed: [], stops: [] }],
+							suspendedAt: now,
+							handoverUntil: new Date(now.getTime() + 60_000),
+						},
+						{
+							channelId: revokedDoc,
+							userId,
+							login: "mona",
+							generation: 1,
+							machineId: revokedMachine.id,
+							machine: revokedMachine.label,
+							sessions: [{ id: "s-revoked", waiting: [], owed: [], stops: [] }],
+							suspendedAt: now,
+							handoverUntil: new Date(now.getTime() + 60_000),
+						},
+					]);
+					expect(putManyCalls).toBe(1);
+					expect(putCalls).toBe(2);
+					expect(await storage.plannerHolds.get(healthyDoc)).toMatchObject({
+						channelId: healthyDoc,
+						machineId: healthyMachine.id,
+					});
+					expect(await storage.plannerHolds.get(revokedDoc)).toBeUndefined();
+
+					// Clean batch of two healthy holds persists in one putMany call with zero fallback puts.
+					let healthyDoc2 = contractId("healthy-doc-2");
+					await storage.channels.create({
+						id: healthyDoc2,
+						repositoryId: contractId("repo-2"),
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						title: "Held 2",
+						createdBy: userId,
+						now,
+					});
+					putManyCalls = 0;
+					putCalls = 0;
+					await attachments.persist([
+						{
+							channelId: healthyDoc,
+							userId,
+							login: "mona",
+							generation: 2,
+							machineId: healthyMachine.id,
+							machine: healthyMachine.label,
+							sessions: [],
+							suspendedAt: now,
+							handoverUntil: new Date(now.getTime() + 60_000),
+						},
+						{
+							channelId: healthyDoc2,
+							userId,
+							login: "mona",
+							generation: 2,
+							machineId: healthyMachine.id,
+							machine: healthyMachine.label,
+							sessions: [],
+							suspendedAt: now,
+							handoverUntil: new Date(now.getTime() + 60_000),
+						},
+					]);
+					expect(putManyCalls).toBe(1);
+					expect(putCalls).toBe(0);
+					expect((await storage.plannerHolds.get(healthyDoc))?.generation).toBe(2);
+					expect((await storage.plannerHolds.get(healthyDoc2))?.generation).toBe(2);
+				} finally {
+					attachments.close();
+					await storage.leases.release(lease);
+				}
+			} finally {
+				await storage.close();
 			}
 		});
 	});

@@ -1648,6 +1648,16 @@ export interface LeaseStore {
 	acquire(name: string, owner: string, ttlMs: number): Promise<Lease | undefined>;
 	renew(lease: Lease, ttlMs: number): Promise<Lease | undefined>;
 	release(lease: Lease): Promise<boolean>;
+	/**
+	 * Optional advisory wakeup when `name` is released: invokes `onRelease` when a release is
+	 * signaled and returns a teardown function. Callers still confirm and acquire through `peek` and
+	 * `acquire` (never trusting a notification payload alone).
+	 */
+	watch?(
+		name: string,
+		onRelease: () => void,
+		signal?: AbortSignal,
+	): Promise<() => Promise<void>>;
 }
 
 export interface BackgroundJobStore {
@@ -1732,6 +1742,11 @@ export interface ResearchWorkspaceStore {
 export interface PlannerLinkHoldStore {
 	/** Replaces the document's hold, recording the lease's fencing token. */
 	put(lease: Lease, hold: PlannerLinkHold): Promise<void>;
+	/**
+	 * Replaces multiple documents' holds in one fenced transaction, checking every named machine
+	 * against revocation before writing.
+	 */
+	putMany(lease: Lease, holds: readonly PlannerLinkHold[]): Promise<void>;
 	/** True only for the call that removed a hold. */
 	delete(lease: Lease, channelId: string): Promise<boolean>;
 	get(channelId: string): Promise<StoredPlannerLinkHold | undefined>;
