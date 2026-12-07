@@ -185,13 +185,16 @@ export function leasable(state: StartBreaker, document: string): boolean {
 	return state.probe === undefined || state.probe === document;
 }
 
-/** The breaker as the pool's demand and the Runners page tell it. */
-export function view(state: StartBreaker) {
+/**
+ * The breaker as the pool's demand and the Runners page tell it, its times as the wall clock reads
+ * them (`wallAt`, from the clock it was stepped on).
+ */
+export function view(state: StartBreaker, wallAt = (at: number) => at) {
 	if (state.phase === "closed") return { state: "closed" as const };
 	return {
 		state: state.phase,
-		openedAt: new Date(state.openedAt).toISOString(),
-		retryAt: new Date(state.retryAt).toISOString(),
+		openedAt: new Date(wallAt(state.openedAt)).toISOString(),
+		retryAt: new Date(wallAt(state.retryAt)).toISOString(),
 		...(state.probe ? { probing: true as const } : {}),
 	};
 }
