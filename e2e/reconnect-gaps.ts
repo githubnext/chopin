@@ -69,28 +69,50 @@ export function reconnectGaps(events: SocketEvent[]): SocketGap[] {
 		let finalRestarts = mine.filter(event => event.kind === "restarting" && event.early !== true);
 		let cuts = mine.filter(event => event.kind === "cut");
 		if (cuts.length === 0) {
-			// Ordering B (make-before-break): if S2 promoted on `/ws/handover` and became authoritative
-			// before S1 received `1012`, S1 was closed locally with `1000` (no cut). Still measure the
-			// early-notice -> hello turnaround so the handover is verified against `limitMs`.
+			// Ordering B (make-before-break): Wire promotes S2 on `open` and closes S1 normally, so
+			// no 1012 cut need arrive. Every room that received an early handover notice still must
+			// produce an authoritative replacement (`hello`) within `limitMs` of the takeover/open —
+			// never skipping a room whose replacement stayed silent, and never charging S1's live
+			// drain time (from `earlyAt` to replacement open) against the reconnect budget.
 			if (earlyRestarts.length === 0) continue;
 			let earlyAt = earlyRestarts[0]!.at;
-			let promotedOpens = mine.filter(event =>
-				event.kind === "open" && isAuthoritativeHandover(event) && event.at >= earlyAt
+			let handoverOpens = mine.filter(event =>
+				event.kind === "open" && event.path === "/ws/handover" && event.at >= earlyAt
 			);
-			if (promotedOpens.length === 0) continue;
-			let promotedHellos = mine.filter(event =>
-				event.kind === "hello" && isAuthoritativeHandover(event) && event.at >= earlyAt
-			).slice(0, earlyRestarts.length);
+			let fallbackOpens = mine.filter(event =>
+				event.kind === "open" && event.path !== "/ws/handover" && event.at >= earlyAt
+			);
+			let authoritativeOpens = [
+				...handoverOpens.filter(isAuthoritativeHandover),
+				...fallbackOpens,
+			].sort(byTime).slice(0, earlyRestarts.length);
+			// S1 is retired when the first replacement socket opens (S2 promote on `open`, or a
+			// cold fallback `/ws` open); if nothing ever opened, measure 0 reopens and 0 hellos.
+			let takeoverAt = [...handoverOpens, ...fallbackOpens].sort(byTime)[0]?.at;
+			let replacementSockets = new Set(
+				authoritativeOpens.map(event => event.socket).filter((id): id is number =>
+					id !== undefined
+				),
+			);
+			let hellos = takeoverAt === undefined
+				? []
+				: mine.filter(event =>
+					event.kind === "hello"
+					&& event.at >= takeoverAt
+					&& (event.socket === undefined || replacementSockets.has(event.socket))
+				).slice(0, earlyRestarts.length);
 			gaps.push({
 				key,
-				cuts: 0,
-				reopened: promotedOpens.length,
-				closeToOpenMs: 0,
+				cuts: earlyRestarts.length,
+				reopened: authoritativeOpens.length,
+				...(takeoverAt !== undefined && authoritativeOpens.length === earlyRestarts.length
+					? { closeToOpenMs: Math.max(0, authoritativeOpens.at(-1)!.at - takeoverAt) }
+					: {}),
 				restarts: earlyRestarts.length,
-				hellos: promotedHellos.length,
-				greets: true,
-				...(promotedHellos.length === earlyRestarts.length && promotedHellos.length > 0
-					? { restartToHelloMs: promotedHellos.at(-1)!.at - earlyAt }
+				hellos: hellos.length,
+				greets: mine.some(event => event.kind === "hello"),
+				...(takeoverAt !== undefined && hellos.length === earlyRestarts.length && hellos.length > 0
+					? { restartToHelloMs: Math.max(0, hellos.at(-1)!.at - takeoverAt) }
 					: {}),
 			});
 			continue;
@@ -104,7 +126,11 @@ export function reconnectGaps(events: SocketEvent[]): SocketGap[] {
 				: event.at >= closedAt)
 		).slice(0, cuts.length);
 		let restarts = finalRestarts.length > 0 ? finalRestarts : earlyRestarts;
-		let restartedAt = restarts[0]?.at;
+		// When only an early notice preceded the cut (no final restart frame), measure hello from
+		// the cut rather than the speculative early notice while S1 was still serving.
+		let restartedAt = finalRestarts.length > 0
+			? finalRestarts[0]!.at
+			: (earlyRestarts.length > 0 ? closedAt : undefined);
 		let hellos = restartedAt === undefined
 			? []
 			: mine.filter(event =>
