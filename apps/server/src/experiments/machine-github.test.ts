@@ -298,6 +298,55 @@ describe("an App installation token for a launch on a machine", () => {
 		});
 	});
 
+	it("reads contents only for a launch that pushes through its relay, keeping its pull requests and CI reads", async () => {
+		let github = app({
+			contents: "write",
+			pull_requests: "write",
+			metadata: "read",
+			workflows: "write",
+			checks: "read",
+		});
+		// Workflow edits are allowed there: a relayed launch's token still gets no Workflows.
+		let allowed = new Set(["octo-org/score"]);
+		let workflowEdits = (repository: string) => allowed.has(repository);
+		let asked = (launch: "build" | "planner", uses?: ["relay-git"]) =>
+			launch === "planner"
+				? launchGitHubToken(
+					{ ...deps(github).value, workflowEdits },
+					MACHINE,
+					{
+						repository: "octo-org/score",
+						purpose: "planner",
+						document: "D_1",
+						...uses ? { uses } : {},
+					},
+				)
+				: launchGitHubToken(
+					{ ...deps(github, { run: { kind: "build", starter: "alice" } }).value, workflowEdits },
+					MACHINE,
+					{ repository: "octo-org/score", purpose: "run", run: "run-1", ...uses ? { uses } : {} },
+				);
+		for (let launch of ["build", "planner"] as const) {
+			// Its relay pushes for it: its own token writes no code, nor workflow files.
+			let narrowed = await asked(launch, ["relay-git"]);
+			expect("permissions" in narrowed && narrowed.permissions, launch).toEqual({
+				contents: "read",
+				pull_requests: "write",
+				metadata: "read",
+				checks: "read",
+			});
+			// The relay's own token, and any launch's that declares nothing, is today's.
+			let full = await asked(launch);
+			expect("permissions" in full && full.permissions, launch).toEqual({
+				contents: "write",
+				pull_requests: "write",
+				metadata: "read",
+				workflows: "write",
+				checks: "read",
+			});
+		}
+	});
+
 	it("lets an investigation push, and a prototype only read", async () => {
 		for (
 			let [kind, wanted] of [
