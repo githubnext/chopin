@@ -259,6 +259,25 @@ describe("Copilot's answers about a person's GitHub token", () => {
 		expect(setting.state.asked).toBe(2);
 	});
 
+	it("ask again once Copilot refused a request sent with a token whose answer is a minute old, though the wall clock was set back an hour since", async () => {
+		for (let restored of [false, true]) {
+			let setting = await world();
+			let credentials = setting.start();
+			expect(await given(credentials, "U_mona")).toBe("github-copilot");
+			if (restored) {
+				credentials = setting.start();
+				expect(await given(credentials, "U_mona")).toBe("github-copilot");
+			}
+			expect(setting.state.asked).toBe(1);
+			setting.state.answer = "down";
+			setting.step(-60 * 60_000);
+			setting.advance(60_000);
+			credentials.copilotRefused("ghu_U_mona", 401);
+			expect(await given(credentials, "U_mona"), String({ restored })).toBe("nothing");
+			expect(setting.state.asked).toBe(2);
+		}
+	});
+
 	it("let the account's latest confirmed access stand for a token it was just given, while Copilot can't be asked", async () => {
 		let setting = await world();
 		let credentials = setting.start();
