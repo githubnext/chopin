@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { CodingAgent } from "@chopin/protocol/agents";
 import {
 	ATOMIC_LOCK,
+	checkAtomicLock,
 	guestToolsAsset,
 	guestToolsManifest,
 	launcherBundle,
@@ -45,6 +46,49 @@ test("the guest's Atomic is locked at the version chopin's agents pin, every pac
 		expect(entry.resolved, path).toStartWith("https://registry.npmjs.org/");
 		expect(entry.integrity, path).toMatch(/^sha512-/);
 	}
+	// The build's own check, which runs before it installs, takes this lock and refuses a lock that
+	// isn't it: another version, another registry, no integrity, or another dependency.
+	await checkAtomicLock();
+	let scratch = await mkdtemp(join(tmpdir(), "guest-lock-"));
+	try {
+		let changes: Array<[string, (lock: any, manifest: any) => void, string]> = [
+			[
+				"another version",
+				lock => lock.packages["node_modules/@bastani/atomic"].version = "0.0.1",
+				"doesn't lock",
+			],
+			[
+				"another registry",
+				lock =>
+					lock.packages["node_modules/@bastani/atomic"].resolved = "https://registry.example/x.tgz",
+				"isn't locked to npm's registry",
+			],
+			[
+				"no integrity",
+				lock => delete lock.packages["node_modules/@bastani/atomic"].integrity,
+				"isn't locked to npm's registry",
+			],
+			["another dependency", (lock, manifest) => {
+				manifest.dependencies = { "@bastani/atomic": pinnedAtomic(), extra: "1.0.0" };
+				lock.packages[""].dependencies = manifest.dependencies;
+			}, "must ask for exactly"],
+			[
+				"a lock for something else",
+				lock => lock.packages[""].dependencies = { other: "1.0.0" },
+				"locked for other dependencies",
+			],
+		];
+		for (let [what, change, said] of changes) {
+			let lock = JSON.parse(await Bun.file(join(ATOMIC_LOCK, "package-lock.json")).text());
+			let manifest = JSON.parse(await Bun.file(join(ATOMIC_LOCK, "package.json")).text());
+			change(lock, manifest);
+			await writeFile(join(scratch, "package-lock.json"), JSON.stringify(lock));
+			await writeFile(join(scratch, "package.json"), JSON.stringify(manifest));
+			await expect(checkAtomicLock(scratch), what).rejects.toThrow(said);
+		}
+	} finally {
+		await rm(scratch, { recursive: true, force: true });
+	}
 });
 
 test("the manifest lists every file with its size, mode and SHA-256, and links only within the tools", async () => {
@@ -55,6 +99,8 @@ test("the manifest lists every file with its size, mode and SHA-256, and links o
 		await writeFile(join(root, "node", "bin", "node"), "binary", { mode: 0o775 });
 		await writeFile(join(root, "guest", "launcher.mjs"), "launcher", { mode: 0o664 });
 		await symlink("node", join(root, "node", "bin", "nodejs"));
+		// As Node's own bin/npm does: up, then down real folders to a file.
+		await symlink("../node/bin/node", join(root, "guest", "node"));
 		// The same files, whoever's umask made them.
 		await plainModes(root);
 		expect((await stat(join(root, "node", "bin", "node"))).mode & 0o777).toBe(0o755);
@@ -68,6 +114,7 @@ test("the manifest lists every file with its size, mode and SHA-256, and links o
 				// sha256("launcher")
 				sha256: "ec9a6e9fe278eb1a471fbab6f40367d8548078b651d9c71581c57c2a6ca379e0",
 			},
+			{ path: "guest/node", link: "../node/bin/node" },
 			{
 				path: "node/bin/node",
 				bytes: 6,
@@ -77,12 +124,28 @@ test("the manifest lists every file with its size, mode and SHA-256, and links o
 			},
 			{ path: "node/bin/nodejs", link: "node" },
 		]);
-		// A link out of the tools, relative or absolute, isn't one the disk may hold.
-		for (let [name, target] of [["up", "../../.."], ["absolute", "/etc/passwd"]]) {
-			let path = join(root, "guest", name);
-			await symlink(target, path);
-			await expect(guestToolsManifest(root), name).rejects.toThrow("outside the guest's tools");
-			await rm(path);
+		// A link out of the tools isn't one the disk may hold: relative or absolute; one that only
+		// leaves through another link before its `..` (`here` is the tools' own folder, so `here/..`
+		// is the folder above them, though it reads as inside); one that names nothing; a loop.
+		let cases: Array<[string, Array<[string, string]>]> = [
+			["up", [["guest/up", "../../.."]]],
+			// Out above the tools and back in by their folder's name: right only where they are now.
+			["out and back", [["back", `../${basename(root)}/guest/launcher.mjs`]]],
+			// To another link, rather than to what it names.
+			["to a link", [["guest/via", "../node/bin/nodejs"]]],
+			// Through a file as if it were a folder.
+			["through a file", [["guest/odd", "launcher.mjs/../launcher.mjs"]]],
+			["absolute", [["guest/absolute", "/etc/passwd"]]],
+			["through a link", [["here", "."], ["away", "here/.."]]],
+			["dangling", [["guest/gone", "missing"]]],
+			["a loop", [["guest/a", "b"], ["guest/b", "a"]]],
+		];
+		for (let [what, links] of cases) {
+			for (let [path, target] of links) await symlink(target, join(root, path));
+			await expect(guestToolsManifest(root), what).rejects.toThrow(
+				"which isn't a file or folder inside the guest's tools",
+			);
+			for (let [path] of links) await rm(join(root, path));
 		}
 	} finally {
 		await rm(root, { recursive: true, force: true });
