@@ -12,7 +12,7 @@ import { RemoteGitAccess } from "./access";
 import { type FakeGitHub, fakeGitHub } from "./fake-github.test-fixtures";
 import { ProxyInstallationTokens } from "./installation-tokens";
 import { InternalClient } from "./internal";
-import { proxySettings, publicKeysOf, readGitKeys } from "./main";
+import { proxyServeOptions, proxySettings, publicKeysOf, readGitKeys } from "./main";
 import { createGitProxy } from "./server";
 import { GitHubUpstream } from "./upstream";
 import type { StoredMachine } from "../storage/model";
@@ -276,4 +276,48 @@ test("a key whose ID doesn't match it is refused", () => {
 		"doesn't match",
 	);
 	expect(() => publicKeysOf({})).toThrow();
+});
+
+test("proxyServeOptions lets requests above Bun's 128 MiB default reach the proxy handler", async () => {
+	let seenLength: string | null = null;
+	let server = Bun.serve(
+		proxyServeOptions({ host: "127.0.0.1", port: 0 }, async request => {
+			seenLength = request.headers.get("content-length");
+			return new Response("handler-reached", { status: 413 });
+		}),
+	);
+	try {
+		let aboveDefault = 128 * 1024 * 1024 + 1;
+		let reply = await new Promise<string>((resolve, reject) => {
+			let chunks = "";
+			void Bun.connect({
+				hostname: "127.0.0.1",
+				port: server.port!,
+				socket: {
+					open(sock) {
+						sock.write(
+							`POST /git/octo-org/score/git-receive-pack HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${aboveDefault}\r\nConnection: close\r\n\r\n`,
+						);
+					},
+					data(sock, data) {
+						chunks += new TextDecoder().decode(data);
+						if (chunks.includes("handler-reached")) {
+							sock.end();
+							resolve(chunks);
+						}
+					},
+					close() {
+						resolve(chunks);
+					},
+					error(_sock, err) {
+						reject(err);
+					},
+				},
+			});
+		});
+		expect(seenLength as string | null).toBe(String(aboveDefault));
+		expect(reply).toContain("handler-reached");
+	} finally {
+		await server.stop(true);
+	}
 });

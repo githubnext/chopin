@@ -11,7 +11,7 @@ import type { ProxyInstallationTokens } from "./installation-tokens";
 import { readCapped } from "./internal";
 import { launchKey } from "./limits";
 import { namesRepository, parseGitPath } from "./paths";
-import { PushLimits } from "./push-limits";
+import { type BranchReservation, PushLimits } from "./push-limits";
 import {
 	EMPTY_PACK,
 	encodeReceivePackHeader,
@@ -71,6 +71,7 @@ type HeldCommand = {
 	operationToken: string;
 	settled: boolean;
 	holdLost: boolean;
+	reservation?: BranchReservation;
 	staging?: { ref: string; stagingToken: string };
 	/** When set for a `prBranches` fast-forward, forward as CAS `pinnedTip -> cmd.new` (M7). */
 	pinnedTip?: string;
@@ -345,6 +346,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 		};
 
 		let held: HeldCommand[] = [];
+		let reservations: BranchReservation[] = [];
 		let holder = `p-${crypto.randomUUID().replaceAll("-", "")}`;
 		let renewTimer: ReturnType<typeof setInterval> | undefined;
 		let activeRenew: Promise<void> = Promise.resolve();
@@ -357,6 +359,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 		};
 
 		const releaseHold = async (h: HeldCommand) => {
+			h.reservation?.release();
 			if (h.settled) return;
 			h.settled = true;
 			await deps.refs.release({
@@ -367,15 +370,83 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 			}).catch(() => {});
 		};
 
+		const enqueueRenew = <T>(fn: () => Promise<T>): Promise<T> => {
+			let next = activeRenew.then(fn, fn);
+			activeRenew = next.then(() => {}, () => {});
+			return next;
+		};
+
+		const renewOne = async (h: HeldCommand) => {
+			if (h.settled || h.holdLost) return;
+			try {
+				let renewed = await deps.refs.renew({
+					token,
+					operationToken: h.operationToken,
+					repositoryId: context.repository.id,
+					ref: h.cmd.ref,
+					holder,
+					documentId: context.documentId,
+					operation: h.operation,
+					...(h.epoch === undefined ? {} : { epoch: h.epoch }),
+					holdMs: holdTtlMs,
+				});
+				if (h.settled) return;
+				if (renewed.renewed) h.operationToken = renewed.operationToken;
+				else h.holdLost = true;
+			} catch {
+				if (!h.settled) h.holdLost = true;
+			}
+		};
+
+		const renewHolds = async (targets: readonly HeldCommand[]) => {
+			for (let h of targets) await renewOne(h);
+		};
+
+		const checkLiveWritable = async (): Promise<
+			{ ok: true } | { ok: false; status: number; message: string }
+		> => {
+			let live = await deps.access.check(token);
+			if (!live.ok) {
+				return { ok: false, status: live.refusal.status, message: live.refusal.message };
+			}
+			if (live.context.repository.id !== context.repository.id) {
+				return { ok: false, status: 403, message: "This launch's repository changed." };
+			}
+			if (live.context.readOnly) {
+				return {
+					ok: false,
+					status: 403,
+					message: "A prototype run only reads its repository, so it can't push.",
+				};
+			}
+			if (writeTok.workflowEdits && !live.context.workflowEdits) {
+				return {
+					ok: false,
+					status: 403,
+					message: "Workflow edits are no longer allowed for this repository.",
+				};
+			}
+			return { ok: true };
+		};
+
+		const readDefaultBranch = async (): Promise<string> => {
+			try {
+				return await deps.api.defaultBranch(fullName, readToken);
+			} catch (error) {
+				if (error instanceof BranchRulesUnavailableError) throw error;
+				throw new BranchRulesUnavailableError();
+			}
+		};
+
 		try {
-			let defaultBranch = await deps.api.defaultBranch(fullName, readToken);
-			let branchesRemaining = pushLimits.branchesRemaining(key);
+			let defaultBranch = await readDefaultBranch();
 			let candidates: Array<{
 				index: number;
 				cmd: ReceiveCommand;
 				branch: string;
 				operation: PushRefOperation;
 				epoch?: number;
+				reservation?: BranchReservation;
 			}> = [];
 
 			// Classify every command by ref policy & protection rules BEFORE taking holds or staging.
@@ -403,7 +474,9 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				let isCreate = cmd.old === ZERO_OID;
 				let isDelete = cmd.new === ZERO_OID;
 				if (isCreate) {
-					if (branchesRemaining <= 0) {
+					// Synchronously reserve branch capacity so concurrent pushes cannot exceed the cap.
+					let reservation = pushLimits.reserveBranch(key);
+					if (!reservation) {
 						results[i] = {
 							ref: cmd.ref,
 							ok: false,
@@ -411,8 +484,8 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 						};
 						continue;
 					}
-					branchesRemaining--;
-					candidates.push({ index: i, cmd, branch, operation: "create" });
+					reservations.push(reservation);
+					candidates.push({ index: i, cmd, branch, operation: "create", reservation });
 					continue;
 				}
 				let owner = await deps.refs.owner({
@@ -459,6 +532,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 					holdMs: holdTtlMs,
 				});
 				if (!takeRes.taken) {
+					cand.reservation?.release();
 					results[cand.index] = {
 						ref: cand.cmd.ref,
 						ok: false,
@@ -532,31 +606,9 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				});
 			}
 
-			// Keep active holds renewed while pack streams to staging and trees are inspected.
-			const renewAll = async () => {
-				for (let h of held) {
-					if (h.settled || h.holdLost) continue;
-					try {
-						let renewed = await deps.refs.renew({
-							token,
-							operationToken: h.operationToken,
-							repositoryId: context.repository.id,
-							ref: h.cmd.ref,
-							holder,
-							documentId: context.documentId,
-							operation: h.operation,
-							...(h.epoch === undefined ? {} : { epoch: h.epoch }),
-							holdMs: holdTtlMs,
-						});
-						if (renewed.renewed) h.operationToken = renewed.operationToken;
-						else h.holdLost = true;
-					} catch {
-						h.holdLost = true;
-					}
-				}
-			};
+			// Keep active holds renewed throughout staging, workflow checks, and all outbound writes.
 			renewTimer = setInterval(() => {
-				activeRenew = activeRenew.then(renewAll);
+				void enqueueRenew(() => renewHolds(held));
 			}, holdRenewMs);
 
 			// Step 1: Stage pack for all non-delete held commands (record in storage BEFORE upload!).
@@ -629,7 +681,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 							`GitHub refused staging for ${fullName} (${stageRes.status}).`,
 						);
 					}
-					let stageBytes = await readCapped(stageRes, MAX_REPORT_BYTES);
+					let stageBytes = await readCapped(stageRes, MAX_REPORT_BYTES, bounds.signal);
 					let stageReport = parseReportStatus(stageBytes);
 					if (stageReport.unpack !== "ok") {
 						for (let h of nonDeletes) {
@@ -671,11 +723,17 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				if (stagedAlive.length > 0 && !writeTok.workflowEdits) {
 					let acceptedTrees = new Set<string | null>();
 					let defaultSnap = await deps.api.branch(fullName, defaultBranch, readToken);
-					if (defaultSnap.exists && defaultSnap.sha) {
+					if (defaultSnap.exists) {
+						if (!defaultSnap.sha) {
+							throw new BranchRulesUnavailableError(
+								"Chopin couldn't read the default branch commit from GitHub. Try again.",
+							);
+						}
 						acceptedTrees.add(
 							await deps.api.workflowsTreeId(fullName, defaultSnap.sha, readToken),
 						);
 					} else {
+						// Only allow absence when GitHub explicitly confirmed 404 (empty repository).
 						acceptedTrees.add(null);
 					}
 					if (context.baseBranch && context.baseBranch !== defaultBranch) {
@@ -686,7 +744,12 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 							defaultBranch,
 							readToken,
 						);
-						if (baseCheck.protected && baseCheck.branch.exists && baseCheck.branch.sha) {
+						if (baseCheck.protected && baseCheck.branch.exists) {
+							if (!baseCheck.branch.sha) {
+								throw new BranchRulesUnavailableError(
+									"Chopin couldn't read the base branch commit from GitHub. Try again.",
+								);
+							}
 							acceptedTrees.add(
 								await deps.api.workflowsTreeId(fullName, baseCheck.branch.sha, readToken),
 							);
@@ -702,7 +765,12 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 						} else if (h.operation === "fast-forward") {
 							// M7: when relying on the branch's own workflow tree, pin tipBefore and verify ancestry.
 							let tipSnap = await deps.api.branch(fullName, h.branch, readToken);
-							if (tipSnap.exists && tipSnap.sha) {
+							if (tipSnap.exists) {
+								if (!tipSnap.sha) {
+									throw new BranchRulesUnavailableError(
+										"Chopin couldn't read the target branch commit from GitHub. Try again.",
+									);
+								}
 								let tipWf = await deps.api.workflowsTreeId(fullName, tipSnap.sha, readToken);
 								if (
 									newWf === tipWf
@@ -724,121 +792,146 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				}
 			}
 
-			// Stop background renewal, await any in-flight renewal, renew once cleanly, and re-check launch access.
-			clearInterval(renewTimer);
-			renewTimer = undefined;
-			await activeRenew;
-			await renewAll();
-
-			let liveNow = await deps.access.check(token);
-			if (!liveNow.ok || liveNow.context.repository.id !== context.repository.id) {
-				let refusal = liveNow.ok
-					? { status: 403, message: "This launch's repository changed." }
-					: liveNow.refusal;
-				return says(refusal.status, refusal.message);
-			}
-
-			let surviving = held.filter(h => {
-				if (h.settled) return false;
-				if (h.holdLost) {
-					results[h.index] = {
-						ref: h.cmd.ref,
-						ok: false,
-						message: "refused: branch hold expired; try again",
-					};
-					return false;
-				}
-				return true;
-			});
-
-			// Step 3: Forward approved commands to GitHub and settle document_refs strictly from confirmed answers.
-			let casGroup = surviving.filter(
-				h => h.operation !== "fast-forward" || h.pinnedTip !== undefined,
+			// Step 3: Forward approved commands to GitHub, revalidating default branch, protection,
+			// holds, and live launch access immediately before EACH outbound write.
+			let casCandidates = held.filter(
+				h => !h.settled && (h.operation !== "fast-forward" || h.pinnedTip !== undefined),
 			);
-			let patchGroup = surviving.filter(
-				h => h.operation === "fast-forward" && h.pinnedTip === undefined,
+			let patchGroup = held.filter(
+				h => !h.settled && h.operation === "fast-forward" && h.pinnedTip === undefined,
 			);
+			let dispatchedAnyWrite = false;
 
-			if (casGroup.length > 0) {
-				let forwardCmds: ReceiveCommand[] = casGroup.map(h =>
-					h.pinnedTip !== undefined
-						? { old: h.pinnedTip, new: h.cmd.new, ref: h.cmd.ref }
-						: h.cmd
-				);
-				let needsEmptyPack = forwardCmds.some(c => c.new !== ZERO_OID);
-				let header = encodeReceivePackHeader([], forwardCmds, [
-					"report-status",
-					"side-band-64k",
-					"delete-refs",
-				]);
-				let payload = needsEmptyPack ? joinBytes([header, EMPTY_PACK]) : header;
-				let bounds = upstreamBounds(request.signal, headersMs, totalMs);
-				let forwardRes: Response | undefined;
-				let forwardError = false;
-				try {
-					forwardRes = await deps.upstream.git(fullName, "git-receive-pack", writeTok.token, {
-						method: "POST",
-						headers: {
-							"content-type": "application/x-git-receive-pack-request",
-							accept: "application/x-git-receive-pack-result",
-						},
-						body: new ReadableStream<Uint8Array>({
-							start(controller) {
-								controller.enqueue(payload);
-								controller.close();
-							},
-						}),
-						signal: bounds.signal,
-					});
-					bounds.answered();
-				} catch {
-					forwardError = true;
-				} finally {
-					bounds.done();
-				}
-
-				if (forwardError || !forwardRes || !forwardRes.ok) {
-					if (forwardRes?.status === 401) deps.tokens.forget(context.repository.id);
-					void forwardRes?.body?.cancel();
-					// M1: lost answer -> unknown(), never record ownership, keep hold until expiry.
-					for (let h of casGroup) {
-						h.settled = true;
-						await deps.refs.unknown({
-							operationToken: h.operationToken,
-							repositoryId: context.repository.id,
-							ref: h.cmd.ref,
-							holder,
-						}).catch(() => {});
-						results[h.index] = {
-							ref: h.cmd.ref,
-							ok: false,
-							message: "push outcome unknown: GitHub didn't confirm the update",
-						};
+			if (casCandidates.length > 0) {
+				let currentDefaultBranch = await readDefaultBranch();
+				let casProtectedChecked: HeldCommand[] = [];
+				for (let h of casCandidates) {
+					if (h.settled) continue;
+					let protection = await isBranchProtected(
+						deps.api,
+						fullName,
+						h.branch,
+						currentDefaultBranch,
+						readToken,
+					);
+					if (protection.protected) {
+						await releaseHold(h);
+						results[h.index] = { ref: h.cmd.ref, ok: false, message: "refused: protected" };
+						continue;
 					}
-				} else {
-					let report;
-					try {
-						let bytes = await readCapped(forwardRes, MAX_REPORT_BYTES);
-						report = parseReportStatus(bytes);
-					} catch {
-						// Truncated/malformed report-status -> treat as lost answer (M1).
-						for (let h of casGroup) {
+					casProtectedChecked.push(h);
+				}
+
+				if (casProtectedChecked.length > 0) {
+					await enqueueRenew(() => renewHolds(casProtectedChecked));
+					let casGroup: HeldCommand[] = [];
+					for (let h of casProtectedChecked) {
+						if (h.settled) continue;
+						if (h.holdLost) {
 							h.settled = true;
-							await deps.refs.unknown({
-								operationToken: h.operationToken,
-								repositoryId: context.repository.id,
-								ref: h.cmd.ref,
-								holder,
-							}).catch(() => {});
+							h.reservation?.release();
 							results[h.index] = {
 								ref: h.cmd.ref,
 								ok: false,
-								message: "push outcome unknown: GitHub's report-status was incomplete",
+								message: "refused: branch hold expired; try again",
 							};
+							continue;
 						}
+						casGroup.push(h);
 					}
-					if (report) {
-						if (report.unpack !== "ok") {
+
+					if (casGroup.length > 0) {
+						let liveCas = await checkLiveWritable();
+						if (!liveCas.ok) return says(liveCas.status, liveCas.message);
+
+						dispatchedAnyWrite = true;
+						let forwardCmds: ReceiveCommand[] = casGroup.map(h =>
+							h.pinnedTip !== undefined
+								? { old: h.pinnedTip, new: h.cmd.new, ref: h.cmd.ref }
+								: h.cmd
+						);
+						let needsEmptyPack = forwardCmds.some(c => c.new !== ZERO_OID);
+						let header = encodeReceivePackHeader([], forwardCmds, [
+							"report-status",
+							"side-band-64k",
+							"delete-refs",
+						]);
+						let payload = needsEmptyPack ? joinBytes([header, EMPTY_PACK]) : header;
+						let bounds = upstreamBounds(request.signal, headersMs, totalMs);
+						let forwardRes: Response | undefined;
+						let forwardError = false;
+						let report: ReturnType<typeof parseReportStatus> | undefined;
+						let reportIncomplete = false;
+						try {
+							try {
+								forwardRes = await deps.upstream.git(fullName, "git-receive-pack", writeTok.token, {
+									method: "POST",
+									headers: {
+										"content-type": "application/x-git-receive-pack-request",
+										accept: "application/x-git-receive-pack-result",
+									},
+									body: new ReadableStream<Uint8Array>({
+										start(controller) {
+											controller.enqueue(payload);
+											controller.close();
+										},
+									}),
+									signal: bounds.signal,
+								});
+								bounds.answered();
+							} catch {
+								forwardError = true;
+							}
+							if (!forwardError && forwardRes && forwardRes.ok) {
+								try {
+									let bytes = await readCapped(forwardRes, MAX_REPORT_BYTES, bounds.signal);
+									report = parseReportStatus(bytes);
+								} catch {
+									reportIncomplete = true;
+								}
+							}
+						} finally {
+							bounds.done();
+						}
+
+						if (forwardError || !forwardRes || !forwardRes.ok) {
+							if (forwardRes?.status === 401) deps.tokens.forget(context.repository.id);
+							void forwardRes?.body?.cancel();
+							// M1: lost answer -> unknown(), never record ownership, keep hold until expiry,
+							// and conservatively keep branch-creation quota charged.
+							for (let h of casGroup) {
+								h.settled = true;
+								h.reservation?.commit();
+								await deps.refs.unknown({
+									operationToken: h.operationToken,
+									repositoryId: context.repository.id,
+									ref: h.cmd.ref,
+									holder,
+								}).catch(() => {});
+								results[h.index] = {
+									ref: h.cmd.ref,
+									ok: false,
+									message: "push outcome unknown: GitHub didn't confirm the update",
+								};
+							}
+						} else if (reportIncomplete || !report) {
+							// Truncated/malformed/timed-out report-status -> treat as lost answer (M1).
+							for (let h of casGroup) {
+								h.settled = true;
+								h.reservation?.commit();
+								await deps.refs.unknown({
+									operationToken: h.operationToken,
+									repositoryId: context.repository.id,
+									ref: h.cmd.ref,
+									holder,
+								}).catch(() => {});
+								results[h.index] = {
+									ref: h.cmd.ref,
+									ok: false,
+									message: "push outcome unknown: GitHub's report-status was incomplete",
+								};
+							}
+						} else if (report.unpack !== "ok") {
 							for (let h of casGroup) {
 								await releaseHold(h);
 								results[h.index] = {
@@ -853,6 +946,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 								if (!st) {
 									// Ref omitted from report-status -> unknown (M1).
 									h.settled = true;
+									h.reservation?.commit();
 									await deps.refs.unknown({
 										operationToken: h.operationToken,
 										repositoryId: context.repository.id,
@@ -869,6 +963,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 								if (st.ok) {
 									h.settled = true;
 									if (h.operation === "create") {
+										h.reservation?.commit();
 										await deps.refs.created({
 											operationToken: h.operationToken,
 											repositoryId: context.repository.id,
@@ -876,7 +971,6 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 											holder,
 											sha: h.cmd.new,
 										});
-										pushLimits.recordBranchesCreated(key, 1);
 									} else if (h.operation === "update") {
 										await deps.refs.updated({
 											operationToken: h.operationToken,
@@ -921,7 +1015,64 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				}
 			}
 
-			for (let h of patchGroup) {
+			for (let p = 0; p < patchGroup.length; p++) {
+				let h = patchGroup[p]!;
+				if (h.settled) continue;
+
+				let patchDefaultBranch: string;
+				let patchProtection: Awaited<ReturnType<typeof isBranchProtected>>;
+				try {
+					patchDefaultBranch = await readDefaultBranch();
+					patchProtection = await isBranchProtected(
+						deps.api,
+						fullName,
+						h.branch,
+						patchDefaultBranch,
+						readToken,
+					);
+				} catch (error) {
+					if (!dispatchedAnyWrite && error instanceof BranchRulesUnavailableError) throw error;
+					await releaseHold(h);
+					results[h.index] = {
+						ref: h.cmd.ref,
+						ok: false,
+						message: "refused: couldn't read branch rules from GitHub; try again",
+					};
+					continue;
+				}
+				if (patchProtection.protected) {
+					await releaseHold(h);
+					results[h.index] = { ref: h.cmd.ref, ok: false, message: "refused: protected" };
+					continue;
+				}
+
+				await enqueueRenew(() => renewOne(h));
+				if (h.holdLost) {
+					h.settled = true;
+					results[h.index] = {
+						ref: h.cmd.ref,
+						ok: false,
+						message: "refused: branch hold expired; try again",
+					};
+					continue;
+				}
+
+				let livePatch = await checkLiveWritable();
+				if (!livePatch.ok) {
+					if (!dispatchedAnyWrite) return says(livePatch.status, livePatch.message);
+					for (let rest = p; rest < patchGroup.length; rest++) {
+						let rem = patchGroup[rest]!;
+						await releaseHold(rem);
+						results[rem.index] = {
+							ref: rem.cmd.ref,
+							ok: false,
+							message: livePatch.message,
+						};
+					}
+					break;
+				}
+
+				dispatchedAnyWrite = true;
 				try {
 					let outcome = await deps.api.patchRefForceFalse(
 						fullName,
@@ -981,6 +1132,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 		} finally {
 			if (renewTimer !== undefined) clearInterval(renewTimer);
 			await activeRenew.catch(() => {});
+			for (let reservation of reservations) reservation.release();
 			await cancelPack();
 			// Step 4: Clean up staging refs on GitHub; only unstage from storage once GitHub confirms removal.
 			for (let h of held) {

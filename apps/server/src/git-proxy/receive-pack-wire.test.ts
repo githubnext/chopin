@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
+import { launchKey } from "./limits";
 import { flushPkt, pktLine, sideband } from "./pkt-line";
 import { PushLimits } from "./push-limits";
 import {
@@ -197,9 +198,60 @@ describe("per-launch push limits", () => {
 		expect(limits.allowPush("L1")).toEqual({ ok: true });
 
 		expect(limits.branchesRemaining("L1")).toBe(3);
-		limits.recordBranchesCreated("L1", 2);
-		expect(limits.branchesRemaining("L1")).toBe(1);
-		limits.recordBranchesCreated("L1", 5);
+		let r1 = limits.reserveBranch("L1");
+		let r2 = limits.reserveBranch("L1");
+		let r3 = limits.reserveBranch("L1");
+		expect(r1).toBeDefined();
+		expect(r2).toBeDefined();
+		expect(r3).toBeDefined();
 		expect(limits.branchesRemaining("L1")).toBe(0);
+		expect(limits.reserveBranch("L1")).toBeUndefined();
+		// Releasing frees the slot; repeated release/commit is idempotent.
+		r3!.release();
+		r3!.release();
+		expect(limits.branchesRemaining("L1")).toBe(1);
+		// Committing charges permanently and ignores later release().
+		r1!.commit();
+		r1!.release();
+		r2!.commit();
+		r2!.commit();
+		expect(limits.branchesRemaining("L1")).toBe(1);
+		let r4 = limits.reserveBranch("L1");
+		expect(r4).toBeDefined();
+		r4!.commit();
+		expect(limits.branchesRemaining("L1")).toBe(0);
+		expect(limits.reserveBranch("L1")).toBeUndefined();
+	});
+
+	it("keys Planners on stable (machineId, documentId) across rotating credentials and runs on (machineId, runId)", () => {
+		let k1 = launchKey({
+			machineId: "M_1",
+			documentId: "D_1",
+			launch: { kind: "planner", credential: "digest-first" },
+		});
+		let k2 = launchKey({
+			machineId: "M_1",
+			documentId: "D_1",
+			launch: { kind: "planner", credential: "digest-rotated" },
+		});
+		let otherDoc = launchKey({
+			machineId: "M_1",
+			documentId: "D_2",
+			launch: { kind: "planner", credential: "digest-first" },
+		});
+		let run1 = launchKey({
+			machineId: "M_1",
+			documentId: "D_1",
+			launch: { kind: "run", runId: "R_1" },
+		});
+		let run2 = launchKey({
+			machineId: "M_1",
+			documentId: "D_1",
+			launch: { kind: "run", runId: "R_2" },
+		});
+		expect(k1).toBe(k2);
+		expect(k1).not.toBe(otherDoc);
+		expect(run1).not.toBe(run2);
+		expect(run1).not.toBe(k1);
 	});
 });

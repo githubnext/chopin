@@ -60,27 +60,46 @@ export class InternalClient {
 	}
 }
 
-/** A response's body, refused once it passes `max` bytes. */
-export async function readCapped(response: Response, max: number): Promise<Uint8Array> {
+/** A response's body, refused once it passes `max` bytes or `signal` aborts. */
+export async function readCapped(
+	response: Response,
+	max: number,
+	signal?: AbortSignal,
+): Promise<Uint8Array> {
 	if (!response.body) return new Uint8Array(0);
 	let reader = response.body.getReader();
-	let chunks: Uint8Array[] = [];
-	let total = 0;
-	for (;;) {
-		let { done, value } = await reader.read();
-		if (done || !value) break;
-		total += value.length;
-		if (total > max) {
-			await reader.cancel();
-			throw new Error(`an answer longer than ${max} bytes`);
+	let onAbort = () => {
+		void reader.cancel(signal?.reason).catch(() => {});
+	};
+	if (signal) {
+		if (signal.aborted) {
+			await reader.cancel(signal.reason).catch(() => {});
+			throw signal.reason ?? new Error("aborted");
 		}
-		chunks.push(value);
+		signal.addEventListener("abort", onAbort, { once: true });
 	}
-	let out = new Uint8Array(total);
-	let at = 0;
-	for (let chunk of chunks) {
-		out.set(chunk, at);
-		at += chunk.length;
+	try {
+		let chunks: Uint8Array[] = [];
+		let total = 0;
+		for (;;) {
+			let { done, value } = await reader.read();
+			if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+			if (done || !value) break;
+			total += value.length;
+			if (total > max) {
+				await reader.cancel();
+				throw new Error(`an answer longer than ${max} bytes`);
+			}
+			chunks.push(value);
+		}
+		let out = new Uint8Array(total);
+		let at = 0;
+		for (let chunk of chunks) {
+			out.set(chunk, at);
+			at += chunk.length;
+		}
+		return out;
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
 	}
-	return out;
 }
