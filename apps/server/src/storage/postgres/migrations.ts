@@ -327,6 +327,12 @@ const MIGRATIONS = [{
 }, {
 	id: "109_signed_out_everywhere_pending",
 	path: join(import.meta.dir, "migrations/109_signed_out_everywhere_pending.sql"),
+}, {
+	id: "110_sign_out_generation",
+	path: join(import.meta.dir, "migrations/110_sign_out_generation.sql"),
+}, {
+	id: "112_github_refusals_database_clock",
+	path: join(import.meta.dir, "migrations/112_github_refusals_database_clock.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */
