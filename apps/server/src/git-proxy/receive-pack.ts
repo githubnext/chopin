@@ -44,6 +44,12 @@ import { BranchRulesUnavailableError, type GitHubPushApi, isBranchProtected } fr
 const HOLD_TTL_MS = 60_000;
 const HOLD_RENEW_MS = 20_000;
 const MAX_REPORT_BYTES = 1024 * 1024;
+/** Maximum refs dispatched together in a single outbound CAS batch so revalidation stays bounded. */
+const MAX_CAS_BATCH_REFS = 16;
+/** Maximum age of a batch's protection + hold revalidation checks at outbound dispatch. */
+const MAX_CHECK_WINDOW_MS = 15_000;
+/** Minimum hold lifetime that must still remain on every ref at outbound dispatch. */
+const MIN_HOLD_REMAINING_MS = 10_000;
 
 export type ReceivePackDeps = {
 	access: GitAccessCheck;
@@ -56,6 +62,8 @@ export type ReceivePackDeps = {
 	maxCompressedPushBytes?: number;
 	holdTtlMs?: number;
 	holdRenewMs?: number;
+	maxCheckWindowMs?: number;
+	minHoldRemainingMs?: number;
 	upstreamHeadersMs?: number;
 	upstreamTotalMs?: number;
 	now?: () => number;
@@ -69,6 +77,8 @@ type HeldCommand = {
 	operation: PushRefOperation;
 	epoch?: number;
 	operationToken: string;
+	/** Conservative local lower bound on when this ref's server hold expires (`now()` before take/renew + holdTtlMs). */
+	holdExpiresAt: number;
 	settled: boolean;
 	holdLost: boolean;
 	reservation?: BranchReservation;
@@ -164,6 +174,10 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 	let maxCompressedPushBytes = deps.maxCompressedPushBytes ?? MAX_COMPRESSED_PUSH_BYTES;
 	let holdTtlMs = deps.holdTtlMs ?? HOLD_TTL_MS;
 	let holdRenewMs = deps.holdRenewMs ?? HOLD_RENEW_MS;
+	let maxCheckWindowMs = deps.maxCheckWindowMs
+		?? Math.max(1, Math.min(MAX_CHECK_WINDOW_MS, Math.floor(holdTtlMs / 2)));
+	let minHoldRemainingMs = deps.minHoldRemainingMs
+		?? Math.max(1, Math.min(MIN_HOLD_REMAINING_MS, Math.floor(holdTtlMs / 3)));
 	let headersMs = deps.upstreamHeadersMs ?? UPSTREAM_HEADERS_MS;
 	let totalMs = deps.upstreamTotalMs ?? UPSTREAM_TOTAL_MS;
 	let now = deps.now ?? Date.now;
@@ -378,6 +392,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 
 		const renewOne = async (h: HeldCommand) => {
 			if (h.settled || h.holdLost) return;
+			let startedAt = now();
 			try {
 				let renewed = await deps.refs.renew({
 					token,
@@ -391,8 +406,12 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 					holdMs: holdTtlMs,
 				});
 				if (h.settled) return;
-				if (renewed.renewed) h.operationToken = renewed.operationToken;
-				else h.holdLost = true;
+				if (renewed.renewed) {
+					h.operationToken = renewed.operationToken;
+					h.holdExpiresAt = startedAt + holdTtlMs;
+				} else {
+					h.holdLost = true;
+				}
 			} catch {
 				if (!h.settled) h.holdLost = true;
 			}
@@ -521,6 +540,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 			// Acquire holds in sorted ref order (deadlock-free) + M6 post-take recheck.
 			candidates.sort((a, b) => (a.cmd.ref < b.cmd.ref ? -1 : a.cmd.ref > b.cmd.ref ? 1 : 0));
 			for (let cand of candidates) {
+				let takeStartedAt = now();
 				let takeRes = await deps.refs.take({
 					token,
 					repositoryId: context.repository.id,
@@ -543,6 +563,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				let entry: HeldCommand = {
 					...cand,
 					operationToken: takeRes.operationToken,
+					holdExpiresAt: takeStartedAt + holdTtlMs,
 					settled: false,
 					holdLost: false,
 				};
@@ -792,8 +813,9 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				}
 			}
 
-			// Step 3: Forward approved commands to GitHub, revalidating default branch, protection,
-			// holds, and live launch access immediately before EACH outbound write.
+			// Step 3: Forward approved commands to GitHub in bounded batches, revalidating default branch,
+			// protection, hold remaining lifetime, check window, and live launch access right before EACH
+			// outbound write.
 			let casCandidates = held.filter(
 				h => !h.settled && (h.operation !== "fast-forward" || h.pinnedTip !== undefined),
 			);
@@ -801,224 +823,340 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				h => !h.settled && h.operation === "fast-forward" && h.pinnedTip === undefined,
 			);
 			let dispatchedAnyWrite = false;
+			let launchAborted: { status: number; message: string } | undefined;
 
-			if (casCandidates.length > 0) {
-				let currentDefaultBranch = await readDefaultBranch();
+			for (let offset = 0; offset < casCandidates.length; offset += MAX_CAS_BATCH_REFS) {
+				let batch = casCandidates.slice(offset, offset + MAX_CAS_BATCH_REFS).filter(h =>
+					!h.settled
+				);
+				if (batch.length === 0) continue;
+
+				let checkStartedAt = now();
+				let currentDefaultBranch: string;
 				let casProtectedChecked: HeldCommand[] = [];
-				for (let h of casCandidates) {
-					if (h.settled) continue;
-					let protection = await isBranchProtected(
-						deps.api,
-						fullName,
-						h.branch,
-						currentDefaultBranch,
-						readToken,
-					);
-					if (protection.protected) {
-						await releaseHold(h);
-						results[h.index] = { ref: h.cmd.ref, ok: false, message: "refused: protected" };
-						continue;
-					}
-					casProtectedChecked.push(h);
-				}
-
-				if (casProtectedChecked.length > 0) {
-					await enqueueRenew(() => renewHolds(casProtectedChecked));
-					let casGroup: HeldCommand[] = [];
-					for (let h of casProtectedChecked) {
+				try {
+					currentDefaultBranch = await readDefaultBranch();
+					for (let h of batch) {
 						if (h.settled) continue;
-						if (h.holdLost) {
-							h.settled = true;
-							h.reservation?.release();
+						if (now() - checkStartedAt > maxCheckWindowMs) {
+							await releaseHold(h);
 							results[h.index] = {
 								ref: h.cmd.ref,
 								ok: false,
-								message: "refused: branch hold expired; try again",
+								message: "refused: push checks timed out; try again",
 							};
 							continue;
 						}
-						casGroup.push(h);
-					}
-
-					if (casGroup.length > 0) {
-						let liveCas = await checkLiveWritable();
-						if (!liveCas.ok) return says(liveCas.status, liveCas.message);
-
-						dispatchedAnyWrite = true;
-						let forwardCmds: ReceiveCommand[] = casGroup.map(h =>
-							h.pinnedTip !== undefined
-								? { old: h.pinnedTip, new: h.cmd.new, ref: h.cmd.ref }
-								: h.cmd
+						let protection = await isBranchProtected(
+							deps.api,
+							fullName,
+							h.branch,
+							currentDefaultBranch,
+							readToken,
 						);
-						let needsEmptyPack = forwardCmds.some(c => c.new !== ZERO_OID);
-						let header = encodeReceivePackHeader([], forwardCmds, [
-							"report-status",
-							"side-band-64k",
-							"delete-refs",
-						]);
-						let payload = needsEmptyPack ? joinBytes([header, EMPTY_PACK]) : header;
-						let bounds = upstreamBounds(request.signal, headersMs, totalMs);
-						let forwardRes: Response | undefined;
-						let forwardError = false;
-						let report: ReturnType<typeof parseReportStatus> | undefined;
-						let reportIncomplete = false;
-						try {
-							try {
-								forwardRes = await deps.upstream.git(fullName, "git-receive-pack", writeTok.token, {
-									method: "POST",
-									headers: {
-										"content-type": "application/x-git-receive-pack-request",
-										accept: "application/x-git-receive-pack-result",
-									},
-									body: new ReadableStream<Uint8Array>({
-										start(controller) {
-											controller.enqueue(payload);
-											controller.close();
-										},
-									}),
-									signal: bounds.signal,
-								});
-								bounds.answered();
-							} catch {
-								forwardError = true;
-							}
-							if (!forwardError && forwardRes && forwardRes.ok) {
-								try {
-									let bytes = await readCapped(forwardRes, MAX_REPORT_BYTES, bounds.signal);
-									report = parseReportStatus(bytes);
-								} catch {
-									reportIncomplete = true;
-								}
-							}
-						} finally {
-							bounds.done();
+						if (protection.protected) {
+							await releaseHold(h);
+							results[h.index] = { ref: h.cmd.ref, ok: false, message: "refused: protected" };
+							continue;
 						}
+						casProtectedChecked.push(h);
+					}
+				} catch (error) {
+					if (!dispatchedAnyWrite && error instanceof BranchRulesUnavailableError) throw error;
+					for (let h of batch) {
+						if (h.settled) continue;
+						await releaseHold(h);
+						results[h.index] = {
+							ref: h.cmd.ref,
+							ok: false,
+							message: "refused: couldn't read branch rules from GitHub; try again",
+						};
+					}
+					continue;
+				}
 
-						if (forwardError || !forwardRes || !forwardRes.ok) {
-							if (forwardRes?.status === 401) deps.tokens.forget(context.repository.id);
-							void forwardRes?.body?.cancel();
-							// M1: lost answer -> unknown(), never record ownership, keep hold until expiry,
-							// and conservatively keep branch-creation quota charged.
-							for (let h of casGroup) {
-								h.settled = true;
-								h.reservation?.commit();
-								await deps.refs.unknown({
-									operationToken: h.operationToken,
-									repositoryId: context.repository.id,
-									ref: h.cmd.ref,
-									holder,
-								}).catch(() => {});
-								results[h.index] = {
-									ref: h.cmd.ref,
-									ok: false,
-									message: "push outcome unknown: GitHub didn't confirm the update",
-								};
-							}
-						} else if (reportIncomplete || !report) {
-							// Truncated/malformed/timed-out report-status -> treat as lost answer (M1).
-							for (let h of casGroup) {
-								h.settled = true;
-								h.reservation?.commit();
-								await deps.refs.unknown({
-									operationToken: h.operationToken,
-									repositoryId: context.repository.id,
-									ref: h.cmd.ref,
-									holder,
-								}).catch(() => {});
-								results[h.index] = {
-									ref: h.cmd.ref,
-									ok: false,
-									message: "push outcome unknown: GitHub's report-status was incomplete",
-								};
-							}
-						} else if (report.unpack !== "ok") {
-							for (let h of casGroup) {
-								await releaseHold(h);
-								results[h.index] = {
-									ref: h.cmd.ref,
-									ok: false,
-									message: `unpack failed: ${report.unpack}`,
-								};
-							}
+				if (casProtectedChecked.length === 0) continue;
+
+				await enqueueRenew(() => renewHolds(casProtectedChecked));
+
+				let liveCas = await checkLiveWritable();
+				if (!liveCas.ok) {
+					if (!dispatchedAnyWrite) return says(liveCas.status, liveCas.message);
+					launchAborted = { status: liveCas.status, message: liveCas.message };
+					for (let rest = offset; rest < casCandidates.length; rest++) {
+						let rem = casCandidates[rest]!;
+						if (rem.settled) continue;
+						await releaseHold(rem);
+						results[rem.index] = { ref: rem.cmd.ref, ok: false, message: liveCas.message };
+					}
+					break;
+				}
+
+				// Final synchronous freshness gate right before dispatch: reject stale protection checks
+				// and any hold whose remaining lifetime dropped below minHoldRemainingMs while later checks
+				// or renewals ran.
+				let dispatchAt = now();
+				if (dispatchAt - checkStartedAt > maxCheckWindowMs) {
+					for (let h of casProtectedChecked) {
+						if (h.settled) continue;
+						await releaseHold(h);
+						results[h.index] = {
+							ref: h.cmd.ref,
+							ok: false,
+							message: "refused: push checks timed out; try again",
+						};
+					}
+					continue;
+				}
+
+				let casGroup: HeldCommand[] = [];
+				let expiredHolds: HeldCommand[] = [];
+				for (let h of casProtectedChecked) {
+					if (h.settled) continue;
+					if (h.holdLost || h.holdExpiresAt - dispatchAt < minHoldRemainingMs) {
+						h.holdLost = true;
+						h.settled = true;
+						h.reservation?.release();
+						results[h.index] = {
+							ref: h.cmd.ref,
+							ok: false,
+							message: "refused: branch hold expired; try again",
+						};
+						expiredHolds.push(h);
+						continue;
+					}
+					casGroup.push(h);
+				}
+
+				if (casGroup.length === 0) {
+					for (let h of expiredHolds) {
+						await deps.refs.release({
+							operationToken: h.operationToken,
+							repositoryId: context.repository.id,
+							ref: h.cmd.ref,
+							holder,
+						}).catch(() => {});
+					}
+					continue;
+				}
+
+				dispatchedAnyWrite = true;
+				let forwardCmds: ReceiveCommand[] = casGroup.map(h =>
+					h.pinnedTip !== undefined
+						? { old: h.pinnedTip, new: h.cmd.new, ref: h.cmd.ref }
+						: h.cmd
+				);
+				let needsEmptyPack = forwardCmds.some(c => c.new !== ZERO_OID);
+				let header = encodeReceivePackHeader([], forwardCmds, [
+					"report-status",
+					"side-band-64k",
+					"delete-refs",
+				]);
+				let payload = needsEmptyPack ? joinBytes([header, EMPTY_PACK]) : header;
+				let bounds = upstreamBounds(request.signal, headersMs, totalMs);
+				let forwardRes: Response | undefined;
+				let forwardError = false;
+				let report: ReturnType<typeof parseReportStatus> | undefined;
+				let reportIncomplete = false;
+				try {
+					try {
+						forwardRes = await deps.upstream.git(fullName, "git-receive-pack", writeTok.token, {
+							method: "POST",
+							headers: {
+								"content-type": "application/x-git-receive-pack-request",
+								accept: "application/x-git-receive-pack-result",
+							},
+							body: new ReadableStream<Uint8Array>({
+								start(controller) {
+									controller.enqueue(payload);
+									controller.close();
+								},
+							}),
+							signal: bounds.signal,
+						});
+						bounds.answered();
+					} catch {
+						forwardError = true;
+					}
+					if (!forwardError && forwardRes && forwardRes.ok) {
+						try {
+							let bytes = await readCapped(forwardRes, MAX_REPORT_BYTES, bounds.signal);
+							report = parseReportStatus(bytes);
+						} catch {
+							reportIncomplete = true;
+						}
+					}
+				} finally {
+					bounds.done();
+				}
+
+				if (forwardError || !forwardRes || !forwardRes.ok) {
+					if (forwardRes?.status === 401) deps.tokens.forget(context.repository.id);
+					void forwardRes?.body?.cancel();
+					// Finalize quota and settled flags synchronously before any fallible storage writes.
+					for (let h of casGroup) {
+						h.settled = true;
+						h.reservation?.commit();
+						results[h.index] = {
+							ref: h.cmd.ref,
+							ok: false,
+							message: "push outcome unknown: GitHub didn't confirm the update",
+						};
+					}
+					for (let h of casGroup) {
+						await deps.refs.unknown({
+							operationToken: h.operationToken,
+							repositoryId: context.repository.id,
+							ref: h.cmd.ref,
+							holder,
+						}).catch(() => {});
+					}
+				} else if (reportIncomplete || !report) {
+					// Truncated/malformed/timed-out report-status -> treat as lost answer (M1).
+					for (let h of casGroup) {
+						h.settled = true;
+						h.reservation?.commit();
+						results[h.index] = {
+							ref: h.cmd.ref,
+							ok: false,
+							message: "push outcome unknown: GitHub's report-status was incomplete",
+						};
+					}
+					for (let h of casGroup) {
+						await deps.refs.unknown({
+							operationToken: h.operationToken,
+							repositoryId: context.repository.id,
+							ref: h.cmd.ref,
+							holder,
+						}).catch(() => {});
+					}
+				} else if (report.unpack !== "ok") {
+					for (let h of casGroup) {
+						h.reservation?.release();
+						results[h.index] = {
+							ref: h.cmd.ref,
+							ok: false,
+							message: `unpack failed: ${report.unpack}`,
+						};
+					}
+					for (let h of casGroup) {
+						await releaseHold(h);
+					}
+				} else {
+					// Synchronously finalize EVERY forwarded creation's quota and settled flag BEFORE
+					// awaiting any fallible storage bookkeeping, so a storage failure on an earlier ref
+					// can never release quota or holds for later creations GitHub already confirmed.
+					for (let h of casGroup) {
+						let st = report.statuses.get(h.cmd.ref);
+						if (!st || st.ok) {
+							h.settled = true;
+							h.reservation?.commit();
 						} else {
-							for (let h of casGroup) {
-								let st = report.statuses.get(h.cmd.ref);
-								if (!st) {
-									// Ref omitted from report-status -> unknown (M1).
-									h.settled = true;
-									h.reservation?.commit();
-									await deps.refs.unknown({
+							h.reservation?.release();
+						}
+					}
+					let firstStorageError: unknown;
+					for (let h of casGroup) {
+						let st = report.statuses.get(h.cmd.ref);
+						if (!st) {
+							// Ref omitted from report-status -> unknown (M1).
+							await deps.refs.unknown({
+								operationToken: h.operationToken,
+								repositoryId: context.repository.id,
+								ref: h.cmd.ref,
+								holder,
+							}).catch(() => {});
+							results[h.index] = {
+								ref: h.cmd.ref,
+								ok: false,
+								message: "push outcome unknown: GitHub didn't report this ref",
+							};
+							continue;
+						}
+						if (st.ok) {
+							try {
+								if (h.operation === "create") {
+									await deps.refs.created({
 										operationToken: h.operationToken,
 										repositoryId: context.repository.id,
 										ref: h.cmd.ref,
 										holder,
-									}).catch(() => {});
-									results[h.index] = {
+										sha: h.cmd.new,
+									});
+								} else if (h.operation === "update") {
+									await deps.refs.updated({
+										operationToken: h.operationToken,
+										repositoryId: context.repository.id,
 										ref: h.cmd.ref,
-										ok: false,
-										message: "push outcome unknown: GitHub didn't report this ref",
-									};
-									continue;
-								}
-								if (st.ok) {
-									h.settled = true;
-									if (h.operation === "create") {
-										h.reservation?.commit();
-										await deps.refs.created({
-											operationToken: h.operationToken,
-											repositoryId: context.repository.id,
-											ref: h.cmd.ref,
-											holder,
-											sha: h.cmd.new,
-										});
-									} else if (h.operation === "update") {
-										await deps.refs.updated({
-											operationToken: h.operationToken,
-											repositoryId: context.repository.id,
-											ref: h.cmd.ref,
-											holder,
-											old: h.cmd.old,
-											sha: h.cmd.new,
-										});
-									} else if (h.operation === "delete") {
-										await deps.refs.deleted({
-											operationToken: h.operationToken,
-											repositoryId: context.repository.id,
-											ref: h.cmd.ref,
-											holder,
-											old: h.cmd.old,
-										});
-									} else {
-										// prBranches fast-forward never records ownership.
-										await deps.refs.release({
-											operationToken: h.operationToken,
-											repositoryId: context.repository.id,
-											ref: h.cmd.ref,
-											holder,
-										});
-									}
-									results[h.index] = { ref: h.cmd.ref, ok: true };
+										holder,
+										old: h.cmd.old,
+										sha: h.cmd.new,
+									});
+								} else if (h.operation === "delete") {
+									await deps.refs.deleted({
+										operationToken: h.operationToken,
+										repositoryId: context.repository.id,
+										ref: h.cmd.ref,
+										holder,
+										old: h.cmd.old,
+									});
 								} else {
-									await releaseHold(h);
-									if (isGitHubWorkflowRefusal(st.message, report.remotes)) {
-										addWorkflowAdvice();
-									}
-									results[h.index] = {
+									// prBranches fast-forward never records ownership.
+									await deps.refs.release({
+										operationToken: h.operationToken,
+										repositoryId: context.repository.id,
 										ref: h.cmd.ref,
-										ok: false,
-										message: st.message ?? "refused",
-									};
+										holder,
+									});
 								}
+								results[h.index] = { ref: h.cmd.ref, ok: true };
+							} catch (error) {
+								firstStorageError ??= error;
+								await deps.refs.unknown({
+									operationToken: h.operationToken,
+									repositoryId: context.repository.id,
+									ref: h.cmd.ref,
+									holder,
+								}).catch(() => {});
 							}
+						} else {
+							await releaseHold(h);
+							if (isGitHubWorkflowRefusal(st.message, report.remotes)) {
+								addWorkflowAdvice();
+							}
+							results[h.index] = {
+								ref: h.cmd.ref,
+								ok: false,
+								message: st.message ?? "refused",
+							};
 						}
 					}
+					if (firstStorageError !== undefined) throw firstStorageError;
 				}
+				for (let h of expiredHolds) {
+					await deps.refs.release({
+						operationToken: h.operationToken,
+						repositoryId: context.repository.id,
+						ref: h.cmd.ref,
+						holder,
+					}).catch(() => {});
+				}
+			}
+
+			if (launchAborted) {
+				for (let rem of patchGroup) {
+					if (rem.settled) continue;
+					await releaseHold(rem);
+					results[rem.index] = { ref: rem.cmd.ref, ok: false, message: launchAborted.message };
+				}
+				patchGroup = [];
 			}
 
 			for (let p = 0; p < patchGroup.length; p++) {
 				let h = patchGroup[p]!;
 				if (h.settled) continue;
 
+				let patchCheckStartedAt = now();
 				let patchDefaultBranch: string;
 				let patchProtection: Awaited<ReturnType<typeof isBranchProtected>>;
 				try {
@@ -1047,16 +1185,6 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 				}
 
 				await enqueueRenew(() => renewOne(h));
-				if (h.holdLost) {
-					h.settled = true;
-					results[h.index] = {
-						ref: h.cmd.ref,
-						ok: false,
-						message: "refused: branch hold expired; try again",
-					};
-					continue;
-				}
-
 				let livePatch = await checkLiveWritable();
 				if (!livePatch.ok) {
 					if (!dispatchedAnyWrite) return says(livePatch.status, livePatch.message);
@@ -1070,6 +1198,26 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 						};
 					}
 					break;
+				}
+				let patchDispatchAt = now();
+				if (patchDispatchAt - patchCheckStartedAt > maxCheckWindowMs) {
+					await releaseHold(h);
+					results[h.index] = {
+						ref: h.cmd.ref,
+						ok: false,
+						message: "refused: push checks timed out; try again",
+					};
+					continue;
+				}
+				if (h.holdLost || h.holdExpiresAt - patchDispatchAt < minHoldRemainingMs) {
+					h.holdLost = true;
+					await releaseHold(h);
+					results[h.index] = {
+						ref: h.cmd.ref,
+						ok: false,
+						message: "refused: branch hold expired; try again",
+					};
+					continue;
 				}
 
 				dispatchedAnyWrite = true;
