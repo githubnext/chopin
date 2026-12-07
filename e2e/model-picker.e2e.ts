@@ -511,18 +511,18 @@ test("shows a brand-new document's models from the person's AI accounts at once 
 	expect(carried).toBeDefined();
 	expect(seen.models).toBeGreaterThanOrEqual(carried!.at);
 	expect(seen.models - seen.composer).toBeLessThanOrEqual(MODELS_AFTER_COMPOSER_MS);
-	// Marked as the person's accounts' list, never as the machine's own or one from last time.
-	await expect(pill).toHaveAccessibleName(
-		"Model: Choose a model. These models are from your AI accounts, until the machine lists its own.",
-	);
+	// Drawn from the person's accounts without extra waiting copy, never as a list from last time.
+	await expect(pill).toHaveAccessibleName("Model: Choose a model");
+	await expect(pill).toHaveAttribute("title", "Model: Choose a model");
 	await expect(page.locator(".composer-model-pill[data-last-known]")).toHaveCount(0);
 	await pill.click();
 	await expect(popover(page)).toBeVisible();
+	await expect(popover(page).getByRole("status")).toHaveCount(0);
 	await expect(
 		popover(page).getByText(
 			"These models are from your AI accounts, until the machine lists its own.",
 		),
-	).toBeVisible();
+	).toHaveCount(0);
 	// The catalog's name for the model it describes, the account's own for the one only its list has,
 	// and never the one the account's list hides.
 	await expect(option(page, "E2E Large")).toBeVisible();

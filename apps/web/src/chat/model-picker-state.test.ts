@@ -634,19 +634,34 @@ describe("what the pill draws while the machine has yet to say which models it r
 		}
 	});
 
-	test("the list from the person's accounts is drawn at once wherever there is no live one, ahead of a kept list, and marked so", () => {
+	test("the list from the person's accounts is drawn at once wherever there is no live one, ahead of a kept list, and carries a note only while loading or outdated", () => {
 		for (let state of states()) {
 			let view = pickerView(state);
 			let label = JSON.stringify(state);
 			if (view?.kind === "accounts") {
 				expect(state.catalog, label).toBeUndefined();
 				expect(view.catalog, label).toBe(theirs);
-				expect(view.status, label).toBe(
-					state.waiting?.outdated ? ACCOUNTS_OUTDATED : ACCOUNTS_STATUS[state.place!],
-				);
+				let expected = state.waiting?.outdated ? ACCOUNTS_OUTDATED : ACCOUNTS_STATUS[state.place!];
+				expect(view.status, label).toBe(expected);
+				if (expected === undefined) expect("status" in view, label).toBe(false);
 			}
 			if (state.catalog || !state.accounts?.catalog.models.length || !state.place) continue;
 			expect(view, label).toMatchObject({ kind: "accounts", catalog: theirs });
+		}
+		for (let place of ["failed", "held", "away", "none"] as const) {
+			expect(pickerView({ accounts: { catalog: theirs }, place })).toEqual({
+				kind: "accounts",
+				catalog: theirs,
+				loading: false,
+			});
+		}
+		for (let place of ["starting", "attached"] as const) {
+			expect(pickerView({ accounts: { catalog: theirs }, place })).toEqual({
+				kind: "accounts",
+				catalog: theirs,
+				status: "These models are from your AI accounts. The machine's own list is still loading.",
+				loading: true,
+			});
 		}
 	});
 

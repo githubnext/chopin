@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { INTERNAL } from "@chopin/protocol/plain-words";
 
 import { ChatComposer } from "./composer";
-import { composerModelNotice } from "./model-picker-state";
+import { ACCOUNTS_LOADING, composerModelNotice, LAST_KNOWN_WAITING } from "./model-picker-state";
 
 import type { FileView } from "./attachments/files";
 import type { ChatComposerProps } from "./composer";
@@ -524,4 +524,47 @@ test("where the server runs a pool, the OS chip sits in the bottom row before th
 	expect(fixed).not.toContain("disabled");
 	// No pool, no chip.
 	expect(render()).not.toContain("composer-os-chip");
+});
+
+test("an accounts model pill with no status keeps a neutral accessible name and tooltip, while noted pills keep their status", () => {
+	let catalog = { models: [{ id: "acme/large", name: "Large" }] };
+	let base = { catalog, choice: undefined, refusal: undefined, choose: () => {} };
+	let quiet = render({
+		model: { ...base, lastKnown: { loading: false, accounts: true } },
+	}).match(/<button[^>]*composer-model-pill[^>]*>/)![0];
+	expect(quiet).toContain('aria-label="Model: Choose a model"');
+	expect(quiet).toContain('title="Model: Choose a model"');
+	expect(quiet).toContain('data-from-accounts=""');
+	expect(quiet).not.toContain("data-last-known");
+	expect(quiet).not.toContain("aria-busy");
+	expect(quiet).not.toContain("undefined");
+
+	let loading = render({
+		model: {
+			...base,
+			lastKnown: { status: ACCOUNTS_LOADING, loading: true, accounts: true },
+		},
+	}).match(/<button[^>]*composer-model-pill[^>]*>/)![0];
+	expect(loading).toContain(
+		'aria-label="Model: Choose a model. These models are from your AI accounts. The machine\'s own list is still loading."',
+	);
+	expect(loading).toContain(
+		'title="Model: Choose a model. These models are from your AI accounts. The machine\'s own list is still loading."',
+	);
+	expect(loading).toContain('data-from-accounts=""');
+	expect(loading).not.toContain("aria-busy");
+
+	let kept = render({
+		model: {
+			...base,
+			lastKnown: { status: LAST_KNOWN_WAITING, loading: false },
+		},
+	}).match(/<button[^>]*composer-model-pill[^>]*>/)![0];
+	expect(kept).toContain(
+		'aria-label="Model: Choose a model. These are the models from last time, until the machine lists its own."',
+	);
+	expect(kept).toContain(
+		'title="Model: Choose a model. These are the models from last time, until the machine lists its own."',
+	);
+	expect(kept).toContain('data-last-known=""');
 });
