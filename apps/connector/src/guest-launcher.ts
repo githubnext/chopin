@@ -184,8 +184,8 @@ export type LaunchPlatform = {
 	/** Sends `signal` to every process of launch `id`, whose program is `child`. */
 	signal(id: string, child: ChildProcess, signal: Signal): void;
 	/**
-	 * Lets go of what launch `id` held, once it ended: `forget` answers only once this did, and asks
-	 * again when it failed.
+	 * Lets go of what launch `id` held, once it ended, or what a start of it that failed couldn't
+	 * undo: `forget` answers only once this did, and asks again when it failed.
 	 */
 	release(id: string): Promise<void>;
 	/**
@@ -570,9 +570,10 @@ export function serveLauncher(
 				if (launch && !launch.ended && launch.pid) {
 					throw new Refused("running", `Launch ${request.launch} still runs; signal it first.`);
 				}
-				if (launch?.ended) {
+				// What its launch held, or what a start of it that failed may have left, goes first.
+				{
 					try {
-						await released(launch);
+						await (launch ? released(launch) : platform.release(request.launch));
 					} catch (error) {
 						throw new Refused(
 							"failed",

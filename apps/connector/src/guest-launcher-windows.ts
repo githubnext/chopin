@@ -10,6 +10,7 @@ import { checkOwnFolder, makePrivateFolder } from "./windows-acl";
 import { inJob, type SessionHelper } from "./windows-helper";
 import type { FolderAccess } from "./windows-sandbox";
 import {
+	orphanedSessions,
 	type Session,
 	sweepSessions,
 	type WindowsSessions,
@@ -128,9 +129,19 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 		workPath: windowsWorkPath,
 		async prepare() {
 			await sweep();
+			// One Windows wouldn't end may still run: nothing starts beside it.
+			let left = await orphanedSessions(state);
+			if (left.length) {
+				throw new Error(
+					`Windows didn't end ${left.length} session(s) an earlier launcher left, so no launch starts yet.`,
+				);
+			}
 			await helper.sweep();
 		},
 		async start(request) {
+			// A session an earlier start of this id couldn't undo is ended first, or nothing starts.
+			let earlier = held.get(request.launch);
+			if (earlier) await end(request.launch, earlier);
 			let session = await sessions.provision();
 			let launch: Held = { session, attached: false };
 			held.set(request.launch, launch);
@@ -169,6 +180,7 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 				});
 				return child;
 			} catch (error) {
+				// One that couldn't be ended stays held: this id's next start, or its forget, ends it.
 				await end(request.launch, launch).catch(() => {});
 				throw error;
 			}

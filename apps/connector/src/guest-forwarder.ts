@@ -42,8 +42,10 @@ type Relayed = { secret: Buffer; proxy: ProxyAddress; sockets: Set<Socket> };
  * both ways to that launch's proxy, which checks the launch's own proxy authentication; nothing the
  * connection carries chooses where it goes. Anything else is closed before a byte reaches the host:
  * no line within `firstLineMs`, a line that isn't a launch's line, one over 128 bytes, a secret no
- * live launch holds, or a connection beyond `UNNAMED_CONNECTIONS` waiting to name its launch. Secrets
- * stay in this process's memory: never logged, written or passed on but to the helper.
+ * live launch holds, or a connection beyond `UNNAMED_CONNECTIONS` waiting to name its launch. This
+ * process keeps the secrets in its memory alone: it never logs or writes one, and passes each only to
+ * the session helper, which keeps it in its own state, which only SYSTEM and the Administrators read,
+ * while it relays for the launch.
  */
 export function startForwarder(
 	options: { listen?: { host: string; port: number }; firstLineMs?: number } = {},

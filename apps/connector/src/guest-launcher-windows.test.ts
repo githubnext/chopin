@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +24,8 @@ import type { Session, WindowsSessions } from "./windows-session";
 
 type Log = string[];
 
+type Failing = { step?: "provision" | "start"; stops?: number };
+
 let cleanups: Array<() => unknown> = [];
 afterEach(async () => {
 	for (let cleanup of cleanups.toReversed()) await cleanup();
@@ -24,9 +34,9 @@ afterEach(async () => {
 
 /**
  * Stand-in MXC sessions that log each step. A session's program runs here, in a process group of its
- * own, which its session's stop ends. `fail` names a step that fails once.
+ * own, which its session's stop ends. `fail` names a step that fails once, and how many stops fail.
  */
-function fakeSessions(log: Log, fail: { step?: "provision" | "start" } = {}) {
+function fakeSessions(log: Log, fail: Failing = {}) {
 	let made = 0;
 	let running = new Map<string, ChildProcess>();
 	return {
@@ -74,6 +84,10 @@ function fakeSessions(log: Log, fail: { step?: "provision" | "start" } = {}) {
 		},
 		async end(session: Session, stopped?: () => Promise<void>) {
 			log.push(`stop ${session.agentUserName}`);
+			if (fail.stops) {
+				fail.stops--;
+				throw new Error("Windows couldn't stop the agent's session.");
+			}
 			let child = running.get(session.agentUserName);
 			try {
 				if (child?.pid) process.kill(-child.pid, "SIGKILL");
@@ -160,8 +174,10 @@ async function windowsLauncher(
 	log: Log,
 	options: {
 		accepted?: string;
-		fail?: { step?: "provision" | "start" };
+		fail?: Failing;
 		sweep?: () => Promise<unknown>;
+		/** The launcher's state folder, where a session an earlier launcher left is recorded. */
+		state?: string;
 	} = {},
 ) {
 	let folder = mkdtempSync(join(tmpdir(), "chopin-windows-launcher-"));
@@ -174,7 +190,7 @@ async function windowsLauncher(
 		accepted,
 		log: line => log.push(`log: ${line}`),
 		platform: windowsPlatform({
-			state: join(folder, "state"),
+			state: options.state ?? join(folder, "state"),
 			wxcExec: "wxc-exec.exe",
 			helper: fakeHelper(log, secrets),
 			forwarder,
@@ -305,6 +321,79 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		expect(heard.text("stdout")).toBe("hi\n");
 	});
 
+	test("a session a failed start couldn't end stays held: its id's next start ends it first, and its forget does too", async () => {
+		let log: Log = [];
+		let fail: Failing = { step: "start", stops: 1 };
+		let { client } = await windowsLauncher(log, { fail });
+		expect((await client.start("planner-1", sh("true")).catch(error => error)).refusal).toBe(
+			"spawn-failed",
+		);
+		expect(log).not.toContain("deprovision A1");
+		await client.start("planner-1", sh("true"));
+		let steps = log.filter(line => /^(stop|deprovision|provision) /.test(line));
+		expect(steps.slice(0, 5)).toEqual([
+			"provision A1",
+			"stop A1",
+			"stop A1",
+			"deprovision A1",
+			"provision A2",
+		]);
+		await hear(client, "planner-1").ended;
+		await client.forget("planner-1");
+		// And a forget, when no start comes again.
+		log.length = 0;
+		fail.step = "start";
+		fail.stops = 2;
+		await client.start("build-2", sh("true")).catch(() => {});
+		expect((await client.forget("build-2").catch(error => error)).refusal).toBe("failed");
+		await client.forget("build-2");
+		expect(log.filter(line => /^(stop|deprovision) /.test(line))).toEqual([
+			"stop A3",
+			"stop A3",
+			"stop A3",
+			"deprovision A3",
+		]);
+	});
+
+	test("a signal whose stop failed leaves its launch running, and a signal sent again ends it", async () => {
+		let log: Log = [];
+		let { client } = await windowsLauncher(log, { fail: { stops: 1 } });
+		await client.start("planner-1", sh("sleep 30"));
+		let heard = hear(client, "planner-1");
+		await client.signal("planner-1", "SIGTERM");
+		await settle();
+		expect((await client.list())[0]!.ended).toBe(null);
+		await client.signal("planner-1", "SIGTERM");
+		expect((await heard.ended).signal).toBe("SIGKILL");
+	});
+
+	test("no launch starts while a session an earlier launcher left stays", async () => {
+		let log: Log = [];
+		let state = mkdtempSync(join(tmpdir(), "chopin-windows-state-"));
+		cleanups.push(() => rmSync(state, { recursive: true, force: true }));
+		// What a launcher that died left, which the sweep couldn't end: its owner is long gone.
+		let records = join(state, "windows", "sessions");
+		mkdirSync(records, { recursive: true });
+		let left = join(records, "0123456789abcdef.json");
+		writeFileSync(
+			left,
+			JSON.stringify({
+				id: "0123456789abcdef",
+				owner: 2_147_483_646,
+				appId: "chopin-guest",
+				at: 1,
+			}),
+		);
+		let { client } = await windowsLauncher(log, { state });
+		let refused = await client.start("planner-1", sh("true")).catch(error => error);
+		expect(refused.refusal).toBe("spawn-failed");
+		expect(log.some(line => line.startsWith("provision"))).toBe(false);
+		// Once a sweep ends it, launches start.
+		rmSync(left);
+		await client.start("planner-1", sh("true"));
+		expect(log).toContain("provision A1");
+	});
+
 	test("a signal ends a launch's session and every process of it", async () => {
 		let log: Log = [];
 		let { client } = await windowsLauncher(log);
@@ -362,7 +451,7 @@ describe.skipIf(process.platform === "win32")("a Windows guest's launcher", () =
 		expect(identity.refusal).toBe("bad-request");
 	});
 
-	test("a launch's relay secret goes to the session helper alone: no log line, program, environment or file holds it", async () => {
+	test("a launch's relay secret goes to the session helper alone: no log line, output, environment or file of the launcher's holds it", async () => {
 		let log: Log = [];
 		let host = await hostProxy();
 		let { client, secrets, folder } = await windowsLauncher(log);
