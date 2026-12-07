@@ -2277,9 +2277,10 @@ function applyTranscriptDelta(
 	for (let [ord, entryId] of delta.orderedIds.entries()) {
 		let row = changed.get(entryId) ?? previous.get(entryId);
 		if (!row) return undefined;
-		let copy = structuredClone(row.entry);
-		map.set(entryId, { id: entryId, ord, digest: row.digest, entry: copy });
-		entries.push(copy);
+		// Keep the raw stored row in `map` separate from `entries`, which `restoredState` mutates
+		// in place when merging saved Chat pointers.
+		map.set(entryId, { id: entryId, ord, digest: row.digest, entry: structuredClone(row.entry) });
+		entries.push(structuredClone(row.entry));
 	}
 	return { map, entries };
 }
@@ -2334,7 +2335,9 @@ async function buildStandbyFromLoaded(
 				document.doc.destroy();
 				return undefined;
 			}
-			transcriptMap = new Map(rows.map(row => [row.id, row]));
+			transcriptMap = new Map(
+				rows.map(row => [row.id, { ...row, entry: structuredClone(row.entry) }]),
+			);
 			let transcript = rows.map(row => row.entry);
 			storedChat = chatPart(
 				transcript,
@@ -2507,7 +2510,9 @@ async function applyCatchUpToStandby(
 				caught.channel.revision,
 			);
 			if (!rows) return undefined;
-			transcriptMap = new Map(rows.map(row => [row.id, row]));
+			transcriptMap = new Map(
+				rows.map(row => [row.id, { ...row, entry: structuredClone(row.entry) }]),
+			);
 			let transcript = rows.map(row => row.entry);
 			storedChat = chatPart(
 				transcript,
