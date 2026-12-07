@@ -1199,6 +1199,8 @@ test("a declaring Planner revokes the full relay token on partial mint failure (
 	let ranMarker = join(state, "should-not-run");
 	let revoked: string[] = [];
 	let errors: string[] = [];
+	let fullRevoked = Promise.withResolvers<void>();
+	let tokenErrorLogged = Promise.withResolvers<void>();
 	let stop = new AbortController();
 	let planners = dispatchedPlanners({
 		url: rolledBack.url,
@@ -1211,6 +1213,7 @@ test("a declaring Planner revokes the full relay token on partial mint failure (
 		plannerUses: [RELAY_GIT],
 		revokeGitHub: async token => {
 			revoked.push(token);
+			if (token === FULL_TOKEN) fullRevoked.resolve();
 		},
 		checkouts: checkouts(),
 		directory: state,
@@ -1219,6 +1222,7 @@ test("a declaring Planner revokes the full relay token on partial mint failure (
 			{
 				write: text => {
 					errors.push(text);
+					if (text.includes("Couldn't get a GitHub token")) tokenErrorLogged.resolve();
 				},
 			},
 		),
@@ -1226,9 +1230,19 @@ test("a declaring Planner revokes the full relay token on partial mint failure (
 		sandbox: HOST_SANDBOX,
 	});
 	planners.assign([{ id: "doc-p-rb", url: `${rolledBack.url}/documents/doc-p-rb` }]);
-	let deadline = Date.now() + 10_000;
-	while (!revoked.includes(FULL_TOKEN) && Date.now() < deadline) {
-		await Bun.sleep(20);
+	// Wait for both observables before aborting: `endGitRelay()` revokes FULL_TOKEN at the start of
+	// `abandon()`, while the error line is logged only after `abandon()` finishes and `signal.aborted`
+	// is still false.
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			Promise.all([fullRevoked.promise, tokenErrorLogged.promise]),
+			new Promise<void>(resolve => {
+				timer = setTimeout(resolve, 10_000);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
 	}
 	stop.abort();
 	await planners.stop();
