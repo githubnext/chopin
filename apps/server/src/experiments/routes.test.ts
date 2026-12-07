@@ -1228,8 +1228,9 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 	"in PostgreSQL public lookups at capacity leave connections for other work and end within 2 seconds",
 	async () => {
 		let url = process.env.TEST_DATABASE_URL!;
-		// The server's connections carry a name of this test's own, so it watches only its own lookups.
-		let name = `chopin-lookup-test-${crypto.randomUUID()}`;
+		// The server's connections carry a name of this test's own, after the name of this release's
+		// process, so it watches only its own lookups.
+		let name = `lookup-${crypto.randomUUID().slice(0, 8)}`;
 		let named = new URL(url);
 		named.searchParams.set("application_name", name);
 		let storage = new PostgresStorage(named.toString());
@@ -1256,7 +1257,8 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 				let waitingOnLock = async () => {
 					let [row] = await sql<{ waiting: number }[]>`
 						SELECT count(*)::int AS waiting FROM pg_stat_activity
-						WHERE application_name = ${name} AND ${holder} = ANY(pg_blocking_pids(pid))
+						WHERE application_name LIKE ${`chopin fence-v1 % ${name}`}
+							AND ${holder} = ANY(pg_blocking_pids(pid))
 							AND query LIKE ${"%FROM pool_vm_mappings WHERE resource_id = $1%AND NOT consumed%"}
 					`;
 					return row!.waiting;

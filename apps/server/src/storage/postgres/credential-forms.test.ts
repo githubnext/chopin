@@ -462,6 +462,28 @@ if (url) {
 			}
 		});
 
+		test("a pool whose DATABASE_URL names its connections keeps that name after this release's, so the census never lists them", async () => {
+			let address = new URL(await database());
+			address.searchParams.set("application_name", "chopin-eu-west");
+			let storage = new PostgresStorage(address.toString());
+			await storage.migrate();
+			let watcher = new SQL(await database(), { max: 1, connection: fenceTagged() });
+			try {
+				let [own] = await watcher<{ name: string }[]>`
+					SELECT application_name AS name FROM pg_stat_activity
+					WHERE datname = current_database() AND application_name LIKE '% chopin-eu-west'
+				`;
+				expect(own?.name).toMatch(/^chopin fence-v1 \S+ chopin-eu-west$/);
+				let census = await storage.credentialForms.census("local");
+				expect(census.untagged.map(connection => connection.applicationName)).not.toContain(
+					own!.name,
+				);
+			} finally {
+				await watcher.close();
+				await storage.close();
+			}
+		});
+
 		test("the census names the connections that aren't this release's, and values that name no form", async () => {
 			let address = await database();
 			let storage = new PostgresStorage(address);
