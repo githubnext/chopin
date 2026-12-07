@@ -21,6 +21,11 @@ pub const RECORDS_PER_OWNER: usize = 64;
 pub const OUT_OF_MEMORY: &str =
 	"Stopped for memory: this runner's memory was full, and its Planner keeps priority on it, so chopin ended this build.";
 
+/// Why the helper ended a launch whose session still runs but whose relay secret it no longer has:
+/// the secret lasts one boot, and the helper never relays without it.
+pub const SECRET_GONE: &str =
+	"Stopped: the session helper no longer has this launch's relay secret, so it can't relay for it again.";
+
 /// The code `status` gives a launch the helper ended for memory (`OUT_OF_MEMORY`).
 pub const OUT_OF_MEMORY_CODE: &str = "out-of-memory";
 
@@ -1558,8 +1563,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	}
 
 	/// As the service starts: relays again for every live attached session, and detaches every other
-	/// one (including mid-attach crash records and pending deleting records). A record without its
-	/// secret, a value that lasts one boot (the registry keeps it in a volatile key), is detached too.
+	/// one (including mid-attach crash records and pending deleting records). A live session whose
+	/// record has no secret, a value that lasts one boot (the registry keeps it in a volatile key),
+	/// gets no relay and keeps its isolation: it is ended, for its connector to stop it, and detached
+	/// once its session is gone, as a detach of a session still running would lift its isolation.
 	pub fn recover(&self) {
 		let records = {
 			let _guard = self.lock();
@@ -1570,9 +1577,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			let sessions = self.platform.sessions_of(&record.agent, record.sid.as_deref());
 			let live = !swept(&record, marker.as_ref(), &sessions);
 			match record.compartment {
-				Some(compartment)
-					if live && record.owner == self.owner && record.sid.is_some() && !record.secret.is_empty() =>
-				{
+				Some(compartment) if live && record.owner == self.owner && record.sid.is_some() => {
+					if record.secret.is_empty() {
+						let sid = record.sid.clone().unwrap_or_default();
+						let _ = self.mark_ended(&record.agent, &record.namespace, &sid, SECRET_GONE);
+						continue;
+					}
 					// Its job outlived the helper with its processes, keeping its limits until the helper
 					// is told its pool again, or is made again at its share for the sweep to fill; never
 					// a process ended for it. The limits it holds now are what the pool's next change
@@ -1593,6 +1603,18 @@ impl<P: Platform, S: Store> Helper<P, S> {
 							.is_err()
 					{
 						let _ = self.detach(&record);
+					} else {
+						// Written again as it is now, which moves a secret an earlier helper kept in the
+						// record itself into the volatile key, off the disk.
+						let _guard = self.lock();
+						if let Some(now) = self
+							.store
+							.records()
+							.into_iter()
+							.find(|r| r.agent == record.agent && r.namespace == record.namespace)
+						{
+							let _ = self.store.update_if_match(&now.agent, &now.namespace, &now);
+						}
 					}
 				}
 				_ => {
@@ -2472,7 +2494,7 @@ mod tests {
 	}
 
 	#[test]
-	fn on_start_a_live_session_whose_record_lost_its_secret_is_detached_never_relayed() {
+	fn on_start_a_live_session_whose_record_lost_its_secret_is_ended_never_relayed_and_detached_once_gone() {
 		let fake = fake();
 		let memory = Memory::default();
 		let helper = Helper::new(&fake, &memory, OWNER.into());
@@ -2483,6 +2505,16 @@ mod tests {
 		record.secret = String::new();
 		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
 		fake.lock().calls.clear();
+		helper.recover();
+		// No relay, and no detach while its session runs, which would lift its isolation: ended, for
+		// its connector to stop it.
+		assert_eq!(fake.lock().calls, Vec::<String>::new());
+		let now = (&memory).records();
+		assert_eq!(now.len(), 1);
+		assert!(now[0].attached && !now[0].deleting);
+		assert_eq!(now[0].ended.as_deref(), Some(SECRET_GONE));
+		// Its session gone, as after a reboot, it is detached.
+		fake.lock().sessions.clear();
 		helper.recover();
 		let calls = fake.lock().calls.clone();
 		assert!(!calls.iter().any(|call| call.starts_with("relay ")), "{calls:?}");

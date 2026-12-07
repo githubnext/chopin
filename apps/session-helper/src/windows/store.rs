@@ -1,8 +1,10 @@
 //! The helper's own state, under `HKLM\SOFTWARE\Chopin\SessionHelper`, which only SYSTEM and
 //! Administrators may change: the owner recorded at install, a key per session it holds, and a key
 //! per Planner group it made. A session's values that mean nothing after a reboot, its relay's
-//! secret among them, are in a volatile subkey of its record ([`THIS_BOOT`]): Windows keeps that
-//! key in memory alone, so they never reach the disk or any image of it, and they last one boot.
+//! secret among them, are in a volatile subkey of its record ([`THIS_BOOT`]): Windows never writes
+//! that key to the registry's files on disk, so they aren't in a saved image of the system disk, and
+//! a full restart clears them. Memory Windows saves itself (hibernation, Fast Startup's shutdown, the
+//! page file) is outside that.
 //!
 //! All registry string reads resize dynamically on `ERROR_MORE_DATA` so arbitrarily large group
 //! membership lists are never truncated or lost, and record updates open existing keys with
@@ -320,6 +322,17 @@ impl Store for RegistryStore {
 					_ => sid.is_none(),
 				};
 				let namespace_deleted = text("NamespaceDeleted").is_some_and(|v| v == "1");
+				// Its volatile subkey's; else, from a helper before that subkey, the record's own; else
+				// none, as after a reboot. One that can't be read isn't none: the record is left as it is,
+				// its session isolated with no relay, rather than taken for one to end.
+				let secret = match read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "Secret") {
+					Ok(Some(secret)) => secret,
+					Ok(None) => match read_registry_text(self.root, &key, "Secret") {
+						Ok(found) => found.unwrap_or_default(),
+						Err(_) => return None,
+					},
+					Err(_) => return None,
+				};
 				let job = match (text("Job"), number("JobMemoryMib"), number("JobCpus")) {
 					(Some(name), Some(memory_mib), Some(cpus)) if is_job_name(&name) => {
 						// One of a kind the helper doesn't know is of none: never ended as a build.
@@ -332,13 +345,7 @@ impl Store for RegistryStore {
 					owner: text("Owner")?,
 					app_id: text("AppId")?,
 					proxy_port: u16::try_from(number("ProxyPort")?).ok()?,
-					// Its volatile subkey's, or, from a helper before that subkey, the record's own; none
-					// after a reboot.
-					secret: read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "Secret")
-						.ok()
-						.flatten()
-						.or_else(|| text("Secret"))
-						.unwrap_or_default(),
+					secret,
 					namespace: text("Namespace")?,
 					session: number("Session")?,
 					sid,
@@ -543,7 +550,7 @@ pub fn protect() -> Result<(), String> {
 mod tests {
 	use super::*;
 	use windows::Win32::Foundation::ERROR_CHILD_MUST_BE_VOLATILE;
-	use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+	use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD};
 
 	struct TestKey(String);
 	impl Drop for TestKey {
@@ -709,6 +716,20 @@ mod tests {
 		assert!(store.update_if_match("E3-M6", "ns-alpha", &detached).unwrap());
 		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(), None);
 		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &boot, "Secret").unwrap(), None);
+	}
+
+	#[test]
+	fn a_secret_that_cant_be_read_isnt_taken_for_none() {
+		let (_guard, store) = test_store("unreadable-secret");
+		let record = live_record("E3-M6");
+		store.create(&record).unwrap();
+		let boot = format!("{}\\Records\\E3-M6\\{THIS_BOOT}", store.base);
+		// A value of another type fails the read, as a read error would.
+		let handle = create_key(HKEY_CURRENT_USER, &boot, REG_OPTION_VOLATILE).unwrap();
+		let status =
+			unsafe { RegSetValueExW(handle.0, &HSTRING::from("Secret"), None, REG_DWORD, Some(&7u32.to_le_bytes())) };
+		assert_eq!(status, ERROR_SUCCESS);
+		assert!(store.records().is_empty(), "left as it is, never read as a record with no secret");
 	}
 
 	#[test]
