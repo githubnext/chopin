@@ -3340,9 +3340,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * read now.
 	 */
 	async function channelOf(documentId: string, known?: ChannelRecord) {
+		if (known?.id === documentId) return known;
 		let deletions = documentsDeletedCount;
-		let channel = known?.id === documentId ? known : await auth.storage.channels.get(documentId);
-		// Not kept from a read that a deletion may have overtaken: a deleted document's stays forgotten.
+		let channel = await auth.storage.channels.get(documentId);
+		// Kept from this process's own read alone, and not where a deletion may have overtaken it: a
+		// deleted document's stays forgotten, whatever copy a caller still holds.
 		if (channel && deletions === documentsDeletedCount) remember(channel.id, channel.repositoryId);
 		return channel;
 	}
