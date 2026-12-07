@@ -1,5 +1,5 @@
 import type { Duplex } from "node:stream";
-import { later } from "./background";
+import { background, later } from "./background";
 
 /** What a lane says once it is open, before anything else: which lane protocol it speaks. */
 export const LANE_PREAMBLE = "chopin-lane 1\n";
@@ -59,37 +59,40 @@ export function serveLanes(options: {
 			idle.size + opening < IDLE_LANES && idle.size + paired.size + opening < MOST_LANES
 		) {
 			opening++;
-			options.open().then(
-				lane => {
-					opening--;
-					if (closed) {
-						lane.destroy();
-						return;
-					}
-					idle.add(lane);
-					lane.on("error", () => lane.destroy());
-					lane.once("close", () => {
-						let carried = paired.delete(lane);
-						if (idle.delete(lane)) failed("it ended before it carried a connection");
-						else if (carried) fill();
-					});
-					lane.once("data", (chunk: Buffer) => {
-						idle.delete(lane);
-						paired.add(lane);
-						wait = first;
-						// The host's first bytes go back for the server to read first.
-						lane.pause();
-						lane.unshift(chunk);
-						options.serve(lane);
-						lane.resume();
-						fill();
-					});
-					lane.write(LANE_PREAMBLE);
-				},
-				error => {
-					opening--;
-					failed((error as Error).message);
-				},
+			background(
+				"open a lane to the bridge",
+				options.open().then(
+					lane => {
+						opening--;
+						if (closed) {
+							lane.destroy();
+							return;
+						}
+						idle.add(lane);
+						lane.on("error", () => lane.destroy());
+						lane.once("close", () => {
+							let carried = paired.delete(lane);
+							if (idle.delete(lane)) failed("it ended before it carried a connection");
+							else if (carried) fill();
+						});
+						lane.once("data", (chunk: Buffer) => {
+							idle.delete(lane);
+							paired.add(lane);
+							wait = first;
+							// The host's first bytes go back for the server to read first.
+							lane.pause();
+							lane.unshift(chunk);
+							options.serve(lane);
+							lane.resume();
+							fill();
+						});
+						lane.write(LANE_PREAMBLE);
+					},
+					error => {
+						opening--;
+						failed((error as Error).message);
+					},
+				),
 			);
 		}
 	};
