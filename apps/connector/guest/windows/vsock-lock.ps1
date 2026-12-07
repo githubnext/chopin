@@ -3,7 +3,7 @@
 #
 # prepare-guest.ps1 installs it in C:\Program Files\Chopin Guest. The first-boot task runs it with -Set at the
 # conversion's Cloud Hypervisor boot, where Windows first installs the device; the conversion runs it without -Set there
-# and in a new copy's boot. Each cold boot of a guest runs it without -Set before anything listens on vsock:
+# and in a new copy's boot. Each cold boot of a guest must run it without -Set before anything listens on vsock:
 #
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Chopin Guest\vsock-lock.ps1" [-Set]
 #
