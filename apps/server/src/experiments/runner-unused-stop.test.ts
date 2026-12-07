@@ -343,7 +343,6 @@ describe("an unused document's Planner stop, racing a turn", () => {
 				await env.storage.channels.restore({
 					id: env.channel.id,
 					now: new Date(),
-					lease: env.lease,
 				});
 				await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 				let offered: unknown[] | undefined;
