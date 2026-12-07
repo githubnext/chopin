@@ -1174,6 +1174,12 @@ export type Chat = {
 	 */
 	staleRows?: Array<Pick<ChatQueueRow, "thread" | "entryId"> & { since: number }>;
 	/**
+	 * For each row this Chat wrote that is still there, by document, thread and message, when its
+	 * latest write was asked for, on `rowAsks`' count: a stale row's delete asked for before then is
+	 * not made, as it would let that row go (`forgetRow`). A row deleted since leaves it.
+	 */
+	rowWrites?: Map<string, number>;
+	/**
 	 * Who sent each member message whose turn started in this process, by account (its verified
 	 * GitHub user ID): only that account may Retry the message's reply, whatever login another holds
 	 * later. Kept only in this process, as nothing private rides on an entry, and across its closing
@@ -2609,26 +2615,22 @@ function lineStore(
 async function saveRow(context: Room, item: Queued): Promise<void> {
 	let line = lineStore(context);
 	let thread = lineThread(context);
-	// Written again, its row is the one to keep: a delete of an old one found stale before now is not
-	// made (`forgetRow`), as it would let this one go.
-	rowWrites.set(JSON.stringify([context.room, thread, item.entry]), ++rowAsks);
+	let asked = ++rowAsks;
 	await rowTurn(context.room, thread, item.entry, async () => {
 		await line?.store.put(line.lease(), rowOf(context.room, thread, item, new Date()));
+		// Written again, its row is the one to keep: a delete of an old one found stale before this
+		// was asked for is not made (`forgetRow`), as it would let this one go.
+		let writes = context.chat.rowWrites ??= new Map();
+		let key = JSON.stringify([context.room, thread, item.entry]);
+		writes.set(key, Math.max(writes.get(key) ?? 0, asked));
 	});
 }
 
 /**
  * Counts each row write or delete asked for in this process, in the order asked: what tells a delete
- * of a row found stale whether the row was asked to be written since (`rowWrites`).
+ * of a row found stale whether the row was written, as asked for since (`Chat.rowWrites`).
  */
 let rowAsks = 0;
-
-/**
- * When each message's row was last asked to be written in this process, on `rowAsks`' count, by
- * document, thread and message, across Chat lifetimes: until a delete of its row asked for after
- * that has been made.
- */
-let rowWrites = new Map<string, number>();
 
 /**
  * Each message's row writes and deletes under way in this process, by document, thread and message:
@@ -2676,7 +2678,7 @@ async function forgetRow(context: RowContext, entry: string, since?: number): Pr
 	let thread = lineThread(context);
 	let asked = ++rowAsks;
 	await rowTurn(context.room, thread, entry, async () => {
-		let written = rowWrites.get(JSON.stringify([context.room, thread, entry])) ?? 0;
+		let written = context.chat.rowWrites?.get(JSON.stringify([context.room, thread, entry])) ?? 0;
 		if (since !== undefined && written > since) return;
 		await deleteRow(context, entry, asked);
 	});
@@ -2694,7 +2696,8 @@ async function deleteRow(context: RowContext, entry: string, asked: number): Pro
 	try {
 		await line.store.delete(line.lease(), context.room, thread, entry);
 		// Gone: a write asked for before this delete has nothing left to keep.
-		if ((rowWrites.get(key) ?? 0) < asked) rowWrites.delete(key);
+		let writes = context.chat.rowWrites;
+		if ((writes?.get(key) ?? 0) < asked) writes?.delete(key);
 	} catch (err) {
 		console.error("[chat] could not let a waiting message's record go:", err);
 		(context.chat.staleRows ??= []).push({ thread, entryId: entry, since: asked });
