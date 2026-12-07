@@ -24,12 +24,12 @@ export const EXIT = {
 	done: 0,
 	/** Storage failed; the message says how. */
 	failed: 1,
+	/** Called wrongly: the command or its argument isn't one this takes. */
+	usage: 2,
 	/** Something listed blocks it: do the step printed beside it, then run the command again. */
-	blocked: 2,
+	blocked: 3,
 	/** Nothing to acknowledge: no such custody record, or no such claim. */
-	notFound: 3,
-	/** The command or its argument isn't one this takes. */
-	usage: 64,
+	notFound: 4,
 } as const;
 
 const COMMAND = "bun run credentials";
@@ -49,7 +49,7 @@ Commands:
   retire <form>                 Begin retiring <form> and fence it, then show the census.
   acknowledge <attempt>         Drop a custody record whose outcome is unknown, once its process is gone.
   acknowledge-legacy <session>  Drop an earlier release's claims on sign-in <session>, once its process is gone.
-  quiesced                      Drop every earlier release's claim, once none runs or can start again.
+  acknowledge-legacy all        Drop every earlier release's claim, once none runs or can start again.
   unretire <form>               Give up retiring <form>, and lift its fence.
 
 A form is one of:
@@ -60,8 +60,8 @@ A form is one of:
 Example, to retire one version of the key:
   ${COMMAND} retire kv:https://VAULT.vault.azure.net/keys/chopin-credentials/VERSION
 
-Exit status: 0 done (for census and retire, the form is certified), 1 storage failed, 2 something
-listed blocks it, 3 nothing to acknowledge, 64 a command this doesn't take.
+Exit status: 0 done (for census and retire, the form is certified), 1 storage failed, 2 called
+wrongly, 3 something listed blocks it, 4 nothing to acknowledge.
 
 Docs: docs/self-hosting.md, "Retire a key version or the key".`;
 
@@ -69,7 +69,7 @@ export type CredentialsCommand =
 	| { command: "census" | "retire" | "unretire"; form: CredentialForm }
 	| { command: "acknowledge"; attempt: string }
 	| { command: "acknowledge-legacy"; session: string }
-	| { command: "quiesced" }
+	| { command: "acknowledge-legacy-all" }
 	| { command: "help" };
 
 /** A command line this doesn't take: `message` says what is wrong and what to type instead. */
@@ -120,9 +120,6 @@ export function parseForm(value: string | undefined): CredentialForm {
 /** The command `args` asks for, or `CredentialsUsage` saying what is wrong with them. */
 export function parseCredentialsArgs(args: readonly string[]): CredentialsCommand {
 	let [command, argument, ...rest] = args;
-	let none = (name: string) => {
-		if (argument !== undefined) throw new CredentialsUsage(`${name} takes no argument.`);
-	};
 	let one = (name: string, what: string) => {
 		if (argument === undefined) throw new CredentialsUsage(`${name} needs ${what}.`);
 		if (rest.length) throw new CredentialsUsage(`${name} takes one argument, ${what}.`);
@@ -149,11 +146,11 @@ export function parseCredentialsArgs(args: readonly string[]): CredentialsComman
 			}
 			return { command, attempt: argument!.toLowerCase() };
 		case "acknowledge-legacy":
-			one(command, "the sign-in's id, as the census names it");
-			return { command, session: argument! };
-		case "quiesced":
-			none(command);
-			return { command };
+			one(command, "the sign-in's id, as the census names it, or all");
+			// A sign-in's id is a UUID, so it is never the word `all`.
+			return argument === "all"
+				? { command: "acknowledge-legacy-all" }
+				: { command, session: argument! };
 		default:
 			throw new CredentialsUsage(`${JSON.stringify(command)} isn't a command.`);
 	}
@@ -220,7 +217,7 @@ function legacyLine(claim: LegacyClaim): string {
 		JSON.stringify(claim.applicationName)
 	}) on sign-in ${claim.sessionId}, since ${
 		at(claim.recordedAt)
-	}. An earlier release's renewal may still hold a token: stop every earlier release so none can start again, then run \`${COMMAND} quiesced\`; or, once that process is gone, run \`${COMMAND} acknowledge-legacy ${claim.sessionId}\`.`;
+	}. An earlier release's renewal may still hold a token: stop every earlier release so none can start again, then run \`${COMMAND} acknowledge-legacy all\`; or, once that process is gone, run \`${COMMAND} acknowledge-legacy ${claim.sessionId}\`.`;
 }
 
 function untaggedLine(connection: UntaggedConnection): string {
@@ -404,7 +401,7 @@ export async function runCredentials(
 			print(`No open claim by an earlier release on sign-in ${command.session}.`);
 			return EXIT.notFound;
 		}
-		case "quiesced": {
+		case "acknowledge-legacy-all": {
 			let quiet = await store.quiesced();
 			if ("untagged" in quiet) {
 				print(
@@ -415,7 +412,7 @@ export async function runCredentials(
 					} open:`,
 				);
 				quiet.untagged.forEach(connection => print(`- ${untaggedLine(connection)}`));
-				print(`Then run \`${COMMAND} quiesced\` again.`);
+				print(`Then run \`${COMMAND} acknowledge-legacy all\` again.`);
 				return EXIT.blocked;
 			}
 			print(
@@ -442,7 +439,7 @@ if (import.meta.main) {
 		command = parseCredentialsArgs(process.argv.slice(2));
 	} catch (error) {
 		if (!(error instanceof CredentialsUsage)) throw error;
-		console.error(`chopin: ${error.message}\n\n${USAGE}`);
+		console.error(`${error.message}\nRun \`${COMMAND} --help\` for every command.`);
 		process.exitCode = EXIT.usage;
 	}
 	if (command?.command === "help") console.log(USAGE);
@@ -457,7 +454,7 @@ if (import.meta.main) {
 			);
 		} catch (error) {
 			let reason = error instanceof Error ? error.message : String(error);
-			console.error(`chopin: credentials ${command.command} failed - ${reason}`);
+			console.error(`credentials ${command.command} failed: ${reason}`);
 			process.exitCode = EXIT.failed;
 		} finally {
 			await storage?.close().catch(() => {});
