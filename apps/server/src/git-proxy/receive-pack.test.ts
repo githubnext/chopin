@@ -1133,6 +1133,7 @@ describe("git proxy receive-pack revalidation, quota reservation, and deadline r
 			maxCheckWindowMs: 80,
 			minHoldRemainingMs: 30,
 			now: () => clock,
+			monotonic: () => clock,
 			log: () => {},
 		});
 
@@ -1208,6 +1209,7 @@ describe("git proxy receive-pack revalidation, quota reservation, and deadline r
 			maxCheckWindowMs: 80,
 			minHoldRemainingMs: 30,
 			now: () => staleClock,
+			monotonic: () => staleClock,
 			log: () => {},
 		});
 		let staleRes = await receiveStale(
@@ -1396,5 +1398,107 @@ describe("git proxy receive-pack revalidation, quota reservation, and deadline r
 		expect(releasedRefs).toEqual([]);
 		expect(unknownRefs).toEqual(["refs/heads/chopin/c1"]);
 		expect(limits.branchesRemaining("M_1\nrun\nR_reg")).toBe(0);
+	});
+
+	it("does not let backward wall-clock steps or suspends stretch hold lifetime or check freshness", async () => {
+		for (
+			let scenario of [
+				// Wall clock rolls back 5 minutes while 70s pass monotonically on a 60s hold!
+				{ name: "wall-rollback-hold", wallDelta: -300_000, monoDelta: 70_000, maxCheck: 120_000 },
+				// Wall clock rolls back 5 minutes while 20s pass monotonically past a 15s check window!
+				{ name: "wall-rollback-check", wallDelta: -300_000, monoDelta: 20_000, maxCheck: 15_000 },
+				// Process suspends: monotonic frozen while wall clock advances 70s on a 60s hold!
+				{ name: "suspend-hold", wallDelta: 70_000, monoDelta: 0, maxCheck: 120_000 },
+			] as const
+		) {
+			for (let mode of ["cas", "patch"] as const) {
+				let wall = 1_000_000;
+				let mono = 10_000;
+				let casForwards = 0;
+				let patched = 0;
+				let ctx = baseContext({ workflowEdits: true });
+				let { receivePack } = createReceivePackHandlers({
+					access: {
+						check: async () => {
+							wall += scenario.wallDelta;
+							mono += scenario.monoDelta;
+							return { ok: true, context: ctx };
+						},
+					},
+					tokens: {
+						get: async () => ({
+							token: "ghs_tok",
+							expiresAt: Date.now() + 60_000,
+							workflowEdits: true,
+						}),
+						forget() {},
+					},
+					upstream: {
+						fullName: async () => REPO_NAME,
+						git: async (
+							_repo: string,
+							_ep: string,
+							_tok: string,
+							init?: { body?: ReadableStream<Uint8Array> },
+						) => {
+							let text = await new Response(init?.body).text();
+							if (text.includes("refs/heads/")) casForwards++;
+							return stageOkResponse(["refs/chopin/staging/h/1-0"]);
+						},
+					} as unknown as GitHubUpstream,
+					refs: {
+						owner: async () => undefined,
+						inPullRequestBranches: async () => mode === "patch",
+						take: async () => ({ taken: true, operationToken: "op-skew" }),
+						renew: async () => ({ renewed: true, operationToken: "op-skew-r" }),
+						release: async () => {},
+						created: async () => undefined,
+						updated: async () => true,
+						deleted: async () => {},
+						unknown: async () => {},
+						recordStaging: async () => ({
+							ref: "refs/chopin/staging/h/1-0",
+							stagingToken: "st-0",
+						}),
+						deleteStaging: async () => {},
+						sweepStaging: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+					},
+					api: {
+						defaultBranch: async () => "main",
+						branch: async () => ({
+							exists: mode === "patch",
+							...(mode === "patch" ? { sha: OLD_SHA1 } : {}),
+							protected: false,
+							classicProtection: false,
+						}),
+						branchRules: async () => [],
+						workflowsTreeId: async () => null,
+						descends: async () => true,
+						patchRefForceFalse: async () => {
+							patched++;
+							return { ok: true };
+						},
+						deleteStagingRef: async () => {},
+					},
+					holdTtlMs: 60_000,
+					holdRenewMs: 60_000,
+					maxCheckWindowMs: scenario.maxCheck,
+					minHoldRemainingMs: 10_000,
+					now: () => wall,
+					monotonic: () => mono,
+					log: () => {},
+				});
+
+				let cmd = mode === "patch"
+					? { old: OLD_SHA1, new: NEW_SHA1, ref: `refs/heads/pr-${scenario.name}` }
+					: { old: ZERO_OID, new: NEW_SHA1, ref: `refs/heads/chopin/${scenario.name}` };
+				let res = await receivePack(pushRequest(pushBody([cmd])), ctx);
+				expect(res.status, `${scenario.name}/${mode}`).toBe(200);
+				let text = await res.text();
+				expect(text, `${scenario.name}/${mode}`).toContain("ng refs/heads/");
+				expect(casForwards, `${scenario.name}/${mode}`).toBe(0);
+				expect(patched, `${scenario.name}/${mode}`).toBe(0);
+			}
+		}
 	});
 });
