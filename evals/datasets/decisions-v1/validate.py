@@ -258,11 +258,14 @@ def cache_key(url):
 	"""The raw-cache key for a GitHub thread URL, or None for any other URL."""
 	if not is_github_url(url):
 		return None
-	m = re.fullmatch(r"/([^/]+)/([^/]+)/(issues|pull|discussions)/(\d+)/?", urlparse(url).path)
+	m = re.fullmatch(
+		r"/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/(issues|pull|discussions)/([0-9]+)/?",
+		urlparse(url).path,
+	)
 	if m is None:
 		return None
 	owner, repo, kind, number = m.groups()
-	if owner in (".", "..") or repo in (".", ".."):
+	if owner in (".", "..") or repo in (".", "..") or owner.endswith(".") or repo.endswith("."):
 		return None
 	kind = {"pull": "pr", "issues": "issue", "discussions": "discussion"}[kind]
 	return f"{owner}__{repo}__{kind}__{number}"
