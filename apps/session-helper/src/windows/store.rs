@@ -1,6 +1,8 @@
 //! The helper's own state, under `HKLM\SOFTWARE\Chopin\SessionHelper`, which only SYSTEM and
 //! Administrators may change: the owner recorded at install, a key per session it holds, and a key
-//! per Planner group it made.
+//! per Planner group it made. A session's values that mean nothing after a reboot, its relay's
+//! secret among them, are in a volatile subkey of its record ([`THIS_BOOT`]): Windows keeps that
+//! key in memory alone, so they never reach the disk or any image of it, and they last one boot.
 //!
 //! All registry string reads resize dynamically on `ERROR_MORE_DATA` so arbitrarily large group
 //! membership lists are never truncated or lost, and record updates open existing keys with
@@ -9,9 +11,10 @@
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-	RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW,
-	RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE,
-	REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+	RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW,
+	RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_CREATE_SUB_KEY,
+	KEY_READ, KEY_SET_VALUE, REG_OPEN_CREATE_OPTIONS, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ,
+	RRF_RT_REG_SZ,
 };
 
 use super::STATE_KEY;
@@ -163,7 +166,9 @@ fn set_values(handle: HKEY, values: &[(&str, String)]) -> Result<(), String> {
 	Ok(())
 }
 
-fn create_and_write(root: HKEY, key: &str, values: &[(&str, String)]) -> Result<(), String> {
+/// Makes `key` under `root`, or opens it if it is there: kept on disk with `REG_OPTION_NON_VOLATILE`,
+/// in memory alone with `REG_OPTION_VOLATILE`.
+fn create_key(root: HKEY, key: &str, options: REG_OPEN_CREATE_OPTIONS) -> Result<OwnedKey, String> {
 	let mut handle = HKEY::default();
 	let status = unsafe {
 		RegCreateKeyExW(
@@ -171,7 +176,7 @@ fn create_and_write(root: HKEY, key: &str, values: &[(&str, String)]) -> Result<
 			&HSTRING::from(key),
 			None,
 			PCWSTR::null(),
-			REG_OPTION_NON_VOLATILE,
+			options,
 			KEY_ALL_ACCESS,
 			None,
 			&mut handle,
@@ -181,8 +186,32 @@ fn create_and_write(root: HKEY, key: &str, values: &[(&str, String)]) -> Result<
 	if status != ERROR_SUCCESS {
 		return Err(format!("The helper couldn't write its state ({}).", status.0));
 	}
-	let handle = OwnedKey(handle);
+	Ok(OwnedKey(handle))
+}
+
+fn create_and_write(root: HKEY, key: &str, values: &[(&str, String)]) -> Result<(), String> {
+	let handle = create_key(root, key, REG_OPTION_NON_VOLATILE)?;
 	set_values(handle.0, values)
+}
+
+/// The volatile subkey of a session's record that holds what means nothing after a reboot: the
+/// relay's secret. A record read without it, as after a reboot, has no secret, and the helper
+/// only detaches it.
+pub const THIS_BOOT: &str = "ThisBoot";
+
+/// Writes `record`'s values that last one boot into the volatile subkey of its open record key
+/// `handle`, made under that handle so a record removed meanwhile is never made again, and drops a
+/// `Secret` an earlier helper kept in the record itself, on disk.
+fn write_this_boot(handle: HKEY, record: &Record) -> Result<(), String> {
+	if !record.secret.is_empty() {
+		let boot = create_key(handle, THIS_BOOT, REG_OPTION_VOLATILE)?;
+		set_values(boot.0, &[("Secret", record.secret.clone())])?;
+	}
+	let status = unsafe { RegDeleteValueW(handle, &HSTRING::from("Secret")) };
+	if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+		return Err(format!("The helper couldn't remove a secret kept on disk ({}).", status.0));
+	}
+	Ok(())
 }
 
 fn record_values(record: &Record) -> Vec<(&'static str, String)> {
@@ -191,7 +220,6 @@ fn record_values(record: &Record) -> Vec<(&'static str, String)> {
 		("Owner", record.owner.clone()),
 		("AppId", record.app_id.clone()),
 		("ProxyPort", record.proxy_port.to_string()),
-		("Secret", record.secret.clone()),
 		("Namespace", record.namespace.clone()),
 		("Session", record.session.to_string()),
 		("Attached", flag(record.attached)),
@@ -304,7 +332,13 @@ impl Store for RegistryStore {
 					owner: text("Owner")?,
 					app_id: text("AppId")?,
 					proxy_port: u16::try_from(number("ProxyPort")?).ok()?,
-					secret: text("Secret")?,
+					// Its volatile subkey's, or, from a helper before that subkey, the record's own; none
+					// after a reboot.
+					secret: read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "Secret")
+						.ok()
+						.flatten()
+						.or_else(|| text("Secret"))
+						.unwrap_or_default(),
 					namespace: text("Namespace")?,
 					session: number("Session")?,
 					sid,
@@ -324,14 +358,23 @@ impl Store for RegistryStore {
 
 	fn create(&self, record: &Record) -> Result<(), String> {
 		let key = format!("{}\\{}", self.records_key(), record.agent);
-		create_and_write(self.root, &key, &record_values(record))
+		let handle = create_key(self.root, &key, REG_OPTION_NON_VOLATILE)?;
+		set_values(handle.0, &record_values(record))?;
+		write_this_boot(handle.0, record)
 	}
 
 	fn update_if_match(&self, agent: &str, namespace: &str, record: &Record) -> Result<bool, String> {
 		let key = format!("{}\\{agent}", self.records_key());
 		let mut handle = HKEY::default();
-		let status =
-			unsafe { RegOpenKeyExW(self.root, &HSTRING::from(&key), None, KEY_READ | KEY_SET_VALUE, &mut handle) };
+		let status = unsafe {
+			RegOpenKeyExW(
+				self.root,
+				&HSTRING::from(&key),
+				None,
+				KEY_READ | KEY_SET_VALUE | KEY_CREATE_SUB_KEY,
+				&mut handle,
+			)
+		};
 		if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
 			return Ok(false);
 		}
@@ -343,6 +386,7 @@ impl Store for RegistryStore {
 			return Ok(false);
 		}
 		set_values(handle.0, &record_values(record))?;
+		write_this_boot(handle.0, record)?;
 		Ok(true)
 	}
 
@@ -498,6 +542,7 @@ pub fn protect() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use windows::Win32::Foundation::ERROR_CHILD_MUST_BE_VOLATILE;
 	use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
 	struct TestKey(String);
@@ -590,6 +635,98 @@ mod tests {
 		assert!(store.records().is_empty());
 		assert!(!store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
 		assert!(store.records().is_empty());
+	}
+
+	fn live_record(agent: &str) -> Record {
+		Record {
+			agent: agent.into(),
+			owner: "S-1-5-21-1-2-3-1001".into(),
+			app_id: "chopin-0a1b2c3d".into(),
+			proxy_port: 53129,
+			secret: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-".into(),
+			namespace: "ns-alpha".into(),
+			session: 4,
+			sid: Some("S-1-5-21-1-2-3-1006".into()),
+			compartment: Some(2),
+			ended: None,
+			out_of_memory: false,
+			attached: true,
+			deleting: false,
+			endpoints_undone: false,
+			namespace_deleted: false,
+			job: None,
+		}
+	}
+
+	#[test]
+	fn a_records_secret_is_kept_in_its_volatile_subkey_alone_and_a_record_without_it_is_still_read() {
+		let (_guard, store) = test_store("this-boot");
+		let record = live_record("E3-M6");
+		store.create(&record).unwrap();
+		let key = format!("{}\\Records\\E3-M6", store.base);
+		let boot = format!("{key}\\{THIS_BOOT}");
+		assert_eq!(
+			read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(),
+			None,
+			"none of it in the record on disk"
+		);
+		assert_eq!(
+			read_registry_text(HKEY_CURRENT_USER, &boot, "Secret").unwrap().as_deref(),
+			Some(record.secret.as_str())
+		);
+		assert_eq!(store.records(), vec![record.clone()]);
+		// Windows keeps the subkey in memory alone: it refuses a key kept on disk under it.
+		let mut child = HKEY::default();
+		let status = unsafe {
+			RegCreateKeyExW(
+				HKEY_CURRENT_USER,
+				&HSTRING::from(format!("{boot}\\probe")),
+				None,
+				PCWSTR::null(),
+				REG_OPTION_NON_VOLATILE,
+				KEY_ALL_ACCESS,
+				None,
+				&mut child,
+				None,
+			)
+		};
+		assert_eq!(status, ERROR_CHILD_MUST_BE_VOLATILE);
+		// An update keeps it there.
+		let mut updated = record.clone();
+		updated.endpoints_undone = true;
+		assert!(store.update_if_match("E3-M6", "ns-alpha", &updated).unwrap());
+		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(), None);
+		assert_eq!(store.records(), vec![updated.clone()]);
+		// A reboot takes the subkey: the record is still read, for the helper to detach, with no secret.
+		delete_key(HKEY_CURRENT_USER, &boot);
+		let read = store.records();
+		assert_eq!(read.len(), 1);
+		assert_eq!(read[0].secret, "");
+		assert_eq!(read[0].namespace, "ns-alpha");
+		// Detaching it writes no secret back, and puts nothing of one on disk.
+		let mut detached = read[0].clone();
+		detached.deleting = true;
+		assert!(store.update_if_match("E3-M6", "ns-alpha", &detached).unwrap());
+		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(), None);
+		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &boot, "Secret").unwrap(), None);
+	}
+
+	#[test]
+	fn a_secret_an_earlier_helper_kept_in_the_record_is_read_and_moved_into_the_volatile_subkey_at_the_next_update() {
+		let (_guard, store) = test_store("legacy-secret");
+		let record = live_record("E3-M6");
+		let key = format!("{}\\Records\\E3-M6", store.base);
+		let mut values = record_values(&record);
+		values.push(("Secret", record.secret.clone()));
+		create_and_write(HKEY_CURRENT_USER, &key, &values).unwrap();
+		assert_eq!(store.records(), vec![record.clone()], "an earlier helper's record keeps relaying");
+		assert!(store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
+		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(), None, "gone from the disk");
+		assert_eq!(
+			read_registry_text(HKEY_CURRENT_USER, &format!("{key}\\{THIS_BOOT}"), "Secret").unwrap().as_deref(),
+			Some(record.secret.as_str())
+		);
+		assert_eq!(store.records(), vec![record]);
 	}
 
 	#[test]

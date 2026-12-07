@@ -1558,7 +1558,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	}
 
 	/// As the service starts: relays again for every live attached session, and detaches every other
-	/// one (including mid-attach crash records and pending deleting records).
+	/// one (including mid-attach crash records and pending deleting records). A record without its
+	/// secret, a value that lasts one boot (the registry keeps it in a volatile key), is detached too.
 	pub fn recover(&self) {
 		let records = {
 			let _guard = self.lock();
@@ -1569,7 +1570,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			let sessions = self.platform.sessions_of(&record.agent, record.sid.as_deref());
 			let live = !swept(&record, marker.as_ref(), &sessions);
 			match record.compartment {
-				Some(compartment) if live && record.owner == self.owner && record.sid.is_some() => {
+				Some(compartment)
+					if live && record.owner == self.owner && record.sid.is_some() && !record.secret.is_empty() =>
+				{
 					// Its job outlived the helper with its processes, keeping its limits until the helper
 					// is told its pool again, or is made again at its share for the sweep to fill; never
 					// a process ended for it. The limits it holds now are what the pool's next change
@@ -2466,6 +2469,24 @@ mod tests {
 		helper.recover();
 		assert_eq!(fake.lock().calls, ["relay 2 :53129 for S-1-5-21-1-2-3-1001", "map 9 -> 1", "delete ns-crashed"]);
 		assert_eq!((&memory).records().len(), 1);
+	}
+
+	#[test]
+	fn on_start_a_live_session_whose_record_lost_its_secret_is_detached_never_relayed() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+		// The secret is a per-boot value (Windows keeps it in a volatile key): a record read without
+		// one, as after a reboot, is never relayed for again, even if its session seems live.
+		let mut record = (&memory).records().remove(0);
+		record.secret = String::new();
+		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
+		fake.lock().calls.clear();
+		helper.recover();
+		let calls = fake.lock().calls.clone();
+		assert!(!calls.iter().any(|call| call.starts_with("relay ")), "{calls:?}");
+		assert!(calls.contains(&"delete ns-0".to_string()), "{calls:?}");
 	}
 
 	#[test]
