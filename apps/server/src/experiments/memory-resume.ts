@@ -21,7 +21,6 @@ const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 
 /** How a waking runner says its virtual machine is built, as a memory image must match it. */
 export const restoreCompatibility = z.strictObject({
-	cpuModel: z.string().min(1).max(128).nullable(),
 	cpuFeatures: sha256.nullable(),
 	vmm: sha256,
 	snapshotFormat: z.number().int().nonnegative(),
@@ -33,7 +32,6 @@ export const restoreCompatibility = z.strictObject({
 
 /** Every field of `RestoreCompatibility`, in the order a mismatch is reported. */
 export const RESTORE_COMPATIBILITY_FIELDS = [
-	"cpuModel",
 	"cpuFeatures",
 	"vmm",
 	"snapshotFormat",
@@ -101,8 +99,7 @@ export function memoryResume(input: {
 	for (let field of RESTORE_COMPATIBILITY_FIELDS) {
 		let saved = memory.compatibility[field];
 		// A CPU that isn't known, on either side, never matches: no profile was pinned.
-		let unknown = (field === "cpuModel" || field === "cpuFeatures")
-			&& (saved === null || input.runner[field] === null);
+		let unknown = field === "cpuFeatures" && (saved === null || input.runner[field] === null);
 		if (unknown || saved !== input.runner[field]) return disk({ code: "different-runner", field });
 	}
 	if (!authority) return disk({ code: "authority-unknown" });

@@ -170,6 +170,27 @@ test keys, published on purpose; never use them for anything else. It contains:
   `signingKey` over a payload that isn't canonical JSON, isn't a JSON object, or has no integer `expiresAt`, so a
   verifier that skips step 6 or step 8 accepts them.
 
+`apps/server/src/experiments/snapshot-checkpoint.vectors.json` holds vectors for a `checkpoint`, signed with the same
+test keys: the disk fields alone, as at a turn's end, or with the memory set a sleep checkpoint adds. Each has the
+verdict for the record `expected` at `now`, trusting `helperKey` alone:
+
+- `accept`, with the fields, and `resumable`, whether a wake may resume the memory image it records. Signing the
+  fields with `signingKey` to expire at `expiresAt` gives the envelope byte for byte;
+- `refuse`, with the reason (`why`): `bad-signature` or `unknown-key` from the envelope, `malformed` for fields
+  that aren't the disk fields alone or with the whole memory set, an unknown field, or a value of the wrong form,
+  and `other-document` for another document's checkpoint.
+
+Its `anchors` are checkpoints a pool image helper signed with its own key, each with that key, the time to verify at,
+its record, and Chopin's verdict on it, as for the vectors:
+
+- a disk-only checkpoint, accepted;
+- a sleep checkpoint with its memory from a helper whose `compat` still named a CPU model and whose `config` had no
+  `bytes`, refused as `malformed`: a CPU profile is named by the SHA-256 of its features alone, and `config` names its
+  file's digest and size;
+- a sleep checkpoint with its memory from a current helper, accepted and resumable.
+
+Chopin's canonical JSON of their fields is their payload byte for byte.
+
 ## Shared corpus
 
 `apps/server/src/experiments/pool-signed.corpus.json` holds 500 envelopes that every verifier must decide the same

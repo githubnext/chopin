@@ -180,11 +180,10 @@ describe("recording a restore", () => {
 		let image: SnapshotMemory = {
 			memory: { digest: "6".repeat(64), bytes: 1 << 30 },
 			state: { digest: "7".repeat(64), bytes: 1 << 20 },
-			config: { digest: "8".repeat(64) },
+			config: { digest: "8".repeat(64), bytes: 4_096 },
 			document: "doc",
 			terminal: true,
 			compatibility: {
-				cpuModel: "genoa-turin-1",
 				cpuFeatures: "a".repeat(64),
 				vmm: "b".repeat(64),
 				snapshotFormat: 1,

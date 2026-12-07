@@ -23,6 +23,7 @@ import type {
 	MachineRepository,
 	MachineTokens,
 	MachineVmProblem,
+	MemoryImage,
 	PendingMachineToken,
 	PlannerRecord,
 	PoolImageChallenge,
@@ -182,7 +183,11 @@ function machine(row: MachineRow): StoredMachine {
 /** What a builder's `runner_key` starts with, before its builder lease's id. */
 const BUILDER_KEY = "builder:";
 type KeyRow = Omit<StoredSnapshotKey, "wrapped"> & { wrapped: Uint8Array | Buffer };
+/** A memory key version kept already, which rolls back its issue. */
+class IssueConflict extends Error {}
 const KEY_COLUMNS = `document, purpose, version, wrapper_id AS "wrapperId", wrapped`;
+/** `KEY_COLUMNS` of `snapshot_keys k`. */
+const K_KEY_COLUMNS = `k.document, k.purpose, k.version, k.wrapper_id AS "wrapperId", k.wrapped`;
 function snapshotKey(row: KeyRow): StoredSnapshotKey {
 	return { ...row, wrapped: new Uint8Array(row.wrapped) };
 }
@@ -1344,6 +1349,18 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 					if (!held) return undefined;
 				}
+				// The memory key version issued to this machine, and the image first recorded under it, held until
+				// the change commits.
+				let [issuedKey] = current
+					? await transaction<
+						{ version: number; image: string | null; snapshotId: string; keyId: string }[]
+					>`
+					SELECT version, image, memory_snapshot_id AS "snapshotId", memory_key_id AS "keyId"
+					FROM snapshot_memory_write_keys
+					WHERE document = ${document} AND machine_id = ${current.id}
+					FOR UPDATE
+				`
+					: [];
 				let priorLeaseActive = false;
 				if (state && state.machineId !== id && !state.loss) {
 					let [prior] = await transaction<{ id: string }[]>`
@@ -1388,6 +1405,16 @@ export class PostgresMachineStore implements MachineStore {
 					machine: current && machine(current),
 					priorLeaseActive,
 					signerRevoked,
+					...(issuedKey
+						? {
+							memoryKey: {
+								version: issuedKey.version,
+								snapshotId: issuedKey.snapshotId,
+								keyId: issuedKey.keyId,
+								...(issuedKey.image === null ? {} : { image: issuedKey.image }),
+							},
+						}
+						: {}),
 					...(credentialEnds === undefined ? {} : { credentialEnds }),
 					...(collecting ? { collecting } : {}),
 					...(basePinnable === undefined ? {} : { basePinnable }),
@@ -1410,15 +1437,26 @@ export class PostgresMachineStore implements MachineStore {
 					`;
 						let memory = head.memory;
 						if (memory) {
+							// The version is this image's from its first recording: no other is recorded under it.
+							let [bound] = await transaction<{ image: string }[]>`
+							UPDATE snapshot_memory_write_keys SET image = COALESCE(image, ${memory.memory.digest})
+							WHERE document = ${document} AND version = ${memory.keyVersion}
+							RETURNING image
+						`;
+							if (bound?.image !== memory.memory.digest) {
+								throw new Error(
+									`memory key version ${memory.keyVersion} of document ${document} is another image's`,
+								);
+							}
 							await transaction`
 							INSERT INTO snapshot_memory (
 								document, chain, generation, memory_digest, memory_bytes, state_digest, state_bytes,
-								config_digest, parent_generation, attested_document, terminal, compatibility, reseeds,
-								authority, key_version
+								config_digest, config_bytes, parent_generation, attested_document, terminal, compatibility,
+								reseeds, authority, key_version
 							) VALUES (
 								${document}, ${next.state.chain}, ${head.generation}, ${memory.memory.digest},
 								${memory.memory.bytes}, ${memory.state.digest}, ${memory.state.bytes},
-								${memory.config.digest}, ${
+								${memory.config.digest}, ${memory.config.bytes}, ${
 								memory.parent ?? null
 							}, ${memory.document}, ${memory.terminal},
 								${JSON.stringify(memory.compatibility)}::text::jsonb, ${memory.reseeds},
@@ -1457,7 +1495,23 @@ export class PostgresMachineStore implements MachineStore {
 					ON CONFLICT (memory_digest) DO NOTHING
 					RETURNING memory_digest
 				`;
-					return consume.consumed(made.length > 0);
+					if (made.length === 0) return consume.consumed(false);
+					// The image's key goes with its consumption: kept nowhere once this write commits.
+					let [key] = await transaction<KeyRow[]>`
+					DELETE FROM snapshot_keys k
+					WHERE k.document = ${document} AND k.purpose = 'memory' AND k.version = ${consume.keyVersion}
+						AND EXISTS (
+							SELECT 1 FROM snapshot_memory_write_keys w
+							WHERE w.document = k.document AND w.version = k.version AND w.machine_id = ${consume.signer}
+						)
+					RETURNING ${transaction.unsafe(K_KEY_COLUMNS)}
+				`;
+					if (!key) return consume.consumed(true);
+					let [{ snapshotId }] = await transaction<{ snapshotId: string }[]>`
+					SELECT memory_snapshot_id AS "snapshotId" FROM snapshot_memory_write_keys
+					WHERE document = ${document} AND version = ${consume.keyVersion}
+				`;
+					return consume.consumed(true, { key: snapshotKey(key), snapshotId });
 				}
 				return next.result;
 			}));
@@ -1701,6 +1755,7 @@ export class PostgresMachineStore implements MachineStore {
 						stateDigest: string | null;
 						stateBytes: string | null;
 						configDigest: string | null;
+						configBytes: string | null;
 						parentGeneration: string | null;
 						attestedDocument: string | null;
 						terminal: boolean | null;
@@ -1718,7 +1773,8 @@ export class PostgresMachineStore implements MachineStore {
 					g.aliased_from::text AS "aliasedFrom",
 					m.memory_digest AS "memoryDigest", m.memory_bytes::text AS "memoryBytes",
 					m.state_digest AS "stateDigest", m.state_bytes::text AS "stateBytes",
-					m.config_digest AS "configDigest", m.parent_generation::text AS "parentGeneration",
+					m.config_digest AS "configDigest", m.config_bytes::text AS "configBytes",
+					m.parent_generation::text AS "parentGeneration",
 					m.attested_document AS "attestedDocument", m.terminal, m.compatibility, m.reseeds, m.authority, m.key_version AS "keyVersion"
 				FROM snapshot_generations g
 				LEFT JOIN snapshot_memory m
@@ -1738,6 +1794,7 @@ export class PostgresMachineStore implements MachineStore {
 						stateDigest,
 						stateBytes,
 						configDigest,
+						configBytes,
 						parentGeneration,
 						attestedDocument,
 						terminal,
@@ -1752,13 +1809,13 @@ export class PostgresMachineStore implements MachineStore {
 					generation: Number(generation),
 					recordedAt: new Date(recordedAt).getTime(),
 					...(aliasedFrom === null ? {} : { aliasedFrom: Number(aliasedFrom) }),
-					...(memoryDigest === null
+					...(memoryDigest === null || configBytes === null
 						? {}
 						: {
 							memory: {
 								memory: { digest: memoryDigest, bytes: Number(memoryBytes) },
 								state: { digest: stateDigest!, bytes: Number(stateBytes) },
-								config: { digest: configDigest! },
+								config: { digest: configDigest!, bytes: Number(configBytes) },
 								...(parentGeneration === null ? {} : { parent: Number(parentGeneration) }),
 								document: attestedDocument!,
 								terminal: terminal!,
@@ -1802,6 +1859,132 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return row && snapshotKey(row);
 			}));
+	}
+	nextMemoryKeyVersion(document: string) {
+		return this.run("read the next memory key version", async () => {
+			let [row] = await this.sql<{ version: number | null }[]>`
+				SELECT GREATEST(
+					(SELECT max(version) FROM snapshot_memory_write_keys WHERE document = ${document}),
+					(SELECT max(version) FROM snapshot_keys WHERE document = ${document} AND purpose = 'memory')
+				) AS version
+			`;
+			return (row?.version ?? 0) + 1;
+		});
+	}
+	issueMemoryWriteKey(
+		lease: Lease,
+		key: StoredSnapshotKey,
+		machineId: string,
+		{ snapshotId, keyId }: { snapshotId: string; keyId: string },
+	) {
+		return this.run("issue a memory write key", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				let issued = await transaction<{ version: number }[]>`
+					INSERT INTO snapshot_memory_write_keys (document, version, machine_id, memory_snapshot_id, memory_key_id)
+					SELECT ${key.document}, ${key.version}, ${machineId}, ${snapshotId}, ${keyId}
+					WHERE EXISTS (SELECT 1 FROM channels WHERE id = ${key.document})
+					ON CONFLICT DO NOTHING
+					RETURNING version
+				`;
+				if (issued.length === 0) {
+					let [exists] = await transaction`SELECT 1 FROM channels WHERE id = ${key.document}`;
+					return exists ? "taken" as const : "gone" as const;
+				}
+				let kept = await transaction<{ version: number }[]>`
+					INSERT INTO snapshot_keys (document, purpose, version, wrapper_id, wrapped)
+					VALUES (${key.document}, 'memory', ${key.version}, ${key.wrapperId}, ${key.wrapped})
+					ON CONFLICT (document, purpose, version) DO NOTHING
+					RETURNING version
+				`;
+				// A key of that version kept already wasn't issued here: issue none.
+				if (kept.length === 0) throw new IssueConflict();
+				return "issued" as const;
+			}).catch((error: unknown) => {
+				if (error instanceof IssueConflict) return "taken" as const;
+				throw error;
+			}));
+	}
+	eraseUnresumableMemoryKeys(lease: Lease) {
+		return this.run("erase memory keys no wake can use", () =>
+			this.sql.begin(async transaction => {
+				await this.fence(transaction, lease);
+				// A save that records an image under a version holds its runner's row until it commits, and a spend
+				// waits for it: a version whose runner reads as spent here is already in its head, or never will be.
+				let erased = await transaction<{ version: number }[]>`
+					DELETE FROM snapshot_keys k
+					WHERE k.purpose = 'memory'
+						AND NOT EXISTS (
+							SELECT 1 FROM snapshot_state s
+							JOIN channels c ON c.id = s.document
+							WHERE s.document = k.document
+								AND (s.state -> 'head' -> 'memory' ->> 'keyVersion')::int = k.version
+								-- Only the current chain's head, while some runner could resume its image (as memoryResume
+								-- decides): a reset leaves the old chain's image for no wake, and one that doesn't reseed, was
+								-- saved without a known CPU, or whose signer was revoked never resumes.
+								AND s.state ->> 'chain' = 'planner-'
+									|| COALESCE(floor(extract(epoch FROM c.planner_reset_at) * 1000)::bigint, 0)
+								AND (s.state -> 'head' -> 'memory' ->> 'reseeds')::boolean
+								AND s.state -> 'head' -> 'memory' -> 'compatibility' ->> 'cpuFeatures' IS NOT NULL
+								AND EXISTS (
+									SELECT 1 FROM machines signer
+									WHERE signer.id = s.state -> 'head' ->> 'signerMachineId'
+										AND signer.snapshot_signer_revoked_at IS NULL
+								)
+						)
+						AND NOT EXISTS (
+							SELECT 1 FROM snapshot_memory_write_keys w
+							JOIN machines m ON m.id = w.machine_id
+							WHERE w.document = k.document AND w.version = k.version
+								AND m.spent_at IS NULL AND m.revoked_at IS NULL
+						)
+					RETURNING k.version
+				`;
+				return erased.length;
+			}));
+	}
+	memoryWriteKeyOf(document: string, machineId: string) {
+		return this.run("read a runner's memory write key", async () => {
+			// The key's columns are null once its image was resumed or the key erased.
+			let [row] = await this.sql<
+				(Omit<KeyRow, "wrapped"> & {
+					issued: number;
+					snapshotId: string;
+					wrapped: KeyRow["wrapped"] | null;
+				})[]
+			>`
+				SELECT w.version AS issued, w.memory_snapshot_id AS "snapshotId", ${
+				this.sql.unsafe(K_KEY_COLUMNS)
+			}
+				FROM snapshot_memory_write_keys w
+				LEFT JOIN snapshot_keys k
+					ON k.document = w.document AND k.purpose = 'memory' AND k.version = w.version
+				WHERE w.document = ${document} AND w.machine_id = ${machineId}
+			`;
+			if (!row) return undefined;
+			let { issued, snapshotId, wrapped, ...key } = row;
+			return {
+				version: issued,
+				snapshotId,
+				...(wrapped !== null ? { key: snapshotKey({ ...key, wrapped }) } : {}),
+			};
+		});
+	}
+	memoryImages(document: string) {
+		return this.run("read a document's memory images", async () => {
+			let rows = await this.sql<MemoryImage[]>`
+				SELECT w.memory_snapshot_id AS "snapshotId", w.version AS "keyVersion", w.image,
+					NOT EXISTS (
+						SELECT 1 FROM snapshot_keys k
+						WHERE k.document = w.document AND k.purpose = 'memory' AND k.version = w.version
+					) AS erased,
+					EXISTS (SELECT 1 FROM snapshot_memory_consumed c WHERE c.memory_digest = w.image) AS consumed
+				FROM snapshot_memory_write_keys w
+				WHERE w.document = ${document}
+				ORDER BY w.version
+			`;
+			return rows.map(row => ({ ...row }));
+		});
 	}
 	snapshotKeysToRewrap(wrapperId: string, limit: number) {
 		return this.run("read snapshot keys to rewrap", async () => {

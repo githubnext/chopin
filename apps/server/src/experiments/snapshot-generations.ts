@@ -1,6 +1,7 @@
 import type { UnsavedThing } from "@chopin/protocol/reasons";
 import { snapshotId, type StoreCheckpointHead } from "../snapshot-store/checkpoint-head";
 import type {
+	IssuedMemoryKey,
 	PlannerAuthority,
 	PlannerRecord,
 	RestoreCompatibility,
@@ -11,9 +12,10 @@ import type {
 	SnapshotRecordChange,
 	SnapshotState,
 	SnapshotView,
+	StoredMachine,
 } from "../storage/model";
 import { machineMayOf } from "./machine-may";
-import { type DiskBootReason, memoryResume } from "./memory-resume";
+import { type DiskBootReason, memoryResume, PLANNER_CREDENTIAL_SET } from "./memory-resume";
 import { trustedKeys } from "./pool-signed";
 import { type Checkpoint, verifyCheckpoint } from "./snapshot-checkpoint";
 
@@ -32,7 +34,9 @@ function record(
 	snapshot: string,
 	manifestSha256: string,
 ): SnapshotGeneration {
-	let { document: _, chain: _chain, ...fields } = checkpoint;
+	// The memory image the checkpoint attested isn't a field of the generation: it is recorded, when it may be,
+	// as `memory`.
+	let { document: _, chain: _chain, memory: _memory, ...fields } = checkpoint;
 	return {
 		...fields,
 		signerMachineId: machineId,
@@ -42,8 +46,54 @@ function record(
 	};
 }
 
+/**
+ * The memory image a save records with its generation: only one the helper signed terminal (taken as the VM
+ * slept, which never ran again), with every memory field, written with the key version Chopin issued to the
+ * runner that reports it, for whom its lease was for, and the first image recorded under that version or that
+ * same image again. Anything else saves the generation's files alone.
+ */
+function savedMemory(
+	checkpoint: Checkpoint,
+	machine: StoredMachine,
+	issued: SnapshotView["memoryKey"],
+	said:
+		| {
+			reseeds: boolean;
+			keyVersion: number;
+			snapshotId: string;
+			keyId: string;
+			repositoryId: string;
+		}
+		| undefined,
+): { memory?: SnapshotMemory } {
+	let attested = checkpoint.memory;
+	if (
+		!attested?.terminal || !said || issued?.version !== said.keyVersion
+		|| issued.snapshotId !== said.snapshotId || issued.keyId !== said.keyId
+		|| (issued.image !== undefined && issued.image !== attested.memory.digest) || !machine.lease
+	) return {};
+	return {
+		memory: {
+			memory: attested.memory,
+			state: attested.state,
+			config: attested.config,
+			...(attested.parent === null ? {} : { parent: attested.parent }),
+			document: checkpoint.document,
+			terminal: true,
+			compatibility: attested.compat,
+			reseeds: said.reseeds,
+			authority: {
+				requester: machine.lease.userId,
+				repositoryId: said.repositoryId,
+				credentialSet: PLANNER_CREDENTIAL_SET,
+			},
+			keyVersion: said.keyVersion,
+		},
+	};
+}
+
 export function acknowledgeSnapshot(
-	{ chain, state, machine, collecting }: SnapshotView,
+	{ chain, state, machine, collecting, memoryKey }: SnapshotView,
 	document: string,
 	report: CheckpointReport & {
 		turn: string;
@@ -52,6 +102,18 @@ export function acknowledgeSnapshot(
 		late?: true;
 		/** What the client named as not saved, kept for its Planner's own latest turn alone. */
 		omitted?: UnsavedThing[];
+		/**
+		 * The memory image the save wrote, as its runner said: whether its guest reseeds, the memory key
+		 * version it was written with, that key's ID as the engine reported it, and the place it was written to,
+		 * with the document's repository.
+		 */
+		memory?: {
+			reseeds: boolean;
+			keyVersion: number;
+			snapshotId: string;
+			keyId: string;
+			repositoryId: string;
+		};
 	},
 	now: number,
 ): SnapshotRecordChange<boolean> {
@@ -139,7 +201,10 @@ export function acknowledgeSnapshot(
 			? {
 				state: {
 					...state,
-					head: record(checkpoint, machine.id, now, locator.data!, report.manifestSha256!),
+					head: {
+						...record(checkpoint, machine.id, now, locator.data!, report.manifestSha256!),
+						...savedMemory(checkpoint, machine, memoryKey, report.memory),
+					},
 					issuedTurns: index === -1 ? [] : issued.slice(index + 1),
 				},
 			}
@@ -184,14 +249,23 @@ type Wake =
 		 */
 		rollback?: { head: number };
 		/**
+		 * The machines whose signatures the files it restores rest on (its base's, its head's, and a
+		 * restored saved point's), as the write found them unrevoked: read again before anything goes out.
+		 */
+		signers: string[];
+		/**
 		 * For a runner that asked to resume memory: the image it resumes, consumed by this wake's own
 		 * write, or why it boots the saved disk.
 		 */
 		memory?:
-			| { resume: "memory"; image: SnapshotMemory; signer: string }
+			| { resume: "memory"; image: SnapshotMemory; issued: IssuedMemoryKey }
 			| { resume: "disk"; reason: DiskBootReason };
 	}
-	| { kind: "pending" | "revoked" | "changed" | "legacy" | "reset" };
+	/**
+	 * `revoked`: a machine that signed the files it would restore was revoked, so they aren't restored.
+	 * `runner-revoked`: the waking runner's own signature was, though the files are good.
+	 */
+	| { kind: "pending" | "revoked" | "runner-revoked" | "changed" | "legacy" | "reset" };
 
 /**
  * What a waking runner restores. `memory`, from a runner that can resume memory: how its virtual
@@ -206,7 +280,8 @@ export function prepareSnapshotWake(
 	base: SnapshotWakeBase,
 	memory?: { runner: RestoreCompatibility; authority: PlannerAuthority | undefined },
 ): SnapshotChange<Wake> {
-	if (signerRevoked || machine?.snapshotSignerRevokedAt) return { result: { kind: "revoked" } };
+	if (signerRevoked) return { result: { kind: "revoked" } };
+	if (machine?.snapshotSignerRevokedAt) return { result: { kind: "runner-revoked" } };
 	if (
 		!machine?.helperPublicKey || !machineMayOf(machine, document) || priorLeaseActive
 	) return { result: { kind: "changed" } };
@@ -245,6 +320,13 @@ export function prepareSnapshotWake(
 		digest: restore?.digest ?? state?.head?.digest ?? base.digest,
 		...(restore ? { turn: restore.turn } : state?.head ? { turn: state.head.turn } : {}),
 		helperKeyId: helperKeyId!,
+		signers: [
+			...new Set([
+				base.machineId,
+				state?.head?.signerMachineId,
+				state?.rollback?.record.signerMachineId,
+			]),
+		].filter(signer => signer !== undefined),
 		...(restore ? { rollback: { head: state!.head!.generation } } : {}),
 		...(decision?.resume === "disk" ? { memory: decision } : {}),
 	};
@@ -257,11 +339,15 @@ export function prepareSnapshotWake(
 				consume: {
 					digest: image.memory.digest,
 					machineId: machine.id,
-					consumed: (made: boolean): Wake => ({
+					keyVersion: image.keyVersion,
+					signer: state!.head!.signerMachineId,
+					consumed: (made: boolean, issued?: IssuedMemoryKey): Wake => ({
 						...ready,
-						memory: made
-							? { resume: "memory", image, signer: state!.head!.signerMachineId }
-							: { resume: "disk", reason: { code: "consumed" } },
+						memory: !made
+							? { resume: "disk", reason: { code: "consumed" } }
+							: issued
+							? { resume: "memory", image, issued }
+							: { resume: "disk", reason: { code: "keys-unavailable" } },
 					}),
 				},
 			}

@@ -49,6 +49,7 @@ import { fakeAzure, fakeSnapshotStore } from "../../snapshot-store/fake-azure.te
 import { SnapshotStore } from "../../snapshot-store/store";
 import {
 	localWrapper,
+	memoryKeyId,
 	snapshotKeyContext,
 	SnapshotKeys,
 	type SnapshotKeyWrapper,
@@ -4184,10 +4185,13 @@ describe("the pool", () => {
 		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 		let requester = (await storage.machines.get(second.id))?.lease?.userId
 			?? (await storage.machines.get(world.first.id))?.lease?.userId;
+		// The key the image was written with: the saving lease's own version, as its wake handed it out.
+		let written = await new SnapshotKeys(localWrapper(new Uint8Array(32).fill(7)), storage.machines)
+			.memoryWriteKey(lease, channel.id, world.first.id);
 		let memory: SnapshotMemory = {
 			memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
 			state: { digest: "7".repeat(64), bytes: 2_000_000 },
-			config: { digest: "8".repeat(64) },
+			config: { digest: "8".repeat(64), bytes: 4_096 },
 			document: channel.id,
 			terminal: true,
 			compatibility: MEMORY_RUNNER,
@@ -4197,18 +4201,17 @@ describe("the pool", () => {
 				repositoryId: channel.repositoryId,
 				credentialSet: "planner-v1",
 			},
-			keyVersion: 1,
+			keyVersion: written.version,
 			...change,
 		};
 		await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
 			result: undefined,
 			state: { ...view.state!, head: { ...view.state!.head!, memory } },
 		}));
-		return memory;
+		return { ...memory, written };
 	}
 
 	const MEMORY_RUNNER = {
-		cpuModel: "genoa-turin-1",
 		cpuFeatures: "a".repeat(64),
 		vmm: "b".repeat(64),
 		snapshotFormat: 1,
@@ -4237,12 +4240,31 @@ describe("the pool", () => {
 				body: { planner: await second.credential(), ...(runner ? { runner } : {}) },
 			})).json();
 		let first = await wake();
+		// Exactly the key the image was written with, and the waking lease's own new key to write its next one.
 		expect(first.memory).toEqual({
 			resume: "memory",
-			key: { version: 1, key: expect.any(String) },
+			key: {
+				version: memory.written.version,
+				key: Buffer.from(memory.written.key).toString("base64url"),
+			},
+			// Where the image is, as issued with its key.
+			snapshotId: memory.written.snapshotId,
+			writeKey: {
+				version: memory.written.version + 1,
+				key: expect.any(String),
+				snapshotId: expect.stringMatching(/^mem-[0-9a-f]{32}$/),
+			},
 		});
-		expect(Buffer.from(first.memory.key.key, "base64url")).toHaveLength(32);
+		// The next image goes to a place of its own.
+		expect(first.memory.writeKey.snapshotId).not.toBe(memory.written.snapshotId);
+		expect(Buffer.from(first.memory.writeKey.key, "base64url")).toHaveLength(32);
+		expect(first.memory.writeKey.key).not.toBe(first.memory.key.key);
 		expect(first.memory.key.key).not.toBe(first.encryption.disk.key);
+		// The image's key is kept nowhere any more.
+		let kept = await world.storage.machines.snapshotKeysToRewrap("none", 1_000);
+		expect(kept.filter(key => key.purpose === "memory").map(key => key.version)).not.toContain(
+			memory.written.version,
+		);
 		let record = verifySigned(first.record, trustedKeys([signing.publicKey]), "record", Date.now())
 			.fields;
 		expect(record).toMatchObject({
@@ -4259,7 +4281,10 @@ describe("the pool", () => {
 		});
 		// A retry of the same wake, or any later one: the image is consumed, so the disk boots.
 		for (let again of [await wake(), await wake()]) {
-			expect(again.memory).toEqual({ resume: "disk", reason: { code: "consumed" } });
+			expect(again.memory).toMatchObject({ resume: "disk", reason: { code: "consumed" } });
+			expect(again.memory).not.toHaveProperty("key");
+			// Every wake of the lease gets the lease's one write key, the same each time.
+			expect(again.memory.writeKey).toEqual(first.memory.writeKey);
 			expect(again).toHaveProperty("encryption.disk");
 			let fields = verifySigned(
 				again.record,
@@ -4272,6 +4297,90 @@ describe("the pool", () => {
 		}
 		// A connector that doesn't say how its runner is built hears nothing of memory.
 		expect(await wake(null)).not.toHaveProperty("memory");
+	});
+
+	it("records the memory image a runner saved at sleep under the key its wake issued, and the next runner resumes it with exactly that key", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { first, second, visit, send, channel, server, storage } = world;
+		let wake = async (machine: typeof first) =>
+			(await send("/api/connector/snapshot-store", {
+				bearer: machine.token,
+				headers: CONNECTOR,
+				body: { planner: await machine.credential(), runner: MEMORY_RUNNER },
+			})).json();
+		await visit();
+		await first.poll([]);
+		let initial = await wake(first);
+		expect(initial.memory).toMatchObject({ resume: "disk", reason: { code: "no-memory" } });
+		let writeKey = initial.memory.writeKey as { version: number; key: string; snapshotId: string };
+		let { chain, base } = initial;
+		let link = await ranOneTurn(server, first, channel.id, false);
+		let turn = (await storage.machines.get(first.id))?.plannerTurnId;
+		let image = {
+			memory: { digest: "6".repeat(64), bytes: 24 * 2 ** 30 },
+			state: { digest: "7".repeat(64), bytes: 2_000_000 },
+			config: { digest: "8".repeat(64), bytes: 4_096 },
+			parent: null,
+			compat: MEMORY_RUNNER,
+			terminal: true,
+		};
+		let attestation = first.helper!.sign("checkpoint", Date.now() + 60_000, {
+			document: channel.id,
+			chain,
+			generation: 1,
+			baseId: base.id,
+			digest: "e".repeat(64),
+			turn: turn!,
+			...image,
+		});
+		let snapshot = "snap-" + "a".repeat(32);
+		store.objects.set(
+			`manifests/${snapshot}.json`,
+			JSON.stringify(
+				savedManifest({ chain, generation: 1, snapshotId: snapshot, attestation }, base),
+			),
+		);
+		link.send({
+			type: "flushed",
+			session: "planner-session",
+			turn,
+			flushed: true,
+			generation: 1,
+			snapshot,
+			attestation,
+			memory: {
+				reseeds: true,
+				keyVersion: writeKey.version,
+				snapshotId: writeKey.snapshotId,
+				// The ID the engine reports for the key it wrote the image with.
+				keyId: memoryKeyId(Buffer.from(writeKey.key, "base64url")),
+			},
+		});
+		for (let i = 0; i < 20 && !(await storage.machines.get(first.id))?.plannerSaved; i++) {
+			await Bun.sleep(5);
+		}
+		let generations = await storage.machines.snapshotGenerations(channel.id);
+		expect(generations?.generations.at(-1)?.memory).toMatchObject({
+			memory: image.memory,
+			terminal: true,
+			reseeds: true,
+			keyVersion: writeKey.version,
+			document: channel.id,
+		});
+		link.socket.close();
+		await link.closed;
+		await first.lose();
+		await visit();
+		await second.poll([]);
+		let resumed = await wake(second);
+		let { snapshotId: place, ...written } = writeKey;
+		expect(resumed.memory).toMatchObject({ resume: "memory", key: written, snapshotId: place });
+		expect(resumed.memory.writeKey.version).toBeGreaterThan(writeKey.version);
 	});
 
 	it("boots the disk without consuming the image when it isn't terminal, names another document, or the runner differs", async () => {
@@ -4291,14 +4400,31 @@ describe("the pool", () => {
 				body: { planner: await second.credential(), runner },
 			})).json();
 		await withMemory(world, { terminal: false });
-		expect((await wake()).memory).toEqual({ resume: "disk", reason: { code: "not-terminal" } });
-		await withMemory(world, { document: "D_another" });
-		expect((await wake()).memory).toEqual({ resume: "disk", reason: { code: "other-document" } });
-		await withMemory(world);
-		expect((await wake({ ...MEMORY_RUNNER, cpuModel: "intel-v6" })).memory).toEqual({
+		expect((await wake()).memory).toMatchObject({
 			resume: "disk",
-			reason: { code: "different-runner", field: "cpuModel" },
+			reason: { code: "not-terminal" },
 		});
+		await withMemory(world, { document: "D_another" });
+		expect((await wake()).memory).toMatchObject({
+			resume: "disk",
+			reason: { code: "other-document" },
+		});
+		await withMemory(world);
+		expect((await wake({ ...MEMORY_RUNNER, cpuFeatures: "9".repeat(64) })).memory).toMatchObject({
+			resume: "disk",
+			reason: { code: "different-runner", field: "cpuFeatures" },
+		});
+		// A runner that still names a CPU model, which a CPU profile no longer has, is refused whole.
+		expect(
+			(await send("/api/connector/snapshot-store", {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: {
+					planner: await second.credential(),
+					runner: { ...MEMORY_RUNNER, cpuModel: "genoa-turin-1" },
+				},
+			})).status,
+		).toBe(400);
 		// None of those consumed it.
 		expect((await wake()).memory).toMatchObject({ resume: "memory" });
 	});
@@ -4344,13 +4470,15 @@ describe("the pool", () => {
 				consume: {
 					digest: "6".repeat(64),
 					machineId: "M_x",
+					keyVersion: 1,
+					signer: "M_x",
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),
 		).toBe("consumed before");
 	});
 
-	it("resumes nothing whose signing machine an operator revoked while its key was opened, and keeps the image consumed", async () => {
+	it("hands out nothing whose signing machine an operator revoked while the image's key was opened, and keeps the image consumed", async () => {
 		let store = fakeSnapshotStore();
 		let local = localWrapper(new Uint8Array(32).fill(7));
 		let opening: (() => Promise<void>) | undefined;
@@ -4378,12 +4506,17 @@ describe("the pool", () => {
 				200,
 			);
 		};
-		let answer = await (await send("/api/connector/snapshot-store", {
+		let refused = await send("/api/connector/snapshot-store", {
 			bearer: second.token,
 			headers: CONNECTOR,
 			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
-		})).json();
-		expect(answer.memory).toEqual({ resume: "disk", reason: { code: "quarantined" } });
+		});
+		// Nothing of the saved files the revoked machine signed is handed out, as a revocation before the wake
+		// refuses them.
+		expect(refused.status).toBe(409);
+		let said = await refused.text();
+		expect(JSON.parse(said).error).toBe("snapshot-signer-revoked");
+		expect(said).not.toContain("memory");
 		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 		expect(
 			await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
@@ -4391,10 +4524,242 @@ describe("the pool", () => {
 				consume: {
 					digest: "6".repeat(64),
 					machineId: "M_x",
+					keyVersion: 1,
+					signer: "M_x",
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),
 		).toBe("consumed before");
+	});
+
+	for (
+		let [what, change] of [
+			[
+				"its Planner's credential is withdrawn",
+				({ storage }: Awaited<ReturnType<typeof pooled>>, credential: string) =>
+					storage.plannerCredentials.delete(credentialDigest(credential)),
+			],
+			[
+				"its document's Planner is reset",
+				({ storage, channel }: Awaited<ReturnType<typeof pooled>>) =>
+					storage.channels.markPlannerReset(channel.id, new Date(Date.now() + 1_000)),
+			],
+		] as const
+	) {
+		it(`hands out no memory key, and keeps the image consumed, when ${what} while the image's key is opened`, async () => {
+			let store = fakeSnapshotStore();
+			let local = localWrapper(new Uint8Array(32).fill(7));
+			let opening: (() => Promise<unknown>) | undefined;
+			let world = await pooled(undefined, {
+				snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+				snapshotStore: store,
+				snapshotKeyWrapper: {
+					...local,
+					unwrap: async (wrapped, wrapperId, context) => {
+						if (context.includes("\0memory\0")) await opening?.();
+						return local.unwrap(wrapped, wrapperId, context);
+					},
+				},
+			});
+			let { second, send, storage, channel } = world;
+			await savePoolImage(world, store.objects);
+			await second.poll([]);
+			await withMemory(world);
+			let credential = await second.credential();
+			opening = async () => {
+				opening = undefined;
+				// The image's key is the wake's last key to open: what the recipient may have still counts after it.
+				await change(world, credential);
+			};
+			let refused = await send("/api/connector/snapshot-store", {
+				bearer: second.token,
+				headers: CONNECTOR,
+				body: { planner: credential, runner: MEMORY_RUNNER },
+			});
+			expect(opening).toBeUndefined();
+			expect(refused.status).toBeGreaterThanOrEqual(400);
+			let said = await refused.text();
+			expect(JSON.parse(said).error).toBe("credential-invalid");
+			expect(said).not.toContain("memory");
+			let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+			expect(
+				await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
+					result: "no write",
+					consume: {
+						digest: "6".repeat(64),
+						machineId: "M_x",
+						keyVersion: 1,
+						signer: "M_x",
+						consumed: made => made ? "consumed" : "consumed before",
+					},
+				})),
+			).toBe("consumed before");
+		});
+	}
+
+	it("hands out no saved files whose signing machine was revoked while a disk-only wake's key was opened", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(7));
+		let opening: (() => Promise<unknown>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					if (context.includes("\0disk\0")) await opening?.();
+					return local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { first, second, send } = world;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		opening = async () => {
+			opening = undefined;
+			expect(
+				(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+			).toBe(200);
+		};
+		let refused = await grant(second);
+		expect(opening).toBeUndefined();
+		expect(refused.status).toBe(409);
+		expect((await refused.json()).error).toBe("snapshot-signer-revoked");
+	});
+
+	it("refuses a runner whose own signature was revoked before its wake as that machine's, and says nothing of its good files", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+		});
+		let { second, storage, channel } = world;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		await storage.machines.revokeSnapshotSigner(lease, second.id, new Date());
+		let refused = await grant(second);
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("machine-revoked");
+		let notices = await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: view.state?.notices ?? [],
+		}));
+		expect(notices).toEqual([]);
+	});
+
+	it("hands out nothing to a runner whose own signature is revoked while its wake's key is opened, before its token is, and says nothing of its good files", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(7));
+		let opening: (() => Promise<unknown>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				unwrap: async (wrapped, wrapperId, context) => {
+					if (context.includes("\0disk\0")) await opening?.();
+					return local.unwrap(wrapped, wrapperId, context);
+				},
+			},
+		});
+		let { second, storage, channel } = world;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		opening = async () => {
+			opening = undefined;
+			// An operator's revocation marks the waking runner's signature revoked first; its token is revoked after.
+			let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+			await storage.machines.revokeSnapshotSigner(lease, second.id, new Date());
+		};
+		let refused = await grant(second);
+		expect(opening).toBeUndefined();
+		expect(refused.status).not.toBe(200);
+		expect((await refused.json()).error).toBe("machine-revoked");
+		// The saved files are good: no notice tells the document to reset.
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let notices = await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: view.state?.notices ?? [],
+		}));
+		expect(notices).toEqual([]);
+	});
+
+	it("hands out nothing whose signing machine was revoked as the recipient's standing was read the last time", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { first, second, send, storage } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		let standing = storage.plannerCredentials.standing.bind(storage.plannerCredentials);
+		let reads = 0;
+		storage.plannerCredentials.standing = async (...args) => {
+			// The last read, after every key operation: the signer is revoked as it starts. The signer's standing is
+			// read with the recipient's, so the revocation counts.
+			if (++reads === 2) {
+				expect(
+					(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} }))
+						.status,
+				).toBe(200);
+			}
+			return standing(...args);
+		};
+		let refused = await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
+		});
+		expect(reads).toBe(2);
+		// Nothing of the saved files the revoked machine signed is handed out, as a revocation before the wake
+		// refuses them.
+		expect(refused.status).toBe(409);
+		let said = await refused.text();
+		expect(JSON.parse(said).error).toBe("snapshot-signer-revoked");
+		expect(said).not.toContain("memory");
+	});
+
+	it("hands out nothing whose signing machine was revoked while the waking runner's write key was issued", async () => {
+		let store = fakeSnapshotStore();
+		let local = localWrapper(new Uint8Array(32).fill(7));
+		let wrapping: (() => Promise<void>) | undefined;
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: {
+				...local,
+				wrap: async (key, context) => {
+					if (context.includes("\0memory\0")) await wrapping?.();
+					return local.wrap(key, context);
+				},
+			},
+		});
+		let { first, second, send } = world;
+		await savePoolImage(world, store.objects);
+		await second.poll([]);
+		await withMemory(world);
+		wrapping = async () => {
+			wrapping = undefined;
+			// The write key's issue is the wake's last wait but the image's own key: a revocation in it still counts.
+			expect(
+				(await send(`/api/pool/machines/${first.id}/revoke`, { login: "member", body: {} })).status,
+			).toBe(
+				200,
+			);
+		};
+		let refused = await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
+		});
+		// Nothing of the saved files the revoked machine signed is handed out, as a revocation before the wake
+		// refuses them.
+		expect(refused.status).toBe(409);
+		let said = await refused.text();
+		expect(JSON.parse(said).error).toBe("snapshot-signer-revoked");
+		expect(said).not.toContain("memory");
 	});
 
 	it("boots the disk for a rollback, whose saved point starts from its files, and consumes nothing", async () => {
@@ -4419,7 +4784,7 @@ describe("the pool", () => {
 			headers: CONNECTOR,
 			body: { planner: await second.credential(), runner: MEMORY_RUNNER },
 		})).json();
-		expect(answer.memory).toEqual({ resume: "disk", reason: { code: "rollback" } });
+		expect(answer.memory).toMatchObject({ resume: "disk", reason: { code: "rollback" } });
 		expect(answer.rollback).toBeDefined();
 		expect(
 			await storage.machines.editSnapshots(lease, channel.id, undefined, () => ({
@@ -4427,6 +4792,8 @@ describe("the pool", () => {
 				consume: {
 					digest: "6".repeat(64),
 					machineId: "M_x",
+					keyVersion: 1,
+					signer: "M_x",
 					consumed: made => made ? "consumed" : "consumed before",
 				},
 			})),
