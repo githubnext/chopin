@@ -498,6 +498,50 @@ describe("what a held login serves", () => {
 		expect(gh.asked).toEqual([]);
 	});
 
+	it("nothing for a turn its session moved on from while another start of the session is still under way, though a later one is refused", async () => {
+		let { storage, issued, request, clock, options, advance } = await fixture();
+		let gh = github();
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({ workRunning: () => true, refresh: gh.refresh }),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.revoke(request);
+		let served = await sessions.forWork("U_test", { ...document, session: "S_planner" });
+		expect(served?.session.id).toBe(issued.id);
+		let again = await sessions.issue("U_test", { ...grant, accessToken: "ghu_again" });
+		advance(grant.accessExpiresIn * 1_000);
+		// T_2's write lands, and its answer is held; T_3's storage refuses, writing nothing.
+		let stored = storage.sessions.rest.bind(storage.sessions);
+		let landed = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		spyOn(storage.sessions, "rest")
+			.mockImplementationOnce(async (...args) => {
+				await stored(...args);
+				landed.resolve();
+				await gate.promise;
+				throw new StorageError("unavailable", "the answer was lost");
+			})
+			.mockImplementationOnce(async () => ({ ended: [] }));
+		let second = sessions.rest(again.id, planning, { ...turn, turn: "T_2" });
+		await landed.promise;
+		expect(await sessions.rest(again.id, planning, { ...turn, turn: "T_3" })).toBe(false);
+		let sent: string[] = [];
+		let call = async (token: string) => {
+			sent.push(token);
+			return token;
+		};
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		gate.resolve();
+		await expect(second).rejects.toMatchObject({ failure: "unavailable" });
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		expect(sent).toEqual([]);
+		expect(gh.asked).toEqual([]);
+	});
+
 	it("no browser request, nor new work, that was being checked as its browser signed out", async () => {
 		let { storage, issued, request, clock, options } = await fixture();
 		let checking = false;
