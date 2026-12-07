@@ -55,6 +55,17 @@ const HEAD_LIMIT = 64 * 1024;
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
+/** Whether the HTTP request head is a WebSocket upgrade handshake (RFC 6455). */
+function isWebsocketUpgrade(head: string): boolean {
+	let headers = head.split("\r\n").slice(1);
+	let hasUpgrade = headers.some(header => /^upgrade:\s*websocket\s*$/i.test(header));
+	let hasConnection = headers.some(header =>
+		/^connection:/i.test(header)
+		&& /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(header.slice(header.indexOf(":") + 1))
+	);
+	return hasUpgrade && hasConnection;
+}
+
 /** The request line and headers with `Connection: close`, unless the request is an upgrade. */
 export function rewriteHead(head: string): { text: string; upgrade: boolean } {
 	let [line, ...headers] = head.split("\r\n");
@@ -176,7 +187,9 @@ export async function startHoldingProxy(
 				connectedAt: 0,
 			};
 			served.push(record);
-			let isHandover = path === "/ws/handover" || path.startsWith("/ws/handover?");
+			let isHandover = method === "GET"
+				&& isWebsocketUpgrade(head)
+				&& (path === "/ws/handover" || path.startsWith("/ws/handover?"));
 			let found = await upstream(() => closed, isHandover ? handoverState : state);
 			record.connectedAt = performance.now();
 			if (!found) {

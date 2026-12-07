@@ -14,7 +14,9 @@ import { BUILD_PARAM, PAGE_PARAM, REFUSAL_HEADER } from "@chopin/protocol/restar
 
 import { activeActor } from "./active-actor";
 import {
+	HANDOVER_FALLBACK_MS,
 	HANDOVER_PATH,
+	handoverFallbackDelay,
 	handoverPath,
 	lossOf,
 	quietLeft,
@@ -138,12 +140,6 @@ const WAKE_GAP = 1000;
  * is shown rather than flashing a notice, and a lock, for a moment past it.
  */
 const RESCUE_AT = 1200;
-/**
- * How long a client waits for a speculative `/ws/handover` socket after the old socket has closed
- * before discarding it and falling back to ordinary `/ws` reconnect (bounded by `RESCUE_AT` and
- * the server's `reconnectWithinMs`).
- */
-const HANDOVER_FALLBACK_MS = RESCUE_AT;
 /**
  * The longest the probe that asks why a connection was lost may take. A probe that never answers
  * (a network that drops packets rather than refusing them) must not stall the retries, nor keep
@@ -476,16 +472,13 @@ export class Wire {
 			if (loss === "restart" && this.#handover) {
 				clearTimeout(this.#handoverTimer);
 				this.#handoverSpread = spread;
-				let told = this.#handoverWithinMs;
-				let boundMs = typeof told === "number" && Number.isFinite(told) && told > 0
-					? Math.min(HANDOVER_FALLBACK_MS, told)
-					: HANDOVER_FALLBACK_MS;
+				let boundMs = handoverFallbackDelay(this.#handoverWithinMs);
 				this.#handoverTimer = setTimeout(() => {
 					this.#handoverTimer = undefined;
 					if (this.#disposed || this.#terminal || this.#socket || !this.#handover) return;
 					this.#clearHandover();
 					this.#restart(spread);
-				}, boundMs);
+				}, boundMs > 0 && boundMs < HANDOVER_FALLBACK_MS ? boundMs : HANDOVER_FALLBACK_MS);
 				return;
 			}
 			if (loss === "restart") this.#restart(spread);
@@ -707,10 +700,9 @@ export class Wire {
 			this.#spread = (frame as { reconnectSpreadMs?: unknown }).reconnectSpreadMs;
 			let next = handoverPath((frame as { nextPath?: unknown }).nextPath);
 			if ((frame as { early?: unknown }).early === true && next) {
-				let within = (frame as { reconnectWithinMs?: unknown }).reconnectWithinMs;
-				this.#handoverWithinMs = typeof within === "number" && Number.isFinite(within) && within > 0
-					? within
-					: undefined;
+				this.#handoverWithinMs = handoverFallbackDelay(
+					(frame as { reconnectWithinMs?: unknown }).reconnectWithinMs,
+				);
 				this.#preConnect(next);
 			}
 		}

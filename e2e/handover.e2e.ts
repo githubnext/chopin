@@ -337,22 +337,31 @@ async function watch(page: Page): Promise<void> {
 		};
 		(window as unknown as { probe: Probe_ }).probe = probe;
 		(window as unknown as { offers: typeof offers }).offers = offers;
+		let nextSocket = 0;
 		let Native = window.WebSocket;
 		window.WebSocket = class extends Native {
 			constructor(url: string | URL, protocols?: string | string[]) {
 				super(url, protocols);
 				// A page has several sockets of one path, such as a document's and a child's, and they
-				// come back in any order: each is told by the document it is for.
+				// come back in any order: each is told by the document it is for. A make-before-break
+				// `/ws/handover` socket replaces the room's `/ws` socket, so it shares the room key while
+				// keeping its raw `path` and `socket` id for authoritative (`hello`) pairing.
+				let socket = ++nextSocket;
 				let address = new URL(String(url), location.href);
-				let key = `${address.pathname}?${address.searchParams.get("channel") ?? ""}`;
+				let path = address.pathname;
+				let logicalPath = path === "/ws/handover" ? "/ws" : path;
+				let key = `${logicalPath}?${address.searchParams.get("channel") ?? ""}`;
+				let label = path === "/ws/handover" ? ` (${path})` : "";
 				this.addEventListener("open", () => {
-					probe.timeline.push(`${at()} open`);
-					probe.sockets.push({ at: at(), key, kind: "open" });
+					probe.timeline.push(`${at()} open${label}`);
+					probe.sockets.push({ at: at(), key, kind: "open", path, socket });
 				});
 				this.addEventListener("close", event => {
 					probe.closes.push(event.code);
-					probe.timeline.push(`${at()} close ${event.code}`);
-					if (event.code === 1012) probe.sockets.push({ at: at(), key, kind: "cut" });
+					probe.timeline.push(`${at()} close ${event.code}${label}`);
+					if (event.code === 1012) {
+						probe.sockets.push({ at: at(), key, kind: "cut", path, socket });
+					}
 				});
 				this.addEventListener("message", event => {
 					if (typeof event.data !== "string") return;
@@ -363,6 +372,7 @@ async function watch(page: Page): Promise<void> {
 					try {
 						let frame = JSON.parse(event.data) as {
 							kind?: string;
+							early?: boolean;
 							planner?: { state: string };
 							reason?: string;
 							reconnectWithinMs?: number;
@@ -375,15 +385,16 @@ async function watch(page: Page): Promise<void> {
 							probe.resets.push(frame.reason ?? "?");
 						}
 						if (frame.kind === "session:restarting") {
-							probe.sockets.push({ at: at(), key, kind: "restarting" });
+							let early = frame.early === true;
+							probe.sockets.push({ at: at(), key, kind: "restarting", path, socket, early });
 							if (probe.watching) {
-								probe.restarting.push(frame.reconnectWithinMs ?? -1);
-								probe.timeline.push(`${at()} restarting`);
+								if (!early) probe.restarting.push(frame.reconnectWithinMs ?? -1);
+								probe.timeline.push(`${at()} restarting${early ? " (early)" : ""}`);
 							}
 						}
 						if (frame.kind === "session:hello") {
-							probe.sockets.push({ at: at(), key, kind: "hello" });
-							if (probe.watching) probe.timeline.push(`${at()} hello`);
+							probe.sockets.push({ at: at(), key, kind: "hello", path, socket });
+							if (probe.watching) probe.timeline.push(`${at()} hello${label}`);
 						}
 					} catch { /* Not a frame of ours. */ }
 				});
