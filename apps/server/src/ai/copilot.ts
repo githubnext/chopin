@@ -5,6 +5,8 @@ import {
 	copilotClientHeaders,
 } from "@bastani/atomic-ai/api/github-copilot-headers";
 
+import { TwoClockMoment } from "../two-clocks";
+
 /**
  * Copilot's model API, which routes each account to its own host. It takes a GitHub token itself,
  * as Copilot's own CLI and Atomic send one, from whichever app the token came from.
@@ -219,22 +221,25 @@ export function copilotTokenCheck(
 
 /**
  * Whether Copilot says the account of a GitHub token can't use Copilot (`check` answering none),
- * asked once for every caller at a time and held for `COPILOT_ANSWER_MS`, as Copilot's other answers
+ * asked once for every caller at a time and held for `COPILOT_ANSWER_MS` by both `clock` and
+ * `monotonic`, so neither a wall clock set back nor a suspend stretches it, as Copilot's other answers
  * about a token are, by a digest of the token: Copilot isn't asked each time someone opens History.
  * A question Copilot couldn't answer says nothing (false) and isn't held.
  */
 export function heldCopilotRefusals(
 	check: CopilotTokenCheck,
 	clock: () => number = Date.now,
+	monotonic: () => number = () => performance.now(),
 ): (githubToken: string) => Promise<boolean> {
-	let held = new Map<string, { until: number; refused: Promise<boolean> }>();
+	/** Each answer, held by both clocks from when it was asked (`TwoClockMoment`). */
+	let held = new Map<string, { at: TwoClockMoment; refused: Promise<boolean> }>();
+	let holds = (entry: { at: TwoClockMoment }) => entry.at.left(COPILOT_ANSWER_MS) > 0;
 	return githubToken => {
 		let key = createHash("sha256").update(githubToken).digest("hex");
-		let now = clock();
 		let entry = held.get(key);
-		if (entry && now < entry.until) return entry.refused;
-		for (let [other, old] of held) if (old.until <= now) held.delete(other);
-		let asked = { until: now + COPILOT_ANSWER_MS, refused: Promise.resolve(false) };
+		if (entry && holds(entry)) return entry.refused;
+		for (let [other, old] of held) if (!holds(old)) held.delete(other);
+		let asked = { at: new TwoClockMoment(clock, monotonic), refused: Promise.resolve(false) };
 		asked.refused = check(githubToken).then(token => token === undefined, () => {
 			if (held.get(key) === asked) held.delete(key);
 			return false;

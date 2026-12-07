@@ -21,6 +21,7 @@ import {
 	CopilotUnavailable,
 } from "./copilot";
 import { EndedLaunches } from "./ended-launches";
+import { TwoClockMoment } from "../two-clocks";
 import { catalogOnly, ownedRun } from "./launches";
 import { AI_UPSTREAMS } from "./proxy";
 import {
@@ -66,7 +67,7 @@ const PLACEHOLDER_PREFIX = "chopin_ai_";
  * so an agent that tells them from keys by it sends the stand-in the way a subscription token goes.
  */
 const CLAUDE_TOKEN_MARK = "sk-ant-oat01-";
-/** How long a sign-in begun waits for the person to paste the provider's answer. */
+/** How long a sign-in begun waits for the person to paste the provider's answer, by both clocks. */
 const SIGN_IN_MS = 15 * 60 * 1000;
 const PLACEHOLDER = /^chopin_ai_[A-Za-z0-9_-]{43}$/;
 const LAUNCH_PREFIX = "chopin_launch_";
@@ -237,7 +238,14 @@ type CopilotAnswer = {
  */
 type HeldAnswer = {
 	answer: Promise<CopilotToken | undefined>;
+	/** Until when it is held, on the wall clock, as counted from `from`. */
 	until: number;
+	/**
+	 * When the hold is counted from, on the wall clock, and the same moment on both clocks: it holds
+	 * only while both say `until - from` hasn't passed since (`AiCredentials.#holds`).
+	 */
+	from: number;
+	counted: TwoClockMoment;
 	at: number;
 	key: string;
 	account: string;
@@ -393,6 +401,12 @@ export type AiCredentialsOptions = {
 	/** Chopin's origin, where each provider's base URL points. */
 	origin: string;
 	clock?: Clock;
+	/**
+	 * This process's monotonic clock, in milliseconds, which with `clock` bounds how long a pending
+	 * sign-in and a held Copilot answer last (`TwoClockMoment`); `performance.now()` unless a test
+	 * gives another.
+	 */
+	monotonic?: () => number;
 	/**
 	 * The current GitHub token of the person a launch runs for, which Chopin renews; undefined when
 	 * Chopin holds no live sign-in of theirs to read it from.
@@ -600,6 +614,7 @@ export class AiCredentials {
 	readonly #accountKey: Uint8Array;
 	readonly #origin: string;
 	readonly #clock: Clock;
+	readonly #monotonic: () => number;
 	readonly #githubToken: AiCredentialsOptions["githubToken"];
 	readonly #check: CopilotTokenCheck;
 	readonly #copilotModels: (token: CopilotToken) => Promise<CopilotModelList | undefined>;
@@ -661,7 +676,11 @@ export class AiCredentials {
 	/** Launches handed out lately, by id, with when: their owner may not have taken them up yet. */
 	readonly #handed = new Map<string, number>();
 	/** Sign-ins begun and not yet finished, by person and provider, with when each lapses and its attempt. */
-	readonly #signIns = new Map<string, PendingSignIn & { until: number; attempt: number }>();
+	/** Sign-ins begun, by person and provider, each with when it began on both clocks. */
+	readonly #signIns = new Map<
+		string,
+		PendingSignIn & { begun: TwoClockMoment; attempt: number }
+	>();
 	/**
 	 * The latest sign-in attempt of each person and provider, numbered as each begins: it lasts
 	 * through its code's exchange, and only it may save what that returns. A newer sign-in, or a
@@ -694,6 +713,7 @@ export class AiCredentials {
 		this.#accountKey = new Uint8Array(hkdfSync("sha256", options.key, "", ACCOUNT_CONTEXT, 32));
 		this.#origin = options.origin;
 		this.#clock = options.clock ?? (() => new Date());
+		this.#monotonic = options.monotonic ?? (() => performance.now());
 		this.#githubToken = options.githubToken;
 		this.#check = options.copilotToken;
 		this.#copilotModels = options.copilotModels
@@ -757,9 +777,8 @@ export class AiCredentials {
 	 * provider gives tokens.
 	 */
 	startSignIn(userId: string, provider: SubscriptionProvider): { url: string } {
-		let now = this.#clock().getTime();
 		for (let [key, pending] of this.#signIns) {
-			if (pending.until > now) continue;
+			if (pending.begun.left(SIGN_IN_MS) > 0) continue;
 			this.#signIns.delete(key);
 			if (this.#attempts.get(key) === pending.attempt) this.#attempts.delete(key);
 		}
@@ -767,7 +786,7 @@ export class AiCredentials {
 		let key = `${userId}\n${provider}`;
 		let attempt = ++this.#attempt;
 		this.#attempts.set(key, attempt);
-		this.#signIns.set(key, { ...pending, until: now + SIGN_IN_MS, attempt });
+		this.#signIns.set(key, { ...pending, begun: this.#moment(), attempt });
 		return { url: pending.url };
 	}
 
@@ -788,7 +807,7 @@ export class AiCredentials {
 		let key = `${userId}\n${provider}`;
 		let name = SUBSCRIPTION_NAMES[provider];
 		let pending = this.#signIns.get(key);
-		if (!pending || pending.until <= this.#clock().getTime()) {
+		if (!pending || pending.begun.left(SIGN_IN_MS) <= 0) {
 			this.#signIns.delete(key);
 			throw new AiCredentialError(`This ${name} sign-in has ended. Start it again.`, 422, true);
 		}
@@ -2309,7 +2328,7 @@ export class AiCredentials {
 		let key = `${account} ${Buffer.from(digest(githubToken)).toString("hex")}`;
 		let now = this.#clock().getTime();
 		let held = this.#copilotTokens.get(key);
-		let entry = held && now < held.until && (!fresh || held.said)
+		let entry = held && this.#holds(held) && (!fresh || held.said)
 			? held
 			: this.#ask(key, account, githubToken, now, fresh);
 		let token = await entry.answer;
@@ -2320,9 +2339,22 @@ export class AiCredentials {
 		return { token, since: entry.since, asked: entry !== held };
 	}
 
+	/** Now, on the wall clock and this process's monotonic clock at once. */
+	#moment(): TwoClockMoment {
+		return new TwoClockMoment(() => this.#clock().getTime(), this.#monotonic);
+	}
+
+	/**
+	 * Whether `entry` is still held: by both clocks, so neither a wall clock set back nor a suspend
+	 * keeps an answer past its time.
+	 */
+	#holds(entry: HeldAnswer): boolean {
+		return entry.counted.left(entry.until - entry.from) > 0;
+	}
+
 	#ask(key: string, account: string, githubToken: string, now: number, fresh: boolean) {
 		for (let [other, entry] of this.#copilotTokens) {
-			if (entry.until <= now) this.#copilotTokens.delete(other);
+			if (!this.#holds(entry)) this.#copilotTokens.delete(other);
 		}
 		for (let [other, standing] of this.#standing) {
 			if (standing.token.expiresAt + KEPT_AFTER_MS <= now) this.#standing.delete(other);
@@ -2333,6 +2365,8 @@ export class AiCredentials {
 		let entry: HeldAnswer = {
 			answer: Promise.resolve(undefined),
 			until: now + COPILOT_ANSWER_MS,
+			from: now,
+			counted: this.#moment(),
 			at: now,
 			key,
 			account,
@@ -2465,6 +2499,9 @@ export class AiCredentials {
 		let refused = err instanceof CopilotTokenRefused;
 		let said = err instanceof CopilotUnavailable ? err.retryAt : undefined;
 		entry.failed = true;
+		// Held from now, as what follows reckons it.
+		entry.from = now;
+		entry.counted = this.#moment();
 		if (said === undefined || said <= now) {
 			entry.until = now + (refused ? REFUSED_HOLD_MS : FAILED_HOLD_MS);
 		} else {

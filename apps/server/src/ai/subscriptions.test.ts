@@ -88,6 +88,7 @@ type TokenReply = (fields: Record<string, string>) => Response | Promise<Respons
 
 async function setup(options: { vault?: CredentialVault; writer?: () => boolean } = {}) {
 	let now = new Date("2026-10-09T12:00:00.000Z");
+	let steady = 0;
 	let clock = () => now;
 	let storage = new MemoryStorage();
 	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "avatar", now });
@@ -163,6 +164,7 @@ async function setup(options: { vault?: CredentialVault; writer?: () => boolean 
 		...(options.writer ? { writer: options.writer } : {}),
 		origin: ORIGIN,
 		clock,
+		monotonic: () => steady,
 		githubToken: githubSignIn(auth),
 		copilotToken: async () => undefined,
 		upstreams: { openai: keyChecks.url, anthropic: keyChecks.url },
@@ -292,10 +294,17 @@ async function setup(options: { vault?: CredentialVault; writer?: () => boolean 
 		restarted: () => new AiCredentials(credentialOptions),
 		advance(ms: number) {
 			now = new Date(now.getTime() + ms);
+			steady += ms;
+		},
+		/** The wall clock alone moves by `ms`: set back, or a suspend the monotonic clock doesn't count. */
+		step(ms: number) {
+			now = new Date(now.getTime() + ms);
 		},
 		now: () => now,
 	};
 }
+
+type World = Awaited<ReturnType<typeof setup>>;
 
 /** A key version as Key Vault names it, for sign-ins sealed under Key Vault. */
 const KEY_ID = "https://chopin.vault.azure.net/keys/credentials/0123456789abcdef0123456789abcdef";
@@ -472,6 +481,31 @@ describe("Sign in with ChatGPT", () => {
 		expect((await response.json() as { restart?: boolean }).restart).toBe(true);
 		expect(world.chatgptAuth.seen).toHaveLength(0);
 	});
+
+	for (
+		let [how, pass] of [
+			["when the wall clock is set back an hour", (world: World, ms: number) => {
+				world.step(-60 * 60_000);
+				world.advance(ms);
+			}],
+			["across a suspend, which only the wall clock counts", (world: World, ms: number) => {
+				world.step(ms);
+			}],
+		] as const
+	) {
+		it(`lets a sign-in lapse after fifteen minutes ${how}`, async () => {
+			let world = await setup();
+			let url = await world.start("chatgpt");
+			pass(world, 15 * 60_000);
+			let response = await world.finish("chatgpt", world.chatgptCallback(url));
+			expect(response.status).toBe(422);
+			expect(await response.json()).toEqual({
+				error: "This ChatGPT sign-in has ended. Start it again.",
+				restart: true,
+			});
+			expect(world.chatgptAuth.seen).toHaveLength(0);
+		});
+	}
 
 	it("saves nothing from a sign-in whose exchange finishes after ChatGPT was disconnected", async () => {
 		let world = await setup();

@@ -206,6 +206,34 @@ describe("whether Copilot refuses an account, as History asks it", () => {
 		expect(await refuses("ghu_bo")).toBe(true);
 		expect(asked).toBe(2);
 	});
+
+	it("holds an answer for no more than COPILOT_ANSWER_MS when the wall clock is set back an hour, or across a suspend, which only the wall clock counts", async () => {
+		for (let how of ["set back", "suspend"] as const) {
+			let wall = NOW;
+			let steady = 0;
+			let asked = 0;
+			let refuses = heldCopilotRefusals(
+				async () => {
+					asked++;
+					return undefined;
+				},
+				() => wall,
+				() => steady,
+			);
+			let pass = (ms: number) => {
+				wall += ms;
+				if (how === "set back") steady += ms;
+			};
+			expect(await refuses("ghu_bo")).toBe(true);
+			if (how === "set back") wall -= 60 * 60_000;
+			pass(COPILOT_ANSWER_MS - 1);
+			expect(await refuses("ghu_bo")).toBe(true);
+			expect([how, asked]).toEqual([how, 1]);
+			pass(1);
+			expect(await refuses("ghu_bo")).toBe(true);
+			expect([how, asked]).toEqual([how, 2]);
+		}
+	});
 });
 
 describe("an account's Copilot model list", () => {
