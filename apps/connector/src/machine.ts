@@ -1031,28 +1031,9 @@ export async function serverGitRelay(
 	let lastError: unknown;
 	for (let attempt = 0; attempt < GIT_RELAY_ATTEMPTS; attempt++) {
 		signal.throwIfAborted();
+		let response: Awaited<ReturnType<typeof imageRequest>>;
 		try {
-			let response = await imageRequest(url, "version", signal);
-			if (response.ok) {
-				if (!response.value) {
-					throw new Error(
-						`Can't check git relay support at ${url}: invalid server version reply.`,
-					);
-				}
-				let flag = response.value.gitRelay;
-				if (flag !== undefined && typeof flag !== "boolean") {
-					throw new Error(
-						`Can't check git relay support at ${url}: invalid gitRelay value in version reply.`,
-					);
-				}
-				return flag === true;
-			}
-			let retryable = response.status === 429 || response.status === 502
-				|| response.status === 503 || response.status === 504;
-			lastError = new Error(
-				`Can't check git relay support at ${url} (HTTP ${response.status}).`,
-			);
-			if (!retryable || attempt === GIT_RELAY_ATTEMPTS - 1) throw lastError;
+			response = await imageRequest(url, "version", signal);
 		} catch (error) {
 			if (signal.aborted) throw error;
 			lastError = error;
@@ -1064,7 +1045,34 @@ export async function serverGitRelay(
 				throw error;
 			}
 			if (attempt === GIT_RELAY_ATTEMPTS - 1) throw error;
+			await waitGitRelayRetry(retryMs * 2 ** attempt, signal);
+			continue;
 		}
+		if (response.ok) {
+			let value = response.value;
+			let protocol = value?.protocol;
+			if (
+				!value || !Array.isArray(protocol) || !protocol.length
+				|| !protocol.every(n => typeof n === "number" && Number.isInteger(n) && n > 0)
+			) {
+				throw new Error(
+					`Can't check git relay support at ${url}: invalid server version reply.`,
+				);
+			}
+			let flag = value.gitRelay;
+			if (flag !== undefined && typeof flag !== "boolean") {
+				throw new Error(
+					`Can't check git relay support at ${url}: invalid gitRelay value in version reply.`,
+				);
+			}
+			return flag === true;
+		}
+		let retryable = response.status === 429 || response.status === 502
+			|| response.status === 503 || response.status === 504;
+		lastError = new Error(
+			`Can't check git relay support at ${url} (HTTP ${response.status}).`,
+		);
+		if (!retryable || attempt === GIT_RELAY_ATTEMPTS - 1) throw lastError;
 		await waitGitRelayRetry(retryMs * 2 ** attempt, signal);
 	}
 	throw lastError;

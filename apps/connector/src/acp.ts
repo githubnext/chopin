@@ -120,11 +120,20 @@ function agentFailure(error: unknown, now: number): unknown {
 export type AgentInfo = { name: string; version?: string; uses?: string[] };
 
 export function agentUses(answer: unknown): string[] {
-	let meta = (answer as { _meta?: unknown } | undefined)?._meta;
-	let rawUses = meta && typeof meta === "object" && !Array.isArray(meta)
-		? (meta as Record<string, unknown>)[CHOPIN_USES_META]
+	let response = answer as {
+		agentInfo?: { name?: unknown; title?: unknown };
+		_meta?: unknown;
+	} | undefined;
+	let meta = response?._meta;
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return [];
+	if (!(CHOPIN_USES_META in meta)) return [];
+	let info = response?.agentInfo;
+	let label = typeof info?.title === "string" && info.title
+		? info.title
+		: typeof info?.name === "string" && info.name
+		? info.name
 		: undefined;
-	return parseHostedUses(rawUses);
+	return parseHostedUses((meta as Record<string, unknown>)[CHOPIN_USES_META], label);
 }
 
 /** The agent's title (as people know it), else its name, its version, and any declared hosted services. */
@@ -357,9 +366,10 @@ export async function checkAgent(
 	if (options.signal?.aborted) abort();
 	try {
 		let initialized = await initialize(agent.connection);
+		let uses = agentUses(initialized);
 		let info = agentInfo(initialized);
 		if (info) options.onInfo?.(info);
-		options.onUses?.(agentUses(initialized));
+		options.onUses?.(uses);
 		return undefined;
 	} catch (error) {
 		return await agent.failure(error);

@@ -5,12 +5,13 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentInfo, checkAgent, parseHostedUses, RELAY_GIT } from "./acp";
+import { agentInfo, agentUses, checkAgent, parseHostedUses, RELAY_GIT } from "./acp";
 import { startAiRelay } from "./ai-relay";
 import { UsageError } from "./args";
 import { checkouts } from "./checkouts";
+import { readConfig } from "./config";
 import { githubEnvironment, memoryGitHubToken } from "./github-token";
-import { agentBinaryFingerprint, COMMANDS, parsePlannerUses } from "./main";
+import { agentBinaryFingerprint, COMMANDS, createAgentUsesTracker, parsePlannerUses } from "./main";
 import { serverGitRelay } from "./machine";
 import { createOutput } from "./output";
 import { dispatchedPlanners } from "./planner";
@@ -223,16 +224,32 @@ function fakeChopin(options: {
 	return { url: `http://127.0.0.1:${server.port}`, tokenRequests };
 }
 
-test("agentInfo and checkAgent extract _meta['chopin/uses'] and ignore malformed values", async () => {
+test("agentInfo, agentUses and checkAgent extract _meta['chopin/uses'], tolerate odd _meta without it, and refuse malformed chopin/uses", async () => {
 	expect(agentInfo({
 		agentInfo: { name: "Atomic", version: "0.11.0" },
 		_meta: { "chopin/uses": ["relay-git", "unknown-future"] },
 	})).toEqual({ name: "Atomic", version: "0.11.0", uses: ["relay-git"] });
-	expect(agentInfo({
-		agentInfo: { name: "Atomic" },
-		_meta: { "chopin/uses": [123, null, "../bad"] },
-	})).toEqual({ name: "Atomic" });
-	expect(parseHostedUses("relay-git")).toEqual([]);
+	// Absent, null, non-object _meta, or _meta without chopin/uses stays undeclared (third-party safe).
+	for (
+		let benign of [
+			{ agentInfo: { name: "Plain" } },
+			{ agentInfo: { name: "Plain" }, _meta: null },
+			{ agentInfo: { name: "Plain" }, _meta: "odd" },
+			{ agentInfo: { name: "Plain" }, _meta: [] },
+			{ agentInfo: { name: "Plain" }, _meta: { vendor: 1 } },
+		]
+	) {
+		expect(agentUses(benign)).toEqual([]);
+		expect(agentInfo(benign)).toEqual({ name: "Plain" });
+	}
+	// Explicitly present but malformed chopin/uses throws naming the agent and expected shape.
+	for (let bad of ["relay-git", null, 42, {}, [123], [null], [""], ["relay-git", 7]]) {
+		expect(() => parseHostedUses(bad, "Atomic")).toThrow(
+			'Atomic returned an invalid _meta["chopin/uses"] value: expected an array of strings such as ["relay-git"].',
+		);
+		expect(() => agentUses({ agentInfo: { name: "Atomic" }, _meta: { "chopin/uses": bad } }))
+			.toThrow('Atomic returned an invalid _meta["chopin/uses"] value');
+	}
 
 	let dir = await scratch("chopin-p4-acp-");
 	let script = join(dir, "declaring-acp.ts");
@@ -257,6 +274,38 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 	});
 	expect(failed).toBeUndefined();
 	expect(heard).toEqual({ name: "Declaring", version: "1.0.0", uses: ["relay-git"] });
+
+	// Real ACP agent returning an explicitly malformed chopin/uses fails checkAgent closed.
+	let badScript = join(dir, "malformed-acp.ts");
+	await writeFile(
+		badScript,
+		`import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { Readable, Writable } from "node:stream";
+let app = new AgentApp().onRequest("initialize", async () => ({
+	protocolVersion: PROTOCOL_VERSION,
+	agentInfo: { name: "BrokenAgent", version: "1.0.0" },
+	_meta: { "chopin/uses": "relay-git" },
+}));
+app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as unknown as ReadableStream<Uint8Array>));
+`,
+	);
+	let badHeard = false;
+	let badUses = false;
+	let badFailed = await checkAgent([process.execPath, badScript], {
+		cwd: dir,
+		env: process.env,
+		sandbox: HOST_SANDBOX,
+		onInfo: () => {
+			badHeard = true;
+		},
+		onUses: () => {
+			badUses = true;
+		},
+	});
+	expect(badFailed).toBeDefined();
+	expect(badFailed!.how).toContain('BrokenAgent returned an invalid _meta["chopin/uses"] value');
+	expect(badHeard).toBe(false);
+	expect(badUses).toBe(false);
 });
 
 test("parsePlannerUses and CLI checks validate --planner-uses and require --planner-command", () => {
@@ -910,11 +959,16 @@ test("transient /api/connector/version failures retry and fail closed for declar
 	expect(errors.some(line => line.includes("Can't check git relay support"))).toBe(true);
 	expect(tokenAsks).toBe(0);
 
-	// 3. Malformed / unreadable /api/connector/version payloads throw (never silently become false).
+	// 3. Malformed, unreadable, or non-version HTTP 200 /api/connector/version payloads throw
+	//    (never silently treated as a confirmed older server).
 	for (
 		let badBody of [
 			"not-json",
 			"[]",
+			"{}",
+			JSON.stringify({ ok: true }),
+			JSON.stringify({ protocol: [] }),
+			JSON.stringify({ protocol: ["10"] }),
 			JSON.stringify({ protocol: [10], gitRelay: "yes" }),
 		]
 	) {
@@ -933,6 +987,131 @@ test("transient /api/connector/version failures retry and fail closed for declar
 			serverGitRelay(`http://127.0.0.1:${malformed.port}`, AbortSignal.timeout(5_000), 5),
 		).rejects.toThrow("Can't check git relay support");
 	}
+
+	// 3b. Non-declaring runs and Planners ignore broken /api/connector/version and keep legacy behavior.
+	let nonDeclGit = await scratch("chopin-p4-nd-broken-ver-git-");
+	let { commit: ndCommit } = await seedBareRepo(nonDeclGit, "org/repo.git");
+	let ndLocalRepo = await scratch("chopin-p4-nd-broken-ver-local-");
+	runGit(ndLocalRepo, ["clone", "-q", join(nonDeclGit, "org/repo.git"), "."]);
+	let versionHits = 0;
+	let brokenVersionOkToken = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path === "/api/connector/version") {
+				versionHits++;
+				return Response.json({});
+			}
+			if (path === "/api/connector/github-token") {
+				return Response.json({
+					token: FULL_TOKEN,
+					expiresAt: Date.now() + 3_600_000,
+					kind: "installation",
+					identity: BOT,
+					starter: STARTER,
+				});
+			}
+			if (path === "/api/connector/planner") {
+				let body = await request.json() as { document: string };
+				return Response.json({
+					token: `chopin_p_${"P".repeat(36)}`,
+					expiresAt: Date.now() + 900_000,
+					document: { id: body.document, repository: "org/repo" },
+					ai: "chopin",
+					guest: true,
+				});
+			}
+			if (path === "/api/connector/mcp-token") {
+				return Response.json({
+					token: `chopin_mcp_${"C".repeat(43)}`,
+					expiresAt: Date.now() + 900_000,
+				});
+			}
+			return new Response(null, { status: 404 });
+		},
+	});
+	stops.push(() => brokenVersionOkToken.stop(true));
+	let ndBrokenUrl = `http://127.0.0.1:${brokenVersionOkToken.port}`;
+	let ndState = await scratch("chopin-p4-nd-broken-state-");
+	let ndRan = join(ndState, "nd-ran.txt");
+	let ndAgent = join(ndState, "nd-agent.ts");
+	await writeFile(
+		ndAgent,
+		`import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { writeFileSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+new AgentApp()
+	.onRequest("initialize", async () => ({ protocolVersion: PROTOCOL_VERSION, agentInfo: { name: "Plain" } }))
+	.onRequest("session/new", async () => ({ sessionId: "s1" }))
+	.onRequest("session/prompt", async () => {
+		writeFileSync(${JSON.stringify(ndRan)}, "ok");
+		return { stopReason: "end_turn" as const };
+	})
+	.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as unknown as ReadableStream<Uint8Array>));
+`,
+	);
+	await runWork(
+		{ call: async () => ({}) } as unknown as Parameters<typeof runWork>[0],
+		"implementation",
+		{
+			documentId: "doc-nd-bv",
+			build: {
+				id: "build-nd-bv",
+				repositoryId: "R_1",
+				checkout: { repository: "org/repo", commit: ndCommit },
+			},
+			title: "Non-declaring broken version",
+			runToken: "r-nd-bv",
+			modelChoice: {},
+		},
+		{
+			sandbox: HOST_SANDBOX,
+			checkouts: localCheckouts({ "org/repo": ndLocalRepo }),
+			directory: ndState,
+			command: [process.execPath, ndAgent],
+			url: ndBrokenUrl,
+			machine: MACHINE,
+			uses: [],
+			revokeGitHub: async () => {},
+			signal: new AbortController().signal,
+			heartbeatMs: 60_000,
+			ai: RUN_AI,
+		},
+	);
+	expect(await readFile(ndRan, "utf8")).toBe("ok");
+	let ndPlannerRan = join(ndState, "nd-planner-ran.txt");
+	let ndStop = new AbortController();
+	let ndPlanners = dispatchedPlanners({
+		url: ndBrokenUrl,
+		machine: MACHINE,
+		command: [
+			process.execPath,
+			"-e",
+			`require("node:fs").writeFileSync(${
+				JSON.stringify(ndPlannerRan)
+			}, process.env.CHOPIN_GITHUB_TOKEN ?? "")`,
+		],
+		checkouts: localCheckouts({ "org/repo": ndLocalRepo }),
+		directory: ndState,
+		output: createOutput({ write: () => {} }),
+		signal: ndStop.signal,
+		sandbox: HOST_SANDBOX,
+	});
+	ndPlanners.assign([{ id: "doc-nd-p", url: `${ndBrokenUrl}/documents/doc-nd-p` }]);
+	let ndDeadline = Date.now() + 10_000;
+	while (Date.now() < ndDeadline) {
+		try {
+			await readFile(ndPlannerRan, "utf8");
+			break;
+		} catch {
+			await Bun.sleep(20);
+		}
+	}
+	ndStop.abort();
+	await ndPlanners.stop();
+	expect(await readFile(ndPlannerRan, "utf8")).toBe(FULL_TOKEN);
+	expect(versionHits).toBe(0);
 
 	// 4. A failed run declaration probe fails closed without minting any GitHub token.
 	let probeFailState = await scratch("chopin-p4-probe-fail-");
@@ -1215,3 +1394,62 @@ process.exit(0);
 		expect(JSON.stringify(scanned)).not.toContain(FULL_TOKEN);
 	},
 );
+
+test("createAgentUsesTracker discards an in-flight probe when the binary changes mid-initialization and re-probes", async () => {
+	let dir = await scratch("chopin-p4-midprobe-");
+	let currentFp = "bin:/agent:100:1";
+	let probe1Started = Promise.withResolvers<void>();
+	let probe1Release = Promise.withResolvers<void>();
+	let probesRun = 0;
+
+	let tracker = createAgentUsesTracker({
+		command: ["/agent"],
+		env: {},
+		directory: dir,
+		program: "/agent",
+		sandbox: HOST_SANDBOX,
+		url: "http://127.0.0.1:1",
+		getToken: () => undefined,
+		fingerprint: () => currentFp,
+		report: async () => {},
+		probe: async (_cmd, opts) => {
+			let which = ++probesRun;
+			if (which === 1) {
+				probe1Started.resolve();
+				await probe1Release.promise;
+				// Old non-declaring binary finishes AFTER binary on disk was upgraded to fp2.
+				opts.onInfo?.({ name: "OldAgent", version: "1.0.0" });
+				opts.onUses?.([]);
+				return undefined;
+			}
+			// Second probe sees the new declaring binary.
+			opts.onInfo?.({ name: "NewAgent", version: "2.0.0", uses: [RELAY_GIT] });
+			opts.onUses?.([RELAY_GIT]);
+			return undefined;
+		},
+	});
+
+	let resolvePromise = tracker.resolveUses(new AbortController().signal);
+	await probe1Started.promise;
+	// Swap binary while probe 1 is still inside ACP initialize.
+	currentFp = "bin:/agent:200:2";
+	probe1Release.resolve();
+
+	let resolved = await resolvePromise;
+	expect(resolved).toEqual([RELAY_GIT]);
+	expect(probesRun).toBe(2);
+	// Wait briefly for background rememberAgent config write to flush, then verify config.json
+	// cached the new binary's declaration, never the stale probe's empty list under fp2.
+	let deadline = Date.now() + 2_000;
+	let cached = (await readConfig(dir)).agents?.["/agent"];
+	while (cached?.binary !== "bin:/agent:200:2" && Date.now() < deadline) {
+		await Bun.sleep(20);
+		cached = (await readConfig(dir)).agents?.["/agent"];
+	}
+	expect(cached).toEqual({
+		name: "NewAgent",
+		version: "2.0.0",
+		uses: [RELAY_GIT],
+		binary: "bin:/agent:200:2",
+	});
+});
