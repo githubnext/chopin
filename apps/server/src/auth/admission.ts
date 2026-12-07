@@ -13,6 +13,7 @@ type CachedDecision = {
 	decision: Promise<Decision>;
 };
 
+/** How long a decision is relied on, on this process's monotonic clock, before it is asked again. */
 const CACHE_MS = 30_000;
 
 function tokenKey(token: string): string {
@@ -31,19 +32,24 @@ export class AdmissionDenied extends Error {
 export class Admission {
 	readonly #config: AuthConfig;
 	readonly #github: GitHub;
-	readonly #clock: () => number;
+	readonly #monotonic: () => number;
 	readonly #teams: AllowedTeams | undefined;
 	readonly #cache = new Map<string, CachedDecision>();
 
+	/**
+	 * `monotonic` is this process's monotonic clock, in milliseconds, so a step of the wall clock
+	 * neither keeps a decision longer than `CACHE_MS` nor drops it early; `performance.now()` unless
+	 * a test gives another.
+	 */
 	constructor(
 		config: AuthConfig,
 		github: GitHub,
-		clock: () => number = Date.now,
+		monotonic: () => number = () => performance.now(),
 		teams?: AllowedTeams,
 	) {
 		this.#config = config;
 		this.#github = github;
-		this.#clock = clock;
+		this.#monotonic = monotonic;
 		this.#teams = teams;
 	}
 
@@ -71,7 +77,7 @@ export class Admission {
 	}
 
 	async #decision(token: string): Promise<Decision> {
-		let now = this.#clock();
+		let now = this.#monotonic();
 		for (let [key, value] of this.#cache) {
 			if (value.expiresAt <= now) this.#cache.delete(key);
 		}

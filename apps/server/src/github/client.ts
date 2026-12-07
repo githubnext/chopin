@@ -245,10 +245,15 @@ type Endpoints = {
 type Options = {
 	fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	endpoints?: Partial<Endpoints>;
-	clock?: () => number;
+	/**
+	 * This process's monotonic clock, in milliseconds, for how long a token's installations and
+	 * repositories are relied on (`ACCESS_CACHE_MS`); `performance.now()` unless a test gives another.
+	 */
+	monotonic?: () => number;
 };
 
 type CachedAccess = {
+	/** When it is asked again, on the monotonic clock. */
 	expiresAt: number;
 	installations: Promise<GitHubInstallation[]>;
 	repositories: Map<string, RepositoryListing>;
@@ -269,6 +274,10 @@ const DEFAULTS: Endpoints = {
 };
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * How long a token's installations and repositories are relied on, on this process's monotonic
+ * clock, so a step of the wall clock neither keeps a revoked access longer nor drops it early.
+ */
 const ACCESS_CACHE_MS = 30_000;
 const MAX_LIST_PAGES = 100;
 
@@ -557,13 +566,13 @@ function nextPage(link: string | null, api: string, path: string): number | unde
 export class GitHubClient implements GitHub, GitHubReferenceSource {
 	readonly #fetch: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 	readonly #endpoints: Endpoints;
-	readonly #clock: () => number;
+	readonly #monotonic: () => number;
 	readonly #access = new Map<string, CachedAccess>();
 
 	constructor(options: Options = {}) {
 		this.#fetch = options.fetch ?? fetch;
 		this.#endpoints = { ...DEFAULTS, ...options.endpoints };
-		this.#clock = options.clock ?? Date.now;
+		this.#monotonic = options.monotonic ?? (() => performance.now());
 	}
 
 	authorize(input: {
@@ -950,7 +959,7 @@ export class GitHubClient implements GitHub, GitHubReferenceSource {
 		name: string,
 	): Promise<InstalledRepository | undefined> {
 		let fullName = `${owner}/${name}`.toLowerCase();
-		let now = this.#clock();
+		let now = this.#monotonic();
 		for (let [key, entry] of this.#access) {
 			if (entry.expiresAt <= now) this.#access.delete(key);
 		}
