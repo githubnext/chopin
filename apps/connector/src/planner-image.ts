@@ -40,6 +40,7 @@ type Ledger = {
 	base: string;
 	attached: number;
 	generation: number;
+	rollbackHead?: number;
 	turn?: string;
 };
 
@@ -64,6 +65,8 @@ function readLedger(path: string): Ledger | undefined {
 		!value || typeof value.document !== "string" || typeof value.chain !== "string"
 		|| typeof value.base !== "string" || !optionalGeneration(value.attached)
 		|| !optionalGeneration(value.generation) || value.generation < value.attached
+		|| (value.rollbackHead !== undefined
+			&& (!optionalGeneration(value.rollbackHead) || value.rollbackHead >= value.generation))
 	) throw new PlannerSnapshotBlocked("snapshot-refused", REFUSAL);
 	return {
 		document: value.document,
@@ -71,6 +74,7 @@ function readLedger(path: string): Ledger | undefined {
 		base: value.base,
 		attached: value.attached,
 		generation: value.generation,
+		...(typeof value.rollbackHead === "number" ? { rollbackHead: value.rollbackHead } : {}),
 		...(typeof value.turn === "string" ? { turn: value.turn } : {}),
 	};
 }
@@ -272,16 +276,49 @@ export class PlannerImage {
 		}
 		if (state.attached) {
 			this.#match(grant, state, prior);
-			// A restore this image published, which Chopin hasn't heard of yet: told again before anything
-			// starts, as a stop or a refusal may have come between the publish and its report.
 			let ledger = this.#ledger!;
-			if (grant.rollback && ledger.generation > grant.rollback.head) {
-				await alias.restored(ledger.generation, grant.generation, signal);
-				return this.#wake ??= {
-					restored: "generation",
+			if (grant.rollback) {
+				// A restore this image published, which Chopin hasn't heard of yet: told again before
+				// anything starts, as a stop or a refusal may have come between the publish and its report.
+				if (
+					ledger.attached === grant.generation && ledger.rollbackHead === grant.rollback.head
+					&& ledger.generation > grant.rollback.head
+				) {
+					await alias.restored(ledger.generation, grant.generation, signal);
+					this.#kept({
+						document: ledger.document,
+						chain: ledger.chain,
+						base: ledger.base,
+						attached: ledger.attached,
+						generation: ledger.generation,
+						...(grant.turn ? { turn: grant.turn } : {}),
+					});
+					return this.#wake ??= {
+						restored: "generation",
+						generation: ledger.generation,
+						...(grant.turn ? { turn: grant.turn } : {}),
+					};
+				}
+				throw new PlannerSnapshotBlocked(
+					"snapshot-conflict",
+					`Couldn't reconcile the held image for document ${this.document}, chain ${grant.chain}: Chopin asked to restore saved point ${grant.generation} over head ${grant.rollback.head}, this machine confirmed ${ledger.generation}. The image stays attached.`,
+				);
+			}
+			if (ledger.rollbackHead !== undefined) {
+				if (grant.generation !== ledger.generation) {
+					throw new PlannerSnapshotBlocked(
+						"snapshot-conflict",
+						`Couldn't reconcile the held image for document ${this.document}, chain ${grant.chain}: Chopin recorded generation ${grant.generation}, this machine holds an unconfirmed restore at ${ledger.generation}. The image stays attached.`,
+					);
+				}
+				this.#kept({
+					document: ledger.document,
+					chain: ledger.chain,
+					base: ledger.base,
+					attached: ledger.attached,
 					generation: ledger.generation,
 					...(grant.turn ? { turn: grant.turn } : {}),
-				};
+				});
 			}
 			return this.#wake ??= grant.generation === 0 ? { restored: "base" } : {
 				restored: "generation",
@@ -328,6 +365,7 @@ export class PlannerImage {
 				let next = await refresh();
 				if (
 					next.chain !== grant.chain || next.generation !== grant.generation
+					|| next.rollback?.head !== grant.rollback?.head
 					|| next.base.id !== grant.base.id
 					|| next.base.contentId !== grant.base.contentId
 					|| next.base.rawSha256 !== grant.base.rawSha256
@@ -388,12 +426,13 @@ export class PlannerImage {
 				) throw problem(mounted.value);
 				// What the image holds is kept before Chopin is told, so a stop or a refusal in between leaves
 				// a held image the next wake knows, which tells Chopin again.
-				let held = {
+				let held: Ledger = {
 					document: this.document,
 					chain: grant.chain,
 					base: grant.base.id,
 					attached: grant.generation,
 					generation: published,
+					rollbackHead: rollback.head,
 					...(grant.turn ? { turn: grant.turn } : {}),
 				};
 				this.#match(grant, await this.#status(signal), held);
@@ -534,7 +573,14 @@ export class PlannerImage {
 			) {
 				return { saved: false, reason: "save-failed" };
 			}
-			this.#kept({ ...ledger, generation, turn: input.turn });
+			this.#kept({
+				document: ledger.document,
+				chain: ledger.chain,
+				base: ledger.base,
+				attached: ledger.attached,
+				generation,
+				turn: input.turn,
+			});
 			return { saved: true, generation, snapshot: snapshotId, attestation };
 		} finally {
 			for (let file of [env.credentialFile, env.baseCredentialFile, secrets]) {
