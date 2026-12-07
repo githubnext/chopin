@@ -159,6 +159,21 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 	let lent: Promise<void> | undefined;
 	/** Each launch's credential pipes, by name, until the launch is forgotten. */
 	let credentials = new Map<string, Map<string, CredentialPipe>>();
+	/** The account each launch's credential pipes were made for, its only reader. */
+	let credentialAccount = new Map<string, string>();
+	/**
+	 * Refuses `id`'s credentials to `session`'s account where they were made for another: a start that
+	 * failed let its first account go, and the pipes' security names it alone.
+	 */
+	let sameAccount = (id: string, session: Session) => {
+		let made = credentialAccount.get(id);
+		if (made !== undefined && made !== session.agentUserSid) {
+			throw new Refused(
+				"ended",
+				`Launch ${id}'s credentials were made for an account its failed start let go; forget it and launch it anew.`,
+			);
+		}
+	};
 	let pipes = options.pipes;
 	/** Whether the session helper ends a launch when this launcher exits, as it said at the start. */
 	let watching = false;
@@ -265,6 +280,7 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 				let launch = await ready(request.launch);
 				launch.prepared = false;
 				let { session } = launch;
+				sameAccount(request.launch, session);
 				try {
 					let agentUserName = session.agentUserName;
 					await sessions.start(session);
@@ -345,6 +361,7 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 						);
 					}
 					let launch = await ready(id);
+					sameAccount(id, launch.session);
 					if (!launch.prepared && (!launch.watched || launch.sessionId === undefined)) {
 						throw new Refused(
 							"not-watched",
@@ -385,6 +402,7 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 					}
 					// Kept for the launch before anything else is awaited, so its forget always finds it.
 					mine.set(name, pipe);
+					credentialAccount.set(id, launch.session.agentUserSid);
 					// Started already: its readers are its session's from now on.
 					if (launch.sessionId !== undefined) await pipe.session(launch.sessionId);
 					return pipe.path;
@@ -400,6 +418,7 @@ export function windowsPlatform(options: WindowsPlatformOptions): LaunchPlatform
 				inTurn(id, async () => {
 					await Promise.all([...credentials.get(id)?.values() ?? []].map(pipe => pipe.close()));
 					credentials.delete(id);
+					credentialAccount.delete(id);
 				}),
 		},
 	};
