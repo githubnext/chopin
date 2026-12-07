@@ -122,6 +122,8 @@ describe.skipIf(process.platform === "win32")("the launcher's lanes to the bridg
 				2,
 			);
 		expect(said.some(line => line.includes("trying again in 40 ms"))).toBe(true);
+		// The lane's preamble is read first, so the line that follows is the reply.
+		await until(() => lanes[0]!.heard() === LANE_PREAMBLE);
 		let reply = line(lanes[0]!.socket);
 		lanes[0]!.socket.write(`${JSON.stringify({ id: 1, op: "hello", version: 1 })}\n`);
 		expect(JSON.parse(await reply)).toMatchObject({ id: 1, ok: true });
