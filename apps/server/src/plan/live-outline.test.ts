@@ -183,6 +183,24 @@ describe("the live document's outline", () => {
 		},
 		60_000,
 	);
+
+	it("counts a carriage return a code block keeps as the line ending parsing reads it as", async () => {
+		let { plan, type, close } = await typing(
+			"# Title\n\nPlain words.\n\n```\none\rtwo\r\nthree\n```\n\nMore plain words.\n\n## Section\n",
+		);
+		try {
+			expect(Service.source(plan)).toContain("one\rtwo\r\nthree");
+			await type(0, "typed");
+			let parsed = dialectParse.parse(Service.source(plan)).children.map(node => ({
+				start: node.position!.start.line,
+				end: node.position!.end.line,
+			}));
+			let live = Room.blockLines(plan.document).map(({ start, end }) => ({ start, end }));
+			expect(live).toEqual(parsed);
+		} finally {
+			await close();
+		}
+	});
 });
 
 describe("the Planner's heading job", () => {
