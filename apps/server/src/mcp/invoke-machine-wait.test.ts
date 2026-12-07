@@ -196,3 +196,23 @@ test("a browser signing out of the very login the call was sent from ends its ca
 	expect(auth.sessions.held(login.id)).toBe(true);
 	expect(await stands(user.id, row!.sessionId, row!.caller!)).toBe(false);
 });
+
+test("a client disconnected while its caller's sign-in is read again, with the browser still signed in, ends that caller", async () => {
+	let { auth, endGrant, invoke, root, storage, user } = await served();
+	expect(await invoke({ id: root.channel.id, instruction: INSTRUCTION }))
+		.toMatchObject({ kind: "invoked", waiting: true });
+	let [row] = await storage.chatQueue.list(root.channel.id);
+	let stands = keptCallerStands(auth);
+	expect(await stands(user.id, row!.sessionId, row!.caller!)).toBe(true);
+	// The person disconnects the MCP client as its login is read from storage once more: the grant
+	// ends, the browser stays signed in.
+	let read = storage.sessions.get.bind(storage.sessions);
+	let reads = 0;
+	storage.sessions.get = async (...args) => {
+		if (++reads === 2) endGrant();
+		return await read(...args);
+	};
+	expect(await stands(user.id, row!.sessionId, row!.caller!)).toBe(false);
+	expect(reads).toBe(2);
+	expect(auth.sessions.browsing(row!.sessionId!)).toBe(true);
+});

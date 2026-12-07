@@ -118,38 +118,44 @@ export function keptCallerStands(
 	auth: Pick<HostedAuth, "sessions" | "oauth" | "storage" | "clock">,
 ) {
 	/**
-	 * Whether that very login's browser still reaches it: ended where storage has it deleted, expired,
-	 * another person's or signed out of; signed in where it is open here and its browser still
-	 * reaches it (`Sessions.browsing`), read last; ended where it is open here only for work resting on
-	 * it, or signing out; and not to be told where storage keeps it signed in but this process hasn't
-	 * opened it.
+	 * Whether that very login is signed in as storage keeps it: ended where storage has it deleted,
+	 * expired, another person's or signed out of by its browser.
 	 */
-	let login = async (userId: string, sessionId: string | undefined) => {
-		if (sessionId === undefined) return false;
-		let stored = await auth.storage.sessions.get(sessionId, auth.clock());
-		if (!stored || stored.userId !== userId || stored.signedOutAt) return false;
-		if (auth.sessions.browsing(sessionId)) return true;
-		return auth.sessions.isLive(sessionId) ? false : undefined;
+	let stored = async (userId: string, sessionId: string) => {
+		let found = await auth.storage.sessions.get(sessionId, auth.clock());
+		return !!found && found.userId === userId && !found.signedOutAt;
 	};
+	/**
+	 * Whether that very login's browser still reaches it here, read with nothing awaited: signed in
+	 * where it is open here and its browser reaches it (`Sessions.browsing`); ended where it is open
+	 * here only for work resting on it, or signing out; and not to be told where this process hasn't
+	 * opened it, as storage still keeps it signed in.
+	 */
+	let browsing = (sessionId: string) =>
+		auth.sessions.browsing(sessionId) ? true : auth.sessions.isLive(sessionId) ? false : undefined;
 	return async (
 		userId: string,
 		sessionId: string | undefined,
 		caller: KeptCaller,
 	): Promise<boolean | undefined> => {
-		let open = await login(userId, sessionId);
-		if (open !== true) return open;
-		if ((await auth.sessions.resolve(sessionId!))?.user.id !== userId) {
-			return await login(userId, sessionId) === false ? false : undefined;
+		if (sessionId === undefined || !await stored(userId, sessionId)) return false;
+		if (browsing(sessionId) !== true) return browsing(sessionId);
+		if ((await auth.sessions.resolve(sessionId))?.user.id !== userId) {
+			return await stored(userId, sessionId) ? undefined : false;
 		}
+		// Its person's sign-outs everywhere since the call began, and that login as storage keeps it,
+		// once more ...
+		if (await signedOutSince(auth.storage, userId, new Date(caller.asked), caller.generation)) {
+			return false;
+		}
+		if (!await stored(userId, sessionId)) return false;
+		// ... then the grant, the last thing awaited, as a client disconnected meanwhile ends it alone ...
 		let oauth = auth.oauth;
 		if (!oauth || (await oauth.current(caller.grant, oauth.resource))?.user.id !== userId) {
 			return false;
 		}
-		if (await signedOutSince(auth.storage, userId, new Date(caller.asked), caller.generation)) {
-			return false;
-		}
-		// Its browser may have signed out while the rest was read.
-		return await login(userId, sessionId);
+		// ... and, with nothing awaited after, whether that login's browser still reaches it here.
+		return browsing(sessionId);
 	};
 }
 
