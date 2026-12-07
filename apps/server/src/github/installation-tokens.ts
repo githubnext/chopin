@@ -14,12 +14,19 @@ export type InstallationTokenRequest = {
 	/** The repository's GitHub node ID, opaque and compared exactly; it must be the launch's own. */
 	repositoryId: string;
 	permissions: InstallationPermissions;
+	/**
+	 * When true on a write request, adds `workflows: "write"` if the installation grants it and the
+	 * signer allows workflow edits for the repository.
+	 */
+	allowWorkflows?: boolean;
 };
 
 export type InstallationToken = {
 	token: string;
 	/** When GitHub expires it, in epoch milliseconds. */
 	expiresAt: number;
+	/** True when the minted token carries `workflows: "write"`. */
+	workflowEdits?: boolean;
 };
 
 export interface InstallationTokens {
@@ -31,7 +38,17 @@ export type InstallationTokenWire = {
 	token: string;
 	repositoryId: string;
 	permissions: "read" | "write";
+	/** Current GitHub `owner/name` resolved by node ID; when given, workflow edits require this name too. */
+	repositoryFullName?: string;
 };
 
 /** The set a fetch reads with. */
 export const READ_PERMISSIONS: InstallationPermissions = { contents: "read", metadata: "read" };
+/** The set a push writes with when workflow edits are off for the repository. */
+export const WRITE_PERMISSIONS: InstallationPermissions = { contents: "write", metadata: "read" };
+/** The set a push writes with when workflow edits are allowed and granted by the installation. */
+export const WRITE_WORKFLOW_PERMISSIONS: InstallationPermissions = {
+	contents: "write",
+	metadata: "read",
+	workflows: "write",
+};

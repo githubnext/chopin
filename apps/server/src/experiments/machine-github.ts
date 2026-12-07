@@ -44,6 +44,8 @@ export type LaunchRun = {
 	documentId?: string;
 	/** How many times it started under its ID: an investigation's, which starts again when retried. */
 	attempt?: number;
+	/** The base branch Chopin recorded when the launch started (no `refs/` prefix). */
+	baseBranch?: string;
 };
 
 /** A GitHub account as a commit and a pull request name it. */

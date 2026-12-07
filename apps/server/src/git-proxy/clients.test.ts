@@ -3,6 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { RemoteGitAccess } from "./access";
 import { ProxyInstallationTokens, RENEW_BEFORE_MS, SignerRefusal } from "./installation-tokens";
 import { InternalClient } from "./internal";
+import { RemoteDocumentRefs } from "./refs-client";
 
 const SECRET = "x".repeat(32);
 let servers: ReturnType<typeof Bun.serve>[] = [];
@@ -126,4 +127,154 @@ test("a signer's refusal reaches the client in its words, and isn't kept", async
 	expect((error as SignerRefusal).message).toBe("mona can't push.");
 	refuse = false;
 	expect((await ask()).token).toBe("ghs_ok");
+});
+
+test("access parses readOnly, baseBranch and workflowEdits and rejects malformed branch names", async () => {
+	let { client } = main((_path, body) => {
+		let tok = (body as { token: string }).token;
+		if (tok === "good") {
+			return Response.json({
+				...CONTEXT,
+				readOnly: true,
+				baseBranch: "release/1.2",
+				workflowEdits: true,
+			});
+		}
+		return Response.json({ ...CONTEXT, baseBranch: "refs/heads/main" });
+	});
+	let access = new RemoteGitAccess(client);
+	expect(await access.check("good")).toEqual({
+		ok: true,
+		context: {
+			...CONTEXT,
+			readOnly: true,
+			baseBranch: "release/1.2",
+			workflowEdits: true,
+		} as never,
+	});
+	await expect(access.check("bad")).rejects.toThrow();
+});
+
+test("write installation tokens separate cache entries by workflowEdits and repositoryFullName", async () => {
+	let now = 1_000_000;
+	let count = 0;
+	let { client, seen } = main((_path, body) => {
+		count++;
+		let wire = body as { permissions: string; repositoryFullName?: string };
+		return Response.json({
+			token: `ghs_${count}`,
+			expiresAt: now + 60 * 60_000,
+			...(wire.permissions === "write" && wire.repositoryFullName === "octo-org/listed"
+				? { workflowEdits: true }
+				: {}),
+		});
+	});
+	let tokens = new ProxyInstallationTokens(client, () => now);
+	let a = await tokens.get({
+		gitToken: "g",
+		repositoryId: "R_1",
+		userId: "U_1",
+		permissions: "write",
+		workflowEdits: false,
+		repositoryFullName: "octo-org/score",
+	});
+	let b = await tokens.get({
+		gitToken: "g",
+		repositoryId: "R_1",
+		userId: "U_1",
+		permissions: "write",
+		workflowEdits: true,
+		repositoryFullName: "octo-org/listed",
+	});
+	expect(a).toEqual({ token: "ghs_1", expiresAt: now + 60 * 60_000 });
+	expect(b).toEqual({ token: "ghs_2", expiresAt: now + 60 * 60_000, workflowEdits: true });
+	expect(seen[1]!.body).toEqual({
+		token: "g",
+		repositoryId: "R_1",
+		permissions: "write",
+		repositoryFullName: "octo-org/listed",
+	});
+});
+
+test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints and validates answers", async () => {
+	let sha1 = "a".repeat(40);
+	let { client, seen } = main(path => {
+		if (path === "/api/internal/git/refs/owner") {
+			return Response.json({ owner: { documentId: "D_1", sha: sha1, epoch: 2 } });
+		}
+		if (path === "/api/internal/git/refs/in-pr-branches") {
+			return Response.json({ inPullRequestBranches: true });
+		}
+		if (path === "/api/internal/git/refs/take") return Response.json({ taken: true });
+		if (path === "/api/internal/git/refs/renew") return Response.json({ renewed: true });
+		if (path === "/api/internal/git/refs/created") {
+			return Response.json({ owner: { documentId: "D_1", sha: sha1, epoch: 3 } });
+		}
+		if (path === "/api/internal/git/refs/updated") return Response.json({ updated: true });
+		if (path === "/api/internal/git/staging/sweep") {
+			return Response.json({ swept: 2, skipped: 1, failed: 0 });
+		}
+		return Response.json({ ok: true });
+	});
+	let refs = new RemoteDocumentRefs(client);
+	expect(await refs.owner({ repositoryId: "R_1", ref: "refs/heads/a" })).toEqual({
+		documentId: "D_1",
+		sha: sha1,
+		epoch: 2,
+	});
+	expect(
+		await refs.inPullRequestBranches({
+			repositoryId: "R_1",
+			ref: "refs/heads/a",
+			documentId: "D_1",
+		}),
+	).toBe(true);
+	expect(
+		await refs.take({
+			repositoryId: "R_1",
+			ref: "refs/heads/a",
+			holder: "h1",
+			documentId: "D_1",
+			operation: "create",
+			holdMs: 60_000,
+		}),
+	).toBe(true);
+	expect(
+		await refs.renew({
+			repositoryId: "R_1",
+			ref: "refs/heads/a",
+			holder: "h1",
+			documentId: "D_1",
+			operation: "create",
+			holdMs: 60_000,
+		}),
+	).toBe(true);
+	expect(
+		await refs.created({ repositoryId: "R_1", ref: "refs/heads/a", holder: "h1", sha: sha1 }),
+	).toEqual({ documentId: "D_1", sha: sha1, epoch: 3 });
+	expect(
+		await refs.updated({
+			repositoryId: "R_1",
+			ref: "refs/heads/a",
+			holder: "h1",
+			old: sha1,
+			sha: sha1,
+		}),
+	).toBe(true);
+	await refs.deleted({ repositoryId: "R_1", ref: "refs/heads/a", holder: "h1", old: sha1 });
+	await refs.unknown({ repositoryId: "R_1", ref: "refs/heads/a", holder: "h1" });
+	await refs.release({ repositoryId: "R_1", ref: "refs/heads/a", holder: "h1" });
+	await refs.recordStaging({
+		repositoryId: "R_1",
+		owner: "octo-org",
+		name: "score",
+		ref: "refs/chopin/staging/h1/0",
+	});
+	await refs.deleteStaging({ repositoryId: "R_1", ref: "refs/chopin/staging/h1/0" });
+	expect(await refs.sweepStaging({ olderThanMs: 600_000 })).toEqual({
+		swept: 2,
+		skipped: 1,
+		failed: 0,
+	});
+	expect(seen.every(req => req.authorization === `Bearer ${SECRET}`)).toBe(true);
 });

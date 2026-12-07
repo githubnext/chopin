@@ -311,6 +311,17 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 			return !!row?.found;
 		});
 	}
+	hasActiveHold(holder: string, now: Date) {
+		return this.run("read whether a holder still holds a branch", async () => {
+			let [row] = await this.sql<{ found: boolean }[]>`
+				SELECT EXISTS (
+					SELECT 1 FROM document_ref_holds
+					WHERE holder = ${holder} AND NOT resolved AND until > ${now}
+				) AS found
+			`;
+			return !!row?.found;
+		});
+	}
 	staging(lease: Lease, staged: GitStagingRef) {
 		return this.run("record a staging ref", () =>
 			this.sql.begin(async sql => {

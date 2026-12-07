@@ -5182,6 +5182,12 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		return writerLease.held;
 	},
 	context: currentDocumentTarget,
+	async documentBaseBranch(id) {
+		let live = Rooms.get(id)?.plan?.creation?.origin?.baseBranch;
+		if (live) return live;
+		let stored = await Service.loadStored(storage, id, new Date());
+		return stored ? (await Service.readStored(stored)).creation?.origin?.baseBranch : undefined;
+	},
 	place: (id, experiment, view, decision, remove) =>
 		withDocumentTransition(id, async () => {
 			await Rooms.get(id)?.closing;

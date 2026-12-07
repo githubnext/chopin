@@ -14,7 +14,7 @@ export const RENEW_BEFORE_MS = 5 * 60_000;
 /** The most tokens kept at once; the oldest goes first. */
 const MAX_KEPT = 1024;
 
-export type ProxyToken = { token: string; expiresAt: number };
+export type ProxyToken = { token: string; expiresAt: number; workflowEdits?: boolean };
 
 /** A refusal the signer gave, with words safe to show the client. */
 export class SignerRefusal extends Error {
@@ -29,6 +29,10 @@ export type ProxyTokenRequest = {
 	repositoryId: string;
 	userId: string;
 	permissions: InstallationTokenWire["permissions"];
+	/** Whether workflow edits are expected for this write request (part of cache key). */
+	workflowEdits?: boolean;
+	/** Current GitHub `owner/name` resolved by node ID; forwarded on writes so renames lose workflow edits. */
+	repositoryFullName?: string;
 };
 
 export class ProxyInstallationTokens {
@@ -43,7 +47,13 @@ export class ProxyInstallationTokens {
 
 	/** A token for `request`'s repository and set, kept or newly minted for this person. */
 	async get(request: ProxyTokenRequest): Promise<ProxyToken> {
-		let key = `${request.userId}\n${request.repositoryId}\n${request.permissions}`;
+		let scope = request.permissions === "write" && request.workflowEdits
+			? "write:workflows"
+			: request.permissions;
+		let nameKey = request.permissions === "write" && request.repositoryFullName
+			? request.repositoryFullName.toLowerCase()
+			: "";
+		let key = `${request.userId}\n${request.repositoryId}\n${scope}\n${nameKey}`;
 		let kept = this.#kept.get(key);
 		if (kept) {
 			let token = await kept.catch(() => undefined);
@@ -71,15 +81,23 @@ export class ProxyInstallationTokens {
 			token: request.gitToken,
 			repositoryId: request.repositoryId,
 			permissions: request.permissions,
+			...(request.repositoryFullName ? { repositoryFullName: request.repositoryFullName } : {}),
 		};
 		let { status, body } = await this.#client.post("/api/internal/git/installation-token", wire);
 		let answer = (body ?? {}) as Record<string, unknown>;
 		if (status === 200) {
-			let { token, expiresAt } = answer;
+			let { token, expiresAt, workflowEdits } = answer;
 			if (
 				typeof token === "string" && token.length > 0 && token.length <= 512
 				&& typeof expiresAt === "number" && Number.isSafeInteger(expiresAt)
-			) return { token, expiresAt };
+				&& (workflowEdits === undefined || typeof workflowEdits === "boolean")
+			) {
+				return {
+					token,
+					expiresAt,
+					...(workflowEdits ? { workflowEdits: true } : {}),
+				};
+			}
 			throw new Error("the signer answered with no token");
 		}
 		if (status === 401 || status === 403) {
