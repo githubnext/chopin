@@ -1,0 +1,10 @@
+{
+	"version": 1,
+	"generation": 3,
+	"writerId": "writer-87c203f3-fcc4-4f31-8834-2c473652c4b4",
+	"snapshotId": "snap-6051a24d0eff18800c123a80f0bb637c",
+	"manifestKey": "manifests/snap-6051a24d0eff18800c123a80f0bb637c.json",
+	"manifestSha256": "10bda70934fba2ce6372c11b724c452ce7d8aece316a7a442d03efe959df158e",
+	"baseFingerprint": "49f7dfbd7202ee51e8dc42fda47135acdc268530c3fb3946bd6153d2f5fea0de",
+	"updatedAt": "2026-12-07T08:03:44.555Z"
+}

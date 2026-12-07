@@ -1,8 +1,16 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { checkpointFingerprint } from "../experiments/snapshot-checkpoint";
-import { readAcceptedManifest, readAliasPreparation, readCheckpointHead } from "./checkpoint-head";
+import {
+	readAcceptedManifest,
+	readAliasCandidate,
+	readAliasPreparation,
+	readCheckpointHead,
+	readRollbackCandidate,
+	type SnapshotObjectReader,
+} from "./checkpoint-head";
 import capturedHead from "./checkpoint-head.fixture.json";
+import restoredHead from "./restored-head.fixture.json";
 
 let snapshotId = "snap-f354a0a9f2aa429a8f916a8b325ba634";
 let chain = "planner-0";
@@ -247,4 +255,190 @@ test("a ranged answer is read only where it is the whole object, within its cap"
 	) {
 		expect(await read(() => ranged(headBytes, range)), String(range)).toEqual({ kind: "skipped" });
 	}
+});
+
+/**
+ * A chain as Atomic's engine left it after `snapshots host restore --generation 1` over saved point 2
+ * (captured from a real run, Atomic d9194eb79d), in the bytes it wrote: generation 1 a save, with its
+ * helper's attestation and a memory image; generation 3 that save published again as `withoutLineage`
+ * writes it, with `rolledBackFromGeneration: 1` and no attestation or memory image of its own.
+ */
+let restored = {
+	source: await Bun.file(new URL("./restored-source-manifest.fixture.txt", import.meta.url)).text(),
+	manifest: await Bun.file(new URL("./restored-manifest.fixture.txt", import.meta.url)).text(),
+};
+let restoredChain = "planner-0";
+let sha = (text: string) => createHash("sha256").update(text).digest("hex");
+let restoredSource = (() => {
+	let manifest = JSON.parse(restored.source);
+	return {
+		generation: 1,
+		baseId: manifest.baseId,
+		baseContent: {
+			id: manifest.base.baseId,
+			rawSha256: manifest.base.rawSha256,
+			compactSha256: manifest.base.compactSha256,
+		},
+		snapshotId: manifest.snapshotId,
+		manifestSha256: sha(restored.source),
+		attestationFingerprint: checkpointFingerprint(manifest.attestation)!,
+	};
+})();
+
+/** The store's objects for the chain, its head naming `manifest` as generation `generation`. */
+function restoredStore(manifest: string, generation = 3): SnapshotObjectReader {
+	let { snapshotId } = JSON.parse(manifest);
+	let objects = new Map([
+		[`manifests/${restoredSource.snapshotId}.json`, restored.source],
+		[`manifests/${snapshotId}.json`, manifest],
+		[
+			`heads/${restoredChain}.json`,
+			JSON.stringify({
+				...restoredHead,
+				generation,
+				snapshotId,
+				manifestKey: `manifests/${snapshotId}.json`,
+				manifestSha256: sha(manifest),
+			}),
+		],
+	]);
+	return async key => {
+		let value = objects.get(key);
+		return new Response(value ?? null, { status: value === undefined ? 404 : 200 });
+	};
+}
+
+/** The engine's restored generation 3 with `change` made to it. */
+function changed(change: (manifest: Record<string, unknown>) => void) {
+	let manifest = JSON.parse(restored.manifest);
+	change(manifest);
+	return JSON.stringify(manifest);
+}
+
+let restoredMutants = {
+	"carries an attestation": changed(manifest => {
+		manifest.attestation = JSON.parse(restored.source).attestation;
+	}),
+	"holds other files": changed(manifest => {
+		manifest.blobs = (manifest.blobs as string[]).slice(1);
+	}),
+	"was restored from another saved point": changed(manifest => {
+		manifest.rolledBackFromGeneration = 2;
+	}),
+};
+
+test("the captured restore is the engine's bytes, and its source the saved point Chopin recorded", () => {
+	// Reading the head and the manifests as these tests do reads exactly what the engine wrote.
+	expect(sha(restored.manifest)).toBe(restoredHead.manifestSha256);
+	expect(JSON.stringify(JSON.parse(restored.manifest))).toBe(restored.manifest);
+	expect(restoredSource.manifestSha256).toBe(
+		"6ce60c88bbbc215f9278daa014a760f683faa91209327c813adc49d3c2ce9fbd",
+	);
+	expect(restoredSource.attestationFingerprint).toMatch(/^[0-9a-f]{64}$/);
+});
+
+test("a restore the engine published is recorded as the saved point it restored", async () => {
+	let read = (manifest: string) =>
+		readRollbackCandidate(
+			restoredChain,
+			{ source: restoredSource, head: 2, generation: 3 },
+			restoredStore(manifest),
+		);
+	expect(await read(restored.manifest)).toEqual({
+		kind: "candidate",
+		generation: 3,
+		snapshotId: "snap-6051a24d0eff18800c123a80f0bb637c",
+		manifestSha256: "10bda70934fba2ce6372c11b724c452ce7d8aece316a7a442d03efe959df158e",
+	});
+	for (let [change, manifest] of Object.entries(restoredMutants)) {
+		expect(await read(manifest), change).toEqual({ kind: "skipped" });
+	}
+});
+
+test("an alias the engine published over a save Chopin never accepted is recorded", async () => {
+	// Generation 2 is in the store, but Chopin's head is still 1: the next wake publishes 1 again as 3.
+	let unaccepted = changed(manifest => {
+		manifest.generation = 2;
+		manifest.snapshotId = "snap-e53161d13d6cc03bfd7c1034c5922c49";
+	});
+	let prepared = await readAliasPreparation(
+		restoredChain,
+		restoredSource,
+		restoredStore(unaccepted, 2),
+	);
+	if (prepared.kind !== "ready") throw new Error(`not ready: ${prepared.kind}`);
+	let read = (manifest: string) =>
+		readAliasCandidate(
+			restoredChain,
+			{ ...restoredSource, contentHash: prepared.contentHash },
+			restoredStore(manifest),
+		);
+	expect(await read(restored.manifest)).toEqual({
+		kind: "candidate",
+		snapshotId: "snap-6051a24d0eff18800c123a80f0bb637c",
+		manifestSha256: "10bda70934fba2ce6372c11b724c452ce7d8aece316a7a442d03efe959df158e",
+	});
+	for (let [change, manifest] of Object.entries(restoredMutants)) {
+		expect(await read(manifest), change).toEqual({ kind: "skipped" });
+	}
+});
+
+test("a restore is never taken for the save a lost machine left past Chopin's head", async () => {
+	expect(
+		await readCheckpointHead(
+			restoredChain,
+			{ generation: 3, baseId: restoredSource.baseId, baseContent: restoredSource.baseContent },
+			restoredStore(restored.manifest),
+		),
+	).toEqual({ kind: "skipped" });
+});
+
+test("a restored saved point is itself one a later alias or restore starts from", async () => {
+	// Chopin records the restore as generation 3 with its source's signed record.
+	let recorded = {
+		...restoredSource,
+		generation: 3,
+		aliasedFrom: 1,
+		snapshotId: "snap-6051a24d0eff18800c123a80f0bb637c",
+		manifestSha256: sha(restored.manifest),
+	};
+	let objects = (head: string, generation: number): SnapshotObjectReader => {
+		let inner = restoredStore(head, generation);
+		return async (key, cap) =>
+			key === `manifests/${recorded.snapshotId}.json`
+				? new Response(restored.manifest)
+				: inner(key, cap);
+	};
+	// A later save, 4, that Chopin never accepted: the next wake publishes 3 again past it.
+	let unaccepted = changed(manifest => {
+		manifest.generation = 4;
+		manifest.snapshotId = "snap-" + "4".repeat(32);
+		manifest.attestation = JSON.parse(restored.source).attestation;
+		delete manifest.rolledBackFromGeneration;
+	});
+	let prepared = await readAliasPreparation(restoredChain, recorded, objects(unaccepted, 4));
+	expect(prepared).toEqual({
+		kind: "ready",
+		contentHash: (await readAliasPreparation(
+			restoredChain,
+			restoredSource,
+			restoredStore(unaccepted, 2),
+		) as { contentHash: string }).contentHash,
+	});
+	// A person restores 3 at the next wake: the engine publishes it again as 5, as it wrote 3.
+	let again = changed(manifest => {
+		manifest.generation = 5;
+		manifest.snapshotId = "snap-" + "5".repeat(32);
+		manifest.rolledBackFromGeneration = 3;
+	});
+	let rollback = (source: typeof recorded) =>
+		readRollbackCandidate(restoredChain, { source, head: 4, generation: 5 }, objects(again, 5));
+	expect(await rollback(recorded)).toEqual({
+		kind: "candidate",
+		generation: 5,
+		snapshotId: "snap-" + "5".repeat(32),
+		manifestSha256: sha(again),
+	});
+	// A record that names another source than its manifest does is refused.
+	expect(await rollback({ ...recorded, aliasedFrom: 2 })).toEqual({ kind: "skipped" });
 });

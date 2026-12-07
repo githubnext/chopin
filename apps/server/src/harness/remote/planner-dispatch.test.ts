@@ -2734,6 +2734,19 @@ async function ranOneTurn(
 	return link;
 }
 
+/**
+ * Saved point `source` published again as generation `generation`, as the engine writes a restore
+ * (Atomic's `withoutLineage`): the source's content, with no attestation, since no checkpoint produced
+ * it, and `rolledBackFromGeneration` naming the generation it restored.
+ */
+function restoredManifest<M extends { attestation: unknown }>(
+	source: M,
+	fields: { generation: number; snapshotId: string; rolledBackFromGeneration: number },
+): Omit<M, "attestation"> & typeof fields {
+	let { attestation: _attestation, ...content } = source;
+	return { ...content, ...fields };
+}
+
 describe("the pool", () => {
 	/** Two pool machines, connected, and a document whose creator, member, has no machine. */
 	async function pooled(caps?: Caps, more: Parameters<typeof dispatchServer>[0] = {}) {
@@ -3564,6 +3577,7 @@ describe("the pool", () => {
 			"same files",
 			"different files",
 			"different digest",
+			"the source's attestation",
 			"interrupted before acknowledgement",
 			"replaced source manifest",
 		] as const
@@ -3595,7 +3609,9 @@ describe("the pool", () => {
 			});
 			let { first, second, send, machine, notices } = world;
 			let { grant, digest, base, chain, turn, source } = await savePoolImage(world, objects);
-			let save = (manifest: typeof source & { rolledBackFromGeneration?: number }) => {
+			let save = (
+				manifest: { generation: number; snapshotId: string; [field: string]: unknown },
+			) => {
 				let text = JSON.stringify(manifest);
 				let key = `manifests/${manifest.snapshotId}.json`;
 				objects.set(key, text);
@@ -3638,12 +3654,16 @@ describe("the pool", () => {
 			}
 			expect(begin.status).toBe(200);
 			expect(await begin.json()).toMatchObject({ fromGeneration: 1, generation: 3 });
+			// The engine publishes saved point 1 again as 3, with no attestation of its own.
 			save({
-				...source,
-				generation: 3,
-				snapshotId: "snap-" + "c".repeat(32),
-				rolledBackFromGeneration: 1,
+				...restoredManifest(source, {
+					generation: 3,
+					snapshotId: "snap-" + "c".repeat(32),
+					rolledBackFromGeneration: 1,
+				}),
 				...(result === "different files" ? { diff: { chunks: [{ dataKey: "changed" }] } } : {}),
+				// A restored generation claiming an attestation, its source's or one of its own: refused.
+				...(result === "the source's attestation" ? { attestation: source.attestation } : {}),
 				...(result === "different digest"
 					? {
 						attestation: first.helper!.sign("checkpoint", Date.now() + 60_000, {
@@ -3657,7 +3677,10 @@ describe("the pool", () => {
 					}
 					: {}),
 			});
-			if (result === "different files" || result === "different digest") {
+			if (
+				result === "different files" || result === "different digest"
+				|| result === "the source's attestation"
+			) {
 				let refused = await post({ action: "finish", generation: 3 });
 				expect(refused.status).toBe(409);
 				expect((await refused.json()).error).toBe("snapshot-alias-unavailable");
@@ -3880,6 +3903,7 @@ describe("the pool", () => {
 			"same saved point",
 			"different files",
 			"another signed record",
+			"the source's attestation",
 			"another saved point restored",
 		] as const
 	) {
@@ -3893,7 +3917,9 @@ describe("the pool", () => {
 			});
 			let { second, send, notices, server, storage, channel } = world;
 			let { grant, digest, base, chain, source } = await savePoolImage(world, objects);
-			let head = (manifest: typeof source & { rolledBackFromGeneration?: number }) => {
+			let head = (
+				manifest: { generation: number; snapshotId: string; [field: string]: unknown },
+			) => {
 				let text = JSON.stringify(manifest);
 				let key = `manifests/${manifest.snapshotId}.json`;
 				objects.set(key, text);
@@ -3924,11 +3950,12 @@ describe("the pool", () => {
 				digest: "f".repeat(64),
 				turn: turn!,
 			});
-			head({
+			let saved = {
 				...savedManifest({ chain, generation: 2, snapshotId: snapshot, attestation }, base),
 				diff: { chunks: [{ dataKey: "later" }] },
 				blobs: ["later"],
-			});
+			};
+			head(saved);
 			link.send({
 				type: "flushed",
 				session: "planner-session",
@@ -3978,14 +4005,18 @@ describe("the pool", () => {
 				verifySigned(woken.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields,
 			)
 				.toMatchObject({ generation: 1, digest });
-			// The engine publishes saved point 1 again as generation 3, and the machine says so.
-			head({
-				...source,
+			// The engine publishes saved point 1 again as generation 3, with no attestation of its own,
+			// and the machine says so.
+			let restored = restoredManifest(source, {
 				generation: 3,
 				snapshotId: "snap-" + "c".repeat(32),
 				rolledBackFromGeneration: result === "another saved point restored" ? 2 : 1,
+			});
+			head({
+				...restored,
 				...(result === "different files" ? { diff: { chunks: [{ dataKey: "later" }] } } : {}),
 				...(result === "another signed record" ? { attestation } : {}),
+				...(result === "the source's attestation" ? { attestation: source.attestation } : {}),
 			});
 			let finish = (from = 1) =>
 				receiver.credential().then(planner =>
@@ -3993,6 +4024,14 @@ describe("the pool", () => {
 						bearer: receiver.token,
 						headers: CONNECTOR,
 						body: { planner, from, generation: 3 },
+					})
+				);
+			let alias = (body: object) =>
+				receiver.credential().then(planner =>
+					send("/api/connector/snapshot-store/alias", {
+						bearer: receiver.token,
+						headers: CONNECTOR,
+						body: { planner, ...body },
 					})
 				);
 			let finished = await finish();
@@ -4004,6 +4043,26 @@ describe("the pool", () => {
 				expect(await points()).toMatchObject({ latest: 2 });
 				expect((await points()).restoring).toBeUndefined();
 				expect(notices.at(-1)?.[1]).toContain("couldn't verify the restored files");
+				if (result !== "different files") return;
+				// Chopin's head is 2 and the store's is the restore it refused, 3. The next wake isn't
+				// stuck: it publishes saved point 2 again past 3, as for any save Chopin never accepted,
+				// and Chopin records that.
+				let next = await grant(receiver);
+				expect([next.status, (await next.json()).rollback]).toEqual([200, undefined]);
+				let begin = await alias({ action: "begin" });
+				expect([begin.status, await begin.json()]).toMatchObject([200, {
+					fromGeneration: 2,
+					generation: 4,
+				}]);
+				head(
+					restoredManifest(saved, {
+						generation: 4,
+						snapshotId: "snap-" + "d".repeat(32),
+						rolledBackFromGeneration: 2,
+					}),
+				);
+				expect((await alias({ action: "finish", generation: 4 })).status).toBe(200);
+				expect(await points()).toMatchObject({ latest: 4 });
 				return;
 			}
 			expect([finished.status, await finished.json()]).toEqual([200, { generation: 3 }]);
@@ -4025,6 +4084,31 @@ describe("the pool", () => {
 				)
 					.fields,
 			).toMatchObject({ generation: 3, digest });
+			// The restored saved point is one like any other: where the store holds a later save Chopin
+			// never accepted, the next wake publishes 3 again past it, as the engine wrote 3.
+			head({
+				...savedManifest({
+					chain,
+					generation: 4,
+					snapshotId: "snap-" + "e".repeat(32),
+					attestation: source.attestation,
+				}, base),
+				blobs: ["unaccepted"],
+			});
+			let begin = await alias({ action: "begin" });
+			expect([begin.status, await begin.json()]).toMatchObject([200, {
+				fromGeneration: 3,
+				generation: 5,
+			}]);
+			head(
+				restoredManifest(source, {
+					generation: 5,
+					snapshotId: "snap-" + "f".repeat(32),
+					rolledBackFromGeneration: 3,
+				}),
+			);
+			expect((await alias({ action: "finish", generation: 5 })).status).toBe(200);
+			expect(await points()).toMatchObject({ latest: 5 });
 		});
 	}
 
