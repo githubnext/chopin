@@ -20,8 +20,9 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
-import { createServer, type Server, type Socket } from "node:net";
+import { createServer, type Server } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
+import type { Duplex } from "node:stream";
 import { background, later } from "./background";
 import {
 	BadRequest,
@@ -115,7 +116,7 @@ type Launch = {
 	released?: Promise<void>;
 };
 
-type Connection = { socket: Socket; waiting: boolean };
+type Connection = { socket: Duplex; waiting: boolean };
 
 const STREAMS: Stream[] = ["stdout", "stderr"];
 
@@ -279,22 +280,35 @@ export const linuxPlatform: LaunchPlatform = {
  */
 export const ACCEPTED_ROOT = "/run/chopin-launcher";
 
+export type LauncherOptions = {
+	root?: string;
+	accepted?: string;
+	log?: (line: string) => void;
+	platform?: LaunchPlatform;
+};
+
 /**
  * Starts the launcher on the unix socket `socket`, keeping credentials under `root`, which must be a
- * tmpfs; the guest's `systemd-socket-proxyd` passes each vsock connection to it. Each launch id it
- * accepts is written down under `accepted` for this boot before its process may start, so neither it
- * nor a later launcher of this boot (one systemd restarted) starts that id again. Its launches run as
- * `platform` runs them: a Linux guest's way unless said.
+ * tmpfs; the guest's `systemd-socket-proxyd` passes each vsock connection to it. See `guestLauncher`.
  */
-export function serveLauncher(
-	options: {
-		socket: string;
-		root?: string;
-		accepted?: string;
-		log?: (line: string) => void;
-		platform?: LaunchPlatform;
-	},
-) {
+export function serveLauncher(options: LauncherOptions & { socket: string }) {
+	let launcher = guestLauncher(options);
+	let server: Server = createServer(socket => launcher.serve(socket));
+	server.listen(options.socket);
+	return {
+		server,
+		/** Stops listening; launches keep running until the process ends. */
+		close: () => new Promise<void>(resolve => server.close(() => resolve())),
+	};
+}
+
+/**
+ * The launcher: it serves the host's requests on each connection it is given, keeping credentials
+ * under `root`. Each launch id it accepts is written down under `accepted` for this boot before its
+ * process may start, so neither it nor a later launcher of this boot (one restarted) starts that id
+ * again. Its launches run as `platform` runs them: a Linux guest's way unless said.
+ */
+export function guestLauncher(options: LauncherOptions) {
 	let platform = options.platform ?? linuxPlatform;
 	let root = options.root ?? CREDENTIALS_ROOT;
 	let log = options.log ?? (() => {});
@@ -658,7 +672,8 @@ export function serveLauncher(
 		}
 	};
 
-	let server: Server = createServer(socket => {
+	/** Serves the host's requests on `socket`, one connection, until it closes. */
+	let serve = (socket: Duplex) => {
 		let connection: Connection = { socket, waiting: false };
 		let lines = new LineSplitter();
 		let drop = () => {
@@ -727,13 +742,8 @@ export function serveLauncher(
 				);
 			}
 		});
-	});
-	server.listen(options.socket);
-	return {
-		server,
-		/** Stops listening; launches keep running until the process ends. */
-		close: () => new Promise<void>(resolve => server.close(() => resolve())),
 	};
+	return { serve };
 }
 
 /**

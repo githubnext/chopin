@@ -1,4 +1,5 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
+import { Duplex } from "node:stream";
 
 /**
  * A named pipe opened only once its server is known: the pipe's server process, read from the open
@@ -58,6 +59,11 @@ function open() {
 		},
 		CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
 		LocalFree: { args: [FFIType.ptr], returns: FFIType.ptr },
+		SetNamedPipeHandleState: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		WaitNamedPipeW: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
 	}).symbols;
 	let advapi32 = dlopen("advapi32.dll", {
 		OpenSCManagerW: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.ptr },
@@ -289,5 +295,158 @@ export async function askPipe(
 		return said.subarray(0, end).toString("utf8");
 	} finally {
 		k.CloseHandle(handle);
+	}
+}
+
+/**
+ * Whether `server` is the program `program` that the service manager runs as LocalService, on a pipe
+ * the service's own SID `sid` owns: a service that runs with the least an account can have, whose
+ * pipe only it, not LocalService at large, could have made.
+ */
+export function trustedLocalService(server: PipeServer, program: string, sid: string) {
+	return /^NT AUTHORITY\\LocalService$/i.test(server.user) && server.owner === sid
+		&& server.image.toLowerCase() === program.toLowerCase();
+}
+
+/**
+ * Opens a client handle on `pipe` once its server passes `trusted`: the server process, read from
+ * the open handle, as the service manager runs `service`. The handle reads, writes and reads the
+ * pipe's owner, and lets the server identify its client but never act as it. A pipe whose instances
+ * are all taken is waited for once, briefly. Nothing is written here; one that fails the check is
+ * closed at once.
+ */
+export function openTrustedPipe(
+	pipe: string,
+	service: string,
+	trusted: (server: PipeServer) => boolean,
+): number {
+	let k = api();
+	let name = wide(pipe);
+	let open = () =>
+		// FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES (to make the handle nonblocking) |
+		// READ_CONTROL | SYNCHRONIZE, OPEN_EXISTING, and SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION.
+		// Not GENERIC_WRITE, whose FILE_APPEND_DATA is FILE_CREATE_PIPE_INSTANCE, which a client isn't given.
+		k.CreateFileW(ptr(name), 0x00120103, 0, null, 3, 0x00100000 | 0x00010000, null);
+	let handle = open();
+	if (!valid(handle) && k.GetLastError() === 231) {
+		k.WaitNamedPipeW(ptr(name), 2_000);
+		handle = open();
+	}
+	if (!valid(handle)) {
+		let error = k.GetLastError();
+		throw error === 2
+			? new PipeFailed("missing", "no one serves it")
+			: error === 231
+			? new PipeFailed("busy", "every instance is taken")
+			: new PipeFailed("broken", `Windows refused to open it (${error})`);
+	}
+	let server = serverOf(handle as number, service);
+	if (!server || !trusted(server)) {
+		k.CloseHandle(handle);
+		throw new PipeFailed(
+			"untrusted",
+			server
+				? `its server is ${server.image} (${server.user}) on a pipe ${server.owner} owns`
+				: "its server couldn't be told apart",
+		);
+	}
+	return handle as number;
+}
+
+/** How long the pipe stream waits between looks at a pipe that had nothing, at most. */
+const IDLE_POLL_MS = 50;
+
+/**
+ * A pipe client `handle` as a stream, in nonblocking mode: it looks for bytes often while they come
+ * and less often while none do, and writes what the pipe takes, trying again for the rest, so a
+ * server that stops reading holds up this stream's writes alone, never the process. The pipe's end,
+ * from either side, ends the stream. It owns the handle and closes it once destroyed.
+ */
+export class PipeStream extends Duplex {
+	#handle: number;
+	#timer: ReturnType<typeof setTimeout> | undefined;
+	#idle = 1;
+	#reading = true;
+	#buffer = Buffer.alloc(64 * 1024);
+
+	constructor(handle: number) {
+		super({ allowHalfOpen: false });
+		this.#handle = handle;
+		// PIPE_READMODE_BYTE | PIPE_NOWAIT.
+		let mode = new Uint32Array([0x00000001]);
+		if (!api().SetNamedPipeHandleState(handle as never, ptr(mode), null, null)) {
+			api().CloseHandle(handle as never);
+			throw new PipeFailed(
+				"broken",
+				`Windows wouldn't make the pipe nonblocking (${api().GetLastError()})`,
+			);
+		}
+		this.#look(0);
+	}
+
+	#look(ms: number) {
+		clearTimeout(this.#timer);
+		this.#timer = setTimeout(() => this.#poll(), ms);
+	}
+
+	#poll() {
+		if (this.destroyed || !this.#reading) return;
+		let k = api();
+		let got = new Uint32Array(1);
+		if (
+			!k.ReadFile(this.#handle as never, ptr(this.#buffer), this.#buffer.length, ptr(got), null)
+		) {
+			let error = k.GetLastError();
+			// ERROR_NO_DATA: nothing now.
+			if (error === 232) {
+				this.#idle = Math.min(this.#idle * 2, IDLE_POLL_MS);
+				this.#look(this.#idle);
+				return;
+			}
+			// ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED: the other side closed.
+			if (error === 109 || error === 233) {
+				this.push(null);
+				this.destroy();
+				return;
+			}
+			this.destroy(new PipeFailed("broken", `Windows couldn't read the pipe (${error})`));
+			return;
+		}
+		this.#idle = 1;
+		if (got[0]) this.#reading = this.push(Buffer.from(this.#buffer.subarray(0, got[0])));
+		if (this.#reading) this.#look(0);
+	}
+
+	override _read() {
+		if (this.#reading) return;
+		this.#reading = true;
+		this.#look(0);
+	}
+
+	override _write(chunk: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void) {
+		let k = api();
+		let at = 0;
+		let wait = 1;
+		let step = () => {
+			if (this.destroyed) return done(new PipeFailed("broken", "the pipe closed"));
+			let written = new Uint32Array(1);
+			let rest = chunk.subarray(at);
+			if (!k.WriteFile(this.#handle as never, ptr(rest), rest.length, ptr(written), null)) {
+				let error = k.GetLastError();
+				return done(new PipeFailed("broken", `Windows couldn't write to the pipe (${error})`));
+			}
+			at += written[0]!;
+			if (at >= chunk.length) return done();
+			// The pipe took part, or nothing: the rest goes once the server has read.
+			wait = written[0] ? 1 : Math.min(wait * 2, IDLE_POLL_MS);
+			setTimeout(step, wait);
+		};
+		step();
+	}
+
+	override _destroy(error: Error | null, done: (error?: Error | null) => void) {
+		clearTimeout(this.#timer);
+		api().CloseHandle(this.#handle as never);
+		done(error);
 	}
 }
