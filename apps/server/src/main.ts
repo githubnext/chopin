@@ -3516,6 +3516,7 @@ async function route(
 			deleting: channelId => deletingChannels.has(channelId),
 			readOnly: channelId => archivingChannels.has(channelId),
 			channelEpoch: channelId => channelEpochs.epoch(channelId),
+			channelBusy: channelId => channelEpochs.busy(channelId),
 		});
 		if ("status" in outcome) return refused(outcome);
 		let build = buildOf(url.searchParams.get(BUILD_PARAM));
@@ -4519,7 +4520,7 @@ async function resumeAfterDeletion(ids: string[]): Promise<void> {
 /** After the commit: every socket on the documents hears who deleted them, and every sidebar. */
 function announceDeleted(deleted: ChannelRecord[], by: Deleter): void {
 	for (let channel of deleted) {
-		channelEpochs.mark(channel.id);
+		channelEpochs.forget(channel.id);
 		let room = Rooms.get(channel.id);
 		for (let ws of room?.members.values() ?? []) {
 			tell(ws, { kind: "session:deleted", ts: 0, channelId: channel.id, by: by.login });

@@ -242,18 +242,33 @@ describe("socket admission", () => {
 		expect("data" in await admit(request, url, auth)).toBe(true);
 
 		// Capturing channelEpoch before channels.get carries openChannel when unchanged, and drops it
-		// immediately if a channel mutation lands while repository access is checked.
+		// immediately if a channel mutation is in flight or lands while repository access is checked.
 		let epoch = 3;
-		let withEpoch = await admit(request, url, auth, { channelEpoch: () => epoch });
+		let busy = false;
+		let withEpoch = await admit(request, url, auth, {
+			channelEpoch: () => epoch,
+			channelBusy: () => busy,
+		});
 		expect("data" in withEpoch && withEpoch.data.openChannel).toMatchObject({
 			channel: { id: channel.id, repositoryId: "R_score" },
 			epoch: 3,
 		});
+		busy = true;
+		let duringMutation = await admit(request, url, auth, {
+			channelEpoch: () => epoch,
+			channelBusy: () => busy,
+		});
+		expect("data" in duringMutation).toBe(true);
+		if ("data" in duringMutation) expect(duringMutation.data.openChannel).toBeUndefined();
+		busy = false;
 		github.during = () => {
 			epoch++;
 		};
 		try {
-			let mutated = await admit(request, url, auth, { channelEpoch: () => epoch });
+			let mutated = await admit(request, url, auth, {
+				channelEpoch: () => epoch,
+				channelBusy: () => busy,
+			});
 			expect("data" in mutated).toBe(true);
 			if ("data" in mutated) expect(mutated.data.openChannel).toBeUndefined();
 		} finally {
