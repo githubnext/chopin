@@ -1626,6 +1626,60 @@ describe("the hosted MCP adapter", () => {
 		}
 	});
 
+	it("refuses a read whose caller's grant ended while their repository access was asked again", async () => {
+		let context = setup();
+		let opened = await plan(context);
+		opened.plan.creation = {
+			brief: creation.brief,
+			origin: {
+				idempotencyKey: creation.idempotencyKey,
+				fingerprint: creation.fingerprint,
+				repository: creation.repository,
+				baseBranch: creation.baseBranch,
+				baseCommit: creation.baseCommit,
+				title: "Created",
+			},
+		};
+		expect(
+			(await implementationGraphs().revise(opened.plan, {
+				planRevision: 0,
+				graphRevision: 0,
+				operations: [{ op: "add", task: claimTask }],
+			})).ok,
+		).toBe(true);
+		expect((await implementationGraphs().approve(opened.plan)).ok).toBe(true);
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let signedIn = await adapter.caller(request("Bearer allowed"));
+		if (!signedIn || !adapter.implementations) {
+			throw new Error("implementation adapter unavailable");
+		}
+		// A caller whose grant Chopin can end: it ends while GitHub is asked about the repository again.
+		let standing: "standing" | "ended" = "standing";
+		let caller = { ...signedIn, standing: async () => standing };
+		let lookups = 0;
+		let repository = context.github.repository.bind(context.github);
+		context.github.repository = async (...args) => {
+			if (++lookups === 2) standing = "ended";
+			return repository(...args);
+		};
+		let live = Rooms.join(
+			{ data: { room: opened.channel.id, client: "mcp-opening" } } as unknown as Socket,
+		);
+		let open = Promise.withResolvers<Service.Plan>();
+		live.opening = open.promise;
+		try {
+			let reading = adapter.implementations.readImplementation(caller, opened.channel.id);
+			await Bun.sleep(10);
+			live.plan = opened.plan;
+			open.resolve(opened.plan);
+			expect(await reading).toBe("forbidden");
+			expect(lookups).toBe(2);
+		} finally {
+			Rooms.forget(live);
+			await Service.close(opened.plan);
+		}
+	});
+
 	it("reads a document from storage when the open it waited for failed", async () => {
 		let context = setup();
 		let opened = await plan(context);

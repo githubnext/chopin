@@ -1940,12 +1940,14 @@ export function hosted(
 						// Whoever asked may have lost access to the document while the read waited for its
 						// open: asked again, last, before anything of it is answered.
 						if (waited) {
-							if (await caller.standing?.() === "ended") return "forbidden" as const;
 							let again = await locatedChannel(caller, channel.id);
 							if (typeof again !== "object" || again.channel.id !== channel.id) {
 								return "forbidden" as const;
 							}
+							// Last, as GitHub's answer can take a while: a grant or launch ended meanwhile counts.
+							if (await caller.standing?.() === "ended") return "forbidden" as const;
 						}
+						if (caller.signal?.aborted) return undefined;
 						if (!buildHeld) return implementation;
 						return implementation
 							? { ...implementation, buildHeld }
