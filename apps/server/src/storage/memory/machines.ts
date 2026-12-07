@@ -466,13 +466,20 @@ export class MemoryMachineStore implements MachineStore {
 			value.repositoryId === key.repositoryId && value.os === key.os && value.image === key.image
 			&& value.commit === commit
 		);
-		let large = at.filter(value => this.#tooLarge.has(value.id));
 		let recorded = at.filter(value =>
 			[...this.#bases.values()].some(base => base.builderLease === value.id)
 		);
-		return large.some(value =>
-			!recorded.some(later => later.leasedAt.getTime() > value.leasedAt.getTime())
+		// Each attested pool VM counts once, however often it was paired again.
+		let vms = new Set(
+			at.filter(value =>
+				this.#tooLarge.has(value.id)
+				&& !recorded.some(later => later.leasedAt.getTime() > value.leasedAt.getTime())
+			).flatMap(value => {
+				let vm = this.#machines.get(value.machineId)?.vmId;
+				return vm ? [vm] : [];
+			}),
 		);
+		return vms.size >= 2;
 	}
 	/** The machine of builder lease `id`, where that lease is open as `builderHolds` says. */
 	#builderOpen(id: string, tokenHash: Uint8Array, now: Date) {

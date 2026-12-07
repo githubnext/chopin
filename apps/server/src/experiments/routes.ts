@@ -7531,13 +7531,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let wanted = offered?.wanted;
 		let commit = offered && await baseCommit(offered);
 		if (offered && !commit) baseBuilds!.unbuildable(offered, pushes);
-		// A base the pool image helper found too large to check at that commit, on that image, is too
+		// A base builders on two pool VMs found too large to check at that commit, on that image, is too
 		// large however often it is built: nothing is built until the default branch moves or the pool
-		// image changes, and the documents that waited on it are told why.
+		// image changes. The revision storage wanted it built at is built as far as it can be, and the
+		// documents that waited on it are told why.
 		if (offered && commit && await auth.storage.machines.baseTooLarge(offered.key, commit)) {
 			let told = baseBuilds!.unbuildable(offered, pushes);
-			let line = NOTICES["base-too-large"](commit.slice(0, 7));
-			for (let documentId of told) options.plannerNotice?.(documentId, line);
+			if (told) {
+				if (wanted !== undefined) fulfilWanted(offered.key, wanted);
+				let line = NOTICES["base-too-large"](commit.slice(0, 7));
+				for (let documentId of told) options.plannerNotice?.(documentId, line);
+			}
 			commit = undefined;
 		}
 		let lease = await connections.locked("pool", async () => {
@@ -7715,13 +7719,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			});
 			if (!failed) return ended();
 			if (report.reason) {
+				let key = { repositoryId: lease.repositoryId, os: lease.os, image: lease.image };
+				// Final only once a second pool VM says so too: one VM's word is retried, as any failure.
+				let final = await auth.storage.machines.baseTooLarge(key, lease.commit).catch(error => {
+					console.error("chopin: could not read whether a base was too large to check -", error);
+					return false;
+				});
 				console.info(
 					`chopin: pool base too large to check machine=${machine.id} lease=${lease.id} `
 						+ `repository=${lease.repositoryId} commit=${lease.commit} os=${lease.os} `
-						+ `image=${lease.image}`,
+						+ `image=${lease.image} final=${final}`,
 				);
-				let line = NOTICES["base-too-large"](lease.commit.slice(0, 7));
-				for (let documentId of failed) options.plannerNotice?.(documentId, line);
+				if (final) {
+					let line = NOTICES["base-too-large"](lease.commit.slice(0, 7));
+					for (let documentId of failed) options.plannerNotice?.(documentId, line);
+				}
 			}
 			return new Response(null, { status: 204 });
 		}
