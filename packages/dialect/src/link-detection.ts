@@ -31,7 +31,6 @@
  */
 
 import { $createAutoLinkNode, $isAutoLinkNode, $isLinkNode, registerAutoLink } from "@lexical/link";
-import type { AutoLinkNode } from "@lexical/link";
 import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
 import {
 	$createTextNode,
@@ -40,11 +39,12 @@ import {
 	$isLineBreakNode,
 	$isRangeSelection,
 	$isTextNode,
+	$setSelection,
 	TextNode,
 } from "lexical";
 
 import type { LinkMatcher } from "@lexical/link";
-import type { LexicalEditor, LexicalNode } from "lexical";
+import type { ElementNode, LexicalEditor, LexicalNode, NodeKey } from "lexical";
 
 /** Where an address can be anchored: an email address's "@", or a web address's start. */
 const ANCHOR = /@|https?:\/\/|www\./g;
@@ -203,7 +203,7 @@ function registerLinkCreation(editor: LexicalEditor): () => void {
 		// Lexical's detection reads a link whole again for each of its nodes that changed: one of more
 		// than `ONE_AT_A_TIME` nodes is text, as it would be in a paragraph of that many.
 		if ($isAutoLinkNode(parent) && parent.getChildrenSize() > ONE_AT_A_TIME) {
-			unwrap(parent);
+			unwrapAll(parent.getParentOrThrow());
 			parent = node.getParent();
 		}
 		let size = parent?.getChildrenSize() ?? 0;
@@ -241,30 +241,42 @@ function registerLinkCreation(editor: LexicalEditor): () => void {
 }
 
 /**
- * Put `link`'s nodes where it is, and the caret or selection where it was. Each node is moved while
- * it is the link's first, after the one before, and the selection is set once at the end: Lexical
- * walks to a node to move it, and to its new place to keep the selection.
+ * Put the nodes of each link in `paragraph` of more than `ONE_AT_A_TIME` where the link is, and the
+ * caret or selection where it was, in one walk of the paragraph: Lexical walks to a node from its
+ * parent's first to move it, or to keep a selection beside it, so each node is moved while it is
+ * its link's first, with no selection kept, and the selection is set once at the end.
  */
-function unwrap(link: AutoLinkNode): void {
-	let paragraph = link.getParentOrThrow();
-	let at = link.getIndexWithinParent();
-	let count = link.getChildrenSize();
+function unwrapAll(paragraph: ElementNode): void {
 	let selection = $getSelection();
 	let points = $isRangeSelection(selection) ? [selection.anchor, selection.focus] : [];
-	let places = points.map(point => {
-		if (point.type !== "element") return undefined;
-		if (point.key === link.getKey()) return at + point.offset;
-		return point.key === paragraph.getKey() && point.offset > at
-			? point.offset + count - 1
-			: undefined;
+	let held = points.map(point => ({ type: point.type, key: point.key, offset: point.offset }));
+	$setSelection(null);
+	// Each link unwrapped: its key, where it was among the paragraph's nodes, and how many it held.
+	let unwrapped: { key: NodeKey; at: number; count: number }[] = [];
+	let at = 0;
+	for (let child = paragraph.getFirstChild(); child; at++) {
+		let next = child.getNextSibling();
+		if ($isAutoLinkNode(child) && child.getChildrenSize() > ONE_AT_A_TIME) {
+			unwrapped.push({ key: child.getKey(), at, count: child.getChildrenSize() });
+			let after: LexicalNode = child;
+			for (let piece of child.getChildren()) after = after.insertAfter(piece, false);
+			child.remove();
+		}
+		child = next;
+	}
+	if (!$isRangeSelection(selection)) return;
+	// How many more nodes the paragraph holds before the place that was `at` than it did.
+	let grown = (at: number) =>
+		unwrapped.reduce((sum, link) => link.at < at ? sum + link.count - 1 : sum, 0);
+	held.forEach((point, i) => {
+		let link = unwrapped.find(link => link.key === point.key);
+		if (point.type === "element" && link) {
+			points[i]!.set(paragraph.getKey(), link.at + grown(link.at) + point.offset, "element");
+		} else if (point.type === "element" && point.key === paragraph.getKey()) {
+			points[i]!.set(paragraph.getKey(), point.offset + grown(point.offset), "element");
+		}
 	});
-	let after: LexicalNode = link;
-	for (let child of link.getChildren()) after = after.insertAfter(child, false);
-	link.remove();
-	points.forEach((point, i) => {
-		let place = places[i];
-		if (place !== undefined) point.set(paragraph.getKey(), place, "element");
-	});
+	$setSelection(selection);
 }
 
 /** Whether what comes before `node` lets a link start where it starts, as Lexical's detection decides. */
