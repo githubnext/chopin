@@ -172,17 +172,35 @@ it("turns MDXEditor's own detection off, for its own", () => {
 });
 
 it("links nothing once it is stopped", () => {
-	let linking = createHeadlessEditor({
-		nodes: registry().nodes,
-		onError(error) {
-			throw error;
-		},
+	let stopped = editor(created => {
+		registerLinkDetection(created)();
+		return () => {};
 	});
-	registerLinkDetection(linking)();
+	// Another editor reads its text first, as two editors on one page take turns.
+	let other = editor();
+	let write = (target: ReturnType<typeof editor>) =>
+		target.update(() => {
+			$getRoot().append($createParagraphNode().append($createTextNode("mail a@b.cd now")));
+		}, { discrete: true });
+	write(other);
+	write(stopped);
+	let linked = (target: ReturnType<typeof editor>) =>
+		target.getEditorState().read(() =>
+			$getRoot().getAllTextNodes().some(node => $isAutoLinkNode(node.getParent()))
+		);
+	expect([linked(other), linked(stopped)]).toEqual([true, false]);
+	expect(stopped.getEditorState().read(() => $getRoot().getTextContent())).toBe("mail a@b.cd now");
+});
+
+it("links nothing at once in a paragraph of more than 512 nodes", () => {
+	let linking = editor();
 	linking.update(() => {
-		$getRoot().append($createParagraphNode().append($createTextNode("mail a@b.cd now")));
+		let paragraph = $createParagraphNode();
+		$getRoot().append(paragraph);
+		for (let i = 0; i < 520; i++) append(paragraph, [["z ", i % 2 ? "bold" : "italic"]]);
+		paragraph.append($createLineBreakNode());
+		append(paragraph, [["a@b.cd x@y.zz", ""]]);
 	}, { discrete: true });
-	expect(linking.getEditorState().read(() => $getRoot().getTextContent())).toBe("mail a@b.cd now");
 	expect(
 		linking.getEditorState().read(() =>
 			$getRoot().getAllTextNodes().some(node => $isAutoLinkNode(node.getParent()))
@@ -614,6 +632,32 @@ it("makes each link of more pieces than a paragraph links in text, with the care
 		.toEqual({ ...unchanged, caret: "paragraph:201" });
 	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 4, "element")))
 		.toEqual({ ...unchanged, caret: "paragraph:352" });
+	// Right before the first link, the caret has no pieces before it.
+	expect(unwrapped((_, paragraph) => at(paragraph.getKey(), 1, "element")))
+		.toEqual({ ...unchanged, caret: "paragraph:1" });
+	// In another paragraph, it stays.
+	let elsewhere = editor();
+	elsewhere.update(() => {
+		let other = $createParagraphNode().append(
+			$createTextNode("a"),
+			$createTextNode("b").toggleFormat("bold"),
+		);
+		let paragraph = $createParagraphNode();
+		$getRoot().append(other, paragraph);
+		append(
+			paragraph,
+			Array.from({ length: 130 }, (_, i) => ["ab", i % 2 ? "bold" : "italic", "https://e.fg"]),
+		);
+		at(other.getKey(), 1, "element");
+	}, { discrete: true });
+	expect(
+		elsewhere.getEditorState().read(() => {
+			let point = ($getSelection() as RangeSelection).anchor;
+			return `${
+				point.getNode() === $getRoot().getFirstChild() ? "other" : point.getNode().getType()
+			}:${point.offset}`;
+		}),
+	).toBe("other:1");
 
 	// A selection of nodes elsewhere stays.
 	let linking = editor();
