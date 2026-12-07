@@ -102,6 +102,7 @@ import type {
 	RenameResult,
 	ReplaceChannel,
 	SaveCheckpoint,
+	SessionCredentials,
 	StoredChannel,
 	StoredEvent,
 	StoredWebSession,
@@ -1154,33 +1155,9 @@ export class PostgresStorage implements StorageAdapter {
 					throw conflict("invalid credential revision");
 				}
 				let rotate = async (sql: SQL) => {
-					let updated = await sql<{ id: string }[]>`
-						UPDATE web_sessions
-						SET secret_hash = CASE WHEN signed_out_at IS NULL THEN ${credentials.secretHash}::bytea END,
-							credential_ciphertext = CASE
-								WHEN signed_out_at IS NULL THEN ${credentials.ciphertext}::bytea
-							END,
-							credential_revision = CASE
-								WHEN signed_out_at IS NULL THEN ${credentials.revision}::bigint
-							END,
-							-- A held login's stay where an earlier release never reads them.
-							held_secret_hash = CASE
-								WHEN signed_out_at IS NOT NULL THEN ${credentials.secretHash}::bytea
-							END,
-							held_ciphertext = CASE
-								WHEN signed_out_at IS NOT NULL THEN ${credentials.ciphertext}::bytea
-							END,
-							held_revision = CASE
-								WHEN signed_out_at IS NOT NULL THEN ${credentials.revision}::bigint
-							END,
-							created_at = COALESCE(${createdAt ?? null}::timestamptz, created_at),
-							-- The next revision's refresh token is presented to nobody yet.
-							presented = NULL, presented_at = NULL
-						WHERE id = ${id}
-							AND COALESCE(credential_revision, held_revision) = ${expectedRevision}
-						RETURNING id
-					`;
-					if (updated.length === 0) return false;
+					if (!await this.#storeRevision(sql, id, expectedRevision, credentials, createdAt)) {
+						return false;
+					}
 					// What an attempt let go of is never stored after (`CredentialFormStore.unknown`): its record
 					// goes only where it stands unmarked, which waits for a mark under way, or nothing changes.
 					if (attempt && !await settledUnmarked(sql, attempt)) throw new LetGo();
@@ -1198,6 +1175,23 @@ export class PostgresStorage implements StorageAdapter {
 					if (err instanceof LetGo) return false;
 					throw err;
 				});
+			}),
+		reseal: (id, expectedRevision, credentials) =>
+			this.#run("seal session credentials again", async () => {
+				if (credentials.revision !== expectedRevision + 1) {
+					throw conflict("invalid credential revision");
+				}
+				if (
+					await this.#storeRevision(this.#sql, id, expectedRevision, credentials, undefined, true)
+				) {
+					return true;
+				}
+				let [claimed] = await this.#sql<{ id: string }[]>`
+					SELECT id FROM web_sessions
+					WHERE id = ${id} AND COALESCE(credential_revision, held_revision) = ${expectedRevision}
+						AND presented IS NOT NULL
+				`;
+				return claimed ? "claimed" : false;
 			}),
 		present: (id, revision, claim, lease, _now, intent) =>
 			this.#run("claim a renewal's refresh token", async () => {
@@ -3482,6 +3476,49 @@ export class PostgresStorage implements StorageAdapter {
 		await this.#assertLease(transaction, lease).catch((err: unknown) => {
 			throw unavailable("a sign-out needs the writer lease", err);
 		});
+	}
+
+	/**
+	 * Stores `credentials` as login `id`'s next revision where storage keeps `expectedRevision`
+	 * (`SessionStore.rotate`); with `unclaimed`, only while no renewal has claimed that revision's
+	 * refresh token (`SessionStore.reseal`). True where it stored them.
+	 */
+	async #storeRevision(
+		sql: SQL,
+		id: string,
+		expectedRevision: number,
+		credentials: SessionCredentials,
+		createdAt: Date | undefined,
+		unclaimed = false,
+	): Promise<boolean> {
+		let updated = await sql<{ id: string }[]>`
+			UPDATE web_sessions
+			SET secret_hash = CASE WHEN signed_out_at IS NULL THEN ${credentials.secretHash}::bytea END,
+				credential_ciphertext = CASE
+					WHEN signed_out_at IS NULL THEN ${credentials.ciphertext}::bytea
+				END,
+				credential_revision = CASE
+					WHEN signed_out_at IS NULL THEN ${credentials.revision}::bigint
+				END,
+				-- A held login's stay where an earlier release never reads them.
+				held_secret_hash = CASE
+					WHEN signed_out_at IS NOT NULL THEN ${credentials.secretHash}::bytea
+				END,
+				held_ciphertext = CASE
+					WHEN signed_out_at IS NOT NULL THEN ${credentials.ciphertext}::bytea
+				END,
+				held_revision = CASE
+					WHEN signed_out_at IS NOT NULL THEN ${credentials.revision}::bigint
+				END,
+				created_at = COALESCE(${createdAt ?? null}::timestamptz, created_at),
+				-- The next revision's refresh token is presented to nobody yet.
+				presented = NULL, presented_at = NULL
+			WHERE id = ${id}
+				AND COALESCE(credential_revision, held_revision) = ${expectedRevision}
+				${unclaimed ? sql`AND presented IS NULL` : sql``}
+			RETURNING id
+		`;
+		return updated.length > 0;
 	}
 
 	/** Deletes these logins, with their rests and the Planner ownership they held; returns those deleted. */
