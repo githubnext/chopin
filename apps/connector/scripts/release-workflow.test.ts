@@ -121,6 +121,15 @@ describe("the CLI release workflow", () => {
 		// The programs the Windows binary carries for its setup are scanned as the files they are too.
 		expect(defender.steps.some(step => step.with?.name === "windows-programs")).toBe(true);
 		expect(scan).toContain("$binaries += $programs");
+		// So are the programs a Windows guest runs from its tools disk: this release's chopin and
+		// standby purge, and the pinned Node, out of the archive once it matches checksums.txt.
+		let tools = scan.indexOf(`release/${WINDOWS_GUEST_TOOLS}`);
+		expect(tools).toBeGreaterThan(-1);
+		expect(scan.indexOf("Expand-Archive", tools)).toBeGreaterThan(tools);
+		expect(scan).toContain("$binaries += $toolPrograms");
+		expect(scan.indexOf("$binaries += $toolPrograms")).toBeLessThan(
+			scan.indexOf("-Scan -ScanType 3"),
+		);
 	});
 
 	test("publishes only from a tag, after the scan, the SBOMs, the preflight and a person's approval", () => {

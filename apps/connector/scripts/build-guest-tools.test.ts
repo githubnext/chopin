@@ -17,6 +17,7 @@ import type { CodingAgent } from "@chopin/protocol/agents";
 import {
 	ATOMIC_LOCK,
 	checkAtomicLock,
+	checkFatPaths,
 	checkInstalledAtomic,
 	guestToolsAsset,
 	guestToolsManifest,
@@ -360,6 +361,12 @@ test.skipIf(!Bun.which("zip") || !Bun.which("unzip"))(
 				"node/node.exe",
 				"node/node_modules/a.js",
 			]);
+			// Nor a name it can't hold, which zip would be given as two lines.
+			await writeFile(join(root, "node", "two\nlines.js"), "x");
+			await expect(plainZip(root, join(out, "bad.zip"))).rejects.toThrow(
+				"isn't a path a Windows guest's FAT32 disk can hold",
+			);
+			await rm(join(root, "node", "two\nlines.js"));
 			// A FAT32 disk holds no link, so a Windows asset refuses one, even inside its tools.
 			await symlink("node.exe", join(root, "node", "alias"));
 			await expect(plainZip(root, join(out, "three.zip"))).rejects.toThrow(
@@ -371,3 +378,45 @@ test.skipIf(!Bun.which("zip") || !Bun.which("unzip"))(
 		}
 	},
 );
+
+test("a Windows asset holds only paths a FAT32 disk can hold as named, and zip takes whole", () => {
+	checkFatPaths([
+		"chopin.exe",
+		"chopin-standby-purge.exe",
+		"node/node.exe",
+		"node/node_modules/npm/bin/npm-cli.js",
+		"node/node_modules/.bin/x",
+		"manifest.json",
+	]);
+	for (
+		let path of [
+			"node/a\nb.js",
+			"node/a\rb.js",
+			"node/a:b.js",
+			"node/a*.js",
+			"node/a?.js",
+			'node/a"b.js',
+			"node/a<b.js",
+			"node/a|b.js",
+			"node/a\\b.js",
+			"node/a\u0001b.js",
+			"node/caf\u00e9.js",
+			"con",
+			"node/CON.txt",
+			"node/aux.js",
+			"node/nul",
+			"node/com1.log",
+			"node/LPT9",
+			"node/trailing.",
+			"node/trailing ",
+			"node//double",
+			`node/${"x".repeat(256)}`,
+		]
+	) {
+		expect(() => checkFatPaths([path]), JSON.stringify(path)).toThrow(
+			"isn't a path a Windows guest's FAT32 disk can hold",
+		);
+	}
+	// Windows reads names without case: two that differ only in it are one file there.
+	expect(() => checkFatPaths(["node/License", "node/LICENSE"])).toThrow("differ only in case");
+});

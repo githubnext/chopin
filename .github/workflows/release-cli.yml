@@ -233,6 +233,25 @@ jobs:
           if ($programs.Count -ne 2) { Write-Host '::error::The session helper and the checkout projection were not built.'; exit 1 }
           foreach ($program in $programs) { $expected[$program.Name] = (Get-FileHash -LiteralPath $program.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
           $binaries += $programs
+          # The programs a Windows guest runs from its tools disk (this release's chopin and standby
+          # purge, and the pinned Node), scanned as the files they are once the archive matches
+          # checksums.txt.
+          $tools = Get-Item -LiteralPath release/chopin-guest-tools-windows-x64.zip
+          if ((Get-FileHash -LiteralPath $tools.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected[$tools.Name]) {
+            Write-Host "::error::$($tools.Name) does not match checksums.txt."
+            exit 1
+          }
+          $toolsDirectory = Join-Path $env:RUNNER_TEMP 'guest-tools'
+          Expand-Archive -LiteralPath $tools.FullName -DestinationPath $toolsDirectory -Force
+          $toolPrograms = @(Get-ChildItem -Path $toolsDirectory -Filter '*.exe' -File -Recurse)
+          foreach ($name in @('chopin.exe', 'chopin-standby-purge.exe', 'node.exe')) {
+            if (-not ($toolPrograms | Where-Object Name -eq $name)) { Write-Host "::error::The Windows guest tools have no $name."; exit 1 }
+          }
+          foreach ($program in $toolPrograms) {
+            if ($expected.ContainsKey($program.Name)) { Write-Host "::error::Two programs are named $($program.Name)."; exit 1 }
+            $expected[$program.Name] = (Get-FileHash -LiteralPath $program.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $binaries += $toolPrograms
 
           $mpCmdRun = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
           if (-not (Test-Path -LiteralPath $mpCmdRun)) { Write-Host "::error::Microsoft Defender is not installed ($mpCmdRun)."; exit 1 }
