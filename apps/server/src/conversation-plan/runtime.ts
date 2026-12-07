@@ -7,6 +7,7 @@ import { broadcast } from "../wire";
 import { cardEffects, mirrorCard, wakeCardMirror } from "./cards";
 import { AUTHENTICATED, createJobContexts } from "./job-context";
 import { PROMPT_FOR } from "./job-prompts";
+import * as Jobs from "./jobs";
 import { createPlannerJobs, interruptPlannerJobs } from "./planner-jobs";
 import { createProcessor, type Dependencies, type Processor } from "./service";
 import { interpretMessage } from "./interpret";
@@ -363,6 +364,18 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 		});
 	}
 
+	/**
+	 * Stops the document's conversation work as `stop` does, for a process handing the document over:
+	 * the Planner job it was running is settled as the next process would restore it
+	 * (`Jobs.interruptRunning`), for the document's closing commit to write.
+	 */
+	async function handOver(opened: Plan.Plan): Promise<void> {
+		await stop(opened);
+		await Plan.exclusive(opened, async () => {
+			opened.conversationPlanJobs = Jobs.interruptRunning(opened.conversationPlanJobs);
+		});
+	}
+
 	return {
 		attach,
 		bind,
@@ -370,6 +383,7 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 		machineAttached,
 		refreshBriefs,
 		stop,
+		handOver,
 		interrupt,
 		contexts,
 		processor: (opened: Plan.Plan) => processors.get(opened),

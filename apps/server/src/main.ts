@@ -3798,8 +3798,8 @@ function drain(graceful: boolean): Promise<void> {
 						let opened = room.plan;
 						if (!opened) return;
 						await Service.drain(opened);
-						let stopped = conversationRuntime.stop(opened);
-						await stopped;
+						// The Planner job it was running is settled here, so the next process opens it without a write.
+						await conversationRuntime.handOver(opened);
 						await Service.close(opened, {
 							checkpoint: !(config.handover.wait && settledRooms.has(opened)),
 						});
