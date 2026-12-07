@@ -112,7 +112,7 @@ import {
 } from "./workspace";
 import { background } from "./background";
 import { errorLine, redacted, shownText } from "./terminal-text";
-import { PoolImageReplacement } from "./pool-image-helper";
+import { pinOom, PoolImageReplacement } from "./pool-image-helper";
 
 const DEFAULT_URL = "https://chopin.githubnext.com";
 
@@ -863,6 +863,11 @@ export async function connect(
 			failed: capFailed,
 			// Said as it changes, once the connector is under way (`sharesChanged` below).
 			sharesChanged: () => sharesChanged?.(),
+			// Where the pool image's helper runs, it pins each build's out-of-memory score, so nothing in
+			// its sandbox can lower it.
+			...helper === undefined
+				? {}
+				: { pin: (pid: number, startTime: number) => pinOom(helper, pid, startTime) },
 		});
 		if ("reason" in cap) uncapped = cap.detail;
 		else closeCap = cap.close;

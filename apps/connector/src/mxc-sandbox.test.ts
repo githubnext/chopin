@@ -242,14 +242,94 @@ test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
 	},
 );
 
+test.skipIf(process.platform === "win32" || !existsSync("/usr/bin/setpriv"))(
+	"a build's shell the pool image's helper pins joins its share, waits for the pin, then starts its program under no_new_privs; one whose pin is refused starts nothing",
+	async () => {
+		let run = async (
+			pin: (pid: number, startTime: number) => Promise<void>,
+			/** Stops the launch once its pin has been asked for, before the helper answers. */
+			stopped?: () => void,
+		) => {
+			let procs = join(mkdtempSync(join(scratch, "procs-")), "cgroup.procs");
+			writeFileSync(procs, "");
+			let asked: Array<{ pid: number; startTime: number; joined: string }> = [];
+			let child = startLxcExec(
+				"/bin/sh",
+				["-c", "grep NoNewPrivs /proc/self/status"],
+				"ignore",
+				procs,
+				1000,
+				async (pid, startTime) => {
+					asked.push({ pid, startTime, joined: readFileSync(procs, "utf8").trim() });
+					await pin(pid, startTime);
+				},
+			);
+			let out = "";
+			child.stdout!.on("data", chunk => out += String(chunk));
+			child.on("error", () => {});
+			let gateOpened = false;
+			child.once("pinned", () => gateOpened = true);
+			let closed = new Promise(resolve => child.once("close", resolve));
+			if (stopped) {
+				for (let deadline = Date.now() + 5_000; !asked.length; await Bun.sleep(5)) {
+					if (Date.now() > deadline) throw new Error("the helper was never asked to pin it");
+				}
+				// Stopped as a run's agent is, by signalling its process group, and the helper's answer
+				// comes before its exit is heard.
+				process.kill(-child.pid!, "SIGTERM");
+				stopped();
+				await closed;
+				await Bun.sleep(20);
+			}
+			let code = await closed;
+			return { code, out: out.trim(), asked, pid: child.pid, gateOpened };
+		};
+		let pinned = await run(async () => {});
+		expect(pinned.code).toBe(0);
+		// It says so once the helper pinned it, and its workload starts then.
+		expect(pinned.gateOpened).toBe(true);
+		expect(pinned.out).toMatch(/^NoNewPrivs:\s+1$/);
+		// Asked once, for the shell as it waited in its share, with its start time from /proc as a
+		// whole number, as the helper reads it.
+		expect(pinned.asked).toEqual([{
+			pid: pinned.pid!,
+			startTime: expect.any(Number),
+			joined: String(pinned.pid),
+		}]);
+		expect(Number.isSafeInteger(pinned.asked[0]!.startTime)).toBe(true);
+		let refused = await run(async () => {
+			throw new Error("The pool image helper refused pin-oom (not-allowed).");
+		});
+		expect({ code: refused.code, out: refused.out, gateOpened: refused.gateOpened }).toEqual({
+			code: 125,
+			out: "",
+			gateOpened: false,
+		});
+		// One stopped while the helper answers starts nothing, even when the helper then pinned it.
+		let answer!: () => void;
+		let late = await run(
+			() => new Promise<void>(resolve => answer = resolve),
+			() => answer(),
+		);
+		expect({ out: late.out, gateOpened: late.gateOpened }).toEqual({ out: "", gateOpened: false });
+	},
+);
+
 describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 	test("each launch joins its own share of the pool, a build first for the kernel to end, and one the machine ended for memory says so before its exit is heard", async () => {
 		let base = mkdtempSync(join(scratch, "share-"));
 		let started: Array<
-			{ procs?: string; oomScoreAdj?: number; child: ChildProcess & EventEmitter }
+			{
+				procs?: string;
+				oomScoreAdj?: number;
+				pinned?: string;
+				child: ChildProcess & EventEmitter;
+			}
 		> = [];
 		let outOfMemory = new Map<string, boolean>();
 		let ended: string[] = [];
+		/** Whose shells the pool image's helper was asked to pin. */
+		let pinnedBy: string[] = [];
 		let cap: PoolCap = {
 			cpu: true,
 			set() {},
@@ -257,7 +337,9 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			join: { procs: "/cg/agents/launches/cgroup.procs" },
 			share: kind => ({
 				procs: `/cg/agents/${kind}/cgroup.procs`,
-				...kind === "build" ? { oomScoreAdj: 1000 } : {},
+				...kind === "build"
+					? { oomScoreAdj: 1000, pin: async (pid: number) => void pinnedBy.push(`${kind}:${pid}`) }
+					: {},
 				ended() {
 					ended.push(kind);
 					return { outOfMemory: outOfMemory.get(kind) ?? false };
@@ -278,7 +360,7 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			lxcExec: "/opt/mxc/lxc-exec",
 			tools: { path: [join(tools, "bin")], reads: [tools], keys: ["k1"] },
 			mxc: { version: "1.1.0", sha256: "abc" },
-			start: (_program, _args, _stdin, procs, oomScoreAdj) => {
+			start: (_program, _args, _stdin, procs, oomScoreAdj, pin) => {
 				let child = Object.assign(new EventEmitter(), {
 					stdout: new PassThrough(),
 					stderr: new PassThrough(),
@@ -286,6 +368,7 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 					pid: 4242,
 				}) as unknown as ChildProcess & EventEmitter;
 				setImmediate(() => child.emit("spawn"));
+				if (pin) void pin(4242, 1).then(() => child.emit("pinned"));
 				started.push({ ...procs ? { procs } : {}, ...oomScoreAdj ? { oomScoreAdj } : {}, child });
 				return child;
 			},
@@ -306,6 +389,8 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 				{ procs: "/cg/agents/planner/cgroup.procs", oomScoreAdj: undefined },
 				{ procs: "/cg/agents/build/cgroup.procs", oomScoreAdj: 1000 },
 			]);
+			// Only the build's shell is pinned, where its share asks the pool image's helper to.
+			expect(pinnedBy).toEqual(["build:4242"]);
 			// The kernel ends the build's share whole; whoever hears its exit already knows why.
 			outOfMemory.set("build", true);
 			let heard: string[] = [];
@@ -323,6 +408,152 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			await made.close();
 		}
 	});
+	test("where the pool image's helper pins each build, a build with no share of its own starts nothing and says why, and a Planner without one still starts", async () => {
+		let base = mkdtempSync(join(scratch, "unpinned-"));
+		let started: string[] = [];
+		let ended: string[] = [];
+		let cap: PoolCap = {
+			cpu: true,
+			set() {},
+			used: () => undefined,
+			join: { procs: "/cg/agents/launches/cgroup.procs" },
+			// Neither one's own share could be set up, so neither can be pinned.
+			share: kind => ({
+				procs: "/cg/agents/launches/cgroup.procs",
+				ended() {
+					ended.push(kind);
+					return { outOfMemory: false };
+				},
+			}),
+			shared: () => false,
+			unshared: () => "a launch's own share couldn't be set up (EACCES: memory.oom.group)",
+			pins: true,
+		};
+		let tools = join(base, "mxc", "tools", "k1");
+		mkdirSync(join(tools, "bin"), { recursive: true });
+		let made = await createMxcSandbox({
+			directory: base,
+			server: "https://chopin.example",
+			pool: resourcePool({
+				host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+				available: () => 32 * 1024 ** 3,
+				cap,
+			}),
+			lxcExec: "/opt/mxc/lxc-exec",
+			tools: { path: [join(tools, "bin")], reads: [tools], keys: ["k1"] },
+			mxc: { version: "1.1.0", sha256: "abc" },
+			start: (_program, _args, _stdin, procs) => {
+				started.push(procs ?? "");
+				let child = Object.assign(new EventEmitter(), {
+					stdout: new PassThrough(),
+					stderr: new PassThrough(),
+					stdin: null,
+					pid: 4242,
+				}) as unknown as ChildProcess & EventEmitter;
+				setImmediate(() => child.emit("spawn"));
+				return child;
+			},
+		});
+		try {
+			let spawnOf = (kind: "planner" | "build") =>
+				made.spawn({
+					command: ["sh", "-c", "true"],
+					cwd: `${GUEST_WORK}/app`,
+					env: {},
+					stdin: "ignore",
+					kind,
+					repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+				});
+			expect(() => spawnOf("build")).toThrow(
+				"Not run: a launch's own share couldn't be set up (EACCES: memory.oom.group), so its out-of-memory score can't be pinned.",
+			);
+			expect(started).toEqual([]);
+			// What it was given goes.
+			expect(ended).toEqual(["build"]);
+			spawnOf("planner");
+			expect(started).toEqual(["/cg/agents/launches/cgroup.procs"]);
+		} finally {
+			await made.close();
+		}
+	});
+
+	test("a pinned build's workload starts only once the helper pinned it, and never when it refused", async () => {
+		let base = mkdtempSync(join(scratch, "gate-"));
+		let answers: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+		let cap: PoolCap = {
+			cpu: true,
+			set() {},
+			used: () => undefined,
+			join: { procs: "/cg/agents/launches/cgroup.procs" },
+			share: kind => ({
+				procs: `/cg/agents/${kind}/cgroup.procs`,
+				oomScoreAdj: 1000,
+				pin: () => new Promise<void>((resolve, reject) => answers.push({ resolve, reject })),
+				ended: () => ({ outOfMemory: false }),
+			}),
+			shared: () => true,
+			unshared: () => undefined,
+			pins: true,
+		};
+		let tools = join(base, "mxc", "tools", "k1");
+		mkdirSync(join(tools, "bin"), { recursive: true });
+		let pool = resourcePool({
+			host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+			available: () => 32 * 1024 ** 3,
+			cap,
+		});
+		let made = await createMxcSandbox({
+			directory: base,
+			server: "https://chopin.example",
+			pool,
+			lxcExec: "/opt/mxc/lxc-exec",
+			tools: { path: [join(tools, "bin")], reads: [tools], keys: ["k1"] },
+			mxc: { version: "1.1.0", sha256: "abc" },
+			// As startLxcExec does: its shell starts at once, and waits for the pin.
+			start: (_program, _args, _stdin, _procs, _oomScoreAdj, pin) => {
+				let child = Object.assign(new EventEmitter(), {
+					stdout: new PassThrough(),
+					stderr: new PassThrough(),
+					stdin: null,
+					pid: 4242,
+				}) as unknown as ChildProcess & EventEmitter;
+				setImmediate(() => child.emit("spawn"));
+				void pin!(4242, 1).then(() => child.emit("pinned"), error => child.emit("error", error));
+				return child;
+			},
+		});
+		try {
+			let spawnBuild = () => {
+				let build = made.spawn({
+					command: ["sh", "-c", "true"],
+					cwd: `${GUEST_WORK}/app`,
+					env: {},
+					stdin: "ignore",
+					kind: "build",
+					repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+				});
+				let heard: string[] = [];
+				build.once("workload", () => heard.push("workload"));
+				build.on("error", () => heard.push("error"));
+				return heard;
+			};
+			let pinned = spawnBuild();
+			await new Promise(resolve => setImmediate(resolve));
+			// Its shell started and waits for the helper: its workload hasn't.
+			expect(pinned).toEqual([]);
+			answers[0]!.resolve();
+			await new Promise(resolve => setImmediate(resolve));
+			expect(pinned).toEqual(["workload"]);
+			let refused = spawnBuild();
+			await new Promise(resolve => setImmediate(resolve));
+			answers[1]!.reject(new Error("The pool image helper refused pin-oom (not-allowed)."));
+			await new Promise(resolve => setImmediate(resolve));
+			expect(refused).toEqual(["error"]);
+		} finally {
+			await made.close();
+		}
+	});
+
 	/** A started lxc-exec as the sandbox sees one: it reads its request, then ends when told. */
 	function fakeStart(seen: Array<{ request: MxcRequest; procs?: string }>) {
 		let children: Array<ChildProcess & EventEmitter> = [];

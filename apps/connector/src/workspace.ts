@@ -446,7 +446,7 @@ export function waitingLaunches(directory: string, root: string) {
 export type BuildsAtOnce = {
 	count: number;
 	saved: boolean;
-	shares?: { own: boolean; why?: string };
+	shares?: { own: boolean; why?: string; pinned?: true };
 };
 
 /**
@@ -589,6 +589,7 @@ export async function connectors(
 								shares: {
 									own: builds.shares.own,
 									...typeof builds.shares.why === "string" ? { why: builds.shares.why } : {},
+									...builds.shares.pinned === true ? { pinned: true as const } : {},
 								},
 							}
 							: {},

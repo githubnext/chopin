@@ -5,6 +5,7 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	readFileSync,
 	readlinkSync,
 	realpathSync,
 	statSync,
@@ -12,6 +13,7 @@ import {
 } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import type { Duplex } from "node:stream";
 import type { SandboxReport } from "@chopin/protocol/connector";
 import { startAiRelay } from "./ai-relay";
 import { background } from "./background";
@@ -328,6 +330,7 @@ export type MxcSandboxOptions = {
 		stdin: "pipe" | "ignore",
 		procs?: string,
 		oomScoreAdj?: number,
+		pin?: (pid: number, startTime: number) => Promise<void>,
 	) => ChildProcess;
 	/**
 	 * False for the check `--install-service` makes once its connector stopped, whose launches' folders
@@ -471,6 +474,18 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 					}
 				};
 				let child: ChildProcess | undefined;
+				// Where the pool image's helper pins each build, it pins only one in a share of its own:
+				// a build without one starts nothing, rather than run with a score it could lower.
+				let shares = pool.shares?.();
+				if (kind !== "planner" && !share?.pin && shares?.pinned) {
+					endShare();
+					finish();
+					throw new SandboxRefused(
+						`Not run: ${
+							shares.why ?? "this build has no share of its own of the machine's memory"
+						}, so its out-of-memory score can't be pinned.`,
+					);
+				}
 				let started: ChildProcess;
 				try {
 					started = start(
@@ -479,6 +494,7 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 						launch.stdin,
 						share?.procs ?? pool.join?.procs,
 						share?.oomScoreAdj,
+						share?.pin?.bind(share),
 					);
 				} catch (error) {
 					endShare();
@@ -486,7 +502,8 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 					throw error;
 				}
 				child = started;
-				started.once("spawn", () => {
+				// A pinned build's shell starts its workload only once the helper pinned it (`pinned`).
+				started.once(share?.pin ? "pinned" : "spawn", () => {
 					admission.booted();
 					started.emit("workload");
 				});
@@ -549,7 +566,9 @@ export function startLxcExec(
 	stdin: "pipe" | "ignore",
 	procs?: string,
 	oomScoreAdj?: number,
+	pin?: (pid: number, startTime: number) => Promise<void>,
 ) {
+	if (pin && procs) return startPinned(program, args, stdin, procs, pin);
 	let launcher = `${procs ? JOIN_POOL : ""}${oomScoreAdj === undefined ? "" : ENDED_FIRST}`
 		+ 'exec setpriv --pdeathsig KILL -- "$0" "$@"';
 	return spawn(
@@ -564,4 +583,73 @@ export function startLxcExec(
 		],
 		{ stdio: [stdin, "pipe", "pipe"], detached: true },
 	);
+}
+
+/**
+ * Starts a build's lxc-exec as `startLxcExec` does, with the pool image's helper pinning its
+ * out-of-memory score (`LaunchShare.pin`). Its shell runs with no_new_privs and no capabilities, as
+ * the helper requires, joins its share, says so on its fourth file descriptor, and waits there. The
+ * shell's start time is read while the shell waits, so its pid can't have been reused, and the
+ * helper pins it: then the shell is told to go on, its score 1000 for good, says on that descriptor
+ * that it goes, and only then does the child emit `pinned`. A shell stopped meanwhile, however it
+ * was signalled, says nothing, so a launch stopped while its helper answered never counts as
+ * started. A pin refused, or a shell that ended meanwhile, closes that descriptor, so the shell
+ * starts nothing (exit 125), and the launch hears why as an `error`.
+ */
+function startPinned(
+	program: string,
+	args: string[],
+	stdin: "pipe" | "ignore",
+	procs: string,
+	pin: (pid: number, startTime: number) => Promise<void>,
+) {
+	let launcher = `${JOIN_POOL}printf r >&3 || exit 125; read -r _ <&3 || exit 125; `
+		+ 'printf g >&3 || exit 125; exec 3<&- setpriv --pdeathsig KILL -- "$0" "$@"';
+	let child = spawn(
+		"setpriv",
+		["--no-new-privs", "--", "/bin/sh", "-c", launcher, program, procs, ...args],
+		{ stdio: [stdin, "pipe", "pipe", "pipe"], detached: true },
+	);
+	let gate = child.stdio[3] as Duplex;
+	let asked = false;
+	let going = false;
+	gate.on("error", () => {});
+	gate.on("data", (chunk: Buffer) => {
+		// The shell, told to go on, says it goes: its workload starts now.
+		if (asked) {
+			if (!going && chunk.includes("g")) {
+				going = true;
+				child.emit("pinned");
+			}
+			return;
+		}
+		asked = true;
+		let pid = child.pid;
+		let startTime: number | undefined;
+		try {
+			if (pid !== undefined && child.exitCode === null && child.signalCode === null) {
+				let stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+				let field = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? "";
+				// A whole number, as the helper reads it.
+				if (/^\d{1,15}$/.test(field)) startTime = Number(field);
+			}
+		} catch { /* It ended. */ }
+		if (pid === undefined || startTime === undefined) {
+			gate.destroy();
+			return;
+		}
+		background(
+			"pin a build's out-of-memory score",
+			pin(pid, startTime).then(
+				() => {
+					gate.end("go\n");
+				},
+				error => {
+					gate.destroy();
+					child.emit("error", error instanceof Error ? error : new Error(String(error)));
+				},
+			),
+		);
+	});
+	return child;
 }
