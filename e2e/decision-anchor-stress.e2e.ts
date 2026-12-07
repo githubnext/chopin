@@ -2,7 +2,7 @@
 
 import { openDecisionDocument } from "./decision-deck-fixtures";
 
-import { content, expect, test, wholeDocument, written } from "./room";
+import { content, expect, selectionRead, test, wholeDocument, written } from "./room";
 import { keepCompany, openJevWire, sendChat, wireFrames } from "./jev-wire";
 import { resetPlannerJobs, scriptJob } from "./planner-jobs";
 import * as Y from "../apps/server/node_modules/yjs";
@@ -354,6 +354,7 @@ test(
 		);
 
 		await prose(page).selectText();
+		await selectionRead(page);
 		await page.keyboard.press("ControlOrMeta+X");
 		await expect(content(page)).not.toContainText(`We decided: ${OPTION}`);
 		let destination = content(page).locator(":scope > p").filter({
@@ -369,6 +370,7 @@ test(
 			paragraph: "Move destination.",
 			contentEditable: "true",
 		});
+		await selectionRead(page);
 		await page.keyboard.press("Enter");
 		let pasteTarget = destination.locator("xpath=following-sibling::p[1]");
 		await expect(pasteTarget).toBeEmpty();

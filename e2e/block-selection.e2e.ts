@@ -4,44 +4,12 @@
  * makes it text before it merges.
  */
 
-import { content, edit, expect, test, written } from "./room";
+import { content, edit, expect, selectionRead as settle, test, written } from "./room";
 
 import type { Page } from "@playwright/test";
 
 function selected(page: Page) {
 	return content(page).locator("[data-block-selected]");
-}
-
-/**
- * Wait until the editor has read the page's caret. Lexical takes a caret the browser moved (a
- * click, Home, End) from the `selectionchange` that follows, a task later; on a slow runner the
- * next key can arrive first and act where the caret was before.
- */
-async function settle(page: Page): Promise<void> {
-	await expect.poll(() =>
-		page.evaluate(() => {
-			type Point = { key: string; offset: number; type: string };
-			let root = document.querySelector<HTMLElement>(".plan-content");
-			let editor = (root as unknown as {
-				__lexicalEditor?: {
-					getEditorState(): { _selection: { anchor?: Point; focus?: Point } | null };
-					getElementByKey(key: string): HTMLElement | null;
-				};
-			} | null)?.__lexicalEditor;
-			let dom = getSelection();
-			let selection = editor?.getEditorState()._selection;
-			if (!editor || !dom?.anchorNode || !dom.focusNode) return false;
-			// Blocks selected as blocks have no caret to agree on.
-			if (!selection?.anchor || !selection.focus) return true;
-			let agrees = (point: Point, node: Node, offset: number) => {
-				let element = editor.getElementByKey(point.key);
-				if (!element?.contains(node)) return false;
-				return point.type !== "text" || point.offset === offset;
-			};
-			return agrees(selection.anchor, dom.anchorNode, dom.anchorOffset)
-				&& agrees(selection.focus, dom.focusNode, dom.focusOffset);
-		})
-	).toBe(true);
 }
 
 /** Press a key that moves the browser's caret, and wait for the editor to read where it went. */
