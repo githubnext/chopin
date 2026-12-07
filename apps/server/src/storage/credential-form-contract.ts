@@ -324,7 +324,8 @@ export function credentialFormContract(name: string, factory: StorageFactory) {
 					false,
 				);
 				expect(await attempts(storage)).not.toContain(second.attempt);
-				// Stored by a write of another attempt: the first stands.
+				// Stored by a write of another attempt, under its own record: the first stands.
+				await storage.credentialForms.intend(second);
 				expect(
 					await storage.sessions.rotate(
 						sessionId,
@@ -461,6 +462,39 @@ export function credentialFormContract(name: string, factory: StorageFactory) {
 				expect(record?.attempt).toBe(lost.attempt);
 				expect(record?.unknownAt).toBeInstanceOf(Date);
 				expect(await storage.credentialForms.settle(lost.attempt)).toBe(true);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("a renewal stores what it got only while its record stands unmarked, and marking a record unknown says whether it stood", async () => {
+			let storage = await openedStorage(factory);
+			let form = `kv:${version()}`;
+			try {
+				let userId = await person(storage);
+				let renewed = await login(storage, userId, local());
+				let held = intent(renewed, form);
+				let claim = new Uint8Array(40).fill(9);
+				expect(await storage.sessions.present(renewed, 1, claim, undefined, NOW, held)).toBe(true);
+				let store = () =>
+					storage.sessions.rotate(
+						renewed,
+						1,
+						credentials(local(), 2),
+						undefined,
+						undefined,
+						held.attempt,
+					);
+				// Let go of, as its process hands over: what it got is no longer stored.
+				expect(await storage.credentialForms.unknown(held.attempt)).toBe(true);
+				expect(await store()).toBe(false);
+				expect((await storage.sessions.get(renewed, NOW))?.credentials?.revision).toBe(1);
+				expect(await attempts(storage)).toContain(held.attempt);
+				// Gone, as GitHub confirmed its revocation: still nothing is stored.
+				expect(await storage.credentialForms.settle(held.attempt)).toBe(true);
+				expect(await storage.credentialForms.unknown(held.attempt)).toBe(false);
+				expect(await store()).toBe(false);
+				expect((await storage.sessions.get(renewed, NOW))?.credentials?.revision).toBe(1);
 			} finally {
 				await storage.close();
 			}

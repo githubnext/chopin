@@ -265,6 +265,52 @@ describe("a sign-in renewed while its form is retired and Key Vault doesn't answ
 		expect([record?.kind, record?.unknownAt instanceof Date]).toEqual(["login-renewal", true]);
 		expect(await storage.credentialForms.acknowledge(record!.attempt)).toBe("acknowledged");
 	});
+
+	/**
+	 * Key Vault answers as its process hands over, and the final try's store goes through, but its
+	 * answer is lost: the store lands only later, at `land`.
+	 */
+	async function storeStillLanding() {
+		let { hold } = steppedHold();
+		let held = await heldRenewal(hold);
+		let { state, storage } = held;
+		state.up = true;
+		let rotate = storage.sessions.rotate.bind(storage.sessions);
+		let landing: (() => Promise<boolean>) | undefined;
+		storage.sessions.rotate = async (...args) => {
+			landing = () => rotate(...args);
+			throw new Error("the connection closed before the answer came");
+		};
+		return { ...held, hold, land: async () => await landing?.() };
+	}
+
+	it("isn't revoked as its process hands over where a store of it, whose answer was lost, lands as storage decides", async () => {
+		let { storage, github, hold, land, issued, clock } = await storeStillLanding();
+		let unknown = storage.credentialForms.unknown.bind(storage.credentialForms);
+		storage.credentialForms.unknown = async attempt => {
+			await land();
+			return unknown(attempt);
+		};
+		expect(await hold.handOver(5_000)).toBe(0);
+		expect(github.revoked).toEqual([]);
+		expect((await storage.sessions.get(issued.id, clock()))?.credentials?.revision).toBe(2);
+		expect(await storage.credentialForms.custody()).toEqual([]);
+	});
+
+	it("is never stored once its process let go of it, though a store of it whose answer was lost lands after", async () => {
+		let { storage, github, hold, land, issued, clock } = await storeStillLanding();
+		let unknown = storage.credentialForms.unknown.bind(storage.credentialForms);
+		storage.credentialForms.unknown = async attempt => {
+			let marked = await unknown(attempt);
+			await land();
+			return marked;
+		};
+		expect(await hold.handOver(5_000)).toBe(0);
+		expect(github.revoked).toEqual(["ghu_rotated_1"]);
+		expect(await land()).toBe(false);
+		expect((await storage.sessions.get(issued.id, clock()))?.credentials?.revision).toBe(1);
+		expect(await storage.credentialForms.custody()).toEqual([]);
+	});
 });
 
 describe("a renewal's store whose answer was lost", () => {

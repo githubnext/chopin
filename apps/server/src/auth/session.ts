@@ -2717,18 +2717,18 @@ export class Sessions {
 	 * Lets go of `replacement`, a renewal held while Key Vault doesn't answer, as its process hands
 	 * over: no other process holds what GitHub gave for it, and none would store it, so it is revoked
 	 * at GitHub as an ended login's grant nobody holds is (`#endGrant`), that grant alone, never its
-	 * person's others. Its custody record is marked unknown first: GitHub's confirmation removes it,
-	 * and where GitHub doesn't confirm in time, it stays for an operator to acknowledge. Storage keeps
-	 * the login as a crash would leave it. Where storage can't say whether a store whose answer was
-	 * lost went through after all (its record gone), nothing is revoked: the record, if it stands,
-	 * stands as after a crash.
+	 * person's others. Storage decides first, marking its custody record unknown: that waits for a
+	 * store of it still committing, and from then on no store of it lands. Where the record is gone, a
+	 * store went through after all, and where storage doesn't answer, it can't say: either way nothing
+	 * is revoked, and a record that stands stays as after a crash. GitHub's confirmation removes the
+	 * record; where GitHub doesn't confirm in time, it stays for an operator to acknowledge. Storage
+	 * keeps the login as a crash would leave it.
 	 */
 	async #letGoHeld(replacement: MemorySession, owed: OwedGrant): Promise<void> {
 		let id = replacement.session.id;
 		let attempt = owed.attempt!;
 		let { credentialForms } = this.#storage;
-		if (!await credentialForms.standing(attempt).catch(() => false)) return;
-		await credentialForms.unknown(attempt).catch(() => {});
+		if (!await credentialForms.unknown(attempt).catch(() => false)) return;
 		if (this.#sessions.get(id) === replacement) this.#sessions.delete(id);
 		this.#options.invalidate?.(replacement.accessToken);
 		let ended = await this.#endGrant({ owed: { ...owed } }).catch(() => false);

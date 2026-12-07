@@ -462,6 +462,54 @@ if (url) {
 			}
 		});
 
+		test("marking a renewal's record unknown waits for its store still committing, and answers that the record is gone once it commits", async () => {
+			let address = await database();
+			let storage = new PostgresStorage(address);
+			await storage.migrate();
+			let watcher = new SQL(address, { max: 1, connection: fenceTagged() });
+			let writer = new SQL(address, { max: 1, connection: fenceTagged() });
+			let form = version();
+			try {
+				let sessionId = await login(storage);
+				let attempt = crypto.randomUUID();
+				let claim = new Uint8Array(40).fill(9);
+				expect(
+					await storage.sessions.present(sessionId, 1, claim, undefined, NOW, {
+						attempt,
+						kind: "login-renewal",
+						table: "web_sessions",
+						row: sessionId,
+						form,
+					}),
+				).toBe(true);
+				// The renewal's store, whose answer its process lost, still commits.
+				let stored = Promise.withResolvers<void>();
+				let commit = Promise.withResolvers<void>();
+				let store = writer.begin(async transaction => {
+					await transaction`
+						UPDATE web_sessions SET credential_ciphertext = ${local()}, credential_revision = 2,
+							presented = NULL, presented_at = NULL
+						WHERE id = ${sessionId}
+					`;
+					await transaction`DELETE FROM credential_custody WHERE attempt = ${attempt}::uuid`;
+					stored.resolve();
+					await commit.promise;
+				});
+				await stored.promise;
+				let marking = storage.credentialForms.unknown(attempt);
+				await waiting(watcher);
+				expect(await within(marking, 100)).toBe("still waiting");
+				commit.resolve();
+				await store;
+				expect(await marking).toBe(false);
+				expect((await storage.sessions.get(sessionId, NOW))?.credentials?.revision).toBe(2);
+			} finally {
+				await watcher.close();
+				await writer.close();
+				await storage.close();
+			}
+		});
+
 		test("a pool whose DATABASE_URL names its connections keeps that name after this release's, so the census never lists them", async () => {
 			let address = new URL(await database());
 			address.searchParams.set("application_name", "chopin-eu-west");

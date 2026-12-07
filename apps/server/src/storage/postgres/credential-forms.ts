@@ -196,10 +196,13 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 
 	unknown(attempt: string) {
 		return this.run("record that an attempt's outcome is unknown", async () => {
-			await this.sql`
+			// Waits on its row for a write under way that removes it: once that commits, there's none.
+			let rows = await this.sql`
 				UPDATE credential_custody SET unknown_at = COALESCE(unknown_at, clock_timestamp())
 				WHERE attempt = ${attempt}::uuid
+				RETURNING attempt
 			`;
+			return rows.length > 0;
 		});
 	}
 

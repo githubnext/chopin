@@ -55,6 +55,12 @@ export class MemoryCredentialFormStore implements CredentialFormStore {
 		if (attempt) this.#custody.delete(attempt);
 	}
 
+	/** Whether `attempt`'s record stands unmarked, so what it got may still be stored. */
+	unmarked(attempt: string): boolean {
+		let record = this.#custody.get(attempt);
+		return !!record && !record.unknownAt;
+	}
+
 	#refuse(form: CredentialForm): void {
 		for (let fenced of this.#fences.keys()) {
 			if (coveredBy(form, fenced)) {
@@ -87,6 +93,7 @@ export class MemoryCredentialFormStore implements CredentialFormStore {
 	async unknown(attempt: string) {
 		let record = this.#custody.get(attempt);
 		if (record && !record.unknownAt) record.unknownAt = new Date();
+		return !!record;
 	}
 
 	async custody() {
