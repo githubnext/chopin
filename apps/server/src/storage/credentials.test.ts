@@ -111,7 +111,9 @@ describe("the command line", () => {
 			command: "acknowledge-legacy",
 			session: "s1",
 		});
-		expect(parseCredentialsArgs(["quiesced"])).toEqual({ command: "quiesced" });
+		expect(parseCredentialsArgs(["acknowledge-legacy", "all"])).toEqual({
+			command: "acknowledge-legacy-all",
+		});
 		expect(parseCredentialsArgs([])).toEqual({ command: "help" });
 	});
 
@@ -120,7 +122,10 @@ describe("the command line", () => {
 		expect(() => parseCredentialsArgs(["census", "local", "local"])).toThrow(
 			"census takes one argument, a form.",
 		);
-		expect(() => parseCredentialsArgs(["quiesced", "now"])).toThrow("quiesced takes no argument.");
+		expect(() => parseCredentialsArgs(["acknowledge-legacy"])).toThrow(
+			"acknowledge-legacy needs the sign-in's id, as the census names it, or all.",
+		);
+		expect(() => parseCredentialsArgs(["quiesced"])).toThrow('"quiesced" isn\'t a command.');
 		expect(() => parseCredentialsArgs(["acknowledge", "42"])).toThrow(
 			"\"42\" isn't an attempt's id: copy it from the census, such as 0b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a.",
 		);
@@ -193,7 +198,7 @@ describe("the census", () => {
 			"7 things keep it from being retired:",
 			`- Custody record ${ATTEMPT}: a renewal of a sign-in, web_sessions s1, under ${VERSION}, since 2026-12-06T22:00:00.000Z. It is waiting for Key Vault or still under way: wait for Key Vault to answer, then run the census again.`,
 			`- Custody record 1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a: a renewal of an AI account, user u1, provider openai, under ${VERSION}, since 2026-12-06T22:30:00.000Z. Its outcome is unknown since 2026-12-06T22:31:00.000Z: once its process is gone, run \`bun run credentials acknowledge 1b7c1a5e-1f2d-4c3b-9a8e-6d5f4e3c2b1a\`; that AI account may need connecting again.`,
-			'- Claim deadbeef by an earlier release (application_name "") on sign-in s2, since 2026-12-06T21:00:00.000Z. An earlier release\'s renewal may still hold a token: stop every earlier release so none can start again, then run `bun run credentials quiesced`; or, once that process is gone, run `bun run credentials acknowledge-legacy s2`.',
+			'- Claim deadbeef by an earlier release (application_name "") on sign-in s2, since 2026-12-06T21:00:00.000Z. An earlier release\'s renewal may still hold a token: stop every earlier release so none can start again, then run `bun run credentials acknowledge-legacy all`; or, once that process is gone, run `bun run credentials acknowledge-legacy s2`.',
 			'- Connection pid 7 from an earlier release or another process (application_name "", client 10.0.0.5, connected 2026-12-06T19:00:00.000Z). Stop that process, or if it\'s gone end the connection with `SELECT pg_terminate_backend(7)`.',
 			'- Connection pid 42 from an earlier release or another process (application_name "psql", connected 2026-12-06T20:00:00.000Z). Stop that process, or if it\'s gone end the connection with `SELECT pg_terminate_backend(42)`.',
 			`- 3 values in web_sessions.credential_ciphertext (first rows: web_sessions s3; web_sessions s4) still sealed under ${VERSION}: run the census again once they're moved.`,
@@ -270,7 +275,7 @@ describe("retiring a form", () => {
 		expect(result.asked).toEqual(["census(kv:*)", "retire(kv:*)", "fence(kv:*)"]);
 		expect(result.lines.slice(1)).toEqual([
 			"Not fenced yet: 1 claim by earlier releases is still open:",
-			'- Claim 0102 by an earlier release (application_name "chopin") on sign-in s2, since 2026-12-06T21:00:00.000Z. An earlier release\'s renewal may still hold a token: stop every earlier release so none can start again, then run `bun run credentials quiesced`; or, once that process is gone, run `bun run credentials acknowledge-legacy s2`.',
+			'- Claim 0102 by an earlier release (application_name "chopin") on sign-in s2, since 2026-12-06T21:00:00.000Z. An earlier release\'s renewal may still hold a token: stop every earlier release so none can start again, then run `bun run credentials acknowledge-legacy all`; or, once that process is gone, run `bun run credentials acknowledge-legacy s2`.',
 			"Then run `bun run credentials retire 'kv:*'` again.",
 		]);
 	});
@@ -343,17 +348,19 @@ describe("an operator's acknowledgements", () => {
 	});
 
 	test("resolves every earlier claim once nothing untagged is connected, and lists what is otherwise", async () => {
-		let quiet = await run(["quiesced"], { quiesced: async () => ({ resolved: 3 }) });
+		let quiet = await run(["acknowledge-legacy", "all"], {
+			quiesced: async () => ({ resolved: 3 }),
+		});
 		expect(quiet.status).toBe(EXIT.done);
 		expect(quiet.lines).toEqual(["Resolved 3 claims by earlier releases, as none runs now."]);
-		let busy = await run(["quiesced"], {
+		let busy = await run(["acknowledge-legacy", "all"], {
 			quiesced: async () => ({ untagged: [{ pid: 9, applicationName: "chopin" }] }),
 		});
 		expect(busy.status).toBe(EXIT.blocked);
 		expect(busy.lines).toEqual([
 			"Nothing was resolved: 1 connection from earlier releases or other processes is open:",
 			'- Connection pid 9 from an earlier release or another process (application_name "chopin"). Stop that process, or if it\'s gone end the connection with `SELECT pg_terminate_backend(9)`.',
-			"Then run `bun run credentials quiesced` again.",
+			"Then run `bun run credentials acknowledge-legacy all` again.",
 		]);
 	});
 

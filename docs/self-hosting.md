@@ -700,14 +700,14 @@ To retire a form:
    Replace `FORM` with the form. The command records the retirement, so that no earlier release's session can claim a sign-in's refresh token from then on, then fences the form, so that storage refuses any new value sealed under it. It then prints the census: what still keeps the form from being retired, each item with the step that clears it, the oldest first. If an earlier release's claim is still open, the command doesn't fence the form yet, and says so instead.
 2. Do the step printed beside each item:
 
-   | Item                                                              | Step                                                                                                                                                                              |
-   | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | Values still sealed under the form                                | Wait until they're moved, then run the census again.                                                                                                                              |
-   | A custody record that is waiting for Key Vault or still under way | Wait for Key Vault to answer, then run the census again.                                                                                                                          |
-   | A custody record whose outcome is unknown                         | Once its process is gone, run `bun run credentials acknowledge ATTEMPT`. Its sign-in, or AI account, may need a new sign-in.                                                      |
-   | A claim by an earlier release                                     | Stop every earlier release so none can start again, then run `bun run credentials quiesced`. Or, once that process is gone, run `bun run credentials acknowledge-legacy SESSION`. |
-   | A connection from an earlier release or another process           | Stop that process. If it's gone, end the connection with `SELECT pg_terminate_backend(PID)`.                                                                                      |
-   | Values whose bytes name no form                                   | Inspect those rows. The census doesn't certify while any is left.                                                                                                                 |
+   | Item                                                              | Step                                                                                                                                                                                            |
+   | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | Values still sealed under the form                                | Wait until they're moved, then run the census again.                                                                                                                                            |
+   | A custody record that is waiting for Key Vault or still under way | Wait for Key Vault to answer, then run the census again.                                                                                                                                        |
+   | A custody record whose outcome is unknown                         | Once its process is gone, run `bun run credentials acknowledge ATTEMPT`. Its sign-in, or AI account, may need a new sign-in.                                                                    |
+   | A claim by an earlier release                                     | Stop every earlier release so none can start again, then run `bun run credentials acknowledge-legacy all`. Or, once that process is gone, run `bun run credentials acknowledge-legacy SESSION`. |
+   | A connection from an earlier release or another process           | Stop that process. If it's gone, end the connection with `SELECT pg_terminate_backend(PID)`.                                                                                                    |
+   | Values whose bytes name no form                                   | Inspect those rows. The census doesn't certify while any is left.                                                                                                                               |
 
    The census names each attempt, sign-in, row and process ID to use.
 
@@ -731,13 +731,13 @@ To retire a form:
 
 To confirm, run the census once more: it still says `Certified`, and the command exits `0`. The command's exit status says how it went:
 
-| Status | Meaning                                                                           |
-| ------ | --------------------------------------------------------------------------------- |
-| `0`    | Done. For `census` and `retire`, the form is certified.                           |
-| `1`    | Storage failed. The message says how.                                             |
-| `2`    | Something listed blocks it: do the step beside it, then run the command again.    |
-| `3`    | Nothing to acknowledge: no such custody record, or no open claim on that sign-in. |
-| `64`   | The command or its form isn't one it takes. The message says what to type.        |
+| Status | Meaning                                                                                    |
+| ------ | ------------------------------------------------------------------------------------------ |
+| `0`    | Done. For `census` and `retire`, the form is certified.                                    |
+| `1`    | Storage failed. The message says how.                                                      |
+| `2`    | Called wrongly: the command or its form isn't one it takes. The message says what to type. |
+| `3`    | Something listed blocks it: do the step beside it, then run the command again.             |
+| `4`    | Nothing to acknowledge: no such custody record, or no open claim on that sign-in.          |
 
 To give up a retirement before you disable anything, run `bun run credentials unretire FORM`. It lifts the fence, and new values may be sealed under the form again.
 

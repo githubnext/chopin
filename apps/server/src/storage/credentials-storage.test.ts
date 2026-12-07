@@ -2,7 +2,7 @@ import { SQL } from "bun";
 import { afterAll, describe, expect, test } from "bun:test";
 
 import { contractId as id } from "./contract-support";
-import { parseCredentialsArgs, runCredentials } from "./credentials";
+import { EXIT, parseCredentialsArgs, runCredentials } from "./credentials";
 import { MemoryStorage } from "./memory/adapter";
 import { PostgresStorage } from "./postgres/adapter";
 
@@ -68,7 +68,7 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 			let form = version();
 			try {
 				let retired = await credentials(storage, "retire", form);
-				expect(retired.status).toBe(0);
+				expect(retired.status).toBe(EXIT.done);
 				expect(retired.lines[0]).toStartWith(
 					`Warning: nothing is sealed under ${form}; check it against the forms in use.`,
 				);
@@ -76,8 +76,8 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 					`Certified: no stored credential is sealed under ${form}, and none can be. You can now disable that key version.`,
 				);
 				// Run again, the retirement and its fence are as they were, and the census certifies it.
-				expect((await credentials(storage, "retire", form)).status).toBe(0);
-				expect((await credentials(storage, "census", form)).status).toBe(0);
+				expect((await credentials(storage, "retire", form)).status).toBe(EXIT.done);
+				expect((await credentials(storage, "census", form)).status).toBe(EXIT.done);
 			} finally {
 				await storage.credentialForms.unretire(form);
 				await storage.close();
@@ -90,7 +90,7 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 			try {
 				let sessionId = await login(storage, underVault(form));
 				let retired = await credentials(storage, "retire", form);
-				expect(retired.status).toBe(2);
+				expect(retired.status).toBe(EXIT.blocked);
 				expect(retired.text).not.toContain("Warning");
 				expect(retired.text).toContain(
 					`1 value in web_sessions.credential_ciphertext (rows: web_sessions ${sessionId}) still sealed under ${form}: run the census again once they're moved.`,
@@ -103,7 +103,7 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 						revision: 2,
 					}),
 				).toBe(true);
-				expect((await credentials(storage, "census", form)).status).toBe(0);
+				expect((await credentials(storage, "census", form)).status).toBe(EXIT.done);
 			} finally {
 				await storage.credentialForms.unretire(form);
 				await storage.close();
@@ -124,7 +124,7 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 					form,
 				});
 				let retired = await credentials(storage, "retire", form);
-				expect(retired.status).toBe(2);
+				expect(retired.status).toBe(EXIT.blocked);
 				expect(retired.text).toContain(
 					`Custody record ${attempt}: a renewal of a sign-in, web_sessions ${sessionId}, under ${form}, since `,
 				);
@@ -132,10 +132,10 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 					"It is waiting for Key Vault or still under way: wait for Key Vault to answer, then run the census again.",
 				);
 				// Not the operator's to drop while it may yet store what it got.
-				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(2);
-				expect((await credentials(storage, "census", form)).status).toBe(2);
+				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(EXIT.blocked);
+				expect((await credentials(storage, "census", form)).status).toBe(EXIT.blocked);
 				expect(await storage.credentialForms.settle(attempt)).toBe(true);
-				expect((await credentials(storage, "census", form)).status).toBe(0);
+				expect((await credentials(storage, "census", form)).status).toBe(EXIT.done);
 			} finally {
 				await storage.credentialForms.unretire(form);
 				await storage.close();
@@ -157,15 +157,15 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 				});
 				await storage.credentialForms.unknown(attempt);
 				let census = await credentials(storage, "retire", form);
-				expect(census.status).toBe(2);
+				expect(census.status).toBe(EXIT.blocked);
 				expect(census.text).toContain(
 					`: once its process is gone, run \`bun run credentials acknowledge ${attempt}\`; that sign-in may need a new sign-in.`,
 				);
 				let acknowledged = await credentials(storage, "acknowledge", attempt);
-				expect(acknowledged.status).toBe(0);
-				expect((await credentials(storage, "census", form)).status).toBe(0);
+				expect(acknowledged.status).toBe(EXIT.done);
+				expect((await credentials(storage, "census", form)).status).toBe(EXIT.done);
 				// Acknowledged once: nothing is left to acknowledge.
-				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(3);
+				expect((await credentials(storage, "acknowledge", attempt)).status).toBe(EXIT.notFound);
 			} finally {
 				await storage.credentialForms.unretire(form);
 				await storage.close();
@@ -176,10 +176,10 @@ function procedure(name: string, open: () => Promise<StorageAdapter>) {
 			let storage = await open();
 			let form = version();
 			try {
-				expect((await credentials(storage, "retire", form)).status).toBe(0);
-				expect((await credentials(storage, "unretire", form)).status).toBe(0);
+				expect((await credentials(storage, "retire", form)).status).toBe(EXIT.done);
+				expect((await credentials(storage, "unretire", form)).status).toBe(EXIT.done);
 				let census = await credentials(storage, "census", form);
-				expect(census.status).toBe(2);
+				expect(census.status).toBe(EXIT.blocked);
 				expect(census.text).toContain(
 					`Not fenced: run \`bun run credentials retire ${form}\`. A census before the fence certifies nothing.`,
 				);
@@ -245,7 +245,7 @@ if (url) {
 				`;
 				await earlier.close();
 				let retired = await credentials(storage, "retire", form);
-				expect(retired.status).toBe(2);
+				expect(retired.status).toBe(EXIT.blocked);
 				expect(retired.text).toContain(
 					"Not fenced yet: 1 claim by earlier releases is still open:",
 				);
@@ -259,11 +259,13 @@ if (url) {
 				);
 				let acknowledged = await credentials(storage, "acknowledge-legacy", sessionId);
 				expect(acknowledged).toMatchObject({
-					status: 0,
+					status: EXIT.done,
 					lines: [`Acknowledged 1 claim by earlier releases on sign-in ${sessionId}.`],
 				});
-				expect((await credentials(storage, "acknowledge-legacy", sessionId)).status).toBe(3);
-				expect((await credentials(storage, "retire", form)).status).toBe(0);
+				expect((await credentials(storage, "acknowledge-legacy", sessionId)).status).toBe(
+					EXIT.notFound,
+				);
+				expect((await credentials(storage, "retire", form)).status).toBe(EXIT.done);
 			} finally {
 				await earlier.close().catch(() => {});
 				await storage.credentialForms.unretire(form);
@@ -271,7 +273,7 @@ if (url) {
 			}
 		});
 
-		test("quiesced resolves nothing while an earlier release is connected, naming the connection, and everything once none is", async () => {
+		test("acknowledge-legacy all resolves nothing while an earlier release is connected, naming the connection, and everything once none is", async () => {
 			let storage = await postgres();
 			let form = version();
 			let earlier = new SQL(await database(), { max: 1 });
@@ -283,8 +285,8 @@ if (url) {
 					WHERE id = ${sessionId} AND presented IS NULL
 				`;
 				let [{ pid }] = await earlier<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
-				let busy = await credentials(storage, "quiesced");
-				expect(busy.status).toBe(2);
+				let busy = await credentials(storage, "acknowledge-legacy", "all");
+				expect(busy.status).toBe(EXIT.blocked);
 				expect(busy.text).toContain(
 					`Stop that process, or if it's gone end the connection with \`SELECT pg_terminate_backend(${pid})\`.`,
 				);
@@ -293,10 +295,10 @@ if (url) {
 					`Connection pid ${pid} `,
 				);
 				await earlier.close();
-				let quiet = await credentials(storage, "quiesced");
-				expect(quiet.status).toBe(0);
+				let quiet = await credentials(storage, "acknowledge-legacy", "all");
+				expect(quiet.status).toBe(EXIT.done);
 				expect(quiet.lines[0]).toStartWith("Resolved ");
-				expect((await credentials(storage, "retire", form)).status).toBe(0);
+				expect((await credentials(storage, "retire", form)).status).toBe(EXIT.done);
 			} finally {
 				await earlier.close().catch(() => {});
 				await storage.credentialForms.unretire(form);
