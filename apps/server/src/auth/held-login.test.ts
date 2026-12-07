@@ -453,6 +453,45 @@ describe("what a held login serves", () => {
 		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 	});
 
+	it("nothing for a turn its session moved on from when that move's answer was lost, until a later start of the session is answered", async () => {
+		let { storage, issued, request, clock, options, advance } = await fixture();
+		let gh = github();
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({ workRunning: () => true, refresh: gh.refresh }),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.revoke(request);
+		let served = await sessions.forWork("U_test", { ...document, session: "S_planner" });
+		expect(served?.session.id).toBe(issued.id);
+		let again = await sessions.issue("U_test", { ...grant, accessToken: "ghu_again" });
+		advance(grant.accessExpiresIn * 1_000);
+		// The session's next turn is stored, and the answer is lost: storage let go of the kept login.
+		let stored = storage.sessions.rest.bind(storage.sessions);
+		spyOn(storage.sessions, "rest").mockImplementationOnce(async (...args) => {
+			await stored(...args);
+			throw new StorageError("unavailable", "the answer was lost");
+		});
+		await expect(sessions.rest(again.id, planning, { ...turn, turn: "T_2" })).rejects
+			.toMatchObject({ failure: "unavailable" });
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
+		let sent: string[] = [];
+		let call = async (token: string) => {
+			sent.push(token);
+			return token;
+		};
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		expect(sent).toEqual([]);
+		expect(gh.asked).toEqual([]);
+		// Started again and answered: the earlier turn is still over.
+		expect(await sessions.rest(again.id, planning, { ...turn, turn: "T_3" })).toBe(true);
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		expect(sent).toEqual([]);
+	});
+
 	it("no browser request, nor new work, that was being checked as its browser signed out", async () => {
 		let { storage, issued, request, clock, options } = await fixture();
 		let checking = false;
