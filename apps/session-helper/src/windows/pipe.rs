@@ -129,15 +129,12 @@ impl OwnerProcess {
 		}
 		Ok(owner)
 	}
-
-	/// The process's id, as its handle names it.
-	#[cfg(test)]
-	fn id(&self) -> u32 {
-		unsafe { windows::Win32::System::Threading::GetProcessId(self.0 .0) }
-	}
 }
 
 impl Owner for OwnerProcess {
+	fn id(&self) -> u32 {
+		unsafe { windows::Win32::System::Threading::GetProcessId(self.0 .0) }
+	}
 	fn exited(&self) -> bool {
 		(unsafe { WaitForSingleObject(self.0 .0, 0) }) == WAIT_OBJECT_0
 	}
@@ -491,6 +488,9 @@ mod tests {
 		fn forget_leftovers(&self, _: &str) {}
 		fn owner_ended(&self) -> Result<Vec<String>, String> {
 			Ok(Vec::new())
+		}
+		fn has_record(&self, _: &str, _: &str) -> Result<bool, String> {
+			Ok(false)
 		}
 		fn keep_owner_ended(&self, _: &str) -> Result<(), String> {
 			Ok(())

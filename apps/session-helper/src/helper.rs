@@ -45,9 +45,9 @@ pub const OUT_OF_MEMORY_CODE: &str = "out-of-memory";
 /// Planner is given it in that pass: longer where a Planner is joining, whose job is never made with
 /// less than its floor while ended builds still hold it.
 const ENDED_WAIT: Duration = Duration::from_secs(1);
-/// How long one try at ending a launch's account's every process for its owner's exit (`Helper::end_pending`) goes on
-/// before it gives up for now; the launch stays isolated, and the next try starts at the watch's next pass.
-const OWNER_STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long one pass at ending a launch's account's every process (`Helper::end_pending`) goes on before it moves on to
+/// the next launch; the launch stays isolated, and the next pass tries again.
+const OWNER_STOP_WAIT: Duration = Duration::from_secs(1);
 const JOINING_WAIT: Duration = Duration::from_secs(5);
 
 /// What Windows recorded, when it made an agent account, under the account of the caller that
@@ -112,6 +112,8 @@ pub struct Record {
 pub trait Owner: Send + Sync {
 	/// Whether the process has exited.
 	fn exited(&self) -> bool;
+	/// The process's id, which it keeps while it runs.
+	fn id(&self) -> u32;
 	/// What a watch waits on for its exit: the process's handle, on Windows.
 	fn handle(&self) -> usize;
 }
@@ -350,6 +352,8 @@ pub trait Store {
 	/// attached again (kept, like what it follows, only for this boot).
 	fn owner_ended(&self) -> Result<Vec<String>, String>;
 	fn keep_owner_ended(&self, sid: &str) -> Result<(), String>;
+	/// Whether the record of `agent` with `namespace` is there: an error when that can't be told, never `false`.
+	fn has_record(&self, agent: &str, namespace: &str) -> Result<bool, String>;
 }
 
 /// How an attach may go on: a new compartment for `session` and `sid`, or the one already given,
@@ -471,19 +475,40 @@ pub struct Helper<P: Platform, S: Store> {
 	/// For each launch attached with `endWithOwner`, by agent, its attachment: the record's namespace and the process
 	/// that attached it, which the owner watch waits on (`Helper::watched_owners`, `Helper::owner_ended`).
 	owners: Mutex<BTreeMap<String, Watched>>,
-	/// The launches whose owner has exited, or that a start found marked, by agent and namespace, until each is
-	/// stopped and detached (`Helper::end_pending`).
-	ending: Mutex<BTreeSet<(String, String)>>,
-	/// Whether the owner watch runs: set by its threads while they do (`Helper::owner_watch`); while it isn't, no
-	/// launch is attached with `endWithOwner`, and `status` says so.
-	owner_watch: std::sync::atomic::AtomicBool,
+	/// The launches attached with `endWithOwner` on their way to their end, by agent and namespace: whose owner has
+	/// exited, that a start found marked, or that their launcher or a sweep detaches. Each stays isolated until its
+	/// account runs nothing (`Helper::end_pending`). Taken after `owners` where both are.
+	ending: Mutex<BTreeMap<(String, String), Ending>>,
+	/// Which of the owner watch's two threads run, a bit each (`Helper::set_owner_thread`): while both don't, no launch
+	/// is attached with `endWithOwner`, and `status` says so.
+	owner_watch: std::sync::atomic::AtomicU8,
 }
 
-/// One launch the owner watch waits on: which record it is, and the process it ends with.
+/// One launch the owner watch waits on: which record it is, its account, relay and session, and the process it ends
+/// with.
 #[derive(Clone)]
 pub struct Watched {
 	pub namespace: String,
+	pub sid: Option<String>,
+	pub compartment: Option<u32>,
+	pub session: u32,
 	pub owner: Arc<dyn Owner>,
+}
+
+/// A launch on its way to its end (`Helper::end_pending`): its account, relay and session, and whether it ends for its
+/// owner's exit, which keeps the account from being attached again.
+#[derive(Clone)]
+struct Ending {
+	sid: Option<String>,
+	compartment: Option<u32>,
+	session: u32,
+	owner_gone: bool,
+}
+
+impl Ending {
+	fn of(record: &Record, owner_gone: bool) -> Ending {
+		Ending { sid: record.sid.clone(), compartment: record.compartment, session: record.session, owner_gone }
+	}
 }
 
 impl<P: Platform, S: Store> Helper<P, S> {
@@ -497,8 +522,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			applied: Mutex::new(BTreeMap::new()),
 			unsure: Mutex::new(BTreeSet::new()),
 			owners: Mutex::new(BTreeMap::new()),
-			ending: Mutex::new(BTreeSet::new()),
-			owner_watch: std::sync::atomic::AtomicBool::new(false),
+			ending: Mutex::new(BTreeMap::new()),
+			owner_watch: std::sync::atomic::AtomicU8::new(0),
 			store,
 		}
 	}
@@ -522,12 +547,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			Request::Attach { agent, app_id, proxy_port, secret, share, kind, end_with_owner } => {
 				let owner = match (end_with_owner, process) {
 					(false, _) => None,
-					(true, Some(_)) if !self.owner_watch.load(std::sync::atomic::Ordering::SeqCst) => {
-						return Response::refused(
-							"owner-watch-down",
-							"The helper isn't watching processes now, so it can't end a launch with the one that asked.",
-						)
-					}
+					(true, Some(_)) if !self.owner_watching() => return Response::refused(
+						"owner-watch-down",
+						"The helper isn't watching processes now, so it can't end a launch with the one that asked.",
+					),
 					(true, Some(process)) => Some(process),
 					(true, None) => return Response::refused(
 						"owner-unknown",
@@ -582,9 +605,28 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					found
 				};
 				if let Some(record) = record {
+					// One that ends with its owner ends as it would for its owner's exit: its isolation lifted only once
+					// its account runs nothing, tried again until then.
+					if record.end_with_owner {
+						let key = (record.agent.clone(), record.namespace.clone());
+						let ending = self
+							.ending
+							.lock()
+							.unwrap_or_else(|e| e.into_inner())
+							.entry(key.clone())
+							.or_insert_with(|| Ending::of(&record, false))
+							.clone();
+						if !self.finish_ending(&key.0, &key.1, &ending) {
+							return Response::refused(
+								"detach-pending",
+								"Its account still runs, or its end couldn't be recorded: the helper keeps ending it, and detaches it once nothing of it runs.",
+							);
+						}
+						self.ending.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+						self.forget_owner_once_ending(&key.0, &key.1);
+						return Response::Done { ok: true };
+					}
 					let detached = self.detach(&record);
-					// Its owner's exit no longer ends it once it is ending this way: its watch goes only then.
-					self.forget_owner_once_ending(&record.agent, &record.namespace);
 					if let Err(error) = detached {
 						return Response::refused("detach-failed", error);
 					}
@@ -623,7 +665,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					.collect();
 				Response::Status {
 					ok: true,
-					end_with_owner: self.owner_watch.load(std::sync::atomic::Ordering::SeqCst),
+					end_with_owner: self.owner_watching(),
 					version: env!("CARGO_PKG_VERSION"),
 					records: records.len(),
 					leaving,
@@ -855,6 +897,28 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				(agent, proxy_port, secret),
 			) {
 				Ok(Admitted::Same { compartment }) => {
+					// One that ends with its owner is the same only to that very process, and only while it is watched:
+					// never once it is ending, nor to a launch asking without the flag.
+					if let Some(record) = existing.filter(|r| r.end_with_owner) {
+						let watched = owner.as_ref().is_some_and(|owner| {
+							self.owners
+								.lock()
+								.unwrap_or_else(|e| e.into_inner())
+								.get(agent)
+								.is_some_and(|w| w.namespace == record.namespace && w.owner.id() == owner.id())
+						});
+						let ending = self
+							.ending
+							.lock()
+							.unwrap_or_else(|e| e.into_inner())
+							.contains_key(&(agent.to_string(), record.namespace.clone()));
+						if ending || !watched {
+							return Response::refused(
+								"attached",
+								"This session ends with the process that attached it, which is another, or it is ending.",
+							);
+						}
+					}
 					let job = existing.and_then(|r| r.job.as_ref()).map(|job| job.name.clone());
 					let launcher = job.as_ref().and_then(|_| self.platform.launcher());
 					let end_with_owner = existing.is_some_and(|r| r.end_with_owner);
@@ -1011,10 +1075,16 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			// Watched from now on: an owner that exited meanwhile is seen at the watch's next look.
 			let end_with_owner = owner.is_some();
 			if let Some(owner) = owner {
-				self.owners
-					.lock()
-					.unwrap_or_else(|e| e.into_inner())
-					.insert(agent.to_string(), Watched { namespace: record.namespace.clone(), owner });
+				self.owners.lock().unwrap_or_else(|e| e.into_inner()).insert(
+					agent.to_string(),
+					Watched {
+						namespace: record.namespace.clone(),
+						sid: record.sid.clone(),
+						compartment: record.compartment,
+						session: record.session,
+						owner,
+					},
+				);
 			}
 			Response::Attached {
 				ok: true,
@@ -1724,16 +1794,40 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		for record in records {
 			let marker = self.platform.marker(owner, &record.agent);
 			let sessions = self.platform.sessions_of(&record.agent, record.sid.as_deref());
-			if swept(&record, marker.as_ref(), &sessions) && self.detach(&record).is_ok() {
+			if !swept(&record, marker.as_ref(), &sessions) {
+				continue;
+			}
+			// One that ends with its owner: no session of its account doesn't show nothing of it runs (a process may run
+			// outside it), so it ends as for its owner's exit, its isolation lifted only once its account runs nothing.
+			if record.end_with_owner && !record.deleting {
+				self.ending
+					.lock()
+					.unwrap_or_else(|e| e.into_inner())
+					.entry((record.agent.clone(), record.namespace.clone()))
+					.or_insert_with(|| Ending::of(&record, false));
+				continue;
+			}
+			if self.detach(&record).is_ok() {
 				removed.push(record.agent);
 			}
 		}
 		removed
 	}
 
-	/// Whether the owner watch runs (`Helper::owner_watch`), set by its threads as they start and cleared as they end.
-	pub fn set_owner_watch(&self, running: bool) {
-		self.owner_watch.store(running, std::sync::atomic::Ordering::SeqCst);
+	/// Marks the owner watch's thread `which` (0 the waits, 1 the ends) running or not: one bit each, set and cleared
+	/// atomically, so neither thread's update can undo the other's.
+	pub fn set_owner_thread(&self, which: u8, running: bool) {
+		let bit = 1u8 << which;
+		if running {
+			self.owner_watch.fetch_or(bit, std::sync::atomic::Ordering::SeqCst);
+		} else {
+			self.owner_watch.fetch_and(!bit, std::sync::atomic::Ordering::SeqCst);
+		}
+	}
+
+	/// Whether both of the owner watch's threads run.
+	fn owner_watching(&self) -> bool {
+		self.owner_watch.load(std::sync::atomic::Ordering::SeqCst) == 0b11
 	}
 
 	/// What the owner watch waits on: for each launch attached with `endWithOwner`, its agent and attachment.
@@ -1742,19 +1836,34 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	}
 
 	/// The process `owner`, which attached `agent`'s launch with `endWithOwner`, has exited: that launch, and no other
-	/// attached under the same name since, is handed from the watch to the end (`end_pending`) in one step.
+	/// attached under the same name since, is handed from the watch to the end (`end_pending`) in one step, and its
+	/// relay stops at once, whatever the end of another launch is waiting on.
 	pub fn owner_ended(&self, agent: &str, owner: &Arc<dyn Owner>) {
-		let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
-		let Some(watched) = owners.get(agent).filter(|w| Arc::ptr_eq(&w.owner, owner)).cloned() else { return };
-		self.ending.lock().unwrap_or_else(|e| e.into_inner()).insert((agent.to_string(), watched.namespace));
-		owners.remove(agent);
+		let watched = {
+			let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+			let Some(watched) = owners.get(agent).filter(|w| Arc::ptr_eq(&w.owner, owner)).cloned() else { return };
+			self.ending.lock().unwrap_or_else(|e| e.into_inner()).insert(
+				(agent.to_string(), watched.namespace.clone()),
+				Ending {
+					sid: watched.sid.clone(),
+					compartment: watched.compartment,
+					session: watched.session,
+					owner_gone: true,
+				},
+			);
+			owners.remove(agent);
+			watched
+		};
+		if let Some(compartment) = watched.compartment {
+			self.platform.stop_relay(compartment);
+		}
 	}
 
-	/// Drops `agent`'s watch once its record of `namespace` is ending another way (gone, or detaching).
+	/// Drops `agent`'s watch once its record of `namespace` is seen detaching: never on a read that doesn't show it.
 	fn forget_owner_once_ending(&self, agent: &str, namespace: &str) {
 		let ending = {
 			let _guard = self.lock();
-			!self.store.records().iter().any(|r| r.agent == agent && r.namespace == namespace && !r.deleting)
+			self.store.records().iter().any(|r| r.agent == agent && r.namespace == namespace && r.deleting)
 		};
 		let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
 		if ending && owners.get(agent).is_some_and(|w| w.namespace == namespace) {
@@ -1762,57 +1871,62 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		}
 	}
 
-	/// Ends each launch whose owner has exited, or that a start found marked to end with its owner: tries again at
-	/// each call for the ones it couldn't finish, which stay isolated meanwhile.
+	/// One pass over the launches on their way to their end: each that its account no longer runs anything of is
+	/// detached and let go of; each other stays isolated for the next pass. One stubborn account holds up the others
+	/// for `OWNER_STOP_WAIT` at most.
 	pub fn end_pending(&self) {
-		let pending: Vec<(String, String)> =
-			self.ending.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
-		for (agent, namespace) in pending {
-			let record = {
-				let _guard = self.lock();
-				self.store.records().into_iter().find(|r| r.agent == agent && r.namespace == namespace)
-			};
-			// Gone, or detaching already (its sweep ends what is left of it): nothing more to do here.
-			let done = match record {
-				Some(record) if !record.deleting => self.end_with_owner(&record),
-				_ => true,
-			};
-			if done {
-				self.ending.lock().unwrap_or_else(|e| e.into_inner()).remove(&(agent, namespace));
+		let pending: Vec<((String, String), Ending)> =
+			self.ending.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, e)| (k.clone(), e.clone())).collect();
+		for ((agent, namespace), ending) in pending {
+			if self.finish_ending(&agent, &namespace, &ending) {
+				self.ending.lock().unwrap_or_else(|e| e.into_inner()).remove(&(agent.clone(), namespace.clone()));
+				self.forget_owner_once_ending(&agent, &namespace);
 			}
 		}
 	}
 
-	/// Ends `record`'s launch, which was to end with its owner, in this order, each step done before the next: its relay
-	/// stopped; its account kept from being attached again (the mark written); every process of its account ended,
-	/// wherever it runs, its job or none, until a whole list of the machine's processes holds none; then its session
-	/// detached, which lifts its isolation. Answers whether it got that far; a launch it didn't stays isolated, and is
-	/// tried again.
-	fn end_with_owner(&self, record: &Record) -> bool {
-		if let Some(compartment) = record.compartment {
+	/// Takes the launch of `agent` with `namespace` as far as it goes toward its end, in this order, each step done
+	/// before the next: its relay stopped; its account kept from being attached again, where it ends for its owner's
+	/// exit; every process of its account ended, wherever it runs, its job or none, until a whole list of the machine's
+	/// processes holds none, one the helper can't end included; then its session detached, which lifts its isolation.
+	/// Answers whether it got there. A record the store doesn't show is done with only once the store says it isn't
+	/// there, and its account runs nothing.
+	fn finish_ending(&self, agent: &str, namespace: &str, ending: &Ending) -> bool {
+		if let Some(compartment) = ending.compartment {
 			self.platform.stop_relay(compartment);
 		}
-		if let Some(sid) = &record.sid {
-			if let Err(error) = self.store.keep_owner_ended(sid) {
-				eprintln!("Couldn't keep {} from being attached again, so it stays isolated: {error}", record.agent);
-				return false;
-			}
-			if !self.stop_account(sid, record.session) {
-				eprintln!("Some of {sid}'s processes still ran after {OWNER_STOP_WAIT:?}, so it stays isolated.");
+		let record = {
+			let _guard = self.lock();
+			self.store.records().into_iter().find(|r| r.agent == agent && r.namespace == namespace)
+		};
+		let Some(sid) = record.as_ref().and_then(|r| r.sid.clone()).or_else(|| ending.sid.clone()) else {
+			// No account to look at: only a record gone is done with.
+			return record.is_none() && self.store.has_record(agent, namespace) == Ok(false);
+		};
+		match &record {
+			// Detaching already: past its isolation the one way that waits for its account (this one).
+			Some(record) if record.deleting => return true,
+			Some(_) => {}
+			None if self.store.has_record(agent, namespace) != Ok(false) => return false,
+			None => {}
+		}
+		if ending.owner_gone {
+			if let Err(error) = self.store.keep_owner_ended(&sid) {
+				eprintln!("Couldn't keep {agent} from being attached again, so it stays isolated: {error}");
 				return false;
 			}
 		}
-		match self.detach(record) {
+		if !self.stop_account(&sid, ending.session) {
+			eprintln!("Some of {sid}'s processes still run, so {agent} stays isolated.");
+			return false;
+		}
+		let Some(record) = record else { return true };
+		match self.detach(&record) {
 			Ok(()) => true,
 			Err(error) => {
-				eprintln!("Couldn't detach {} once its owner had exited: {error}", record.agent);
-				// Detaching from here on is the record's own (its sweep, its namespace), once it says it is.
+				eprintln!("Couldn't detach {agent}, its account run down: {error}");
 				let _guard = self.lock();
-				!self
-					.store
-					.records()
-					.iter()
-					.any(|r| r.agent == record.agent && r.namespace == record.namespace && !r.deleting)
+				self.store.records().iter().any(|r| r.agent == agent && r.namespace == namespace && r.deleting)
 			}
 		}
 	}
@@ -1857,8 +1971,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				self.ending
 					.lock()
 					.unwrap_or_else(|e| e.into_inner())
-					.insert((record.agent.clone(), record.namespace.clone()));
-				self.end_pending();
+					.insert((record.agent.clone(), record.namespace.clone()), Ending::of(&record, true));
 				continue;
 			}
 			let marker = self.platform.marker(&record.owner, &record.agent);
@@ -1907,6 +2020,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 		}
+		// Every launch marked to end with its owner, once over, before the helper serves; the watch's ender goes on.
+		self.end_pending();
 		let _guard = self.lock();
 		self.retry_leaving_locked();
 		// A service that restarted while the helper didn't run made its ports again without them.
@@ -2460,6 +2575,12 @@ mod tests {
 			}
 			Ok(self.0.lock().unwrap().4.iter().cloned().collect())
 		}
+		fn has_record(&self, agent: &str, namespace: &str) -> Result<bool, String> {
+			if self.2.load(std::sync::atomic::Ordering::SeqCst) {
+				return Err("The store can't be read.".into());
+			}
+			Ok(self.0.lock().unwrap().0.get(agent).is_some_and(|r| r.namespace == namespace))
+		}
 		fn keep_owner_ended(&self, sid: &str) -> Result<(), String> {
 			if self.3.load(std::sync::atomic::Ordering::SeqCst) {
 				return Err("The store is read-only.".into());
@@ -2511,6 +2632,9 @@ mod tests {
 		}
 		fn keep_owner_ended(&self, sid: &str) -> Result<(), String> {
 			(&**self).keep_owner_ended(sid)
+		}
+		fn has_record(&self, agent: &str, namespace: &str) -> Result<bool, String> {
+			(&**self).has_record(agent, namespace)
 		}
 	}
 
@@ -4245,12 +4369,15 @@ mod tests {
 
 	const AGENT: &str = "S-1-5-21-1-2-3-1006";
 
-	/// The process that attached a launch with `endWithOwner`, as the pipe hands it over: exited or not.
+	/// The process that attached a launch with `endWithOwner`, as the pipe hands it over: exited or not, and its id.
 	#[derive(Default)]
-	struct Process(std::sync::atomic::AtomicBool);
+	struct Process(std::sync::atomic::AtomicBool, u32);
 	impl Owner for Process {
 		fn exited(&self) -> bool {
 			self.0.load(std::sync::atomic::Ordering::SeqCst)
+		}
+		fn id(&self) -> u32 {
+			self.1
 		}
 		fn handle(&self) -> usize {
 			0
@@ -4274,7 +4401,8 @@ mod tests {
 	/// A helper whose owner watch runs, as the service's does once its threads are up.
 	fn watching<'a>(fake: &'a Fake, memory: &'a Memory) -> Helper<&'a Fake, &'a Memory> {
 		let helper = Helper::new(fake, memory, OWNER.into());
-		helper.set_owner_watch(true);
+		helper.set_owner_thread(0, true);
+		helper.set_owner_thread(1, true);
 		helper
 	}
 
@@ -4428,12 +4556,123 @@ mod tests {
 		memory.1.store(true, std::sync::atomic::Ordering::SeqCst);
 		assert!(matches!(
 			helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
-			Response::Refused { code: "detach-failed", .. }
+			Response::Refused { code: "detach-pending", .. }
 		));
 		assert_eq!(helper.watched_owners().len(), 1);
 		memory.1.store(false, std::sync::atomic::Ordering::SeqCst);
 		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
 		assert!(helper.watched_owners().is_empty());
+	}
+
+	#[test]
+	fn a_launcher_or_a_sweep_detaching_a_launch_that_ends_with_its_owner_waits_for_its_account_to_run_nothing() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = watching(&fake, &memory);
+		helper.handle_from(OWNER, Some(Arc::new(Process::default())), owned("E3-M6"));
+		// A process of its account outside its session, which Windows won't end yet.
+		fake.lock().running.push((7, AGENT.into()));
+		fake.lock().calls.clear();
+		assert!(matches!(
+			helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
+			Response::Refused { code: "detach-pending", .. }
+		));
+		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("map 4 ")), "{:?}", fake.lock().calls);
+		assert!(!(&memory).records()[0].deleting);
+		// Its session gone, a sweep doesn't detach it either: it's left for the end.
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
+		assert!(
+			!matches!(helper.handle(OWNER, Request::Sweep), Response::Swept { ref removed, .. } if !removed.is_empty())
+		);
+		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("map 4 ")), "{:?}", fake.lock().calls);
+		// Once its account runs nothing, the next pass detaches it; a launcher's own detach records no end.
+		fake.lock().ends = true;
+		helper.end_pending();
+		assert!(fake.lock().calls.contains(&"map 4 -> 1".to_string()));
+		assert!((&memory).owner_ended().unwrap().is_empty());
+	}
+
+	#[test]
+	fn an_owner_exit_is_seen_through_and_its_relay_stops_at_once_while_another_ends() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = watching(&fake, &memory);
+		let first: Arc<dyn Owner> = Arc::new(Process::default());
+		helper.handle_from(OWNER, Some(first.clone()), owned("E3-M6"));
+		fake.lock()
+			.markers
+			.insert("F4-N7".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1007".into()) });
+		fake.lock().sessions.insert("F4-N7".into(), vec![6]);
+		let second: Arc<dyn Owner> = Arc::new(Process(Default::default(), 2));
+		helper.handle_from(OWNER, Some(second.clone()), owned("F4-N7"));
+		// The first launch's account won't end; both owners exit.
+		fake.lock().running.push((7, AGENT.into()));
+		fake.lock().calls.clear();
+		helper.owner_ended("E3-M6", &first);
+		helper.owner_ended("F4-N7", &second);
+		// Both relays stop as the exits are handed over, before any end is tried.
+		let calls = fake.lock().calls.clone();
+		assert_eq!(calls, vec!["stop relay 2".to_string(), "stop relay 3".to_string()]);
+		// A repeated attach of a launch on its way to its end is refused, even by the process that attached it.
+		assert!(matches!(
+			helper.handle_from(OWNER, Some(first), owned("E3-M6")),
+			Response::Refused { code: "attached", .. }
+		));
+	}
+
+	#[test]
+	fn a_record_the_store_doesnt_show_keeps_its_end_pending_until_the_store_says_it_isnt_there() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = watching(&fake, &memory);
+		let process: Arc<dyn Owner> = Arc::new(Process::default());
+		helper.handle_from(OWNER, Some(process.clone()), owned("E3-M6"));
+		fake.lock().ends = true;
+		fake.lock().calls.clear();
+		// The records can't be read when the end comes: nothing is done with, and nothing let go of.
+		memory.2.store(true, std::sync::atomic::Ordering::SeqCst);
+		exits(&helper, "E3-M6", &process);
+		memory.2.store(false, std::sync::atomic::Ordering::SeqCst);
+		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("map 4 ")), "{:?}", fake.lock().calls);
+		// Readable again: the next pass ends it.
+		helper.end_pending();
+		assert!(fake.lock().calls.contains(&"map 4 -> 1".to_string()));
+		assert_eq!((&memory).owner_ended().unwrap(), vec![AGENT.to_string()]);
+	}
+
+	#[test]
+	fn a_repeated_attach_of_a_launch_that_ends_with_its_owner_is_the_same_only_from_that_process() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = watching(&fake, &memory);
+		helper.handle_from(OWNER, Some(Arc::new(Process(Default::default(), 41))), owned("E3-M6"));
+		assert!(matches!(
+			helper.handle_from(OWNER, Some(Arc::new(Process(Default::default(), 41))), owned("E3-M6")),
+			Response::Attached { ok: true, end_with_owner: true, .. }
+		));
+		assert!(matches!(
+			helper.handle_from(OWNER, Some(Arc::new(Process(Default::default(), 42))), owned("E3-M6")),
+			Response::Refused { code: "attached", .. }
+		));
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
+	}
+
+	#[test]
+	fn the_owner_watch_is_offered_only_while_both_its_threads_run_whatever_order_they_say_so() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		let offered = |helper: &Helper<&Fake, &Memory>| {
+			matches!(helper.handle(OWNER, Request::Status), Response::Status { end_with_owner: true, .. })
+		};
+		helper.set_owner_thread(1, true);
+		assert!(!offered(&helper));
+		helper.set_owner_thread(0, true);
+		assert!(offered(&helper));
+		helper.set_owner_thread(0, false);
+		assert!(!offered(&helper));
+		helper.set_owner_thread(0, true);
+		assert!(offered(&helper));
 	}
 
 	#[test]
@@ -4447,10 +4686,11 @@ mod tests {
 			Response::Refused { code: "owner-watch-down", .. }
 		));
 		assert!((&memory).records().is_empty());
-		helper.set_owner_watch(true);
+		helper.set_owner_thread(0, true);
+		helper.set_owner_thread(1, true);
 		assert!(matches!(helper.handle(OWNER, Request::Status), Response::Status { end_with_owner: true, .. }));
 		// A launch attached without the flag needs no watch.
-		helper.set_owner_watch(false);
+		helper.set_owner_thread(1, false);
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, .. }));
 	}
 

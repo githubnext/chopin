@@ -572,6 +572,23 @@ impl Store for RegistryStore {
 		Ok(names.into_iter().filter(|sid| launch_sid(sid)).collect())
 	}
 
+	fn has_record(&self, agent: &str, namespace: &str) -> Result<bool, String> {
+		if !agent_name(agent) {
+			return Ok(false);
+		}
+		let key = format!("{}\\{agent}", self.records_key());
+		let mut handle = HKEY::default();
+		let status = unsafe { RegOpenKeyExW(self.root, &HSTRING::from(&key), None, KEY_READ, &mut handle) };
+		if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+			return Ok(false);
+		}
+		if status != ERROR_SUCCESS {
+			return Err(format!("The helper couldn't read {key} ({}).", status.0));
+		}
+		let handle = OwnedKey(handle);
+		Ok(read_handle_text(handle.0, "Namespace")?.as_deref() == Some(namespace))
+	}
+
 	fn keep_owner_ended(&self, sid: &str) -> Result<(), String> {
 		if !launch_sid(sid) {
 			return Err(format!("{sid} isn't a launch's account."));

@@ -89,25 +89,21 @@ fn watch_owners(helper: &Running) {
 	}
 }
 
-/// Which of the owner watch's two threads run: the one that waits on owners, and the one that ends their launches,
-/// whose stops may take seconds that the waits never wait for. The helper offers `endWithOwner` only while both do.
-static OWNER_THREADS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-
-/// Marks one owner-watch thread running for as long as it lives. One that ends while the service isn't stopping ends
+/// Marks one of the owner watch's two threads running for as long as it lives: the one that waits on owners (0), and
+/// the one that ends their launches (1), whose stops may take a second each that the waits never wait for. The helper
+/// offers `endWithOwner` only while both run. One that ends while the service isn't stopping ends
 /// the service too, its launches unwatched otherwise: the service manager starts it again, and a helper that starts
 /// ends every launch attached with endWithOwner (`Helper::recover`). A panic does the same, as the crate aborts on one.
-struct OwnerThread<'a>(&'a Running, usize, &'a AtomicBool);
+struct OwnerThread<'a>(&'a Running, u8, &'a AtomicBool);
 impl<'a> OwnerThread<'a> {
-	fn start(helper: &'a Running, which: usize, stop: &'a AtomicBool) -> Self {
-		OWNER_THREADS[which].store(true, Ordering::SeqCst);
-		helper.set_owner_watch(OWNER_THREADS.iter().all(|t| t.load(Ordering::SeqCst)));
+	fn start(helper: &'a Running, which: u8, stop: &'a AtomicBool) -> Self {
+		helper.set_owner_thread(which, true);
 		OwnerThread(helper, which, stop)
 	}
 }
 impl Drop for OwnerThread<'_> {
 	fn drop(&mut self) {
-		OWNER_THREADS[self.1].store(false, Ordering::SeqCst);
-		self.0.set_owner_watch(false);
+		self.0.set_owner_thread(self.1, false);
 		if !self.2.load(Ordering::Acquire) {
 			eprintln!("The owner watch ended while the helper wasn't stopping; the helper ends, to start again.");
 			std::process::abort();
