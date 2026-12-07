@@ -183,7 +183,8 @@ disk_owner() {
   fi
 }
 # Stops the VMs and waits for them; takes a grant away, deletes the device and then its fence, and removes the owner
-# fence once no process of the VMMs' user is left, of this run or another; each says on stderr what it leaves.
+# fence once no process of the VMMs' user is left, of this run or another; each says on stderr what it leaves. Each
+# removal that can't be shown safe leaves its rule in place, which keeps things shut rather than open.
 cleanup() {
   vmm_stop
   grant_close || true
