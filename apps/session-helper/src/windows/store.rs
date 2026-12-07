@@ -329,16 +329,16 @@ impl Store for RegistryStore {
 				// Its volatile subkey's; else, from a helper before that subkey, the record's own; else
 				// none, as after a reboot. One that can't be read isn't none: the record is read all the
 				// same, marked so, for everything else of it to stay in force.
-				let (secret, secret_unreadable, secret_on_disk) =
-					match read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "Secret") {
-						Ok(Some(secret)) => (secret, false, false),
-						Ok(None) => match read_registry_text(self.root, &key, "Secret") {
-							Ok(Some(secret)) => (secret, false, true),
-							Ok(None) => (String::new(), false, false),
-							Err(_) => (String::new(), true, false),
-						},
-						Err(_) => (String::new(), true, false),
-					};
+				let this_boot = read_registry_text(self.root, &format!("{key}\\{THIS_BOOT}"), "Secret");
+				let earlier = read_registry_text(self.root, &key, "Secret");
+				// On disk while an earlier helper's value is there, or can't be shown gone, even beside
+				// the volatile one, as a move cut short between its write and its delete leaves it.
+				let secret_on_disk = !matches!(earlier, Ok(None));
+				let (secret, secret_unreadable) = match (this_boot, earlier) {
+					(Ok(Some(secret)), _) | (Ok(None), Ok(Some(secret))) => (secret, false),
+					(Ok(None), Ok(None)) => (String::new(), false),
+					_ => (String::new(), true),
+				};
 				let job = match (text("Job"), number("JobMemoryMib"), number("JobCpus")) {
 					(Some(name), Some(memory_mib), Some(cpus)) if is_job_name(&name) => {
 						// One of a kind the helper doesn't know is of none: never ended as a build.
@@ -773,6 +773,22 @@ mod tests {
 			read_registry_text(HKEY_CURRENT_USER, &format!("{key}\\{THIS_BOOT}"), "Secret").unwrap().as_deref(),
 			Some(record.secret.as_str())
 		);
+		assert_eq!(store.records(), vec![record]);
+	}
+
+	#[test]
+	fn a_secret_left_on_disk_beside_the_volatile_one_is_still_marked_on_disk_until_it_is_gone() {
+		let (_guard, store) = test_store("both-secrets");
+		let record = live_record("E3-M6");
+		store.create(&record).unwrap();
+		let key = format!("{}\\Records\\E3-M6", store.base);
+		// A move cut short after its write and before its delete leaves both.
+		create_and_write(HKEY_CURRENT_USER, &key, &[("Secret", record.secret.clone())]).unwrap();
+		let read = store.records();
+		assert_eq!(read[0].secret, record.secret);
+		assert!(read[0].secret_on_disk, "the volatile value doesn't hide the one on disk");
+		assert!(store.update_if_match("E3-M6", "ns-alpha", &read[0]).unwrap());
+		assert_eq!(read_registry_text(HKEY_CURRENT_USER, &key, "Secret").unwrap(), None);
 		assert_eq!(store.records(), vec![record]);
 	}
 

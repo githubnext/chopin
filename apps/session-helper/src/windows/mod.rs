@@ -41,7 +41,7 @@ pub fn running() -> Result<Arc<Running>, String> {
 	helper.platform.on_namespace_deleted(move |agent, namespace| {
 		done_helper.complete_namespace_delete(agent, namespace);
 	});
-	helper.recover();
+	helper.recover()?;
 	Ok(helper)
 }
 
