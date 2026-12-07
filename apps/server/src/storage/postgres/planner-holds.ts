@@ -60,6 +60,8 @@ export class PostgresPlannerLinkHoldStore implements PlannerLinkHoldStore {
 		}
 		return this.run("save a Planner link hold", () =>
 			this.sql.begin(async sql => {
+				// Beside other documents' writes: it writes only its document's row, and decides only on
+				// its machine's row, which it locks.
 				await this.fence(sql, lease);
 				// A machine's hold waits for a revocation of it in flight, which holds its row, and is
 				// never written for one revoked: what revoking it ends is what was there as it was revoked.

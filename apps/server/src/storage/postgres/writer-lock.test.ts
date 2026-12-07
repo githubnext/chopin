@@ -4,7 +4,10 @@ import { describe, expect, it } from "bun:test";
 import { Machines } from "../../auth/machines";
 import { runnerKey } from "../../experiments/runner-key";
 import { contractId, userAndChannel } from "../contract-support";
+import { machine } from "../machine-contract";
 import { PostgresStorage } from "./adapter";
+
+import type { PlannerLinkHold } from "../model";
 
 let url = process.env.TEST_DATABASE_URL;
 
@@ -27,6 +30,40 @@ async function holdChannel(sql: SQL, channelId: string) {
 		release.resolve();
 		await held;
 	};
+}
+
+/** Holds a row of `table` FOR UPDATE in another session until the returned release is called. */
+async function holdRow(sql: SQL, table: "machines" | "agent_state", column: string, value: string) {
+	let release = Promise.withResolvers<void>();
+	let locked = Promise.withResolvers<void>();
+	let held = sql.begin(async transaction => {
+		await transaction`SELECT 1 FROM ${sql(table)} WHERE ${sql(column)} = ${value} FOR UPDATE`;
+		locked.resolve();
+		await release.promise;
+	});
+	await locked.promise;
+	return async () => {
+		release.resolve();
+		await held;
+	};
+}
+
+/** A browser login of `userId`'s, kept with its credentials. */
+async function login(storage: PostgresStorage, userId: string): Promise<string> {
+	let id = contractId("login");
+	let now = new Date();
+	await storage.sessions.create({
+		id,
+		userId,
+		createdAt: now,
+		expiresAt: new Date(now.getTime() + 3_600_000),
+		credentials: {
+			secretHash: new Uint8Array(32).fill(1),
+			ciphertext: new Uint8Array(64).fill(2),
+			revision: 1,
+		},
+	});
+	return id;
 }
 
 /** Waits until `expected` sessions in the test database are waiting for a lock. */
@@ -160,6 +197,79 @@ if (url) {
 				expect(await inFlight).toMatchObject({ revision: 1, repeated: false });
 				expect(await alone).toMatchObject({ revision: 1, repeated: false });
 				expect((await storage.channels.get(second))?.title).toBe("A new title");
+			} finally {
+				await release?.();
+				await storage.close();
+				await sql.close();
+			}
+		});
+
+		it("writes and removes one document's Planner hold while another document's hold waits for its machine", async () => {
+			let { storage, lease, userId, first, second } = await twoDocuments();
+			let sql = new SQL(url);
+			let release: (() => Promise<void>) | undefined;
+			try {
+				let paired = machine(userId, { label: "laptop" });
+				await storage.machines.create(paired);
+				let sessionId = await login(storage, userId);
+				let base = {
+					userId,
+					login: "octocat",
+					generation: 1,
+					sessions: [],
+					suspendedAt: new Date(),
+				};
+				let byMachine: PlannerLinkHold = {
+					...base,
+					channelId: first,
+					machineId: paired.id,
+					machine: "laptop",
+				};
+				let byLogin: PlannerLinkHold = { ...base, channelId: second, ownerSessionId: sessionId };
+				// A machine's hold waits for its machine's row, as it does for a revocation in flight.
+				release = await holdRow(sql, "machines", "id", paired.id);
+				let waiting = storage.plannerHolds.put(lease, byMachine);
+				await lockWaiters(sql, 1);
+				expect(await within(storage.plannerHolds.put(lease, byLogin), 2_000)).toBeUndefined();
+				expect(await within(storage.plannerHolds.delete(lease, second), 2_000)).toBe(true);
+				await release();
+				release = undefined;
+				await waiting;
+				expect(await storage.plannerHolds.get(first)).toMatchObject({ machineId: paired.id });
+				expect(await storage.plannerHolds.get(second)).toBeUndefined();
+			} finally {
+				await release?.();
+				await storage.close();
+				await sql.close();
+			}
+		});
+
+		it("writes a Planner hold only after a startup reset in flight, which keeps owners by the holds", async () => {
+			let { storage, lease, userId, first, second } = await twoDocuments();
+			let sql = new SQL(url);
+			let release: (() => Promise<void>) | undefined;
+			try {
+				let sessionId = await login(storage, userId);
+				let claimed = await storage.channels.claimAgentOwner(first, sessionId, new Date());
+				release = await holdRow(sql, "agent_state", "channel_id", first);
+				let reset = storage.sessions.reset(new Date(), lease, 60_000);
+				await lockWaiters(sql, 1);
+				let held = storage.plannerHolds.put(lease, {
+					channelId: second,
+					userId,
+					login: "octocat",
+					ownerSessionId: sessionId,
+					generation: claimed.generation,
+					sessions: [],
+					suspendedAt: new Date(),
+				});
+				await lockWaiters(sql, 2);
+				expect(await within(held, 500)).toBe("still waiting");
+				await release();
+				release = undefined;
+				await reset;
+				await held;
+				expect(await storage.plannerHolds.get(second)).toMatchObject({ ownerSessionId: sessionId });
 			} finally {
 				await release?.();
 				await storage.close();

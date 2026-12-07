@@ -914,7 +914,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.plannerHolds = new PostgresPlannerLinkHoldStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
-			(transaction, lease) => this.#assertLease(transaction, lease),
+			(transaction, lease) => this.#assertLease(transaction, lease, "shared"),
 		);
 		this.plannerModelChoices = new PostgresPlannerModelChoiceStore(
 			this.#sql,
