@@ -1,7 +1,8 @@
 # Jobs are split by what they wait on, so the slowest one decides the wall time
 # and nothing queues behind unrelated work. Static checks, three unit shards,
 # eight design shards and the diagram suite, the container, the CLI, the
-# session helper and the standby purge all start together, as does `container images`;
+# session helper, the standby purge and the guest bridge all start together,
+# as does `container images`;
 # the jobs that run containers (the PostgreSQL contract, thirty-two browser
 # shards and six shards of the sealed conversation-plan suite) start once it has
 # the images they run saved for them. Two small gates keep the required check
@@ -840,6 +841,42 @@ jobs:
         with:
           name: chopin-standby-purge-windows-x64
           path: apps/standby-purge/target/release/chopin-standby-purge.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # The guest bridge, a small Rust Windows service a Planner's Windows guest runs to relay the host's vsock
+  # connections to its launcher: format, lint, tests, its dependencies' licenses and advisories, and a release build,
+  # on Windows with the pinned toolchain.
+  guest-bridge:
+    name: guest bridge (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/guest-bridge
+    env:
+      RUST_TOOLCHAIN: 1.89.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned Rust toolchain
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component clippy,rustfmt
+          rustup default $env:RUST_TOOLCHAIN
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo deny check
+      - run: cargo build --locked --release
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chopin-guest-bridge-windows-x64
+          path: apps/guest-bridge/target/release/chopin-guest-bridge.exe
           if-no-files-found: error
           retention-days: 7
 

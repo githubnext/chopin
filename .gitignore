@@ -57,3 +57,4 @@ __pycache__/
 # The session helper's Rust build.
 apps/session-helper/target/
 apps/standby-purge/target/
+apps/guest-bridge/target/
