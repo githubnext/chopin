@@ -169,8 +169,11 @@ describe("what typing stores of the sidecar", () => {
 					plan.plannerTitle = "Renamed";
 					await type(2, "three");
 					await type(2, "four");
+					// A thread written in place, then moved by typing: its content saves it whole.
+					Object.assign(plan.threads.get(third.id)!, { failed: true });
+					await type(2, "five");
 				}),
-			).toEqual(["whole", "whole", "whole", { threads: [third.id] }]);
+			).toEqual(["whole", "whole", "whole", { threads: [third.id] }, "whole"]);
 		},
 		30_000,
 	);

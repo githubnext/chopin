@@ -325,13 +325,14 @@ type Captured = {
 };
 
 /**
- * What typing may commit alone (`CommitChannel.anchors`): the threads as committed, by identity, as
- * every change to one replaces its record; the rest of the core as committed, less its threads,
- * counters and Planner jobs, as text (`restOf`); and those jobs, by identity, as the jobs module
- * only ever replaces them whole.
+ * What typing may commit alone (`CommitChannel.anchors`): each thread as committed, its record (by
+ * identity: one typing leaves alone is the same record) and the text of all of it but its passage
+ * and result (`fixed`), which a record written in place since cannot change; the rest of the core as
+ * committed, less its threads, counters and Planner jobs, as text (`restOf`); and those jobs, by
+ * identity, as the jobs module only ever replaces them whole.
  */
 type Anchored = {
-	threads: Map<string, Comments.Record>;
+	threads: Map<string, { record: Comments.Record; fixed: string }>;
 	rest: string;
 	jobs: ConversationPlan.Job[];
 };
@@ -350,17 +351,17 @@ function restOf(plan: Plan, chat: ChatView = plan.chat): string {
 
 function anchoredOf(plan: Plan, chat?: ChatView): Anchored {
 	return {
-		threads: new Map(plan.threads),
+		threads: new Map(
+			[...plan.threads].map(([id, record]) => [id, { record, fixed: fixed(record) }]),
+		),
 		rest: restOf(plan, chat),
 		jobs: plan.conversationPlanJobs,
 	};
 }
 
-/** Whether `after` is `before` but for its passage and result, which typing moves. */
-function moved(before: Comments.Record, after: Comments.Record): boolean {
-	let fixed = (record: Comments.Record) =>
-		JSON.stringify({ ...record, passage: undefined, result: undefined });
-	return fixed(before) === fixed(after);
+/** The text of all of a thread but what typing moves: its passage and result. */
+function fixed(record: Comments.Record): string {
+	return JSON.stringify({ ...record, passage: undefined, result: undefined });
 }
 
 /**
@@ -377,11 +378,14 @@ function captureAnchors(plan: Plan): Captured | undefined {
 		|| plan.conversationPlanJobs !== held.jobs || plan.threads.size !== held.threads.size
 	) return undefined;
 	let threads: JsonValue[] = [];
+	let placed = new Map(held.threads);
 	for (let [id, record] of plan.threads) {
 		let before = held.threads.get(id);
-		if (before === record) continue;
-		if (!before || !moved(before, record)) return undefined;
+		if (before?.record === record) continue;
+		// Typing moves a thread; anything else about it, even written in place since, saves it whole.
+		if (!before || fixed(record) !== before.fixed) return undefined;
 		threads.push(JSON.parse(JSON.stringify(record)) as JsonValue);
+		placed.set(id, { record, fixed: before.fixed });
 	}
 	if (restOf(plan) !== held.rest) return undefined;
 	let source = room.project(plan.document);
@@ -399,7 +403,7 @@ function captureAnchors(plan: Plan): Captured | undefined {
 		sidecarText: "",
 		chat: durable.storedChat ?? chatPart([]),
 		anchors: { threads, revision: plan.revision, documentSeq: plan.document.seq },
-		anchored: { ...held, threads: new Map(plan.threads) },
+		anchored: { ...held, threads: placed },
 	};
 }
 
