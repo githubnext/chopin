@@ -30,7 +30,6 @@ import { PostgresDecisionAnswerStore } from "./decision-answers";
 import { historyRows, writeHistory } from "./decision-history";
 import {
 	readTranscript,
-	readTranscriptDelta,
 	readTranscriptEntries,
 	storedSidecar,
 	transcriptCore,
@@ -342,6 +341,14 @@ function parseJson(value: string, field: string): unknown {
 	} catch (err) {
 		throw corrupt(`storage returned invalid JSON for ${field}`, err);
 	}
+}
+
+function parseJsonValue<T>(value: unknown, field: string): T {
+	if (typeof value === "string") return parseJson(value, field) as T;
+	if (value === null || value === undefined) {
+		throw corrupt(`storage returned missing JSON for ${field}`);
+	}
+	return value as T;
 }
 
 function user(row: UserRow): UserRecord {
@@ -2942,141 +2949,460 @@ export class PostgresStorage implements StorageAdapter {
 		now: Date,
 		includeChatQueue = true,
 	): Promise<CatchUpResult> {
-		return this.#run(
-			"catch up pre-read channel",
-			() =>
-				this.#sql.begin("isolation level repeatable read read only", async transaction => {
-					let [channelRow] = includeChatQueue
-						? await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
-				SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
-					(EXISTS (SELECT 1 FROM chat_queue WHERE channel_id = channels.id)
-						OR EXISTS (SELECT 1 FROM chat_queue_kept WHERE channel_id = channels.id)) AS "hasChatQueue"
-				FROM channels WHERE id = ${channelId}
-			`
-						: await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
-				SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
-					false AS "hasChatQueue"
-				FROM channels WHERE id = ${channelId}
+		let hasTranscriptDigests = Boolean(cursor.transcriptDigests);
+		let prevDigestsJson = cursor.transcriptDigests
+			? JSON.stringify([...cursor.transcriptDigests].map(([id, meta]) => [id, meta.digest]))
+			: "[]";
+		return this.#run("catch up pre-read channel", async () => {
+			type CatchUpWireRow = ChannelRow & {
+				nextSequence: Integer | null;
+				hasChatQueue: boolean;
+				snapChannelId: string | null;
+				snapGeneration: string | null;
+				snapRevision: Integer | null;
+				snapThroughSequence: Integer | null;
+				snapEpoch: string | null;
+				snapSource: string | null;
+				snapSourceHash: string | null;
+				snapDocument: Uint8Array | null;
+				snapCreatedAt: Timestamp | null;
+				agentChannelId: string | null;
+				agentOwnerSessionId: string | null;
+				agentGeneration: Integer | null;
+				agentSummary: string | null;
+				agentTranscriptCursor: Integer | null;
+				agentStatus: string | null;
+				agentUpdatedAt: Timestamp | null;
+				agentOwnerActive: boolean | null;
+				stateChannelId: string | null;
+				sidecarRaw: unknown;
+				statePlanRevision: Integer | null;
+				stateDocumentSeq: Integer | null;
+				eligible: boolean;
+				isUnchanged: boolean;
+				transcriptRows: boolean;
+				threadsCurrent: boolean;
+				canDelta: boolean;
+				threadsJson: unknown;
+				transcriptDeltaJson: unknown;
+				updatesJson: unknown;
+			};
+
+			// Single read-only CTE statement executes under one atomic PostgreSQL MVCC snapshot
+			// in 1 wire round trip (no BEGIN/COMMIT) for missing, unchanged, delta, and checkpoint.
+			let [row] = await this.#sql<CatchUpWireRow[]>`
+				WITH
+					ch AS (
+						SELECT
+							${this.#sql.unsafe(CHANNEL_COLUMNS)},
+							channels.next_sequence AS "nextSequence",
+							CASE WHEN ${includeChatQueue}
+								THEN (EXISTS (SELECT 1 FROM chat_queue WHERE channel_id = channels.id)
+									OR EXISTS (SELECT 1 FROM chat_queue_kept WHERE channel_id = channels.id))
+								ELSE false
+							END AS "hasChatQueue"
+						FROM channels
+						WHERE channels.id = ${channelId}
+					),
+					snap AS (
+						SELECT
+							channel_id AS "channelId",
+							generation,
+							revision,
+							through_sequence AS "throughSequence",
+							epoch,
+							source,
+							source_hash AS "sourceHash",
+							document,
+							created_at AS "createdAt"
+						FROM channel_snapshots
+						WHERE channel_id = ${channelId}
+					),
+					st AS (
+						SELECT
+							channel_id AS "channelId",
+							sidecar_core AS core,
+							sidecar AS "legacySidecar",
+							transcript_revision AS "transcriptRevision",
+							threads_revision AS "threadsRevision",
+							plan_revision AS "planRevision",
+							document_seq AS "documentSeq"
+						FROM channel_state
+						WHERE channel_id = ${channelId}
+					),
+					ag AS (
+						SELECT
+							a.channel_id AS "channelId",
+							a.owner_session_id AS "ownerSessionId",
+							a.generation,
+							a.summary,
+							a.transcript_cursor AS "transcriptCursor",
+							a.status,
+							a.updated_at AS "updatedAt",
+							CASE
+								WHEN a.owner_session_id IS NULL THEN true
+								ELSE EXISTS (
+									SELECT 1 FROM web_sessions ws
+									WHERE ws.id = a.owner_session_id AND ws.expires_at > ${now}
+								)
+							END AS "ownerActive"
+						FROM agent_state a
+						WHERE a.channel_id = ${channelId}
+					),
+					flags AS (
+						SELECT
+							(
+								coalesce(ch."nextSequence", 1) >= 1
+								AND snap."channelId" IS NOT NULL
+								AND snap.epoch = ${cursor.epoch}
+								AND (coalesce(ch."nextSequence", 1) - 1) >= ${cursor.sequence}
+								AND ch.revision >= ${cursor.revision}
+							) AS eligible,
+							(
+								ch.revision = ${cursor.revision}
+								AND (coalesce(ch."nextSequence", 1) - 1) = ${cursor.sequence}
+							) AS "isUnchanged",
+							(
+								st.core IS NOT NULL
+								AND st.core <> 'null'::jsonb
+								AND st."transcriptRevision" IS NOT NULL
+								AND st."transcriptRevision" = ch.revision
+							) AS "transcriptRows",
+							(
+								st."threadsRevision" IS NOT NULL
+								AND st."planRevision" IS NOT NULL
+								AND st."documentSeq" IS NOT NULL
+								AND st."threadsRevision" = ch.revision
+							) AS "threadsCurrent",
+							CASE
+								WHEN coalesce(ch."nextSequence", 1) >= 1
+									AND snap."channelId" IS NOT NULL
+									AND snap.epoch = ${cursor.epoch}
+									AND (coalesce(ch."nextSequence", 1) - 1) >= ${cursor.sequence}
+									AND ch.revision >= ${cursor.revision}
+									AND NOT (
+										ch.revision = ${cursor.revision}
+										AND (coalesce(ch."nextSequence", 1) - 1) = ${cursor.sequence}
+									)
+								THEN (
+									snap."throughSequence" <= ${cursor.sequence}
+									OR EXISTS (
+										SELECT 1 FROM channel_updates u
+										WHERE u.channel_id = ${channelId}
+											AND u.sequence <= ${cursor.sequence + 1}
+									)
+								)
+								ELSE false
+							END AS "canDelta"
+						FROM ch
+						LEFT JOIN snap ON true
+						LEFT JOIN st ON true
+					)
+				SELECT
+					ch.*,
+					snap."channelId" AS "snapChannelId",
+					snap.generation AS "snapGeneration",
+					snap.revision AS "snapRevision",
+					snap."throughSequence" AS "snapThroughSequence",
+					snap.epoch AS "snapEpoch",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta"
+						THEN snap.source ELSE NULL END AS "snapSource",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta"
+						THEN snap."sourceHash" ELSE NULL END AS "snapSourceHash",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta"
+						THEN snap.document ELSE NULL END AS "snapDocument",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta"
+						THEN snap."createdAt" ELSE NULL END AS "snapCreatedAt",
+					ag."channelId" AS "agentChannelId",
+					ag."ownerSessionId" AS "agentOwnerSessionId",
+					ag.generation AS "agentGeneration",
+					ag.summary AS "agentSummary",
+					ag."transcriptCursor" AS "agentTranscriptCursor",
+					ag.status AS "agentStatus",
+					ag."updatedAt" AS "agentUpdatedAt",
+					ag."ownerActive" AS "agentOwnerActive",
+					st."channelId" AS "stateChannelId",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" THEN
+						CASE WHEN flags."transcriptRows" THEN st.core ELSE st."legacySidecar" END
+					ELSE NULL END AS "sidecarRaw",
+					st."planRevision" AS "statePlanRevision",
+					st."documentSeq" AS "stateDocumentSeq",
+					flags.eligible,
+					flags."isUnchanged",
+					flags."transcriptRows",
+					flags."threadsCurrent",
+					flags."canDelta",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND flags."threadsCurrent" THEN
+						coalesce((
+							SELECT json_agg(t.record ORDER BY t.ord)
+							FROM channel_threads t
+							WHERE t.channel_id = ${channelId}
+						), '[]'::json)
+					ELSE NULL END AS "threadsJson",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged"
+						AND flags."transcriptRows" AND ${hasTranscriptDigests} THEN
+						coalesce((
+							SELECT json_agg(
+								json_build_object(
+									'id', ce.id,
+									'ord', ce.ord,
+									'digest', ce.digest,
+									'entry', CASE WHEN prev.digest IS DISTINCT FROM ce.digest THEN ce.entry ELSE NULL END
+								)
+								ORDER BY ce.ord
+							)
+							FROM chat_entries ce
+							LEFT JOIN (
+								SELECT elem->>0 AS id, elem->>1 AS digest
+								FROM jsonb_array_elements(${prevDigestsJson}::text::jsonb) AS elem
+							) prev ON prev.id = ce.id
+							WHERE ce.channel_id = ${channelId}
+						), '[]'::json)
+					ELSE NULL END AS "transcriptDeltaJson",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" THEN
+						coalesce((
+							SELECT json_agg(
+								json_build_object(
+									'channelId', u.channel_id,
+									'sequence', u.sequence,
+									'revision', u.revision,
+									'epoch', u.epoch,
+									'updateB64', encode(u.update, 'base64')
+								)
+								ORDER BY u.sequence ASC
+							)
+							FROM channel_updates u
+							WHERE u.channel_id = ${channelId}
+								AND u.sequence > CASE WHEN flags."canDelta"
+									THEN ${cursor.sequence}
+									ELSE snap."throughSequence"
+								END
+						), '[]'::json)
+					ELSE NULL END AS "updatesJson"
+				FROM ch
+				LEFT JOIN snap ON true
+				LEFT JOIN st ON true
+				LEFT JOIN ag ON true
+				JOIN flags ON true
 			`;
-					if (!channelRow) return { kind: "missing" };
-					let hasChatQueue = includeChatQueue && Boolean(channelRow.hasChatQueue);
-					let nextSequence = integer(channelRow.nextSequence ?? 1, "channel sequence");
-					if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
-					let latestSequence = nextSequence - 1;
-					let currentRevision = integer(channelRow.revision, "channel revision");
-					let [snapMeta] = await transaction<
-						{ generation: string; revision: Integer; throughSequence: Integer; epoch: string }[]
-					>`
-				SELECT generation, revision, through_sequence AS "throughSequence", epoch
-				FROM channel_snapshots WHERE channel_id = ${channelId}
-			`;
-					let storedAgent = await this.#readAgentInTx(transaction, channelId, now);
-					let fullFallback = async (): Promise<CatchUpResult> => {
-						let loaded = await this.#loadInTx(
-							transaction,
-							channelId,
-							now,
-							true,
-							channelRow,
-							storedAgent,
-							true,
-						);
-						if (!loaded) return { kind: "missing" };
-						return { kind: "full", loaded, hasChatQueue };
+
+			if (!row) return { kind: "missing" };
+			let nextSequence = integer(row.nextSequence ?? 1, "channel sequence");
+			if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
+			let latestSequence = nextSequence - 1;
+			let hasChatQueue = includeChatQueue && Boolean(row.hasChatQueue);
+
+			if (!row.eligible || row.snapChannelId === null || row.snapThroughSequence === null) {
+				return this.#catchUpFullFallback(channelId, now, includeChatQueue);
+			}
+
+			let storedChannel = channel({
+				id: row.id,
+				repositoryId: row.repositoryId,
+				repositoryOwner: row.repositoryOwner,
+				repositoryName: row.repositoryName,
+				parentChannelId: row.parentChannelId,
+				createdFrom: row.createdFrom,
+				title: row.title,
+				slug: row.slug,
+				createdBy: row.createdBy,
+				revision: row.revision,
+				createdAt: row.createdAt,
+				updatedAt: row.updatedAt,
+				archivedAt: row.archivedAt,
+				fullWidth: row.fullWidth,
+				needs: row.needs,
+				osFixed: row.osFixed,
+				description: row.description,
+				descriptionRevision: row.descriptionRevision,
+				descriptionPlanRevision: row.descriptionPlanRevision,
+				descriptionSourceHash: row.descriptionSourceHash,
+				descriptionGeneratorVersion: row.descriptionGeneratorVersion,
+				descriptionJobId: row.descriptionJobId,
+				descriptionUpdatedAt: row.descriptionUpdatedAt,
+				unansweredDecisions: row.unansweredDecisions,
+			});
+
+			let storedAgent: AgentState | undefined;
+			if (row.agentChannelId !== null) {
+				storedAgent = agent({
+					channelId: row.agentChannelId,
+					ownerSessionId: row.agentOwnerSessionId,
+					generation: row.agentGeneration!,
+					summary: row.agentSummary!,
+					transcriptCursor: row.agentTranscriptCursor!,
+					status: row.agentStatus!,
+					updatedAt: row.agentUpdatedAt!,
+				});
+				if (storedAgent.ownerSessionId && !row.agentOwnerActive) {
+					storedAgent = {
+						...storedAgent,
+						ownerSessionId: undefined,
+						status: "unavailable",
 					};
-					if (
-						!snapMeta || snapMeta.epoch !== cursor.epoch
-						|| latestSequence < cursor.sequence || currentRevision < cursor.revision
-					) {
-						return fullFallback();
+				}
+			}
+
+			let through = integer(row.snapThroughSequence, "snapshot sequence");
+			if (row.isUnchanged) {
+				return {
+					kind: "unchanged",
+					channel: storedChannel,
+					latestSequence,
+					throughSequence: through,
+					agent: storedAgent,
+					hasChatQueue,
+				};
+			}
+
+			if (row.stateChannelId === null) {
+				throw corrupt(`channel ${channelId} has no sidecar state`);
+			}
+			let transcriptRows = Boolean(row.transcriptRows);
+			let sidecar = json(
+				row.sidecarRaw,
+				transcriptRows ? "channel sidecar core" : "channel sidecar",
+			);
+			if (sidecar === null) {
+				return this.#catchUpFullFallback(channelId, now, includeChatQueue);
+			}
+			let threadsCurrent = Boolean(row.threadsCurrent)
+				&& typeof sidecar === "object"
+				&& !Array.isArray(sidecar);
+			if (threadsCurrent) {
+				let rawThreads = parseJsonValue<string[]>(row.threadsJson, "channel threads");
+				sidecar = {
+					...sidecar as Record<string, JsonValue>,
+					threads: rawThreads.map(record => json(record, "channel thread record")),
+					revision: integer(row.statePlanRevision!, "plan revision"),
+					documentSeq: integer(row.stateDocumentSeq!, "document sequence"),
+				};
+			}
+
+			let transcriptDelta: TranscriptDelta | undefined;
+			if (transcriptRows && hasTranscriptDigests) {
+				type RawDeltaItem = { id: string; ord: Integer; digest: string; entry: string | null };
+				let rawDelta = parseJsonValue<RawDeltaItem[]>(
+					row.transcriptDeltaJson,
+					"chat transcript delta",
+				);
+				let orderedIds: string[] = [];
+				let changed: TranscriptEntryRow[] = [];
+				for (let item of rawDelta) {
+					orderedIds.push(item.id);
+					if (item.entry !== null) {
+						changed.push({
+							id: item.id,
+							ord: integer(item.ord, "chat transcript entry ordinal"),
+							digest: item.digest,
+							entry: json(item.entry, "chat transcript entry"),
+						});
 					}
-					let through = integer(snapMeta.throughSequence, "snapshot sequence");
-					let storedChannel = channel(channelRow);
-					if (currentRevision === cursor.revision && latestSequence === cursor.sequence) {
-						return {
-							kind: "unchanged",
-							channel: storedChannel,
-							latestSequence,
-							throughSequence: through,
-							agent: storedAgent,
-							hasChatQueue,
-						};
-					}
-					let sidecarState = await this.#readSidecarInTx(
-						transaction,
-						channelId,
-						currentRevision,
-						true,
-					);
-					if (sidecarState.sidecar === null) return fullFallback();
-					let transcriptDelta: TranscriptDelta | undefined;
-					if (sidecarState.transcriptRows && cursor.transcriptDigests) {
-						transcriptDelta = await readTranscriptDelta(
-							transaction,
-							channelId,
-							cursor.transcriptDigests,
-						);
-					}
-					// Every same-epoch checkpoint deletes only a monotonic prefix `sequence <= cutoff`, so
-					// any surviving row at `<= cursor.sequence + 1` in the same REPEATABLE READ snapshot
-					// guarantees no update `> cursor.sequence` was pruned — even after intermediate
-					// checkpoints or across mixed-version servers.
-					let canDelta = through <= cursor.sequence;
-					if (!canDelta) {
-						let [prefix] = await transaction<{ ok: number }[]>`
-					SELECT 1 AS ok FROM channel_updates
-					WHERE channel_id = ${channelId} AND sequence <= ${cursor.sequence + 1}
-					LIMIT 1
+				}
+				transcriptDelta = { orderedIds, changed };
+			}
+
+			type RawUpdateItem = {
+				channelId: string;
+				sequence: Integer;
+				revision: Integer;
+				epoch: string;
+				updateB64: string;
+			};
+			let rawUpdates = parseJsonValue<RawUpdateItem[]>(row.updatesJson, "channel updates");
+			let updates = rawUpdates.map(item =>
+				update({
+					channelId: item.channelId,
+					sequence: item.sequence,
+					revision: item.revision,
+					epoch: item.epoch,
+					update: Buffer.from(item.updateB64, "base64"),
+				})
+			);
+
+			if (row.canDelta) {
+				return {
+					kind: "delta",
+					channel: storedChannel,
+					latestSequence,
+					throughSequence: through,
+					updates,
+					sidecar,
+					...(transcriptRows ? { transcriptRows: true as const } : {}),
+					...(threadsCurrent ? { threadsCurrent: true as const } : {}),
+					...(transcriptDelta ? { transcriptDelta } : {}),
+					agent: storedAgent,
+					hasChatQueue,
+				};
+			}
+
+			if (
+				row.snapGeneration === null || row.snapRevision === null || row.snapEpoch === null
+				|| row.snapSource === null || row.snapSourceHash === null || row.snapDocument === null
+				|| row.snapCreatedAt === null
+			) {
+				return this.#catchUpFullFallback(channelId, now, includeChatQueue);
+			}
+			let snapRow: SnapshotRow = {
+				channelId: row.snapChannelId,
+				generation: row.snapGeneration,
+				revision: row.snapRevision,
+				throughSequence: row.snapThroughSequence,
+				epoch: row.snapEpoch,
+				source: row.snapSource,
+				sourceHash: row.snapSourceHash,
+				document: row.snapDocument,
+				sidecar: null,
+				createdAt: row.snapCreatedAt,
+			};
+			return {
+				kind: "checkpoint",
+				channel: storedChannel,
+				latestSequence,
+				snapshot: snapshot(snapRow),
+				updates,
+				sidecar,
+				...(transcriptRows ? { transcriptRows: true as const } : {}),
+				...(threadsCurrent ? { threadsCurrent: true as const } : {}),
+				...(transcriptDelta ? { transcriptDelta } : {}),
+				agent: storedAgent,
+				hasChatQueue,
+			};
+		});
+	}
+
+	#catchUpFullFallback(
+		channelId: string,
+		now: Date,
+		includeChatQueue: boolean,
+	): Promise<CatchUpResult> {
+		return this.#sql.begin("isolation level repeatable read read only", async transaction => {
+			let [channelRow] = includeChatQueue
+				? await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
+					SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
+						(EXISTS (SELECT 1 FROM chat_queue WHERE channel_id = channels.id)
+							OR EXISTS (SELECT 1 FROM chat_queue_kept WHERE channel_id = channels.id)) AS "hasChatQueue"
+					FROM channels WHERE id = ${channelId}
+				`
+				: await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
+					SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
+						false AS "hasChatQueue"
+					FROM channels WHERE id = ${channelId}
 				`;
-						canDelta = !!prefix;
-					}
-					if (canDelta) {
-						let updateRows = await transaction<UpdateRow[]>`
-					SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
-					FROM channel_updates
-					WHERE channel_id = ${channelId} AND sequence > ${cursor.sequence}
-					ORDER BY sequence ASC
-				`;
-						return {
-							kind: "delta",
-							channel: storedChannel,
-							latestSequence,
-							throughSequence: through,
-							updates: updateRows.map(update),
-							sidecar: sidecarState.sidecar,
-							...(sidecarState.transcriptRows ? { transcriptRows: true as const } : {}),
-							...(sidecarState.threadsCurrent ? { threadsCurrent: true as const } : {}),
-							...(transcriptDelta ? { transcriptDelta } : {}),
-							agent: storedAgent,
-							hasChatQueue,
-						};
-					}
-					let [snapshotRow] = await transaction<SnapshotRow[]>`
-				SELECT ${transaction.unsafe(SNAPSHOT_COLUMNS_LEAN)}
-				FROM channel_snapshots WHERE channel_id = ${channelId}
-			`;
-					if (!snapshotRow) return fullFallback();
-					let updateRows = await transaction<UpdateRow[]>`
-				SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
-				FROM channel_updates
-				WHERE channel_id = ${channelId} AND sequence > ${through}
-				ORDER BY sequence ASC
-			`;
-					return {
-						kind: "checkpoint",
-						channel: storedChannel,
-						latestSequence,
-						snapshot: snapshot(snapshotRow),
-						updates: updateRows.map(update),
-						sidecar: sidecarState.sidecar,
-						...(sidecarState.transcriptRows ? { transcriptRows: true as const } : {}),
-						...(sidecarState.threadsCurrent ? { threadsCurrent: true as const } : {}),
-						...(transcriptDelta ? { transcriptDelta } : {}),
-						agent: storedAgent,
-						hasChatQueue,
-					};
-				}),
-		);
+			if (!channelRow) return { kind: "missing" };
+			let hasChatQueue = includeChatQueue && Boolean(channelRow.hasChatQueue);
+			let loaded = await this.#loadInTx(
+				transaction,
+				channelId,
+				now,
+				true,
+				channelRow,
+				undefined,
+				false,
+			);
+			if (!loaded) return { kind: "missing" };
+			return { kind: "full", loaded, hasChatQueue };
+		});
 	}
 
 	async #commitTitle(
