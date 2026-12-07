@@ -1089,7 +1089,7 @@ test("an instruction said maybe unread, retried, whose turn's machine says it to
 	}
 	expect(await invoking).toMatchObject({ kind: "invoked" });
 	expect(next.chat.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
-	await next.context.persist();
+	// Killed then, with nothing else saved since: what was saved says so too.
 	let again = Chat.restore(structuredClone(stored), false, await next.line.list("room"));
 	expect(again.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
 });

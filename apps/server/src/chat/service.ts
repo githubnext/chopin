@@ -3419,8 +3419,13 @@ async function deliver(
 			// The turn has it: its end, saved, says it was given to a turn that ended. Taken only once that
 			// end has settled what it took, it is settled here, as that end would have.
 			let taken = chat.entries.find(value => value.id === message.entry);
-			if (way?.ended && taken) tookGiven(context, [taken], way.ended.reached);
-			else (chat.givenTaken ??= new Set()).add(message.entry);
+			if (way?.ended && taken) {
+				tookGiven(context, [taken], way.ended.reached);
+				// That end was saved already: this is saved now, so a process that takes over finds it so.
+				await context.persist().catch(err =>
+					console.error("[chat] could not save what a turn took after it ended:", err)
+				);
+			} else (chat.givenTaken ??= new Set()).add(message.entry);
 			return "reached";
 		} catch (err) {
 			console.error("[chat] a message could not be given to the running turn:", err);
