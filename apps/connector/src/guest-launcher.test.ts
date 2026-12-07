@@ -150,6 +150,12 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		expect(other.pid).toBeGreaterThan(0);
 		let missing = { argv: ["/no/such/program"], env: {}, cwd: "/" };
 		expect((await two.start("retry", missing).catch(error => error)).refusal).toBe("spawn-failed");
+		// So does one refused before any process existed: a cwd the system can't take.
+		let unspawnable = { argv: ["/bin/true"], env: {}, cwd: "/\u0000" };
+		expect((await two.start("refused", unspawnable).catch(error => error)).refusal).toBe(
+			"spawn-failed",
+		);
+		expect((await two.start("refused", sh("true"))).pid).toBeGreaterThan(0);
 		two.close();
 		await second.close();
 		let third = await channel(launcher(first.accepted).socket);

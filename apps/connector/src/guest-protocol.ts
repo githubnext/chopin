@@ -458,7 +458,7 @@ export function parseFromGuest(line: Buffer): Reply | GuestEvent {
 	if (message.ok !== true) bad("A reply is neither ok nor a refusal.");
 	if ("version" in message) {
 		if (!Number.isSafeInteger(message.version)) bad("A hello has no version.");
-		if (typeof message.boot !== "string" || message.boot.length > 64) {
+		if (typeof message.boot !== "string" || message.boot.length === 0 || message.boot.length > 64) {
 			bad("A hello has no boot id.");
 		}
 		if (typeof message.reseeds !== "boolean") bad("A hello doesn't say whether the guest reseeds.");
