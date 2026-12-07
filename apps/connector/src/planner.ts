@@ -1017,18 +1017,17 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					if (wantGithubTools) {
 						gitToken = await askedGit;
 						await openedRelay;
-						useGithubTools = useGitProxyPush(relayedGit) && wantGithubTools;
-						if (useGithubTools) {
-							if (!gitToken.identity) {
-								throw new Error(
-									"Chopin advertised githubTools without returning a commit identity for the git proxy token.",
-								);
-							}
-						} else {
-							asked = askSandboxToken();
-							asked.catch(() => {});
-							github = await asked;
+						if (!useGitProxyPush(relayedGit)) {
+							throw new Error(
+								"Chopin negotiated github-tools, but the launch git relay did not enable proxy-backed pushes.",
+							);
 						}
+						if (!gitToken.identity) {
+							throw new Error(
+								"Chopin advertised githubTools without returning a commit identity for the git proxy token.",
+							);
+						}
+						useGithubTools = true;
 					} else {
 						let [narrowedResult, gitResult] = await Promise.allSettled([asked!, askedGit]);
 						if (narrowedResult.status === "rejected" || gitResult.status === "rejected") {

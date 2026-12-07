@@ -2205,6 +2205,21 @@ process.exit(0);
 								: undefined,
 					}),
 				],
+				[
+					"immediate /oauth/token git refusal on negotiated github-tools launch",
+					fakeChopin({
+						gitRelay: true,
+						gitPush: true,
+						githubTools: true,
+						onRoute: (path, request) =>
+							path === "/oauth/token" && request.method === "POST"
+								? Response.json(
+									{ error: "invalid_grant", chopin_error: "launch-ended" },
+									{ status: 403 },
+								)
+								: undefined,
+					}),
+				],
 			] as const
 		) {
 			let stateFail = await scratch("chopin-p5-fail-");
@@ -2252,6 +2267,70 @@ process.exit(0);
 				label,
 			).toBe(true);
 		}
+
+		// 6. Negotiated github-tools launch whose relay fails to confirm proxyPush fails closed (never mints a narrowed App token).
+		let stateNoProxyRelay = await scratch("chopin-p5-noproxyrelay-");
+		let noProxyRelayCalls: Array<[string, Record<string, unknown>]> = [];
+		let chopinNoProxyRelay = fakeChopin({
+			gitRelay: true,
+			gitPush: true,
+			githubTools: true,
+			onRoute: (path, request) =>
+				path === "/oauth/token" && request.method === "POST"
+					? Response.json({
+						access_token: gitTokenValue,
+						token_type: "Bearer",
+						expires_in: 3600,
+						identity: BOT,
+						starter: STARTER,
+					})
+					: undefined,
+		});
+		let nonProxyRelay: ReturnType<typeof startAiRelay> = {
+			...aiRelay,
+			openGit: opts => ({ ...aiRelay.openGit!(opts), proxyPush: false }),
+		};
+		await runWork(
+			{
+				call: async (name: string, args: Record<string, unknown> = {}) => {
+					noProxyRelayCalls.push([name, args]);
+					return {};
+				},
+			} as never,
+			"implementation",
+			{
+				documentId: "doc-p5-noproxyrelay",
+				build: {
+					id: "build-p5-noproxyrelay-1",
+					repositoryId: REPOSITORY.id,
+					checkout: { repository: "org/repo", commit },
+				},
+				title: "Negotiated github-tools without proxyPush handle",
+				runToken: `chopin_r_${"R".repeat(36)}`,
+				modelChoice: {},
+			},
+			{
+				url: chopinNoProxyRelay.url,
+				machine: MACHINE,
+				command: [process.execPath, agentScript],
+				uses: [RELAY_GIT, GITHUB_TOOLS],
+				gitRedirectBase: upstream.origin,
+				revokeGitHub: async () => {},
+				checkouts: checkouts(),
+				directory: stateNoProxyRelay,
+				output: createOutput({ write: () => {} }),
+				signal: new AbortController().signal,
+				heartbeatMs: 60_000,
+				sandbox: hostSandbox({ aiRelay: nonProxyRelay }),
+				ai: RUN_AI,
+			},
+		);
+		expect(chopinNoProxyRelay.tokenRequests).toEqual([]);
+		expect(
+			noProxyRelayCalls.some(([name, args]) =>
+				name === "report_implementation_build" && args.state === "failed"
+			),
+		).toBe(true);
 		expect(useGitProxyPush(undefined)).toBe(false);
 	},
 	30_000,

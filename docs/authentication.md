@@ -254,6 +254,27 @@ The answer is a token for one resource:
 }
 ```
 
+For `resource=APP_ORIGIN/git`, when `GITHUB_TOOLS=on`, `GIT_PROXY_SECRET` is set, the App key is configured, and the connector speaks protocol 9 or later, the answer may also include optional `identity` (the GitHub App's commit identity) and `starter` (the verified requester) objects so launches that withhold GitHub App tokens still commit and credit properly without calling `/api/connector/github-token`:
+
+```json
+{
+	"identity": {
+		"login": "APP_SLUG[bot]",
+		"id": 123,
+		"name": "APP_SLUG[bot]",
+		"email": "123+APP_SLUG[bot]@users.noreply.github.com"
+	},
+	"starter": {
+		"login": "LOGIN",
+		"id": 456,
+		"name": "NAME",
+		"email": "456+LOGIN@users.noreply.github.com"
+	}
+}
+```
+
+Replace `APP_SLUG`, `LOGIN`, and `NAME` with the App's slug and the requester's GitHub login and display name. Both fields are omitted when the App isn't configured or `GITHUB_TOOLS` is off, and other clients ignore them.
+
 Every exchange follows these rules:
 
 - **The actor is required.** `actor_token_type` is `urn:chopin:params:oauth:token-type:machine-token`. A token that isn't a live machine's gets `401` and `invalid_client`.
