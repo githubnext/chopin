@@ -2275,6 +2275,95 @@ describe("a thread's messages waiting in line", () => {
 		}
 	});
 
+	for (let saveFails of [false, true]) {
+		test(`a restored thread's line, resumed by anyone, waits for what its restore made of the reply to be saved${saveFails ? ", and stays as stored while that save fails" : ""}`, async () => {
+			let w = await buildWorld({}, { steers: () => false });
+			let alice = w.makeSocket("alice", "U_alice");
+			let rootId = crypto.randomUUID();
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: "root",
+				requestId: rootId,
+				to: "room",
+				text: "Root: which store?",
+				ts: 0,
+			});
+			let hold = Promise.withResolvers<void>();
+			w.setEmitExtra(() => hold.promise);
+			let askedId = crypto.randomUUID();
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: "asked",
+				requestId: askedId,
+				to: "planner",
+				thread: rootId,
+				text: "@chopin switch the store",
+				ts: 0,
+			});
+			let thread = w.plan.chat.childChats!.get(rootId)!;
+			await settle(() => thread.busy && w.prompts.length === 1);
+			await thread.beforeWrite!();
+			// Another message waits in line behind the reply the restart will cut.
+			let laterId = crypto.randomUUID();
+			await Threads.sendMessage(w.context, alice.ws, {
+				kind: "chat:send",
+				rid: "later",
+				requestId: laterId,
+				to: "planner",
+				thread: rootId,
+				text: "@chopin later too",
+				ts: 0,
+			});
+			let rows = await w.storage.chatQueue.list(w.channel.id);
+			expect(rows.map(row => row.entryId).sort()).toEqual([askedId, laterId].sort());
+
+			let saving = Promise.withResolvers<void>();
+			let saved = Promise.withResolvers<void>();
+			let put = w.storage.chatThreads.putThread.bind(w.storage.chatThreads);
+			let failing = saveFails;
+			w.storage.chatThreads.putThread = async (...args) => {
+				saving.resolve();
+				if (failing) throw new Error("the database is not there");
+				await saved.promise;
+				return put(...args);
+			};
+			let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+			w.setEmitExtra(undefined);
+			let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+			let loading = Threads.loadLines(reopened);
+			let resumed: Promise<void> | undefined;
+			try {
+				await saving.promise;
+				// Another caller starts the document's lines meanwhile.
+				resumed = Threads.resumeLines(reopened);
+				await Promise.race([resumed, Bun.sleep(30)]);
+				if (saveFails) await loading;
+				let stored = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+				expect(stored!.entries.find(entry => entry.id === askedId)).toHaveProperty("turnRunning");
+				expect((await w.storage.chatQueue.list(w.channel.id)).some(row => row.entryId === askedId))
+					.toBe(true);
+				expect(w.prompts).toHaveLength(1);
+			} finally {
+				failing = false;
+				saved.resolve();
+				await loading;
+				await resumed;
+			}
+			try {
+				// Saved at last, the line goes on: the cut message's row goes, and the one waiting starts.
+				await Threads.resumeLines(reopened);
+				await settle(async () =>
+					!(await w.storage.chatQueue.list(w.channel.id)).some(row => row.entryId === askedId)
+				);
+				await settle(() => w.prompts.length === 2);
+			} finally {
+				w.storage.chatThreads.putThread = put;
+				await Chat.close(fresh);
+				hold.resolve();
+			}
+		});
+	}
+
 	test("a thread's turn that ended leaves nothing in its saved record of running, writing or being sent back", async () => {
 		let w = await buildWorld({}, { steers: () => false });
 		let alice = w.makeSocket("alice", "U_alice");

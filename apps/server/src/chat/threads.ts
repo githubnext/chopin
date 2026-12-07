@@ -46,6 +46,14 @@ type ManagedThread = {
 		string,
 		Pick<ChatThreadForkState, "atomicEntries" | "atomicLeafId" | "remoteFrom">
 	>;
+	/**
+	 * Its restore ended a turn a restart left running, and that isn't saved yet (`saveRepair`): until
+	 * it is, nothing of its line starts or lets go of a row, so a process that stops meanwhile leaves
+	 * the message running in storage with its row, for the next one to find so.
+	 */
+	unsaved?: true;
+	/** The save of that, while one runs. */
+	repairing?: Promise<boolean>;
 };
 
 type ChannelThreads = {
@@ -130,6 +138,32 @@ function leftRunning(saved: readonly Wire.Entry[], restored: readonly Wire.Entry
 			"turnRunning" in entry || "turnWrote" in entry || entry.streaming === true
 			|| !!entry.tools?.some(tool => tool.status === "running")
 		);
+}
+
+/**
+ * Saves what a thread's restore made of a turn a restart left running (`unsaved`), once, whoever
+ * asks while it runs; says whether the thread's line may start or let go of rows now. One whose
+ * save fails stays unsaved, and is tried again by whatever next starts its line.
+ */
+function saveRepair(
+	context: Chat.Room,
+	managed: ManagedThread,
+	override?: ThreadPersistence,
+): Promise<boolean> {
+	if (!managed.unsaved) return Promise.resolve(true);
+	managed.repairing ??= saveThreadRecord(context, managed, override).then(
+		() => {
+			delete managed.unsaved;
+			return true;
+		},
+		err => {
+			console.error("[chat] could not save a thread a restart cut a reply in:", err);
+			return false;
+		},
+	).finally(() => {
+		managed.repairing = undefined;
+	});
+	return managed.repairing;
 }
 
 function buildManagedThread(
@@ -266,11 +300,13 @@ async function ensureLoaded(
 		for (let record of storedThreads) {
 			if (!state.threads.has(record.rootId)) {
 				let managed = buildManagedThread(context.chat, record, rows, reconciled);
+				// What its restore made of a turn a restart left running is saved before anything of its
+				// line starts or lets go of a row (`saveRepair`).
+				if (leftRunning(record.entries, managed.chat.entries)) managed.unsaved = true;
 				state.threads.set(record.rootId, managed);
 				opened.push(managed);
 			}
 		}
-		state.loaded = true;
 		// Whoever was shown Chat's history before its threads loaded is told what that changed.
 		if (reconciled.removed.length) {
 			broadcast(context.server, context.room, {
@@ -286,22 +322,14 @@ async function ensureLoaded(
 				entry: Chat.publicEntry(entry),
 			});
 		}
-		// What a thread's restore made of a turn a restart left running (the reply cut, said so, its
-		// message's running mark gone) is saved first, as Chat's is: a later restart finds it so, not
-		// running still, to cut again. Only then does the thread let go of the rows it no longer needs
-		// and start what waited in line: until it is saved, storage says the turn runs, and its message
-		// keeps its row for the process that finds it so. One whose save fails is left as stored.
-		let repaired = await Promise.all(opened.map(async managed => {
-			if (!leftRunning(managed.record.entries, managed.chat.entries)) return true;
-			return await saveThreadRecord(context, managed, override).then(() => true, err => {
-				console.error("[chat] could not save a thread a restart cut a reply in:", err);
-				return false;
-			});
-		}));
+		// Saved first, as Chat's restore is: a later restart finds the reply cut, not running still.
+		// Whoever asks for the threads meanwhile waits for it, as they wait for the loading.
+		await Promise.all(opened.map(managed => saveRepair(context, managed, override)));
+		state.loaded = true;
 		// Messages a thread kept waiting in line, through a restart, start once it is loaded again,
-		// and rows a thread no longer needs go.
-		for (let [index, managed] of opened.entries()) {
-			if (!repaired[index]) continue;
+		// and rows a thread no longer needs go: only once what its restore did is saved.
+		for (let managed of opened) {
+			if (managed.unsaved) continue;
 			if (managed.chat.queue.length > 0 || managed.chat.staleRows?.length) {
 				Chat.resume(buildThreadRoom(context, managed, override));
 			}
@@ -1076,6 +1104,7 @@ export async function endWaitingForMachine(
 	let ended = await Chat.endWaitingForMachine(boundTop, why, ends);
 	for (let managed of state.threads.values()) {
 		if (managed.chat.queue.length === 0) continue;
+		if (!await saveRepair(boundTop, managed, override)) continue;
 		ended += await Chat.endWaitingForMachine(
 			buildThreadRoom(boundTop, managed, override),
 			why,
@@ -1094,7 +1123,10 @@ export async function resumeLines(topContext: Chat.Room, override?: ThreadPersis
 	let state = await ensureLoaded(boundTop, override);
 	Chat.resume(boundTop);
 	for (let managed of state.threads.values()) {
-		if (managed.chat.queue.length) Chat.resume(buildThreadRoom(boundTop, managed, override));
+		if (!managed.chat.queue.length) continue;
+		// Not before what its restore made of a turn a restart left running is saved.
+		if (!await saveRepair(boundTop, managed, override)) continue;
+		Chat.resume(buildThreadRoom(boundTop, managed, override));
 	}
 }
 
