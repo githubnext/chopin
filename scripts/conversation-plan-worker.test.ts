@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
 	checkNamespace,
+	cleanup,
 	type NamespaceLink,
 	type SysfsEntry,
 	sysfsInterfaces,
@@ -328,4 +329,76 @@ test("a symlink named bonding_masters remains a real unknown interface", () => {
 	};
 	let dev = observed[0]! + "bonding_masters: " + "0 ".repeat(16) + "\n";
 	expect(() => checkNamespace(dev, observed[1]!, observed[2]!, links)).toThrow();
+});
+
+test("cleanup fails closed without signaling when pid is <= 1, non-integer, or selfPid", async () => {
+	const selfPid = 12_345;
+	let calls: Array<[number, NodeJS.Signals | number | undefined]> = [];
+	let kill = (pid: number, sig?: NodeJS.Signals | number) => {
+		calls.push([pid, sig]);
+	};
+	for (let badPid of [undefined, 0, 1, -1, Number.NaN, 1.5, selfPid, 0x8000_0000]) {
+		let report: Record<string, unknown> = {};
+		await expect(
+			cleanup(badPid, Promise.resolve(0), report, {
+				kill,
+				selfPid,
+				sleep: async () => {},
+			}),
+		).rejects.toThrow("CLI cleanup was not verified");
+		expect(report.signalFailed).toBe(true);
+		expect(report.groupGone).toBe(false);
+	}
+	expect(calls).toEqual([]);
+});
+
+test("cleanup signals a valid process group, verifies ESRCH, and rejects on EPERM or surviving group", async () => {
+	const selfPid = 12_345;
+	let esrch = Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+	let eperm = Object.assign(new Error("EPERM"), { code: "EPERM" });
+	let calls: Array<[number, NodeJS.Signals | number | undefined]> = [];
+
+	// Normal cleanup: SIGTERM succeeds, SIGKILL and 0 probe report ESRCH, exited resolves 0.
+	let okReport: Record<string, unknown> = {};
+	await cleanup(42_424, Promise.resolve(0), okReport, {
+		selfPid,
+		sleep: async () => {},
+		kill: (pid, sig) => {
+			calls.push([pid, sig]);
+			if (sig === "SIGKILL" || sig === 0) throw esrch;
+		},
+	});
+	expect(calls).toEqual([
+		[-42_424, "SIGTERM"],
+		[-42_424, "SIGKILL"],
+		[-42_424, 0],
+	]);
+	expect(okReport.cliExit).toBe(0);
+	expect(okReport.groupGone).toBe(true);
+	expect(okReport.signalFailed).toBeUndefined();
+
+	// Group still alive after SIGKILL -> throws.
+	let aliveReport: Record<string, unknown> = {};
+	await expect(
+		cleanup(42_424, Promise.resolve(0), aliveReport, {
+			selfPid,
+			sleep: async () => {},
+			kill: () => {},
+		}),
+	).rejects.toThrow("CLI cleanup was not verified");
+	expect(aliveReport.groupGone).toBe(false);
+
+	// EPERM on signal -> signalFailed = true, throws.
+	let permReport: Record<string, unknown> = {};
+	await expect(
+		cleanup(42_424, Promise.resolve(0), permReport, {
+			selfPid,
+			sleep: async () => {},
+			kill: (_pid, sig) => {
+				if (sig === "SIGTERM") throw eperm;
+				throw esrch;
+			},
+		}),
+	).rejects.toThrow("CLI cleanup was not verified");
+	expect(permReport.signalFailed).toBe(true);
 });

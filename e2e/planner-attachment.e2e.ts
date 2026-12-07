@@ -10,6 +10,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { SQL } from "bun";
 
 import { connectAgent } from "../packages/agent-link/src/client";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { chatInput, fillChat } from "./chat-input";
 import { allBanners, bannerEntrances, watchBanners } from "./banner";
 import { height, inBetween } from "./motion";
@@ -133,9 +134,9 @@ async function remoteServer(database: string) {
 
 test.afterEach(async () => {
 	for (let child of processes.splice(0)) {
-		if (child.exitCode !== null || child.pid === undefined) continue;
+		if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) continue;
 		let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-		process.kill(-child.pid, "SIGTERM");
+		signalProcessGroup(child.pid, "SIGTERM");
 		await exit;
 	}
 });

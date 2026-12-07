@@ -22,6 +22,7 @@
 import { dirname, join } from "node:path";
 import manifest from "../package.json";
 import { discoverExeDev, parseDevTarget } from "./dev-options";
+import { signalProcessGroup } from "./process-group";
 
 import type { Subprocess } from "bun";
 
@@ -87,8 +88,7 @@ function start(name: string, cwd: string, cmd: string[], env: Record<string, str
 /** Signal a whole process group, tolerating one that has already gone. */
 function signal(child: Child, name: NodeJS.Signals): void {
 	try {
-		// Negative pid addresses the group rather than its leader.
-		process.kill(-child.proc.pid, name);
+		signalProcessGroup(child.proc.pid, name);
 	} catch {
 		// Already gone. Nothing to do, and nothing worth saying about it.
 	}

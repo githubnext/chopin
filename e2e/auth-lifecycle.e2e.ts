@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { expect, test } from "@playwright/test";
 
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 import { e2ePort } from "./ports";
 import { ROOT } from "./servers";
 
@@ -33,12 +34,12 @@ let directories: string[] = [];
 test.describe.configure({ mode: "default" });
 
 async function stop(child: ReturnType<typeof spawn>) {
-	if (child.exitCode !== null || child.pid === undefined) {
+	if (child.exitCode !== null || !isSafeProcessGroupId(child.pid)) {
 		processes = processes.filter(value => value !== child);
 		return;
 	}
 	let exit = new Promise<void>(resolve => child.once("close", () => resolve()));
-	process.kill(-child.pid!, "SIGTERM");
+	signalProcessGroup(child.pid, "SIGTERM");
 	await exit;
 	processes = processes.filter(value => value !== child);
 }

@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { createChannel, seedChannel } from "../../e2e/database";
 import { fixtureCheckout } from "../../e2e/fixture-checkout";
+import { isSafeProcessGroupId, signalProcessGroup } from "../process-group";
 import { mintPoolKey, OPERATOR } from "./planner";
 import { connectAi, signIn } from "./session";
 
@@ -130,11 +131,12 @@ export async function startBuild(env: Environment): Promise<Build> {
 		await (await fetch(endpoint, { headers: { cookie }, signal: AbortSignal.timeout(20_000) }))
 			.json() as Snapshot;
 	let stop = async () => {
-		if (connector.pid !== undefined && connector.exitCode === null) {
+		if (isSafeProcessGroupId(connector.pid) && connector.exitCode === null) {
+			let pid = connector.pid;
 			let exit = new Promise<void>(resolve => connector.once("close", () => resolve()));
-			process.kill(-connector.pid, "SIGTERM");
+			signalProcessGroup(pid, "SIGTERM");
 			await Promise.race([exit, Bun.sleep(5_000)]);
-			if (connector.exitCode === null) process.kill(-connector.pid, "SIGKILL");
+			if (connector.exitCode === null) signalProcessGroup(pid, "SIGKILL");
 		}
 		for (let directory of directories) await rm(directory, { recursive: true, force: true });
 	};

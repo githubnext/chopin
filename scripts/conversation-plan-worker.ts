@@ -6,6 +6,12 @@ import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { networkInterfaces } from "node:os";
 
+import {
+	isSafeProcessGroupId,
+	signalProcessGroup,
+	type SignalProcessGroupDeps,
+} from "./process-group";
+
 const ROOT = "/work";
 const OMIT = new Set(["node_modules", "dist", "test-results", ".conversation-plan-build.json"]);
 
@@ -32,6 +38,7 @@ export function sourceHash(root: string): Promise<string> {
 			"patches",
 			"scripts/conversation-plan.ts",
 			"scripts/conversation-plan-worker.ts",
+			"scripts/process-group.ts",
 			"package.json",
 			"bun.lock",
 			"tsconfig.json",
@@ -472,21 +479,32 @@ async function artifacts(report: Record<string, unknown>): Promise<void> {
 	report.artifactsCopied = true;
 }
 
-async function cleanup(pid: number, exited: Promise<number>, report: Record<string, unknown>) {
+export async function cleanup(
+	pid: number | undefined,
+	exited: Promise<number>,
+	report: Record<string, unknown>,
+	deps?: SignalProcessGroupDeps & { sleep?: (ms: number) => Promise<void> },
+) {
+	let sleep = deps?.sleep ?? (ms => Bun.sleep(ms));
+	let selfPid = deps?.selfPid ?? process.pid;
+	if (!isSafeProcessGroupId(pid, selfPid)) {
+		report.signalFailed = true;
+		report.groupGone = false;
+		throw new Error("CLI cleanup was not verified");
+	}
 	for (let name of ["SIGTERM", "SIGKILL"] as const) {
 		try {
-			process.kill(-pid, name);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ESRCH") report.signalFailed = true;
+			signalProcessGroup(pid, name, deps);
+		} catch {
+			report.signalFailed = true;
 		}
-		if (name === "SIGTERM") await Bun.sleep(2500);
+		if (name === "SIGTERM") await sleep(2500);
 	}
-	report.cliExit = await Promise.race([exited, Bun.sleep(2500).then(() => null)]);
+	report.cliExit = await Promise.race([exited, sleep(2500).then(() => null)]);
 	try {
-		process.kill(-pid, 0);
+		report.groupGone = !signalProcessGroup(pid, 0, deps);
+	} catch {
 		report.groupGone = false;
-	} catch (error) {
-		report.groupGone = (error as NodeJS.ErrnoException).code === "ESRCH";
 	}
 	if (report.cliExit === null || !report.groupGone || report.signalFailed) {
 		throw new Error("CLI cleanup was not verified");

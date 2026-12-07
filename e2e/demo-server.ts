@@ -8,6 +8,7 @@ import { expect, test as base } from "@playwright/test";
 import { createChannel, registerTestDatabase, seedChannel } from "./database";
 import { e2ePort } from "./ports";
 import { ROOT } from "./servers";
+import { isSafeProcessGroupId, signalProcessGroup } from "../scripts/process-group";
 
 import type { Page } from "@playwright/test";
 
@@ -27,19 +28,18 @@ export const test = base.extend<{ demo: DemoServer; room: string }>({
 		let stop = async () => {
 			let running = child;
 			child = undefined;
-			if (!running || running.exitCode !== null || running.signalCode !== null || !running.pid) {
+			if (
+				!running
+				|| running.exitCode !== null
+				|| running.signalCode !== null
+				|| !isSafeProcessGroupId(running.pid)
+			) {
 				return;
 			}
+			let pid = running.pid;
 			let exit = new Promise<void>(resolve => running.once("close", () => resolve()));
-			let signal = (value: NodeJS.Signals) => {
-				try {
-					process.kill(-running.pid!, value);
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-				}
-			};
-			signal("SIGTERM");
-			let force = setTimeout(() => signal("SIGKILL"), 2_000);
+			signalProcessGroup(pid, "SIGTERM");
+			let force = setTimeout(() => signalProcessGroup(pid, "SIGKILL"), 2_000);
 			try {
 				await exit;
 			} finally {

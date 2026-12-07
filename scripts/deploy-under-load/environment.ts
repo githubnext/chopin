@@ -16,6 +16,7 @@ import { GITHUB_APP_ENV } from "../../e2e/github-app";
 import { startHoldingProxy } from "../../e2e/holding-proxy";
 import { OPERATOR } from "./planner";
 import { composeSlots, run, slotPorts, startProxy, text, until } from "../overlap";
+import { isSafeProcessGroupId, signalProcessGroup } from "../process-group";
 
 import type { ChildProcess } from "node:child_process";
 import type { Options } from "../overlap";
@@ -190,11 +191,12 @@ async function processEnvironment(options: EnvironmentOptions): Promise<Environm
 		stop: async (slot: Slot) => {
 			let held = children.get(slot)?.child;
 			if (!held) return null;
-			if (held.exitCode !== null || held.pid === undefined) return held.exitCode;
+			if (held.exitCode !== null || !isSafeProcessGroupId(held.pid)) return held.exitCode;
+			let pid = held.pid;
 			let exit = new Promise<number | null>(resolve => held.once("close", code => resolve(code)));
-			process.kill(-held.pid, "SIGTERM");
+			signalProcessGroup(pid, "SIGTERM");
 			// A platform stops a container that outlasts its grace; so does this one, and it is a failure.
-			let killer = setTimeout(() => process.kill(-held.pid!, "SIGKILL"), STOP_GRACE_MS);
+			let killer = setTimeout(() => signalProcessGroup(pid, "SIGKILL"), STOP_GRACE_MS);
 			return exit.finally(() => clearTimeout(killer));
 		},
 	};
