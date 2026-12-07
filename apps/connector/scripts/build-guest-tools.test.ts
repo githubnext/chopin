@@ -6,6 +6,7 @@ import type { CodingAgent } from "@chopin/protocol/agents";
 import {
 	ATOMIC_LOCK,
 	checkAtomicLock,
+	checkInstalledAtomic,
 	guestToolsAsset,
 	guestToolsManifest,
 	launcherBundle,
@@ -91,6 +92,31 @@ test("the guest's Atomic is locked at the version chopin's agents pin, every pac
 	}
 });
 
+test("an Atomic install is labeled only where npm installed exactly the pinned package", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "guest-atomic-"));
+	try {
+		let installed = join(folder, "node_modules", "@bastani", "atomic");
+		await mkdir(installed, { recursive: true });
+		let put = (value: unknown) => writeFile(join(installed, "package.json"), JSON.stringify(value));
+		await put({ name: "@bastani/atomic", version: pinnedAtomic() });
+		await checkInstalledAtomic(folder);
+		for (
+			let value of [
+				{ name: "@bastani/atomic", version: "0.0.1" },
+				{ name: "@bastani/not-atomic", version: pinnedAtomic() },
+				{ version: pinnedAtomic() },
+			]
+		) {
+			await put(value);
+			await expect(checkInstalledAtomic(folder), JSON.stringify(value)).rejects.toThrow(
+				`not @bastani/atomic ${pinnedAtomic()}`,
+			);
+		}
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
 test("the manifest lists every file with its size, mode and SHA-256, and links only within the tools", async () => {
 	let root = await mkdtemp(join(tmpdir(), "guest-tools-"));
 	try {
@@ -135,6 +161,9 @@ test("the manifest lists every file with its size, mode and SHA-256, and links o
 			["to a link", [["guest/via", "../node/bin/nodejs"]]],
 			// Through a file as if it were a folder.
 			["through a file", [["guest/odd", "launcher.mjs/../launcher.mjs"]]],
+			// To a file named as a folder: a final `/` or `.` names a folder.
+			["a file as a folder", [["guest/slash", "launcher.mjs/"]]],
+			["a file as a folder, by its dot", [["guest/dot", "launcher.mjs/."]]],
 			["absolute", [["guest/absolute", "/etc/passwd"]]],
 			["through a link", [["here", "."], ["away", "here/.."]]],
 			["dangling", [["guest/gone", "missing"]]],

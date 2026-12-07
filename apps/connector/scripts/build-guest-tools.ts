@@ -142,10 +142,11 @@ export async function plainModes(root: string) {
  * Whether link `path` under `root`, naming `link`, leads only inside `root` wherever `root` is put:
  * a relative path, walked one name at a time from the link's folder, that never steps above `root`,
  * passes through real folders only (never another link), and ends at a regular file or a real
- * folder that is there.
+ * folder that is there; at a real folder where it ends in `/`, `.` or `..`, which name a folder.
  */
 export async function linkInside(root: string, path: string, link: string) {
 	if (isAbsolute(link)) return false;
+	let folder = /(^|\/)\.{0,2}$/.test(link);
 	let at = relative(root, dirname(path)).split(sep).filter(Boolean);
 	let names = link.split("/").filter(name => name && name !== ".");
 	for (let [index, name] of names.entries()) {
@@ -161,8 +162,27 @@ export async function linkInside(root: string, path: string, link: string) {
 		let last = index === names.length - 1;
 		if (last ? !stat.isFile() && !stat.isDirectory() : !stat.isDirectory()) return false;
 	}
-	// Ending on `..`: a folder of the tools, which is real, as each it passed through was.
-	return true;
+	if (!folder) return true;
+	// Named as a folder: the folder it ends at, which is one of the tools' own (`at` is inside them).
+	let end = await lstat(join(root, ...at)).catch(() => undefined);
+	return !!end && end.isDirectory();
+}
+
+/**
+ * Refuses an Atomic install that isn't the pinned one: `folder`'s node_modules must hold the package
+ * @bastani/atomic at exactly `pin`, as npm installed it, before the archive is labeled with it.
+ */
+export async function checkInstalledAtomic(folder: string, pin = pinnedAtomic()) {
+	let installed = JSON.parse(
+		await readFile(join(folder, "node_modules", "@bastani", "atomic", "package.json"), "utf8"),
+	);
+	if (installed?.name !== "@bastani/atomic" || installed.version !== pin) {
+		throw new Error(
+			`${folder} installed ${String(installed?.name)} ${
+				String(installed?.version)
+			}, not @bastani/atomic ${pin}.`,
+		);
+	}
 }
 
 /** The guest's launcher, bundled for Node, at `guest/launcher.mjs` under `root`. */
@@ -228,6 +248,7 @@ export async function buildGuestTools(out: string) {
 			"--cpu=x64",
 			"--libc=glibc",
 		]);
+		await checkInstalledAtomic(atomic);
 		await writeFile(
 			join(atomic, "index.js"),
 			'export * from "./node_modules/@bastani/atomic/dist/index.js";\n',
