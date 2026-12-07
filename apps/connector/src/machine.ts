@@ -1004,9 +1004,70 @@ export async function serverBuildsBases(url: string, signal: AbortSignal) {
 		&& response.value?.baseBuilds === true;
 }
 
-export async function serverGitRelay(url: string, signal: AbortSignal) {
-	let response = await imageRequest(url, "version", signal);
-	return response.ok && response.value?.gitRelay === true;
+const GIT_RELAY_RETRY_MS = 250;
+const GIT_RELAY_ATTEMPTS = 3;
+
+function waitGitRelayRetry(ms: number, signal: AbortSignal): Promise<void> {
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise((resolve, reject) => {
+		let onAbort = () => {
+			clearTimeout(timer);
+			reject(signal.reason);
+		};
+		let timer = later("retry git relay capability check", ms, () => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		});
+		timer.unref?.();
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+export async function serverGitRelay(
+	url: string,
+	signal: AbortSignal,
+	retryMs = GIT_RELAY_RETRY_MS,
+): Promise<boolean> {
+	let lastError: unknown;
+	for (let attempt = 0; attempt < GIT_RELAY_ATTEMPTS; attempt++) {
+		signal.throwIfAborted();
+		try {
+			let response = await imageRequest(url, "version", signal);
+			if (response.ok) {
+				if (!response.value) {
+					throw new Error(
+						`Can't check git relay support at ${url}: invalid server version reply.`,
+					);
+				}
+				let flag = response.value.gitRelay;
+				if (flag !== undefined && typeof flag !== "boolean") {
+					throw new Error(
+						`Can't check git relay support at ${url}: invalid gitRelay value in version reply.`,
+					);
+				}
+				return flag === true;
+			}
+			let retryable = response.status === 429 || response.status === 502
+				|| response.status === 503 || response.status === 504;
+			lastError = new Error(
+				`Can't check git relay support at ${url} (HTTP ${response.status}).`,
+			);
+			if (!retryable || attempt === GIT_RELAY_ATTEMPTS - 1) throw lastError;
+		} catch (error) {
+			if (signal.aborted) throw error;
+			lastError = error;
+			if (
+				error instanceof ConnectorError
+				&& (error.code === CONNECTOR_UPDATE_REQUIRED || error.code === "pool-image-redirect"
+					|| error.code === "pool-image-reply-too-large")
+			) {
+				throw error;
+			}
+			if (attempt === GIT_RELAY_ATTEMPTS - 1) throw error;
+		}
+		await waitGitRelayRetry(retryMs * 2 ** attempt, signal);
+	}
+	throw lastError;
 }
 
 export async function baseBuildRequest(

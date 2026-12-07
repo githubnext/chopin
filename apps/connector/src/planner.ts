@@ -26,9 +26,10 @@ import {
 	githubToken,
 	type MemoryGitHubToken,
 	memoryGitHubToken,
+	revokeGitHubToken,
 } from "./github-token";
 import { type AiRelay, type RelayedGit, startAiRelay } from "./ai-relay";
-import { RELAY_GIT } from "./acp";
+import { RELAY_GIT } from "./hosted-services";
 import { type PlannerTokenFile, plannerTokenFile } from "./planner-token";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
 import { agentFolder, plannerDisk, type StartFailures, tokenFolder } from "./workspace";
@@ -185,6 +186,11 @@ export function dispatchedPlanners(options: {
 	gitUpstreamBase?: string;
 	/** Redirect base URL for sibling repositories on the git relay, for tests. */
 	gitRedirectBase?: string;
+	/**
+	 * Revokes a GitHub token minted for a relayed Planner launch once it ends or is abandoned, for
+	 * tests; `revokeGitHubToken` by default.
+	 */
+	revokeGitHub?: (token: string, signal: AbortSignal) => Promise<void>;
 }) {
 	type Backend = {
 		url: string;
@@ -418,6 +424,7 @@ type ServedPlanner = {
 	gitRelay?: (signal: AbortSignal) => Promise<boolean>;
 	gitUpstreamBase?: string;
 	gitRedirectBase?: string;
+	revokeGitHub?: (token: string, signal: AbortSignal) => Promise<void>;
 	withdrawn?: () => boolean;
 	/**
 	 * Once the backend exits by itself, whether Chopin still asks for it, so it starts again.
@@ -754,20 +761,34 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				handled = true;
 				return undefined;
 			});
+		let useGitRelay = false;
+		if (!handled && (options.plannerUses?.includes(RELAY_GIT) ?? false)) {
+			try {
+				useGitRelay = options.gitRelay
+					? await options.gitRelay(signal)
+					: await serverGitRelay(options.url, signal);
+			} catch (error) {
+				if (signal.aborted) {
+					await releaseDisk?.();
+					return;
+				}
+				outcome = { how: error instanceof Error ? error.message : String(error) };
+				handled = true;
+				output.error(
+					`Can't start the Planner for ${shownText(shown)}: ${shownText(outcome.how)}`,
+				);
+			}
+		}
 		if (!handled) {
-			let declaresRelayGit = options.plannerUses?.includes(RELAY_GIT) ?? false;
-			let useGitRelay = declaresRelayGit
-				&& (options.gitRelay
-					? await options.gitRelay(signal).catch(() => false)
-					: await serverGitRelay(options.url, signal).catch(() => false));
 			let documentForGrant = credential.document ?? options.id;
+			let revoke = options.revokeGitHub ?? revokeGitHubToken;
 			let asked = githubToken({
 				url: options.url,
 				machine: options.machine,
 				repository,
 				purpose: "planner",
 				...(documentForGrant ? { document: documentForGrant } : {}),
-				...(useGitRelay ? { uses: [RELAY_GIT] } : {}),
+				...(useGitRelay ? { uses: [RELAY_GIT], revoke } : options.revokeGitHub ? { revoke } : {}),
 				folder: tokenDirectory,
 				...(options.renewGitHubBeforeMs === undefined
 					? {}
@@ -780,6 +801,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 					repository,
 					purpose: "planner",
 					...(documentForGrant ? { document: documentForGrant } : {}),
+					revoke,
 					...(options.renewGitHubBeforeMs === undefined
 						? {}
 						: { renewBeforeMs: options.renewGitHubBeforeMs }),
@@ -975,6 +997,9 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							saveSignal,
 						);
 						if (answer.kind !== "image") return { saved: false, reason: "store-unavailable" };
+						// Only sandbox-facing credentials go into `PlannerImage.save`'s file-backed `scan.json`.
+						// The relay's full token stays memory-only and never enters the Planner launch, so it is
+						// excluded here rather than written in plaintext to host disk.
 						return snapshot.image.save(
 							answer.grant,
 							input,
@@ -985,7 +1010,6 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 								...tokens?.secrets() ?? [],
 								...mcp?.secrets() ?? [],
 								...github?.secrets() ?? [],
-								...fullGithub?.secrets() ?? [],
 								...store?.secrets() ?? [],
 								...serviceSecrets,
 							],

@@ -21,6 +21,9 @@ import { checkedHow } from "@chopin/protocol/planner-start";
 import { VERSION } from "./version";
 import { timedOut } from "./told-chopin";
 import { atMost, background, later } from "./background";
+import { CHOPIN_USES_META, HOSTED_SERVICES, parseHostedUses, RELAY_GIT } from "./hosted-services";
+
+export { CHOPIN_USES_META, HOSTED_SERVICES, parseHostedUses, RELAY_GIT };
 
 /** How long a stopped agent's process group has to exit before it is killed. */
 const AGENT_STOP = { ...PROCESSES, graceMs: 1000 };
@@ -113,38 +116,26 @@ function agentFailure(error: unknown, now: number): unknown {
 	});
 }
 
-/** The hosted service name an agent or Planner declares to push and fetch through the git relay. */
-export const RELAY_GIT = "relay-git";
-export const CHOPIN_USES_META = "chopin/uses";
-export const HOSTED_SERVICES: ReadonlySet<string> = new Set([RELAY_GIT]);
-
 /** A coding agent as it names itself in its ACP initialize answer, with any hosted services it declared. */
 export type AgentInfo = { name: string; version?: string; uses?: string[] };
 
-/** The known hosted services declared in an ACP `_meta["chopin/uses"]` list. */
-export function parseHostedUses(raw: unknown): string[] {
-	if (!Array.isArray(raw)) return [];
-	let seen = new Set<string>();
-	for (let item of raw) {
-		if (typeof item === "string" && HOSTED_SERVICES.has(item)) seen.add(item);
-	}
-	return [...seen].sort();
+export function agentUses(answer: unknown): string[] {
+	let meta = (answer as { _meta?: unknown } | undefined)?._meta;
+	let rawUses = meta && typeof meta === "object" && !Array.isArray(meta)
+		? (meta as Record<string, unknown>)[CHOPIN_USES_META]
+		: undefined;
+	return parseHostedUses(rawUses);
 }
 
 /** The agent's title (as people know it), else its name, its version, and any declared hosted services. */
 export function agentInfo(answer: unknown): AgentInfo | undefined {
 	let response = answer as {
 		agentInfo?: { name?: unknown; title?: unknown; version?: unknown };
-		_meta?: unknown;
 	};
 	let info = response?.agentInfo;
 	let name = typeof info?.title === "string" && info.title ? info.title : info?.name;
 	if (typeof name !== "string" || !name) return undefined;
-	let meta = response?._meta;
-	let rawUses = meta && typeof meta === "object" && !Array.isArray(meta)
-		? (meta as Record<string, unknown>)[CHOPIN_USES_META]
-		: undefined;
-	let uses = parseHostedUses(rawUses);
+	let uses = agentUses(answer);
 	return {
 		name,
 		...(typeof info?.version === "string" ? { version: info.version } : {}),
@@ -325,6 +316,7 @@ export async function checkAgent(
 		env: NodeJS.ProcessEnv;
 		timeoutMs?: number;
 		onInfo?: (info: AgentInfo) => void;
+		onUses?: (uses: string[]) => void;
 		/** Stops the agent at once, as a failure. */
 		signal?: AbortSignal;
 		sandbox: Sandbox;
@@ -364,8 +356,10 @@ export async function checkAgent(
 	options.signal?.addEventListener("abort", abort, { once: true });
 	if (options.signal?.aborted) abort();
 	try {
-		let info = agentInfo(await initialize(agent.connection));
+		let initialized = await initialize(agent.connection);
+		let info = agentInfo(initialized);
 		if (info) options.onInfo?.(info);
+		options.onUses?.(agentUses(initialized));
 		return undefined;
 	} catch (error) {
 		return await agent.failure(error);

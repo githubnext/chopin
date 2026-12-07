@@ -7,6 +7,7 @@ import {
 } from "@chopin/protocol/ai-credentials";
 import { background } from "./background";
 import {
+	closeHeldGit,
 	createHeldGit,
 	type GitRelayOptions,
 	handleGitRelayRequest,
@@ -339,8 +340,7 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 				hostUrl: `${hostBaseUrl}/${repository}`,
 				hostBaseUrl,
 				close() {
-					held.closed = true;
-					held.token = () => undefined;
+					closeHeldGit(held);
 					gitLaunches.delete(key);
 				},
 			};
@@ -348,8 +348,7 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 		close: async () => {
 			launches.clear();
 			for (let held of gitLaunches.values()) {
-				held.closed = true;
-				held.token = () => undefined;
+				closeHeldGit(held);
 			}
 			gitLaunches.clear();
 			await server.stop(true);

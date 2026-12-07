@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentInfo, checkAgent, parseHostedUses, RELAY_GIT } from "./acp";
@@ -155,6 +157,7 @@ async function allFilesText(folder: string): Promise<string[]> {
 function fakeChopin(options: {
 	gitRelay: boolean;
 	failNarrow?: boolean;
+	onRoute?: (path: string, request: Request) => Response | Promise<Response> | undefined;
 }) {
 	let tokenRequests: Array<Record<string, unknown>> = [];
 	let server = Bun.serve({
@@ -162,6 +165,10 @@ function fakeChopin(options: {
 		port: 0,
 		async fetch(request) {
 			let path = new URL(request.url).pathname;
+			if (options.onRoute) {
+				let handled = await options.onRoute(path, request);
+				if (handled) return handled;
+			}
 			if (path === "/api/connector/version") {
 				return Response.json({
 					protocol: [10],
@@ -254,9 +261,10 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 
 test("parsePlannerUses and CLI checks validate --planner-uses and require --planner-command", () => {
 	expect(parsePlannerUses(["relay-git"], "init")).toEqual(["relay-git"]);
-	expect(parsePlannerUses([" relay-git ", "relay-git"], "connect")).toEqual(["relay-git"]);
+	expect(parsePlannerUses(["relay-git", "relay-git"], "connect")).toEqual(["relay-git"]);
 	expect(() => parsePlannerUses(["bogus"], "init")).toThrow(UsageError);
-	expect(() => parsePlannerUses(["relay-git,"], "init")).toThrow(UsageError);
+	expect(() => parsePlannerUses(["relay-git,relay-git"], "init")).toThrow(UsageError);
+	expect(() => parsePlannerUses([" "], "init")).toThrow(UsageError);
 	expect(() =>
 		COMMANDS.init.check!([
 			"--agent",
@@ -637,6 +645,7 @@ process.exit(0);
 	let aiRelay = startAiRelay();
 	stops.push(() => aiRelay.close());
 	let sandbox = hostSandbox({ aiRelay });
+	let revoked: string[] = [];
 	let stop = new AbortController();
 	let planners = dispatchedPlanners({
 		url: chopin.url,
@@ -645,6 +654,9 @@ process.exit(0);
 		plannerUses: [RELAY_GIT],
 		gitUpstreamBase: upstream.origin,
 		gitRedirectBase: upstream.origin,
+		revokeGitHub: async token => {
+			revoked.push(token);
+		},
 		checkouts: checkouts(),
 		directory: state,
 		output: createOutput({ write: () => {} }),
@@ -663,6 +675,13 @@ process.exit(0);
 	}
 	stop.abort();
 	await planners.stop();
+	let revokeDeadline = Date.now() + 5_000;
+	while (
+		(!revoked.includes(FULL_TOKEN) || !revoked.includes(NARROW_TOKEN))
+		&& Date.now() < revokeDeadline
+	) {
+		await Bun.sleep(20);
+	}
 	let captured = JSON.parse(await readFile(captureFile, "utf8")) as {
 		env: Record<string, string>;
 		files: Record<string, string>;
@@ -675,6 +694,8 @@ process.exit(0);
 	expect(runGit(bare, ["show", "refs/heads/chopin/planner-test:from-planner.txt"])).toBe(
 		"pushed from declaring planner\n",
 	);
+	expect(revoked).toContain(FULL_TOKEN);
+	expect(revoked).toContain(NARROW_TOKEN);
 });
 
 test("serverGitRelay reads gitRelay from /api/connector/version, and non-declaring launches stay unchanged on a gitRelay server", async () => {
@@ -752,3 +773,445 @@ test("agentBinaryFingerprint changes when the agent binary or staged tools chang
 	});
 	expect(fpStaged).not.toBe(fp2);
 });
+
+test("transient /api/connector/version failures retry and fail closed for declaring runs and Planners without minting a full token into the sandbox", async () => {
+	// 1. serverGitRelay retries transient 503 and succeeds when the server recovers.
+	let versionCalls = 0;
+	let flaky = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			if (new URL(request.url).pathname === "/api/connector/version") {
+				versionCalls++;
+				if (versionCalls < 3) return new Response("busy", { status: 503 });
+				return Response.json({ protocol: [10], gitRelay: true });
+			}
+			return new Response(null, { status: 404 });
+		},
+	});
+	stops.push(() => flaky.stop(true));
+	expect(await serverGitRelay(`http://127.0.0.1:${flaky.port}`, AbortSignal.timeout(5_000), 10))
+		.toBe(true);
+	expect(versionCalls).toBe(3);
+
+	// 2. Persistent 503 on /api/connector/version fails closed for BOTH a declaring run and a
+	// declaring Planner: neither mints a full token into the sandbox.
+	let tokenAsks = 0;
+	let downVersion = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path === "/api/connector/version") return new Response("unavailable", { status: 503 });
+			if (path === "/api/connector/github-token") {
+				tokenAsks++;
+				return Response.json({
+					token: FULL_TOKEN,
+					expiresAt: Date.now() + 3_600_000,
+					kind: "installation",
+					identity: BOT,
+					starter: STARTER,
+				});
+			}
+			if (path === "/api/connector/planner") {
+				let body = await request.json() as { document: string };
+				return Response.json({
+					token: `chopin_p_${"P".repeat(36)}`,
+					expiresAt: Date.now() + 900_000,
+					document: { id: body.document, repository: "org/repo" },
+					ai: "chopin",
+					guest: true,
+				});
+			}
+			return new Response(null, { status: 404 });
+		},
+	});
+	stops.push(() => downVersion.stop(true));
+	let downUrl = `http://127.0.0.1:${downVersion.port}`;
+
+	// Declaring run fails closed and requests zero GitHub tokens.
+	let runState = await scratch("chopin-p4-down-run-");
+	let reported: Array<[string, Record<string, unknown>]> = [];
+	let api = {
+		call: async (name: string, args: Record<string, unknown> = {}) => {
+			reported.push([name, args]);
+			return {};
+		},
+	} as unknown as Parameters<typeof runWork>[0];
+	await runWork(
+		api,
+		"implementation",
+		{
+			documentId: "doc-down",
+			build: {
+				id: "build-down",
+				repositoryId: "R_1",
+				checkout: { repository: "org/repo", commit: "a".repeat(40) },
+			},
+			title: "Down version",
+			runToken: "r-down",
+			modelChoice: {},
+		},
+		{
+			sandbox: HOST_SANDBOX,
+			checkouts: checkouts(),
+			directory: runState,
+			command: [process.execPath, "-e", "process.exit(0)"],
+			url: downUrl,
+			machine: MACHINE,
+			uses: [RELAY_GIT],
+			gitRelay: signal => serverGitRelay(downUrl, signal, 5),
+			revokeGitHub: async () => {},
+			signal: new AbortController().signal,
+			heartbeatMs: 60_000,
+			ai: RUN_AI,
+		},
+	);
+	expect(tokenAsks).toBe(0);
+	expect(
+		reported.some(([name, args]) =>
+			name === "report_implementation_build" && args.state === "failed"
+		),
+	)
+		.toBe(true);
+
+	// Declaring Planner also fails closed on persistent 503 without asking for a full token.
+	let plannerState = await scratch("chopin-p4-down-planner-");
+	let errors: string[] = [];
+	let stop = new AbortController();
+	let planners = dispatchedPlanners({
+		url: downUrl,
+		machine: MACHINE,
+		command: [process.execPath, "-e", "process.exit(0)"],
+		plannerUses: [RELAY_GIT],
+		gitRelay: signal => serverGitRelay(downUrl, signal, 5),
+		checkouts: checkouts(),
+		directory: plannerState,
+		output: createOutput(
+			{ write: () => {} },
+			{
+				write: text => {
+					errors.push(text);
+				},
+			},
+		),
+		signal: stop.signal,
+		sandbox: HOST_SANDBOX,
+	});
+	planners.assign([{ id: "doc-p-down", url: `${downUrl}/documents/doc-p-down` }]);
+	let deadline = Date.now() + 10_000;
+	while (
+		!errors.some(line => line.includes("Can't check git relay support")) && Date.now() < deadline
+	) {
+		await Bun.sleep(20);
+	}
+	stop.abort();
+	await planners.stop();
+	expect(errors.some(line => line.includes("Can't check git relay support"))).toBe(true);
+	expect(tokenAsks).toBe(0);
+
+	// 3. Malformed / unreadable /api/connector/version payloads throw (never silently become false).
+	for (
+		let badBody of [
+			"not-json",
+			"[]",
+			JSON.stringify({ protocol: [10], gitRelay: "yes" }),
+		]
+	) {
+		let malformed = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch() {
+				return new Response(badBody, {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			},
+		});
+		stops.push(() => malformed.stop(true));
+		await expect(
+			serverGitRelay(`http://127.0.0.1:${malformed.port}`, AbortSignal.timeout(5_000), 5),
+		).rejects.toThrow("Can't check git relay support");
+	}
+
+	// 4. A failed run declaration probe fails closed without minting any GitHub token.
+	let probeFailState = await scratch("chopin-p4-probe-fail-");
+	let goodServer = fakeChopin({ gitRelay: true });
+	let probeFailReported: Array<[string, Record<string, unknown>]> = [];
+	await runWork(
+		{
+			call: async (name: string, args: Record<string, unknown> = {}) => {
+				probeFailReported.push([name, args]);
+				return {};
+			},
+		} as unknown as Parameters<typeof runWork>[0],
+		"implementation",
+		{
+			documentId: "doc-probe-fail",
+			build: {
+				id: "build-probe-fail",
+				repositoryId: "R_1",
+				checkout: { repository: "org/repo", commit: "a".repeat(40) },
+			},
+			title: "Probe fail",
+			runToken: "r-pf",
+			modelChoice: {},
+		},
+		{
+			sandbox: HOST_SANDBOX,
+			checkouts: checkouts(),
+			directory: probeFailState,
+			command: [process.execPath, "-e", "process.exit(0)"],
+			url: goodServer.url,
+			machine: MACHINE,
+			uses: async () => {
+				throw new Error("Couldn't confirm which hosted services the agent declares (exit 1).");
+			},
+			revokeGitHub: async () => {},
+			signal: new AbortController().signal,
+			heartbeatMs: 60_000,
+			ai: RUN_AI,
+		},
+	);
+	expect(goodServer.tokenRequests).toEqual([]);
+	expect(
+		probeFailReported.some(([name, args]) =>
+			name === "report_implementation_build" && args.state === "failed"
+		),
+	).toBe(true);
+});
+
+test("a declaring Planner revokes the full relay token on partial mint failure (server rollback 400)", async () => {
+	let rolledBack = fakeChopin({ gitRelay: true, failNarrow: true });
+	let state = await scratch("chopin-p4-planner-rollback-");
+	let ranMarker = join(state, "should-not-run");
+	let revoked: string[] = [];
+	let errors: string[] = [];
+	let stop = new AbortController();
+	let planners = dispatchedPlanners({
+		url: rolledBack.url,
+		machine: MACHINE,
+		command: [
+			process.execPath,
+			"-e",
+			`require("node:fs").writeFileSync(${JSON.stringify(ranMarker)}, "ran")`,
+		],
+		plannerUses: [RELAY_GIT],
+		revokeGitHub: async token => {
+			revoked.push(token);
+		},
+		checkouts: checkouts(),
+		directory: state,
+		output: createOutput(
+			{ write: () => {} },
+			{
+				write: text => {
+					errors.push(text);
+				},
+			},
+		),
+		signal: stop.signal,
+		sandbox: HOST_SANDBOX,
+	});
+	planners.assign([{ id: "doc-p-rb", url: `${rolledBack.url}/documents/doc-p-rb` }]);
+	let deadline = Date.now() + 10_000;
+	while (!revoked.includes(FULL_TOKEN) && Date.now() < deadline) {
+		await Bun.sleep(20);
+	}
+	stop.abort();
+	await planners.stop();
+	expect(revoked).toContain(FULL_TOKEN);
+	await expect(readFile(ranMarker, "utf8")).rejects.toThrow();
+	expect(errors.some(line => line.includes("Couldn't get a GitHub token"))).toBe(true);
+});
+
+test.skipIf(process.platform !== "linux")(
+	"a declaring Planner snapshot save scans sandbox credentials and excludes the full relay token from scan.json",
+	async () => {
+		let docId = "doc-p-snap";
+		let snapRoot = await realpath(await scratch("chopin-p4-snap-"));
+		let paths = {
+			engine: join(snapRoot, "engine"),
+			helper: join(snapRoot, "helper.sock"),
+			images: join(snapRoot, "images"),
+			baseCache: join(snapRoot, "base"),
+			staging: join(snapRoot, "staging"),
+			slotsDirectory: join(snapRoot, "slots"),
+			exportsDirectory: join(snapRoot, "exports"),
+		};
+		for (
+			let folder of [
+				paths.images,
+				paths.staging,
+				paths.baseCache,
+				paths.slotsDirectory,
+				paths.exportsDirectory,
+			]
+		) {
+			await mkdir(folder, { mode: 0o700 });
+		}
+		let slot = `planner-${createHash("sha256").update(docId).digest("hex").slice(0, 48)}`;
+		let exportedWork = join(paths.exportsDirectory, `${slot}.work`, "repo");
+		await mkdir(exportedWork, { recursive: true });
+		let helper = createServer(socket => {
+			let line = "";
+			socket.on("data", async chunk => {
+				line += chunk.toString();
+				if (!line.endsWith("\n")) return;
+				let request = JSON.parse(line) as { op: string; imageId?: string };
+				let mounted = join(paths.staging, request.imageId ?? "unmounted", "fake-attached");
+				if (request.op === "status") {
+					let raw = await readFile(mounted, "utf8").catch(() => "null");
+					socket.end(
+						JSON.stringify({ ok: true, op: "status", ...(JSON.parse(raw) ?? { attached: false }) })
+							+ "\n",
+					);
+				} else {
+					if (request.op === "detach") await rm(mounted, { force: true });
+					socket.end(JSON.stringify({ ok: true, op: request.op }) + "\n");
+				}
+			});
+		});
+		await new Promise<void>((resolve, reject) => {
+			helper.once("error", reject);
+			helper.listen(paths.helper, resolve);
+		});
+		stops.push(() => new Promise<void>(resolve => helper.close(() => resolve())));
+		await writeFile(
+			paths.engine,
+			`#!/bin/sh
+set -eu
+shift
+prev=
+for arg; do
+  if [ "$prev" = "--scan-secrets-file" ]; then cp "$arg" scanned.json; fi
+  prev=$arg
+done
+case "$2" in
+fetch) printf '{"base":{}}\\n' ;;
+init)
+  s=$(basename "$PWD")
+  printf '{"attached":true,"document":"${docId}","slot":"%s","generation":0,"chain":"planner-0","root":true,"work":true,"home":true}' "$s" > fake-attached
+  printf '{"chain":"planner-0"}\\n' ;;
+save)
+  printf '{"type":"event","event":"checkpoint-captured"}\\n'
+  printf '{"type":"result","saved":true,"generation":1,"snapshotId":"snap-1","attestation":{"v":1}}\\n' ;;
+esac
+`,
+			{ mode: 0o700 },
+		);
+
+		let gitRoot = await scratch("chopin-p4-snap-git-");
+		await seedBareRepo(gitRoot, "org/repo.git");
+		let upstream = await startGitHttpServer(gitRoot, FULL_TOKEN);
+		let expiresAt = Date.now() + 300_000;
+		let digest = "0".repeat(64);
+		let helperKeyId = "a".repeat(16);
+		let signed = (fields: Record<string, unknown>) => ({
+			v: 1,
+			keyId: "b".repeat(16),
+			payload: Buffer.from(JSON.stringify({ purpose: "record", expiresAt, ...fields })).toString(
+				"base64url",
+			),
+			signature: "A".repeat(86),
+		});
+		let host = "poolaccount.blob.core.windows.net";
+		let sas = {
+			type: "azure-sas",
+			sas: "document-storage-secret",
+			expiresAt: new Date(expiresAt).toISOString(),
+		};
+		let chopin = fakeChopin({
+			gitRelay: true,
+			onRoute(path) {
+				if (path === "/api/connector/snapshot-store") {
+					return Response.json({
+						url: `https://${host}/snapshots/repo/${docId}`,
+						host,
+						credential: sas,
+						chain: "planner-0",
+						record: signed({ document: docId, generation: 0, digest, helperKeyId }),
+						base: {
+							id: "pool-base",
+							contentId: `base-${"c".repeat(32)}`,
+							rawSha256: digest,
+							compactSha256: digest,
+							url: `https://${host}/snapshots/repo/_bases/pool-base`,
+							host,
+							credential: { ...sas, sas: "base-storage-secret" },
+							record: signed({ baseId: "pool-base", digest, helperKeyId }),
+						},
+					});
+				}
+				if (
+					path === "/api/connector/snapshot-store/status"
+					|| path === "/api/connector/snapshot-store/alias"
+				) {
+					return new Response(null, { status: 204 });
+				}
+				return undefined;
+			},
+		});
+
+		let state = await scratch("chopin-p4-snap-state-");
+		let saveReport = join(state, "save-report.json");
+		let plannerScript = join(state, "snap-planner.ts");
+		await writeFile(
+			plannerScript,
+			`import { writeFileSync } from "node:fs";
+let service = process.env.CHOPIN_SNAPSHOT_SERVICE!;
+let start = await fetch(service + "save", {
+	method: "POST",
+	headers: { "content-type": "application/json" },
+	body: JSON.stringify({ session: "s1", turn: "turn-1", kind: "turn" }),
+});
+let ticket = await start.json() as { ticket?: string };
+let done = ticket.ticket ? await (await fetch(service + "save/" + ticket.ticket)).json() : ticket;
+writeFileSync(${JSON.stringify(saveReport)}, JSON.stringify(done));
+process.exit(0);
+`,
+		);
+		let aiRelay = startAiRelay();
+		stops.push(() => aiRelay.close());
+		let sandbox = hostSandbox({ aiRelay });
+		let revoked: string[] = [];
+		let stop = new AbortController();
+		let planners = dispatchedPlanners({
+			url: chopin.url,
+			machine: MACHINE,
+			command: [process.execPath, plannerScript],
+			plannerUses: [RELAY_GIT],
+			gitUpstreamBase: upstream.origin,
+			gitRedirectBase: upstream.origin,
+			revokeGitHub: async token => {
+				revoked.push(token);
+			},
+			snapshot: paths,
+			checkouts: checkouts(),
+			directory: state,
+			output: createOutput({ write: () => {} }),
+			signal: stop.signal,
+			sandbox,
+		});
+		planners.assign([{ id: docId, url: `${chopin.url}/documents/${docId}` }]);
+		let deadline = Date.now() + 25_000;
+		while (Date.now() < deadline) {
+			try {
+				await readFile(saveReport, "utf8");
+				break;
+			} catch {
+				await Bun.sleep(50);
+			}
+		}
+		stop.abort();
+		await planners.stop();
+		let saved = JSON.parse(await readFile(saveReport, "utf8")) as { saved?: boolean };
+		expect(saved.saved).toBe(true);
+		let scanned = JSON.parse(
+			await readFile(join(paths.staging, slot, "scanned.json"), "utf8"),
+		) as { values: string[] };
+		expect(scanned.values).toContain(NARROW_TOKEN);
+		expect(scanned.values).not.toContain(FULL_TOKEN);
+		expect(JSON.stringify(scanned)).not.toContain(FULL_TOKEN);
+	},
+);

@@ -737,9 +737,9 @@ test.skipIf(process.platform === "win32")(
 			bearer: "connection-token",
 			body: { name: "Fake Agent", version: "1.2.3" },
 		});
-		// Kept for the next connection's headers.
+		// Kept for the next connection's headers (with the probed binary's fingerprint).
 		expect(JSON.parse(await readFile(join(home, "config.json"), "utf8")).agents).toEqual({
-			"fake-acp": { name: "Fake Agent", version: "1.2.3" },
+			"fake-acp": { name: "Fake Agent", version: "1.2.3", binary: expect.any(String) },
 		});
 	},
 	30_000,

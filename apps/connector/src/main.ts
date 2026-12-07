@@ -5,7 +5,8 @@ import { appendFileSync, existsSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
-import { checkAgent, failureWords, HOSTED_SERVICES } from "./acp";
+import { checkAgent, failureWords } from "./acp";
+import { HOSTED_SERVICES } from "./hosted-services";
 import { sweepGitFolders } from "./git-host";
 import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
@@ -431,22 +432,19 @@ export function parsePlannerUses(
 	let accepted = [...HOSTED_SERVICES].join(", ");
 	let seen = new Set<string>();
 	for (let raw of values) {
-		for (let part of raw.split(",")) {
-			let item = part.trim();
-			if (!item) {
-				throw new UsageError(
-					`${SELF} ${mode} --planner-uses has an empty entry. Accepted: ${accepted}.`,
-				);
-			}
-			if (!HOSTED_SERVICES.has(item)) {
-				throw new UsageError(
-					`${SELF} ${mode} --planner-uses doesn't know ${
-						shownText(JSON.stringify(item))
-					}. Accepted: ${accepted}.`,
-				);
-			}
-			seen.add(item);
+		if (!raw.trim()) {
+			throw new UsageError(
+				`${SELF} ${mode} --planner-uses has an empty entry. Accepted: ${accepted}.`,
+			);
 		}
+		if (!HOSTED_SERVICES.has(raw)) {
+			throw new UsageError(
+				`${SELF} ${mode} --planner-uses doesn't know ${
+					shownText(JSON.stringify(raw))
+				}. Accepted: ${accepted}.`,
+			);
+		}
+		seen.add(raw);
 	}
 	return [...seen].sort();
 }
@@ -1026,12 +1024,17 @@ export async function connect(
 	 * Keep the agent's name and version, as it answered ACP initialize, for the next connection to
 	 * send; told to Chopin at once when this one is connected, as at its first job.
 	 */
+	type ProbeOutcome =
+		| { ok: true; uses: string[]; binary: string | undefined }
+		| { ok: false; error: string };
 	let latestAgent: CachedAgent | undefined;
-	let activeProbe: { binary: string | undefined; done: Promise<void> } | undefined;
+	let confirmedProbe: { binary: string | undefined; uses: string[] } | undefined;
+	let activeProbe: { binary: string | undefined; done: Promise<ProbeOutcome> } | undefined;
 	let rememberAgent = async (agent: AgentInfo, token?: string) => {
 		let binary = agentBinaryFingerprint(command, sandbox);
 		let next: CachedAgent = { ...agent, ...(binary === undefined ? {} : { binary }) };
 		latestAgent = next;
+		confirmedProbe = { binary, uses: next.uses ?? [] };
 		let before = (await readConfig(directory)).agents?.[program];
 		let sameConfig = before?.name === next.name && before?.version === next.version
 			&& sameStrings(before?.uses, next.uses) && before?.binary === next.binary;
@@ -1048,23 +1051,39 @@ export async function connect(
 			});
 		}
 	};
-	let runProbe = (token: string | undefined, signal: AbortSignal) => {
+	let runProbe = (token: string | undefined, signal: AbortSignal): Promise<ProbeOutcome> => {
 		let binary = agentBinaryFingerprint(command, sandbox);
-		let pending = checkAgent(command, {
-			cwd: checkFolder(directory),
-			// In a sandbox, as a run's agent starts: with nothing of the machine's GitHub setup.
-			env: withoutGitHub({ ...env }),
-			timeoutMs: 30_000,
-			signal,
-			sandbox,
-			onInfo: agent => {
-				background("remember the agent", rememberAgent(agent, token));
-			},
-		}).then(() => {}, () => {});
-		let entry: { binary: string | undefined; done: Promise<void> };
-		let done = pending.finally(() => {
-			if (activeProbe === entry) activeProbe = undefined;
-		});
+		let entry: { binary: string | undefined; done: Promise<ProbeOutcome> } | undefined;
+		let done = (async (): Promise<ProbeOutcome> => {
+			try {
+				let probedUses: string[] | undefined;
+				let failure = await checkAgent(command, {
+					cwd: checkFolder(directory),
+					// In a sandbox, as a run's agent starts: with nothing of the machine's GitHub setup.
+					env: withoutGitHub({ ...env }),
+					timeoutMs: 30_000,
+					signal,
+					sandbox,
+					onInfo: agent => {
+						background("remember the agent", rememberAgent(agent, token));
+					},
+					onUses: uses => {
+						probedUses = uses;
+						confirmedProbe = { binary, uses };
+					},
+				});
+				return failure
+					? { ok: false, error: failure.how }
+					: { ok: true, uses: probedUses ?? [], binary };
+			} catch (error) {
+				return {
+					ok: false,
+					error: error instanceof Error ? error.message : String(error),
+				};
+			} finally {
+				if (activeProbe === entry) activeProbe = undefined;
+			}
+		})();
 		entry = { binary, done };
 		activeProbe = entry;
 		return done;
@@ -1074,37 +1093,49 @@ export async function connect(
 	};
 	let resolveAgentUses = async (signal: AbortSignal): Promise<readonly string[]> => {
 		let binary = agentBinaryFingerprint(command, sandbox);
+		if (confirmedProbe && (binary === undefined || confirmedProbe.binary === binary)) {
+			return confirmedProbe.uses;
+		}
 		let cached = latestAgent ?? (await readConfig(directory)).agents?.[program];
-		if (cached && (binary === undefined || cached.binary === binary)) return cached.uses ?? [];
+		if (cached && binary !== undefined && cached.binary === binary) return cached.uses ?? [];
+		if (signal.aborted) throw signal.reason;
 		let pending = activeProbe && activeProbe.binary === binary
 			? activeProbe.done
-			: runProbe(connectionToken, signal);
-		await new Promise<void>(resolve => {
-			if (signal.aborted) return resolve();
-			let done = () => resolve();
-			signal.addEventListener("abort", done, { once: true });
-			void pending.finally(() => {
-				signal.removeEventListener("abort", done);
-				resolve();
-			});
+			: runProbe(connectionToken, abort.signal);
+		let rejectOnAbort!: (reason: unknown) => void;
+		let aborting = new Promise<never>((_resolve, reject) => {
+			rejectOnAbort = reject;
 		});
-		let refreshed = latestAgent ?? (await readConfig(directory)).agents?.[program];
-		if (refreshed && (binary === undefined || refreshed.binary === binary)) {
-			return refreshed.uses ?? [];
+		let onAbort = () => rejectOnAbort(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		let outcome: ProbeOutcome;
+		try {
+			outcome = await Promise.race([pending, aborting]);
+		} finally {
+			signal.removeEventListener("abort", onAbort);
 		}
-		return [];
+		if (!outcome.ok) {
+			throw new Error(
+				`Couldn't confirm which hosted services the agent declares (${outcome.error}).`,
+			);
+		}
+		return outcome.uses;
 	};
 	// The service's install checks its agent once connected; a machine about to pair checks first, so
 	// a pairing key isn't spent on an agent that can't start or isn't signed in. One that fails lets
 	// go of the sandboxes and the base dir before it says so.
 	try {
 		if (installing && !await machineToken(directory, url)) {
+			let binary = agentBinaryFingerprint(command, sandbox);
 			let failed = await checkAgent(command, {
 				cwd: checkFolder(directory),
 				env: withoutGitHub({ ...env }),
 				timeoutMs: 30_000,
 				sandbox,
 				onInfo: agent => background("remember the agent", rememberAgent(agent)),
+				onUses: uses => {
+					confirmedProbe = { binary, uses };
+				},
 			});
 			if (failed) {
 				let secrets = Object.values(env);
@@ -1618,8 +1649,8 @@ const HELP = [
 	"                                os:windows, and arch:x64) automatically and",
 	"                                refuses os:* or arch:* here.",
 	"  --planner-command COMMAND     Command that runs document Planners here.",
-	"  --planner-uses SERVICES       Comma-separated hosted services the Planner",
-	"                                declares (relay-git). Requires",
+	"  --planner-uses SERVICE        Repeatable. A hosted service the Planner",
+	"                                command uses: relay-git. Requires",
 	"                                --planner-command.",
 	"  --env KEY=VALUE               Repeatable. Saves a non-secret environment",
 	"                                variable in config.json for every launch's",
