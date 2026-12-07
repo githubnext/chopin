@@ -365,6 +365,8 @@ function retire(instance: Instance) {
 
 /** Closes every instance of `pipe`, its name free from then on. */
 function drop(pipe: Pipe) {
+	// A reader that reached one of them waits to be served no more: its instance is closed here.
+	serveNow = serveNow.filter(instance => instance.pipe !== pipe);
 	for (let instance of pipe.instances) close(instance);
 	for (let instance of pipe.kept.splice(0)) close(instance);
 	pipe.instances.clear();
@@ -530,12 +532,6 @@ async function run(wake: number) {
 		// Answering makes replacements, which a reader may reach at once too.
 		for (let instance = serveNow.shift(); instance; instance = serveNow.shift()) answer(instance);
 		for (let pipe of pipes.values()) fill(pipe);
-		// Readers that came at once are served first, but never ahead of the launcher's work: the
-		// thread's event loop takes a remove or close in between.
-		if (serveNow.length) {
-			await Bun.sleep(0);
-			continue;
-		}
 		// A pipe whose last instance held its name too long: its launch ends, its name still held.
 		let kept = [...pipes.values()].filter(pipe => pipe.kept.length);
 		for (let pipe of kept) {
@@ -544,6 +540,12 @@ async function run(wake: number) {
 				log(`credential pipe ${pipe.name}: no instance could listen for ${stuckMs} ms`);
 				say({ op: "stuck", id: pipe.id });
 			}
+		}
+		// Readers that came at once are served first, but never ahead of the launcher's work: the
+		// thread's event loop takes a remove or close in between, and a close drops its pipe's readers.
+		if (serveNow.length) {
+			await Bun.sleep(0);
+			continue;
 		}
 		let waiting = [...pipes.values()].flatMap(pipe => [...pipe.instances]);
 		let handles = new BigUint64Array([
