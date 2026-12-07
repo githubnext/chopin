@@ -271,7 +271,7 @@ For example, to record a pushed commit for revision 12, send:
 }
 ```
 
-Refusal codes: `revision-conflict`, `invalid-plan-source`, `plan-source-unavailable`, `document-archived`, `document-unavailable`, `repository-forbidden`.
+Refusal codes: `revision-conflict`, `invalid-plan-source`, `plan-source-unavailable`, `document-archived`, `document-unavailable`, `repository-forbidden`, and `turn-required` for a Planner's call made outside a live turn (see [Writes a Planner makes need its turn](#writes-a-planner-makes-need-its-turn)).
 
 ## Orchestrate created documents with `orchestrate`
 
@@ -292,9 +292,13 @@ Targets not directly created from `id` return in `unknown` (or refuse with `targ
 
 Scoped launch tokens on pool runners: a **Planner** launch token reaches its own document, direct children, and direct same-repo `createdFrom` documents (cannot call `create_document` or `orchestrate open`); a **build/investigation** launch token reaches only its own document.
 
+## Writes a Planner makes need its turn
+
+This applies to a Planner's launch token on a client that runs each turn on its own person's accounts (`turn-launches`). A call it makes outside a live turn of its session, with no live launch of that session in `x-chopin-launch`, is made as nobody and can only read. Every tool that changes a document or starts work answers `turn-required`, including `upload_image` and `record_plan_source`, which the client makes itself. Make the write during a live turn of that session, and send that turn's launch in `x-chopin-launch`. A person's own MCP token isn't affected.
+
 ## Upload an image
 
-`upload_image` stores PNG, JPEG, WebP, or GIF images (never SVG) up to 16 MiB, verifying file bytes against `mimeType` and resizing images over 1 MiB (JPEG stays JPEG; others convert to WebP). Uploading the same bytes to the same document reuses the path (`/images/HASH.EXTENSION`, where `HASH` is the bytes' SHA-256).
+`upload_image` stores PNG, JPEG, WebP, or GIF images (never SVG) up to 16 MiB, verifying file bytes against `mimeType` and resizing images over 1 MiB (JPEG stays JPEG; others convert to WebP). Uploading the same bytes to the same document reuses the path (`/images/HASH.EXTENSION`, where `HASH` is the bytes' SHA-256). A Planner's upload made outside a live turn answers `turn-required` (see [Writes a Planner makes need its turn](#writes-a-planner-makes-need-its-turn)).
 
 For example, to upload a one-pixel PNG, send:
 
