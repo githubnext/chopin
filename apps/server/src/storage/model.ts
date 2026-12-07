@@ -1285,7 +1285,6 @@ export type CatchUpResult =
 		throughSequence: number;
 		agent: AgentState | undefined;
 		hasChatQueue: boolean;
-		chatQueue?: ChatQueueRow[];
 	}
 	| {
 		kind: "delta";
@@ -1299,7 +1298,6 @@ export type CatchUpResult =
 		transcriptDelta?: TranscriptDelta;
 		agent: AgentState | undefined;
 		hasChatQueue: boolean;
-		chatQueue?: ChatQueueRow[];
 	}
 	| {
 		kind: "checkpoint";
@@ -1313,13 +1311,11 @@ export type CatchUpResult =
 		transcriptDelta?: TranscriptDelta;
 		agent: AgentState | undefined;
 		hasChatQueue: boolean;
-		chatQueue?: ChatQueueRow[];
 	}
 	| {
 		kind: "full";
 		loaded: StoredChannel;
 		hasChatQueue: boolean;
-		chatQueue?: ChatQueueRow[];
 	};
 
 export type CommitChannel = {

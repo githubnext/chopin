@@ -1266,7 +1266,8 @@ export class MemoryStorage implements StorageAdapter {
 		load: (channelId, now, lean) => this.#load(channelId, now, lean),
 		transcript: (channelId, revision) => this.#transcript(channelId, revision),
 		transcriptEntries: (channelId, revision) => this.#transcriptEntries(channelId, revision),
-		catchUp: (channelId, cursor, now) => this.#catchUp(channelId, cursor, now),
+		catchUp: (channelId, cursor, now, includeChatQueue) =>
+			this.#catchUp(channelId, cursor, now, includeChatQueue),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -1958,17 +1959,16 @@ export class MemoryStorage implements StorageAdapter {
 		return Promise.resolve(this.#transcriptEntriesSync(channelId, revision));
 	}
 
-	async #catchUp(channelId: string, cursor: PreReadCursor, now: Date): Promise<CatchUpResult> {
+	async #catchUp(
+		channelId: string,
+		cursor: PreReadCursor,
+		now: Date,
+		includeChatQueue = true,
+	): Promise<CatchUpResult> {
 		let found = this.#channels.get(channelId);
 		if (!found) return { kind: "missing" };
-		let queued = [...this.#chatQueue.values()]
-			.filter(row => row.channelId === channelId)
-			.toSorted((a, b) =>
-				a.createdAt.getTime() - b.createdAt.getTime() || a.entryId.localeCompare(b.entryId)
-			)
-			.map(row => structuredClone(row));
-		let hasChatQueue = queued.length > 0;
-		let chatQueue = found.parentChannelId ? [] : queued;
+		let hasChatQueue = includeChatQueue
+			&& [...this.#chatQueue.values()].some(row => row.channelId === channelId);
 		let storedAgent = this.#agents.get(channelId) ? agent(this.#agents.get(channelId)!) : undefined;
 		if (storedAgent?.ownerSessionId) {
 			let owner = this.#sessions.get(storedAgent.ownerSessionId);
@@ -1981,7 +1981,7 @@ export class MemoryStorage implements StorageAdapter {
 		let fullFallback = async (): Promise<CatchUpResult> => {
 			let loaded = await this.#load(channelId, now, true);
 			if (!loaded) return { kind: "missing" };
-			return { kind: "full", loaded, hasChatQueue, chatQueue };
+			return { kind: "full", loaded, hasChatQueue };
 		};
 		if (
 			!snap || snap.epoch !== cursor.epoch
@@ -1997,7 +1997,6 @@ export class MemoryStorage implements StorageAdapter {
 				throughSequence: snap.throughSequence,
 				agent: storedAgent,
 				hasChatQueue,
-				chatQueue,
 			};
 		}
 		let rawSidecar = this.#sidecars.get(channelId) ?? null;
@@ -2035,7 +2034,6 @@ export class MemoryStorage implements StorageAdapter {
 				...(transcriptDelta ? { transcriptDelta } : {}),
 				agent: storedAgent,
 				hasChatQueue,
-				chatQueue,
 			};
 		}
 		let updates = storedUpdates
@@ -2053,7 +2051,6 @@ export class MemoryStorage implements StorageAdapter {
 			...(transcriptDelta ? { transcriptDelta } : {}),
 			agent: storedAgent,
 			hasChatQueue,
-			chatQueue,
 		};
 	}
 

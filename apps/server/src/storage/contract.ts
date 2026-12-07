@@ -4082,7 +4082,12 @@ export function storageContract(name: string, factory: Factory): void {
 				expect(unchangedWithQueue.kind).toBe("unchanged");
 				if (unchangedWithQueue.kind === "unchanged") {
 					expect(unchangedWithQueue.hasChatQueue).toBe(true);
-					expect(unchangedWithQueue.chatQueue?.map(item => item.entryId)).toEqual(["m1"]);
+				}
+				// Standby refresh passes includeChatQueue=false so it skips checking chat_queue.
+				let skippedQueue = await storage.collaboration.catchUp(channelId, cursor, t2, false);
+				expect(skippedQueue.kind).toBe("unchanged");
+				if (skippedQueue.kind === "unchanged") {
+					expect(skippedQueue.hasChatQueue).toBe(false);
 				}
 				await storage.chatQueue.delete(lease, channelId, "", "m1");
 
@@ -4113,7 +4118,6 @@ export function storageContract(name: string, factory: Factory): void {
 				if (delta.kind === "delta") {
 					expect(delta.updates.map(item => item.sequence)).toEqual([2]);
 					expect(delta.hasChatQueue).toBe(false);
-					expect(delta.chatQueue).toEqual([]);
 					expect(delta.transcriptDelta?.orderedIds).toEqual(["m1", "m2"]);
 					expect(delta.transcriptDelta?.changed.map(row => row.id)).toEqual(["m2"]);
 				}

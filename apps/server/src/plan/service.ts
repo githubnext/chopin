@@ -2421,7 +2421,8 @@ export async function refreshStandby(
 	}
 	let caught: CatchUpResult;
 	try {
-		caught = await storage.collaboration.catchUp(entry.channelId, entry.cursor, now);
+		// Standby refresh never opens Chat, so skip reading waiting Chat queue rows.
+		caught = await storage.collaboration.catchUp(entry.channelId, entry.cursor, now, false);
 	} catch (err) {
 		destroyStandby(entry);
 		throw err;
@@ -2585,13 +2586,11 @@ export async function open(
 		threadsCurrent: boolean;
 		reading: Promise<JsonValue[] | undefined> | undefined;
 		lineReading: Promise<ChatQueueRow[]> | undefined;
-		chatQueue?: ChatQueueRow[];
 	};
 
 	let coldOpen = async (
 		existing?: StoredChannel,
 		existingLineReading?: Promise<ChatQueueRow[]>,
-		existingChatQueue?: ChatQueueRow[],
 	): Promise<ResolvedOpen> => {
 		// The checkpoint's copy of the sidecar is read only where the channel's own is unsaved.
 		let loaded = existing ?? await backend.storage.collaboration.load(id, new Date(), true);
@@ -2623,22 +2622,7 @@ export async function open(
 			threadsCurrent: !!loaded.threadsCurrent,
 			reading,
 			lineReading,
-			...(existingChatQueue !== undefined ? { chatQueue: existingChatQueue } : {}),
 		};
-	};
-
-	let queueFromCatchUp = (
-		parentChannelId: string | undefined,
-		caught: Exclude<CatchUpResult, { kind: "missing" }>,
-	): { lineReading: Promise<ChatQueueRow[]> | undefined; chatQueue?: ChatQueueRow[] } => {
-		if (parentChannelId) return { lineReading: undefined, chatQueue: [] };
-		if (caught.chatQueue !== undefined) {
-			return { lineReading: undefined, chatQueue: caught.chatQueue };
-		}
-		if (!caught.hasChatQueue) return { lineReading: undefined, chatQueue: [] };
-		let lineReading = backend.storage.chatQueue?.list(id);
-		lineReading?.catch(() => {});
-		return { lineReading };
 	};
 
 	let resolveOpen = async (): Promise<ResolvedOpen> => {
@@ -2663,14 +2647,17 @@ export async function open(
 		}
 		if (caught.kind === "full") {
 			destroyStandby(preRead);
-			let { lineReading, chatQueue } = queueFromCatchUp(
-				caught.loaded.channel.parentChannelId,
-				caught,
-			);
-			return coldOpen(caught.loaded, lineReading, chatQueue);
+			let lineReading = !caught.loaded.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
+			return coldOpen(caught.loaded, lineReading);
 		}
 		if (caught.kind === "unchanged") {
-			let { lineReading, chatQueue } = queueFromCatchUp(caught.channel.parentChannelId, caught);
+			let lineReading = !caught.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
 			return {
 				loadedChannel: caught.channel,
 				latestSequence: caught.latestSequence,
@@ -2686,7 +2673,6 @@ export async function open(
 				threadsCurrent: !!preRead.threadsCurrent,
 				reading: undefined,
 				lineReading,
-				...(chatQueue !== undefined ? { chatQueue } : {}),
 			};
 		}
 		let updated: StandbyPreRead | undefined;
@@ -2696,7 +2682,10 @@ export async function open(
 			updated = undefined;
 		}
 		if (updated) {
-			let { lineReading, chatQueue } = queueFromCatchUp(caught.channel.parentChannelId, caught);
+			let lineReading = !caught.channel.parentChannelId && caught.hasChatQueue
+				? backend.storage.chatQueue?.list(id)
+				: undefined;
+			lineReading?.catch(() => {});
 			return {
 				loadedChannel: updated.channel,
 				latestSequence: updated.cursor.sequence,
@@ -2712,7 +2701,6 @@ export async function open(
 				threadsCurrent: !!updated.threadsCurrent,
 				reading: undefined,
 				lineReading,
-				...(chatQueue !== undefined ? { chatQueue } : {}),
 			};
 		}
 		destroyStandby(preRead);
@@ -2722,7 +2710,7 @@ export async function open(
 	let resolved = await resolveOpen();
 	let { loadedChannel, latestSequence, journalFrom, document, source } = resolved;
 	let { needsInitialCheckpoint, interruptedJobs, transcriptRows, threadsCurrent } = resolved;
-	let { sidecar, persistedSidecar, storedChat, reading, lineReading, chatQueue } = resolved;
+	let { sidecar, persistedSidecar, storedChat, reading, lineReading } = resolved;
 
 	let chat = (line: ChatQueueRow[]) => {
 		let restored = Chat.restore(sidecar.transcript, sidecar.initiativePaused, line, "", {
@@ -2752,7 +2740,7 @@ export async function open(
 		questions: Questions.restore(sidecar.openQuestions),
 		comments: Comments.create(),
 		// Until the transcript and waiting line are in, a Chat of nothing, which nothing reads or saves.
-		chat: chatPending ? Chat.restore([]) : chat(chatQueue ?? []),
+		chat: chatPending ? Chat.restore([]) : chat([]),
 		conversationPlan: sidecar.conversationPlan ?? restoreConversationPlan(undefined),
 		conversationPlanRetries: sidecar.conversationPlanRetries ?? [],
 		conversationPlanJobs: sidecar.conversationPlanJobs ?? [],
@@ -2798,7 +2786,7 @@ export async function open(
 		if (!chatPending) return;
 		let [transcript, line] = await Promise.all([
 			reading,
-			lineReading ?? Promise.resolve(chatQueue ?? []),
+			lineReading ?? Promise.resolve([]),
 		]);
 		reading = undefined;
 		lineReading = undefined;

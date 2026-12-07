@@ -1444,7 +1444,12 @@ export interface CollaborationStore {
 	 * strictly by sequence, revision, and epoch (never by wall clock), and report whether the
 	 * document has any waiting Chat queue rows.
 	 */
-	catchUp(channelId: string, cursor: PreReadCursor, now: Date): Promise<CatchUpResult>;
+	catchUp(
+		channelId: string,
+		cursor: PreReadCursor,
+		now: Date,
+		includeChatQueue?: boolean,
+	): Promise<CatchUpResult>;
 	commit(input: CommitChannel): Promise<CommitResult>;
 	replace(input: ReplaceChannel): Promise<CommitResult>;
 	checkpoint(input: SaveCheckpoint): Promise<void>;
