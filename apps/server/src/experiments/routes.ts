@@ -7650,17 +7650,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			return signed;
 		};
+		/** Whether `recorded` is what this report, as its helper signed it, says: only then is it its answer. */
+		let reports = (
+			recorded: SnapshotBase,
+			signed: Pick<SnapshotBase, "digest" | "kind" | "guestBase">,
+			published: { contentId: string; rawSha256: string; compactSha256: string },
+		) =>
+			signed.digest === recorded.digest && signed.kind === recorded.kind
+			&& signed.guestBase === recorded.guestBase && published.contentId === recorded.contentId
+			&& published.rawSha256 === recorded.rawSha256
+			&& published.compactSha256 === recorded.compactSha256;
 		if (!("failed" in report)) {
 			// The same report again, once its base is recorded: answered with what was.
 			let recorded = await auth.storage.machines.base(lease.baseId);
 			if (recorded) {
-				let again = attested(report.attestation, report.setup);
-				if (
-					again.digest !== recorded.digest || again.kind !== recorded.kind
-					|| again.guestBase !== recorded.guestBase
-					|| report.contentId !== recorded.contentId || report.rawSha256 !== recorded.rawSha256
-					|| report.compactSha256 !== recorded.compactSha256
-				) return ended();
+				if (!reports(recorded, attested(report.attestation, report.setup), report)) return ended();
 				return baseAnswer(recorded);
 			}
 		}
@@ -7758,9 +7762,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 			return ended();
 		}
-		// What storage holds is the answer, whichever report recorded it.
+		// What storage holds is the answer, whichever report recorded it, if it is what this one says: a
+		// report that came in beside another, and lost, is held to the same check as one sent again.
 		let stored = await auth.storage.machines.base(lease.baseId);
-		if (!stored) return ended();
+		if (!stored || !reports(stored, { digest, kind, guestBase }, report)) return ended();
 		console.info(
 			`chopin: pool base ${recorded === "recorded" ? "recorded" : "already recorded"} `
 				+ `machine=${machine.id} lease=${lease.id} base=${lease.baseId} `
