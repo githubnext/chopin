@@ -49,7 +49,7 @@ import {
 } from "./contract-support";
 import { researchPublicationContract } from "./research-publication-contract";
 import { StorageError } from "./errors";
-import { BACKGROUND_JOB_PROGRESS_LIMIT } from "./model";
+import { BACKGROUND_JOB_PROGRESS_LIMIT, CHECKPOINT_RETAIN_UPDATES } from "./model";
 
 import type { StorageFactory as Factory } from "./contract-support";
 import type { JsonValue } from "./model";
@@ -4082,6 +4082,7 @@ export function storageContract(name: string, factory: Factory): void {
 				expect(unchangedWithQueue.kind).toBe("unchanged");
 				if (unchangedWithQueue.kind === "unchanged") {
 					expect(unchangedWithQueue.hasChatQueue).toBe(true);
+					expect(unchangedWithQueue.chatQueue?.map(item => item.entryId)).toEqual(["m1"]);
 				}
 				await storage.chatQueue.delete(lease, channelId, "", "m1");
 
@@ -4112,12 +4113,14 @@ export function storageContract(name: string, factory: Factory): void {
 				if (delta.kind === "delta") {
 					expect(delta.updates.map(item => item.sequence)).toEqual([2]);
 					expect(delta.hasChatQueue).toBe(false);
+					expect(delta.chatQueue).toEqual([]);
 					expect(delta.transcriptDelta?.orderedIds).toEqual(["m1", "m2"]);
 					expect(delta.transcriptDelta?.changed.map(row => row.id)).toEqual(["m2"]);
 				}
 
-				// Checkpoint advancing throughSequence past cursor.sequence on the same epoch returns
-				// "checkpoint" with snapshot + trailing updates (even though sequence 2 was pruned from journal).
+				// Checkpoint advancing throughSequence within CHECKPOINT_RETAIN_UPDATES still allows
+				// "delta" catch-up because the retained prefix proves no update > cursor.sequence was pruned,
+				// while cold load still replays ONLY updates > throughSequence.
 				await storage.collaboration.checkpoint({
 					channelId,
 					lease,
@@ -4143,27 +4146,82 @@ export function storageContract(name: string, factory: Factory): void {
 					events: [],
 					now: t2,
 				});
+				let coldAfterRetain = (await storage.collaboration.load(channelId, t2))!;
+				expect(coldAfterRetain.snapshot?.throughSequence).toBe(2);
+				expect(coldAfterRetain.updates.map(item => item.sequence)).toEqual([3]);
+
+				let retainedDelta = await storage.collaboration.catchUp(channelId, cursor, t2);
+				expect(retainedDelta.kind).toBe("delta");
+				if (retainedDelta.kind === "delta") {
+					expect(retainedDelta.throughSequence).toBe(2);
+					expect(retainedDelta.updates.map(item => item.sequence)).toEqual([2, 3]);
+					expect(retainedDelta.transcriptDelta?.orderedIds).toEqual(["m1", "m2"]);
+					expect(retainedDelta.transcriptDelta?.changed.map(row => row.id)).toEqual(["m2"]);
+				}
+
+				// Advancing a checkpoint past cursor.sequence + CHECKPOINT_RETAIN_UPDATES prunes the
+				// retained prefix and forces catchUp to fall back cleanly to "checkpoint".
+				let rev = 3;
+				let seq = 3;
+				for (let step = 0; step < CHECKPOINT_RETAIN_UPDATES; step++) {
+					let committed = await storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision: rev,
+						operationId: id(`op-tail-${step}`),
+						epoch: "ep-1",
+						update: new Uint8Array([step & 0xff]),
+						events: [],
+						now: t2,
+					});
+					rev = committed.revision;
+					seq = committed.sequence;
+				}
+				let checkpointThrough = seq;
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: rev,
+					generation: id("gen-pruned"),
+					revision: rev,
+					throughSequence: checkpointThrough,
+					epoch: "ep-1",
+					source: "# Plan\n\nPruned.\n",
+					sourceHash: "sha256:pruned",
+					document: new Uint8Array([99]),
+					sidecar: { ...sidecar2, revision: rev, documentSeq: seq },
+					createdAt: t2,
+				});
+				let trailing = await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: rev,
+					operationId: id("op-trailing"),
+					epoch: "ep-1",
+					update: new Uint8Array([77]),
+					events: [],
+					now: t2,
+				});
+				rev = trailing.revision;
 				let checkpointed = await storage.collaboration.catchUp(channelId, cursor, t2);
 				expect(checkpointed.kind).toBe("checkpoint");
 				if (checkpointed.kind === "checkpoint") {
-					expect(checkpointed.snapshot.throughSequence).toBe(2);
-					expect(checkpointed.updates.map(item => item.sequence)).toEqual([3]);
-					expect(checkpointed.transcriptDelta?.orderedIds).toEqual(["m1", "m2"]);
-					expect(checkpointed.transcriptDelta?.changed.map(row => row.id)).toEqual(["m2"]);
+					expect(checkpointed.snapshot.throughSequence).toBe(checkpointThrough);
+					expect(checkpointed.updates.map(item => item.sequence)).toEqual([trailing.sequence]);
 				}
 
 				// Epoch replacement forces "full".
 				await storage.collaboration.replace({
 					channelId,
 					lease,
-					expectedRevision: 3,
+					expectedRevision: rev,
 					operationId: id("op-replace"),
 					generation: id("gen-3"),
 					epoch: "ep-2",
 					source: "# Replaced\n",
 					sourceHash: "sha256:three",
 					document: new Uint8Array([40]),
-					sidecar: { ...sidecar2, revision: 4, documentSeq: 4 },
+					sidecar: { ...sidecar2, revision: rev + 1, documentSeq: trailing.sequence + 1 },
 					now: t2,
 				});
 				let full = await storage.collaboration.catchUp(channelId, cursor, t2);

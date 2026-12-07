@@ -22,7 +22,7 @@ import { PostgresBackgroundJobStore } from "./jobs";
 import { PostgresExperimentStore } from "./experiments";
 import { PostgresChatAttachmentStore } from "./chat-attachments";
 import { PostgresBuildHoldStore } from "./build-holds";
-import { PostgresChatQueueStore } from "./chat-queue";
+import { PostgresChatQueueStore, readChatQueue } from "./chat-queue";
 import { PostgresImageStore } from "./images";
 import { PostgresDecisionAnswerStore } from "./decision-answers";
 import { historyRows, writeHistory } from "./decision-history";
@@ -61,6 +61,7 @@ import { PostgresPlannerModelChoiceStore } from "./planner-model-choices";
 import { PostgresResearchWorkspaceStore } from "./research";
 import {
 	changesOs,
+	CHECKPOINT_RETAIN_UPDATES,
 	fixedOsNeeds,
 	researchProjectionAllowed,
 	ResearchProjectionConflict,
@@ -2907,6 +2908,9 @@ export class PostgresStorage implements StorageAdapter {
 			`;
 					if (!channelRow) return { kind: "missing" };
 					let hasChatQueue = Boolean(channelRow.hasChatQueue);
+					let chatQueue = hasChatQueue && channelRow.parentChannelId === null
+						? await readChatQueue(transaction, channelId)
+						: [];
 					let nextSequence = integer(channelRow.nextSequence ?? 1, "channel sequence");
 					if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
 					let latestSequence = nextSequence - 1;
@@ -2929,7 +2933,7 @@ export class PostgresStorage implements StorageAdapter {
 							true,
 						);
 						if (!loaded) return { kind: "missing" };
-						return { kind: "full", loaded, hasChatQueue };
+						return { kind: "full", loaded, hasChatQueue, chatQueue };
 					};
 					if (
 						!snapMeta || snapMeta.epoch !== cursor.epoch
@@ -2947,6 +2951,7 @@ export class PostgresStorage implements StorageAdapter {
 							throughSequence: through,
 							agent: storedAgent,
 							hasChatQueue,
+							chatQueue,
 						};
 					}
 					let sidecarState = await this.#readSidecarInTx(
@@ -2964,7 +2969,20 @@ export class PostgresStorage implements StorageAdapter {
 							cursor.transcriptDigests,
 						);
 					}
-					if (through <= cursor.sequence) {
+					// Every same-epoch checkpoint deletes only a monotonic prefix `sequence <= cutoff`, so
+					// any surviving row at `<= cursor.sequence + 1` in the same REPEATABLE READ snapshot
+					// guarantees no update `> cursor.sequence` was pruned — even after intermediate
+					// checkpoints or across mixed-version servers.
+					let canDelta = through <= cursor.sequence;
+					if (!canDelta) {
+						let [prefix] = await transaction<{ ok: number }[]>`
+					SELECT 1 AS ok FROM channel_updates
+					WHERE channel_id = ${channelId} AND sequence <= ${cursor.sequence + 1}
+					LIMIT 1
+				`;
+						canDelta = !!prefix;
+					}
+					if (canDelta) {
 						let updateRows = await transaction<UpdateRow[]>`
 					SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
 					FROM channel_updates
@@ -2983,6 +3001,7 @@ export class PostgresStorage implements StorageAdapter {
 							...(transcriptDelta ? { transcriptDelta } : {}),
 							agent: storedAgent,
 							hasChatQueue,
+							chatQueue,
 						};
 					}
 					let [snapshotRow] = await transaction<SnapshotRow[]>`
@@ -3008,6 +3027,7 @@ export class PostgresStorage implements StorageAdapter {
 						...(transcriptDelta ? { transcriptDelta } : {}),
 						agent: storedAgent,
 						hasChatQueue,
+						chatQueue,
 					};
 				}),
 		);
@@ -3393,10 +3413,13 @@ export class PostgresStorage implements StorageAdapter {
 					sidecar = EXCLUDED.sidecar,
 					created_at = EXCLUDED.created_at
 			`;
-				await transaction`
+				let pruneThrough = input.throughSequence - CHECKPOINT_RETAIN_UPDATES;
+				if (pruneThrough > 0) {
+					await transaction`
 				DELETE FROM channel_updates
-				WHERE channel_id = ${input.channelId} AND sequence <= ${input.throughSequence}
+				WHERE channel_id = ${input.channelId} AND sequence <= ${pruneThrough}
 			`;
+				}
 			});
 		});
 	}

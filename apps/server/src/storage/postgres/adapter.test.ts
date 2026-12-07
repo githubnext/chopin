@@ -3363,6 +3363,109 @@ if (shared) {
 			await storage.close();
 		}
 	});
+
+	it("falls back from delta to checkpoint in catchUp when an older server pruned channel_updates <= through_sequence", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let now = new Date("2026-06-01T10:00:00.000Z");
+			let { channelId, lease } = await userAndChannel(storage);
+			let sidecar = {
+				version: 1,
+				revision: 1,
+				documentSeq: 1,
+				openQuestions: [],
+				questions: [],
+				threads: [],
+				transcript: [],
+			};
+			await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				operationId: crypto.randomUUID(),
+				epoch: "ep-mixed",
+				update: new Uint8Array([1, 2]),
+				sidecar,
+				events: [],
+				now,
+			});
+			await storage.collaboration.checkpoint({
+				channelId,
+				lease,
+				expectedRevision: 1,
+				generation: crypto.randomUUID(),
+				revision: 1,
+				throughSequence: 1,
+				epoch: "ep-mixed",
+				source: "# One\n",
+				sourceHash: "sha256:one",
+				document: new Uint8Array([1, 2]),
+				sidecar,
+				createdAt: now,
+			});
+			let cursor = { revision: 1, sequence: 1, epoch: "ep-mixed", throughSequence: 1 };
+
+			// Commit update 2 and checkpoint through 2 (new server retains update 2).
+			await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 1,
+				operationId: crypto.randomUUID(),
+				epoch: "ep-mixed",
+				update: new Uint8Array([3, 4]),
+				sidecar: { ...sidecar, revision: 2, documentSeq: 2 },
+				events: [],
+				now,
+			});
+			await storage.collaboration.checkpoint({
+				channelId,
+				lease,
+				expectedRevision: 2,
+				generation: crypto.randomUUID(),
+				revision: 2,
+				throughSequence: 2,
+				epoch: "ep-mixed",
+				source: "# Two\n",
+				sourceHash: "sha256:two",
+				document: new Uint8Array([1, 2, 3, 4]),
+				sidecar: { ...sidecar, revision: 2, documentSeq: 2 },
+				createdAt: now,
+			});
+			// Commit update 3 after checkpoint 2.
+			await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 2,
+				operationId: crypto.randomUUID(),
+				epoch: "ep-mixed",
+				update: new Uint8Array([5, 6]),
+				sidecar: { ...sidecar, revision: 3, documentSeq: 3 },
+				events: [],
+				now,
+			});
+
+			// With retained updates intact, catchUp takes delta with [2, 3].
+			let withRetention = await storage.collaboration.catchUp(channelId, cursor, now);
+			expect(withRetention.kind).toBe("delta");
+			if (withRetention.kind === "delta") {
+				expect(withRetention.updates.map(item => item.sequence)).toEqual([2, 3]);
+			}
+
+			// Simulate an older server that pruned everything <= through_sequence (<= 2).
+			await sql`DELETE FROM channel_updates WHERE channel_id = ${channelId} AND sequence <= 2`;
+			let afterOldPrune = await storage.collaboration.catchUp(channelId, cursor, now);
+			expect(afterOldPrune.kind).toBe("checkpoint");
+			if (afterOldPrune.kind === "checkpoint") {
+				expect(afterOldPrune.snapshot.throughSequence).toBe(2);
+				expect(afterOldPrune.updates.map(item => item.sequence)).toEqual([3]);
+			}
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
 } else {
 	describe("postgres storage", () => {
 		it.skip("needs TEST_DATABASE_URL", () => {});
