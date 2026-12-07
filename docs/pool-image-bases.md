@@ -2,7 +2,7 @@
 
 If you operate an Azure pool with snapshot images, use this guide to set up repository bases and confirm that Chopin builds them. A base is a clone of a repository with its setup done. A Planner's files on a pool machine start from it.
 
-This guide covers setting up bases, when Chopin builds one, including after a push that changes the repository's setup, the builders that build it, a setup that fails, and the storage bases take. If you implement a pool connector, see [Connector reference](#connector-reference) for the requests and what Chopin records. This guide doesn't cover how a connector runs a repository's setup, or how a Planner restores its files from a base.
+This guide covers setting up bases, when Chopin builds one, including after a push that changes the repository's setup, the builders that build it, the bases spare machines keep ready, a setup that fails, and the storage bases take. If you implement a pool connector, see [Connector reference](#connector-reference) for the requests and what Chopin records. This guide doesn't cover how a connector runs a repository's setup, or how a Planner restores its files from a base.
 
 ## Before you begin
 
@@ -96,6 +96,16 @@ The pool's scaler replaces a spent builder as it replaces any spent VM.
 
 A base build waiting for a builder appears in `unplaceable`, while some pool machine of its image is still in the pool. Its `needs` are its OS label, the pool's default labels, and the pool's size for that OS. When a spare can build it, the spare takes it instead, and the scaler adds no VM for it.
 
+## Bases that spare machines keep ready
+
+A Planner that wakes on a machine that doesn't have its repository's base downloads the whole base before it starts, which takes much longer than downloading only its saved files. So while a Linux pool machine is a spare with nothing to build, it keeps the bases that are most likely to be needed next on its own disk:
+
+- **Which bases:** the current bases, for the machine's OS and pool image, of the 3 repositories whose Planners asked for a base most recently in the last 24 hours.
+- **When:** at most every 10 minutes, and only while the machine runs no Planner, run, or build. A Planner, run, or build that starts on the machine stops the download at once.
+- **How many it keeps:** at most 6 bases on its disk: the ones Chopin named last, then the ones its Planners used most recently. It removes the rest, never while a Planner reads its base.
+
+A builder, a draining machine, and a machine whose `image:` label is missing get no bases to keep ready. You don't set anything up for this: a connector with Planner snapshots on its pool image does it by itself.
+
 ## When a repository's setup fails
 
 A builder clones the repository, then runs its setup. When the setup fails or doesn't finish in time, Chopin records the plain clone instead (`"kind": "clone-only"`), and a base with its setup done is `"kind": "blueprint"`. The current base is the last one recorded with its setup (`"kind": "blueprint"`), or the last plain clone if no base has its setup. When a plain clone becomes the current base, Chopin posts one line in the Chat of each document whose Planner waited for that build:
@@ -120,6 +130,8 @@ Don't delete bases from the store yourself: a Planner's saved files may still st
 
 A builder's labels (`os:`, `size:`, and `image:`) are what its connector reports, as for every pool machine. If someone takes over a pool machine's connector, they can report other labels and take a waiting build of another pool image or OS. It still builds only a repository that Chopin queued, with that repository's own setup, and Chopin records the base only for exactly what its signed lease names. The repository's sandboxed setup can't change the labels.
 
+A spare that keeps bases ready reads the bases of repositories other than the ones its own Planners use: at most 3 at a time, each with a credential that reads that one base's prefix for 15 minutes. Chopin hands these credentials only to a pool machine with a registered helper key that is still a spare when Chopin answers, never to a person's own machine. The connector keeps the downloaded bases in the same base cache, on the pool image's snapshot disk, where the machine already keeps the bases of the Planners it ran. Someone who takes over a pool machine's connector can read those bases, as they could read the bases of the Planners the machine runs.
+
 ## Connector reference
 
 This section is for connector implementers. It lists the requests a builder makes and what Chopin checks before it records a base.
@@ -138,6 +150,14 @@ Make these two requests in order:
 A builder that asks again while it holds its lease gets the same job, with the same commit and new credentials. A store credential lasts 15 minutes at most, so ask again before it expires while the build runs. After the lease ends, or after Chopin records its base, the answer is `204` and holds no credential.
 
 A builder's connector keeps its connection to Chopin open while it builds, as every pool machine does, by polling for work: a builder takes none. A builder whose machine's connection ends is lost, and its build with it.
+
+A spare that Chopin has nothing to build for asks which bases to keep ready, as [Bases that spare machines keep ready](#bases-that-spare-machines-keep-ready) describes:
+
+| Request                                                | Result                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/connector/base-prefetch` with the body `{}` | `200` and `{ "bases": [...] }`, at most 3, the most recently asked for first. Each holds the base's `id`, `contentId`, `rawSha256`, and `compactSha256`, and `{ "url", "host", "credential" }` for the base's prefix, `REPOSITORY_ID/_bases/BASE_ID/`, with a credential that only reads there. |
+
+The list is empty for a machine that isn't a spare Chopin could lease as a builder now. Download each base, from its prefix, into the base cache the machine's Planners wake from with Atomic's `snapshots host ensure CONTENT_ID`, where `CONTENT_ID` is the base's `contentId`. A wake's `host fetch` of the same base then finds it there.
 
 #### The job
 

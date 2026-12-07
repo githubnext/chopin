@@ -36,6 +36,16 @@ export const BASE_ACTIVE_MS = 7 * 24 * 60 * 60_000;
  * between are built together by the next, so no repository's pushes take the pool's spare machines.
  */
 export const BASE_PUSH_EVERY_MS = 15 * 60_000;
+/**
+ * How many repository bases a spare pool machine keeps ready while it waits
+ * (`/api/connector/base-prefetch`), and how recently a Planner must have asked for one for its
+ * repository to be among them: the repositories people work in today, so a Planner woken on any
+ * spare downloads its saved files and not its repository's whole base.
+ */
+export const BASE_PREFETCH_MAX = 3;
+export const BASE_PREFETCH_ACTIVE_MS = 24 * 60 * 60_000;
+/** How long the read credential for a prefetched base lasts: a download of one, with room. */
+export const BASE_PREFETCH_GRANT_MS = 15 * 60_000;
 
 /** A helper's digest of an image: the lowercase hex of a SHA-256. */
 const DIGEST = /^[0-9a-f]{64}$/;

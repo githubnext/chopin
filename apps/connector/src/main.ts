@@ -73,6 +73,7 @@ import {
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { imageSizeBytes, poolBaseBuilder } from "./base-builder";
+import { basePrefetcher } from "./base-prefetch";
 import { poolGuests } from "./guest-vms";
 import type { SupportHost } from "./launch-spec";
 import { machineStores, provideMachineStore, storeReport } from "./machine-store";
@@ -1162,6 +1163,8 @@ export async function connect(
 			: { buildsOnHost: true, ready: () => true, stop: () => Promise.resolve() };
 		stopGuests = endGuests;
 		// An image that meant its bases to be built in guest machines builds none on the host instead.
+		// A machine whose Planners wake from the host's base cache keeps the bases its pool's Planners
+		// asked for most recently in that cache while it waits, so a wake here downloads only its files.
 		let baseBuilder = !installing && (guests || buildsOnHost)
 			? poolBaseBuilder({
 				url,
@@ -1171,6 +1174,16 @@ export async function connect(
 				sandbox,
 				output,
 				...guests ? { guests } : {},
+				...snapshot
+					? {
+						prefetch: basePrefetcher({
+							url,
+							machine,
+							tools: snapshot,
+							idle: () => going === 0 && !dispatched?.running().length,
+						}),
+					}
+					: {},
 			})
 			: undefined;
 		// No base is built while a guest machine an earlier start left may still run.

@@ -2731,6 +2731,107 @@ test("a pool machine with a helper key is leased as a builder for a waiting base
 		expect((await older.ask("/api/connector/base-build")).status).toBe(204);
 	}));
 
+/**
+ * Builds `repository`'s base for its document `document` on a builder of `pool` named `name`: a
+ * Planner asks for it, the builder takes the build and reports the base its helper signed.
+ */
+async function builtBase(
+	pool: Awaited<ReturnType<typeof builderPool>>,
+	name: string,
+	document: string,
+	repository: string,
+) {
+	let { machine, helper, ask } = await pool.builder(name, crypto.randomUUID());
+	await pool.context.runtime.requestBase(machine.id, document);
+	let asked = async () =>
+		(await pool.context.storage.machines.baseAsks(new Date(), 7 * 24 * 60 * 60_000, repository))
+			.length;
+	for (let tries = 0; await asked() === 0 && tries < 100; tries++) await Bun.sleep(5);
+	let job = await (await ask("/api/connector/base-build")).json();
+	publish(pool.written, job, {}, repository);
+	let reported = await ask("/api/connector/base-build/result", {
+		lease: job.leaseId,
+		attestation: attestation(helper, job),
+		setup: { ok: true },
+		...PUBLISHED,
+	});
+	expect(reported.status).toBe(200);
+	return { job, ask };
+}
+
+test("a spare pool machine is handed the current bases of the three repositories Planners asked for last today, each readable alone", () =>
+	withImds(async fixture => {
+		let pool = await builderPool(fixture);
+		let { context } = pool;
+		// The App is installed on every repository of the organization.
+		let installed = pool.github.app.installation;
+		pool.github.app.installation = async owner => await installed(owner, "repo");
+		let jobs = [];
+		for (let repository of ["repo", "repo-2", "repo-3", "repo-4"]) {
+			let document = repository === "repo"
+				? context.documentId
+				: await context.document(repository);
+			jobs.push((await builtBase(pool, `vm-${repository}`, document, repository)).job);
+			await Bun.sleep(5);
+		}
+		let spare = await pool.builder("vm-spare", crypto.randomUUID());
+		let answer = await spare.ask("/api/connector/base-prefetch");
+		expect(answer.status).toBe(200);
+		let { bases } = await answer.json();
+		// The repositories asked for last first, and no more than three of them.
+		expect(bases.map((base: { id: string }) => base.id)).toEqual([
+			jobs[3].baseId,
+			jobs[2].baseId,
+			jobs[1].baseId,
+		]);
+		for (let [index, repository] of ["repo-4", "repo-3", "repo-2"].entries()) {
+			let base = bases[index];
+			expect(base).toMatchObject({
+				...PUBLISHED,
+				url: `https://chopinsnap.blob.core.windows.net/snapshots/${repository}/_bases/${base.id}`,
+				host: "chopinsnap.blob.core.windows.net",
+			});
+			// Read only, and for minutes.
+			let sas = new URLSearchParams(base.credential.sas);
+			expect(sas.get("sp")).toBe("r");
+			expect(Date.parse(base.credential.expiresAt)).toBeLessThanOrEqual(
+				Date.now() + context.clock.offset + 15 * 60_000,
+			);
+		}
+	}));
+
+test("a builder, a machine of another image, one drained while the credentials were minted, and a repository nobody worked in today get no base to keep ready", () =>
+	withImds(async fixture => {
+		let pool = await builderPool(fixture);
+		let { context } = pool;
+		let { ask: builderAsk } = await builtBase(pool, "vm-builder", context.documentId, "repo");
+		// Its builder is spent once its build ended.
+		expect(await (await builderAsk("/api/connector/base-prefetch")).json()).toEqual({ bases: [] });
+		let older = await pool.builder("vm-older", crypto.randomUUID(), "2026.1101.0000");
+		expect(await (await older.ask("/api/connector/base-prefetch")).json()).toEqual({ bases: [] });
+		let spare = await pool.builder("vm-spare", crypto.randomUUID());
+		expect((await (await spare.ask("/api/connector/base-prefetch")).json()).bases).toHaveLength(1);
+		// Drained by the scaler while Chopin reads the bases: nothing is handed out.
+		let { token } = await scaler(context);
+		let current = context.storage.machines.currentBase.bind(context.storage.machines);
+		context.storage.machines.currentBase = async (...args) => {
+			let drained = await send(context, "POST", `/api/pool/machines/${spare.machine.id}/drain`, {
+				body: {},
+				token,
+			});
+			expect(drained.status).toBe(204);
+			return await current(...args);
+		};
+		expect(await (await spare.ask("/api/connector/base-prefetch")).json()).toEqual({ bases: [] });
+		context.storage.machines.currentBase = current;
+		// A day after the last ask for its base, a repository is kept ready by no machine.
+		let other = await pool.builder("vm-other", crypto.randomUUID());
+		context.clock.offset += 23 * 60 * 60_000;
+		expect((await (await other.ask("/api/connector/base-prefetch")).json()).bases).toHaveLength(1);
+		context.clock.offset += 2 * 60 * 60_000;
+		expect(await (await other.ask("/api/connector/base-prefetch")).json()).toEqual({ bases: [] });
+	}));
+
 /** A push to a repository's default branch, by the commits it moved the branch from and to. */
 const PUSH = `${"a".repeat(40)}..${"b".repeat(40)}@1765000000`;
 
@@ -6441,6 +6542,8 @@ const CONNECTOR_ROUTES = {
 		"leases only the asking machine as a builder, and hands its job back only while the token is current (`route`)",
 	"POST /api/connector/base-build/result":
 		"records a base only as the machine's own helper key signed it while it holds the lease; answers only while the token is current (`route`)",
+	"POST /api/connector/base-prefetch":
+		"records only that the machine was seen, and hands back read credentials for the bases a spare keeps ready only while the token is current (`route`)",
 	"GET /api/connector/machines": "no machine token: a person's browser",
 } as const;
 

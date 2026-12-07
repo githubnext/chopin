@@ -150,7 +150,7 @@ Replace `CHOPIN_HOST` with your Chopin server's host, `IMAGE_VERSION` with the i
 
 Confirm that `GET /api/connector/version` returns `baseBuilds: true` and `snapshotImages: true`. Without both set, the connector doesn't ask for a base build. Windows machines don't take builder leases.
 
-While a Linux pool machine is idle, it asks Chopin whether a base is waiting. After the machine accepts a build, it stops asking for document work. It clones the commit in the job using a read-only credential for that repository. It then runs the repository's own blueprint commands in the image's sandbox, without adding install flags. The sandbox receives neither the checkout credential nor the upload credential.
+While a Linux pool machine is idle, it asks Chopin whether a base is waiting. When none is, it downloads the bases that its pool's Planners asked for most recently, so a Planner woken on it later downloads only its saved files. See [Bases that spare machines keep ready](pool-image-bases.md#bases-that-spare-machines-keep-ready). After the machine accepts a build, it stops asking for document work. It clones the commit in the job using a read-only credential for that repository. It then runs the repository's own blueprint commands in the image's sandbox, without adding install flags. The sandbox receives neither the checkout credential nor the upload credential.
 
 If setup fails or runs into the last 15 minutes of the builder lease, the connector uploads the copy it took before setup. The published base then contains a plain clone, without partial setup changes. If the connector can't upload by the end of the lease, Chopin records no base.
 

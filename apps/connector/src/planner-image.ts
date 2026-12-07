@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { readOwn, writeOwn } from "./ai-agent";
+import { enterBaseCache, noteBaseUse } from "./base-prefetch";
 import { FAST_FORWARD_FOLDER } from "./launch-spec";
 import { askImageHelper, plainCode } from "./pool-image-helper";
 import { type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
@@ -298,6 +299,8 @@ export class PlannerImage {
 		];
 		let confirmed = (answer: Awaited<ReturnType<typeof runHostSnapshots>>) =>
 			answer.code === 0 && snapshotObject(answer.value);
+		// The fetch reads the base cache, and so does the mount after it: no base leaves it meanwhile.
+		let leave = await enterBaseCache(this.paths.baseCache);
 		try {
 			let fetched = await run([
 				"host",
@@ -311,6 +314,7 @@ export class PlannerImage {
 				baseImage,
 			]);
 			if (!confirmed(fetched)) throw problem(fetched.value);
+			noteBaseUse(this.paths, grant.base.rawSha256);
 			if (refresh) {
 				let next = await refresh();
 				if (
@@ -405,6 +409,7 @@ export class PlannerImage {
 				...(skipped === undefined ? {} : { skippedUnacknowledged: { generation: skipped } }),
 			};
 		} finally {
+			leave();
 			for (let file of [env.credentialFile, env.baseCredentialFile, baseRecord, record]) {
 				rmSync(file, { force: true });
 			}
@@ -428,6 +433,8 @@ export class PlannerImage {
 		}
 		let env = this.#credentials(grant);
 		let secrets = join(this.cwd, "scan.json");
+		// The save compares the image with its base in the base cache: no base leaves it meanwhile.
+		let leave = await enterBaseCache(this.paths.baseCache);
 		try {
 			writeOwn(
 				secrets,
@@ -495,6 +502,7 @@ export class PlannerImage {
 			this.#kept({ ...ledger, generation, turn: input.turn });
 			return { saved: true, generation, snapshot: snapshotId, attestation };
 		} finally {
+			leave();
 			for (let file of [env.credentialFile, env.baseCredentialFile, secrets]) {
 				rmSync(file, { force: true });
 			}

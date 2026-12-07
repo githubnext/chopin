@@ -140,6 +140,8 @@ export type PoolBuilderOptions = {
 	 * built inside a guest machine, from the image's prepared guest disk, instead of on the host.
 	 */
 	guests?: GuestMachines;
+	/** What the machine does while Chopin has no base build for it: keep bases ready (`basePrefetcher`). */
+	prefetch?: (signal: AbortSignal) => Promise<void>;
 };
 
 export function poolBaseBuilder(options: PoolBuilderOptions) {
@@ -188,7 +190,14 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 		if (!discovery.enabled || signal.aborted) return;
 		let ask = (signal: AbortSignal) => baseBuildRequest(url, machine, "base-build", {}, signal);
 		let answer = await ask(signal);
-		if (!answer) return;
+		if (!answer) {
+			await options.prefetch?.(signal).catch(() =>
+				output.error(
+					"This machine couldn't keep repository bases ready. Check its pool snapshot folders.",
+				)
+			);
+			return;
+		}
 		let job = jobOf(answer, image);
 		if (!job) {
 			return async (signal: AbortSignal) => {

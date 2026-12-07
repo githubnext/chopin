@@ -128,6 +128,9 @@ import {
 	attestedBase,
 	BASE_ACTIVE_MS,
 	BASE_DESCRIPTOR_BYTES,
+	BASE_PREFETCH_ACTIVE_MS,
+	BASE_PREFETCH_GRANT_MS,
+	BASE_PREFETCH_MAX,
 	BASE_PUSH_EVERY_MS,
 	BASE_REFRESH_MS,
 	BaseBuilds,
@@ -7278,7 +7281,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * key is registered, connected and taking guest launches, not draining, made at its OS's size, and
 	 * from `key`'s OS and pool image.
 	 */
-	function buildsFor(machine: StoredMachine, key: BaseKey) {
+	function buildsFor(machine: StoredMachine, key: Pick<BaseKey, "os" | "image">) {
 		let connection = connections.newest(machine.id);
 		if (
 			!machine.helperPublicKey || !spare(runnerOf(machine.id)) || !connection || !isPool(connection)
@@ -7502,6 +7505,80 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!lease) return new Response(null, { status: 204 });
 		await auth.machines.seen(machine);
 		return await builderJob(request, machine, lease);
+	});
+	/**
+	 * A spare pool machine asks which repository bases to keep ready while it waits: the current
+	 * bases, for its OS and pool image, of the repositories whose Planners asked for one most recently
+	 * in the last day (at most `BASE_PREFETCH_MAX`), each with a credential that reads that base's
+	 * prefix alone, for minutes. A machine that may not take a base build now (leased, building,
+	 * draining or spent, or naming no one pool image) is told none, and so is one leased while the store
+	 * minted the credentials: they are handed only to a machine still spare as the answer is sent.
+	 */
+	route("POST", "/api/connector/base-prefetch", async request => {
+		let snapshots = options.snapshotStore;
+		let { machine } = await builderMachine(request);
+		if (!snapshots) fail("not-found", SNAPSHOTS_OFF);
+		if (
+			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
+		) fail("machine-revoked");
+		z.object({}).strict().parse(await body(request));
+		let labels = poolLabels(machine.capabilities);
+		let image = poolImage(machine.capabilities);
+		let none = () => json({ bases: [] });
+		if (!labels.ok || image === undefined) return none();
+		let key = { os: labels.labels.os, image };
+		let spareNow = () =>
+			connections.locked("pool", async () => {
+				await readPoolRunners();
+				return buildsFor(machine, key);
+			});
+		if (!await spareNow()) return none();
+		let asks = await auth.storage.machines.baseAsks(auth.clock(), BASE_PREFETCH_ACTIVE_MS);
+		let repositories = [
+			...new Set(
+				asks.filter(ask => ask.os === key.os && ask.image === key.image)
+					.toSorted((a, b) => b.askedAt.getTime() - a.askedAt.getTime())
+					.map(ask => ask.repositoryId),
+			),
+		].slice(0, BASE_PREFETCH_MAX);
+		let bases = (await Promise.all(
+			repositories.map(repository =>
+				auth.storage.machines.currentBase(repository, key.os, key.image)
+			),
+		)).filter(base => base !== undefined);
+		let ends = auth.clock().getTime() + BASE_PREFETCH_GRANT_MS;
+		let grants = await Promise.all(
+			bases.map(base =>
+				snapshots.grant(
+					[base.repositoryId, "_bases", base.id],
+					ends,
+					snapshotCorrelation(machine.id, base.id),
+					"r",
+				)
+			),
+		).catch((error: unknown) => {
+			if (!(error instanceof SnapshotStoreError)) throw error;
+			console.error(`chopin: could not hand out a base prefetch credential: ${error.message}`);
+			return undefined;
+		});
+		if (!grants) return snapshotStoreUnavailable();
+		// Leased, building or let go of while the store answered: nothing is handed out.
+		if (!await spareNow()) return none();
+		await auth.machines.seen(machine);
+		console.info(
+			`chopin: pool base prefetch machine=${machine.id} bases=${
+				bases.map(base => base.id).join(",") || "-"
+			}`,
+		);
+		return json({
+			bases: bases.map((base, index) => ({
+				...grants[index],
+				id: base.id,
+				contentId: base.contentId,
+				rawSha256: base.rawSha256,
+				compactSha256: base.compactSha256,
+			})),
+		});
 	});
 	/** A builder's report, as `/api/connector/base-build/result` takes it. */
 	const builderReport = z.union([

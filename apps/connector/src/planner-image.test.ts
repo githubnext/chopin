@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { PlannerImage } from "./planner-image";
+import { evictBases } from "./base-prefetch";
 import type { SnapshotGrant } from "./snapshot-grant";
 
 const DOCUMENT = "planner-document";
@@ -126,7 +127,9 @@ for arg; do
   prev=$arg
 done
 case "$2" in
-fetch) printf '{"base":{}}\n' ;;
+fetch)
+  while [ -e ../hold-fetch ]; do sleep 0.05; done
+  printf '{"base":{}}\n' ;;
 init)
   if [ -e ../refuse-init ]; then
     printf '{"saved":false,"error":{"code":"not-mounted","message":"/srv/private/path"}}\n'
@@ -187,6 +190,39 @@ esac
 		},
 	};
 }
+
+test.skipIf(process.platform !== "linux")(
+	"a wake notes the base it fetched, and no base leaves the base cache while the engine reads it",
+	async () => {
+		let f = await fixture();
+		try {
+			let scope = join(f.paths.baseCache, "0123456789abcdef");
+			let earlier = "e".repeat(64);
+			await mkdir(scope);
+			await writeFile(join(scope, `${earlier}.stamp.json`), "{}");
+			await writeFile(join(scope, `${earlier}.img`), "image");
+			let hold = join(f.paths.staging, "hold-fetch");
+			await writeFile(hold, "");
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			let waking = image.wake(grant, new AbortController().signal, alias);
+			let commands = join(image.cwd, "commands");
+			while (!(await readFile(commands, "utf8").catch(() => "")).includes("fetch")) {
+				await Bun.sleep(10);
+			}
+			// The engine is fetching: an eviction now removes nothing.
+			expect(evictBases(f.paths, new Set(), () => true, 0)).toBe(0);
+			expect(existsSync(join(scope, `${earlier}.img`))).toBe(true);
+			await rm(hold);
+			expect(await waking).toEqual({ restored: "base" });
+			let uses = JSON.parse(await readFile(join(f.paths.staging, "base-cache-uses.json"), "utf8"));
+			expect(Object.keys(uses)).toEqual([DIGEST]);
+			// Once the wake is done, the cache is the eviction's again.
+			expect(evictBases(f.paths, new Set(), () => true, 0)).toBe(1);
+		} finally {
+			await f.close();
+		}
+	},
+);
 
 test.skipIf(process.platform !== "linux")(
 	"the host engine starts and saves the Planner's image only over the base and head Chopin granted",

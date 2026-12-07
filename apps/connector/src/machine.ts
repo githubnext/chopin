@@ -969,7 +969,7 @@ export async function serverBuildsBases(url: string, signal: AbortSignal) {
 export async function baseBuildRequest(
 	url: string,
 	machine: string,
-	path: "base-build" | "base-build/result",
+	path: "base-build" | "base-build/result" | "base-prefetch",
 	body: unknown,
 	signal: AbortSignal,
 ) {
@@ -987,7 +987,7 @@ export async function baseBuildRequest(
 	if (response.status === 204) return undefined;
 	if (!response.ok) {
 		if (
-			path === "base-build" && (response.status === 404
+			path !== "base-build/result" && (response.status === 404
 				|| response.status === 403 && value?.error === "attestation-required")
 		) return undefined;
 		let code = value?.error === CONNECTOR_UPDATE_REQUIRED || value?.error === "machine-revoked"
