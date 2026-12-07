@@ -69,6 +69,7 @@ import { SIGN_OUT_PENDING } from "../sign-out-pending";
 import type { TransactionSQL } from "bun";
 import type { OpenCard } from "../../questions/open-cards";
 import type { TranscriptRows } from "./chat-entries";
+import { readThreads, threadRows, writeAnchors, writeThreads } from "./thread-rows";
 import type { HistoryRows } from "./decision-history";
 import type {
 	AgentState,
@@ -2637,8 +2638,17 @@ export class PostgresStorage implements StorageAdapter {
 				WHERE channel_id = ${channelId}
 				ORDER BY sequence ASC, ordinal ASC
 			`;
-					let [rows] = await transaction<{ core: unknown; revision: Integer | null }[]>`
-				SELECT sidecar_core AS core, transcript_revision AS revision
+					let [rows] = await transaction<
+						{
+							core: unknown;
+							revision: Integer | null;
+							threads: Integer | null;
+							plan: Integer | null;
+							seq: Integer | null;
+						}[]
+					>`
+				SELECT sidecar_core AS core, transcript_revision AS revision,
+					threads_revision AS threads, plan_revision AS plan, document_seq AS seq
 				FROM channel_state WHERE channel_id = ${channelId}
 			`;
 					if (!rows) throw corrupt(`channel ${channelId} has no sidecar state`);
@@ -2661,6 +2671,20 @@ export class PostgresStorage implements StorageAdapter {
 					SELECT sidecar FROM channel_state WHERE channel_id = ${channelId}
 				`;
 						sidecar = json(state!.sidecar, "channel sidecar");
+					}
+					// The threads' rows and the counters, where true at the channel's revision, stand for
+					// the sidecar's own, which typing leaves as last written whole.
+					let threadsCurrent = rows.threads !== null && rows.plan !== null && rows.seq !== null
+						&& integer(rows.threads, "threads revision")
+							=== integer(channelRow.revision, "channel revision")
+						&& !!sidecar && typeof sidecar === "object" && !Array.isArray(sidecar);
+					if (threadsCurrent) {
+						sidecar = {
+							...sidecar as Record<string, JsonValue>,
+							threads: await readThreads(transaction, channelId),
+							revision: integer(rows.plan!, "plan revision"),
+							documentSeq: integer(rows.seq!, "document sequence"),
+						};
 					}
 					// A channel whose own sidecar is unsaved opens from its checkpoint's.
 					if (lean && snapshotRow && sidecar === null) {
@@ -2698,6 +2722,7 @@ export class PostgresStorage implements StorageAdapter {
 						sidecar,
 						agent: storedAgent,
 						...(transcriptRows ? { transcriptRows: true as const } : {}),
+						...(threadsCurrent ? { threadsCurrent: true as const } : {}),
 					};
 				}),
 		);
@@ -2924,6 +2949,8 @@ export class PostgresStorage implements StorageAdapter {
 					)
 				`;
 			}
+			let threads: ReturnType<typeof threadRows>;
+			let anchored = false;
 			if (written) {
 				// Chat storage holds stays in its rows where they are true now: they are true at this
 				// revision too. Rows behind are written as any save writes them, from the sidecar given.
@@ -2960,7 +2987,19 @@ export class PostgresStorage implements StorageAdapter {
 						WHERE channel_id = ${input.channelId}
 					`;
 				} else await writeTranscript(transaction, input.channelId, transcript, revision);
+				threads = threadRows(input.sidecar);
+				await writeThreads(transaction, input.channelId, threads, revision);
 			} else {
+				// Typing moves some threads and the counters: written where the rows were true, before
+				// the revision they are true at moves on below. Refused, writing nothing, otherwise.
+				if (input.anchors) {
+					if (!await writeAnchors(transaction, input.channelId, input.anchors, current, revision)) {
+						throw conflict(
+							`channel ${input.channelId} keeps no threads true at revision ${current}`,
+						);
+					}
+					anchored = true;
+				}
 				// The sidecar is as it was: a summary true at the last revision is true at this one.
 				await transaction`
 					UPDATE channel_state
@@ -2976,11 +3015,15 @@ export class PostgresStorage implements StorageAdapter {
 						transcript_revision = CASE
 							WHEN transcript_revision = ${current} THEN ${revision}
 							ELSE transcript_revision
+						END,
+						threads_revision = CASE
+							WHEN threads_revision = ${current} THEN ${revision}
+							ELSE threads_revision
 						END
 					WHERE channel_id = ${input.channelId}
 						AND (
 							open_cards_revision = ${current} OR history_revision = ${current}
-							OR transcript_revision = ${current}
+							OR transcript_revision = ${current} OR threads_revision = ${current}
 						)
 				`;
 			}
@@ -3023,6 +3066,7 @@ export class PostgresStorage implements StorageAdapter {
 				repeated: false,
 				...(saved ? { channel: saved } : {}),
 				...(sidecar !== undefined ? { sidecar } : {}),
+				...(threads || anchored ? { threadsCurrent: true as const } : {}),
 			};
 		});
 	}
@@ -3089,6 +3133,25 @@ export class PostgresStorage implements StorageAdapter {
 				await transaction`
 				DELETE FROM channel_updates
 				WHERE channel_id = ${input.channelId} AND sequence <= ${input.throughSequence}
+			`;
+				// Typing leaves the sidecar's own copy of where threads are, and of its counters, as last
+				// written whole (`thread-rows.ts`). A checkpoint stores the document as committed, so it
+				// brings that copy there too: a release before 114 reads them as of this, at worst.
+				await transaction`
+				UPDATE channel_state
+				SET
+					sidecar = CASE
+						WHEN sidecar_core IS NOT NULL AND transcript_revision = ${revision}
+							AND ${core ?? null}::jsonb IS NOT NULL
+						THEN ${core ?? null}::jsonb
+						ELSE ${whole}::jsonb
+					END,
+					sidecar_core = CASE
+						WHEN sidecar_core IS NOT NULL AND transcript_revision = ${revision}
+						THEN coalesce(${core ?? null}::jsonb, sidecar_core)
+						ELSE sidecar_core
+					END
+				WHERE channel_id = ${input.channelId} AND threads_revision = ${revision}
 			`;
 			});
 		});
@@ -3249,6 +3312,8 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 				await writeHistory(transaction, input.channelId, written.history);
 				await writeTranscript(transaction, input.channelId, written.transcript, revision);
+				let threads = threadRows(input.sidecar);
+				await writeThreads(transaction, input.channelId, threads, revision);
 				await transaction`
 					INSERT INTO channel_snapshots (
 						channel_id, generation, revision, through_sequence, epoch, source,
@@ -3281,7 +3346,13 @@ export class PostgresStorage implements StorageAdapter {
 				let saved = input.title !== undefined
 					? await this.#commitTitle(transaction, input)
 					: undefined;
-				return { revision, sequence, repeated: false, ...(saved ? { channel: saved } : {}) };
+				return {
+					revision,
+					sequence,
+					repeated: false,
+					...(saved ? { channel: saved } : {}),
+					...(threads ? { threadsCurrent: true as const } : {}),
+				};
 			});
 		});
 	}

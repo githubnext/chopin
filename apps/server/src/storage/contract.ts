@@ -8,6 +8,7 @@ import { decisionAnswerContract } from "./decision-answer-contract";
 import { decisionInboxContract } from "./decision-inbox-contract";
 import { deletionContract } from "./deletion-contract";
 import { versionContract } from "./version-contract";
+import { threadRowsContract } from "./thread-rows-contract";
 import { machineContract } from "./machine-contract";
 import { poolWorkContract } from "./pool-work-contract";
 import { plannerAttachmentContract } from "./planner-attachment-contract";
@@ -75,6 +76,7 @@ export function storageContract(name: string, factory: Factory): void {
 	decisionInboxContract(name, factory);
 	deletionContract(name, factory);
 	versionContract(name, factory);
+	threadRowsContract(name, factory);
 	machineContract(name, factory);
 	poolWorkContract(name, factory);
 	childChannelContract(name, factory);

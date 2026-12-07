@@ -268,6 +268,8 @@ type Persistence = Backend & {
 	committed: { base: Uint8Array; since: Uint8Array[]; vector: Uint8Array };
 	/** What the live document changed since its last commit (`follow`). */
 	changes?: Changes;
+	/** What typing may commit alone (`Anchored`), as of the last commit that left it so. */
+	anchored?: Anchored;
 	committedSidecar: JsonValue;
 	/** The revision and sequence this process last wrote a checkpoint for. */
 	checkpointed?: { revision: number; sequence: number };
@@ -313,7 +315,93 @@ type Captured = {
 	chat: ChatPart;
 	/** `chat` is the Chat storage holds, which the commit keeps (`CommitChannel.transcriptKept`). */
 	transcriptKept?: true;
+	/**
+	 * For typing's commit, in place of `sidecar` (then null): the threads it moved and the counters,
+	 * which storage writes beside the rest of the sidecar it keeps (`CommitChannel.anchors`).
+	 */
+	anchors?: { threads: JsonValue[]; revision: number; documentSeq: number };
+	/** What `Persistence.anchored` becomes once this is committed, where storage says it may. */
+	anchored: Anchored;
 };
+
+/**
+ * What typing may commit alone (`CommitChannel.anchors`): the threads as committed, by identity, as
+ * every change to one replaces its record; the rest of the core as committed, less its threads,
+ * counters and Planner jobs, as text (`restOf`); and those jobs, by identity, as the jobs module
+ * only ever replaces them whole.
+ */
+type Anchored = {
+	threads: Map<string, Comments.Record>;
+	rest: string;
+	jobs: ConversationPlan.Job[];
+};
+
+/** The text of what a plan would store, less what typing changes and the jobs it replaces whole. */
+function restOf(plan: Plan, chat: ChatView = plan.chat): string {
+	let {
+		threads: _threads,
+		revision: _revision,
+		documentSeq: _seq,
+		conversationPlanJobs: _jobs,
+		...rest
+	} = state(plan, chat);
+	return JSON.stringify(rest);
+}
+
+function anchoredOf(plan: Plan, chat?: ChatView): Anchored {
+	return {
+		threads: new Map(plan.threads),
+		rest: restOf(plan, chat),
+		jobs: plan.conversationPlanJobs,
+	};
+}
+
+/** Whether `after` is `before` but for its passage and result, which typing moves. */
+function moved(before: Comments.Record, after: Comments.Record): boolean {
+	let fixed = (record: Comments.Record) =>
+		JSON.stringify({ ...record, passage: undefined, result: undefined });
+	return fixed(before) === fixed(after);
+}
+
+/**
+ * What a typing batch's commit stores, where the batch changed nothing storage keeps beside the
+ * sidecar but some threads' passages and results and the counters: those, alone. Otherwise nothing,
+ * and the commit stores the whole sidecar (`capture`).
+ */
+function captureAnchors(plan: Plan): Captured | undefined {
+	let durable = plan.persistence;
+	let held = durable.anchored;
+	if (
+		!held || plan.transcriptPending || durable.committedEpoch !== plan.document.epoch
+		|| !durable.changes
+		|| plan.conversationPlanJobs !== held.jobs || plan.threads.size !== held.threads.size
+	) return undefined;
+	let threads: JsonValue[] = [];
+	for (let [id, record] of plan.threads) {
+		let before = held.threads.get(id);
+		if (before === record) continue;
+		if (!before || !moved(before, record)) return undefined;
+		threads.push(JSON.parse(JSON.stringify(record)) as JsonValue);
+	}
+	if (restOf(plan) !== held.rest) return undefined;
+	let source = room.project(plan.document);
+	return {
+		...(plan.document.titleKey !== undefined
+			? { title: displayTitle(room.titleText(plan.document) ?? "") }
+			: {}),
+		revision: plan.revision,
+		epoch: plan.document.epoch,
+		source,
+		sourceHash: sourceHash(source),
+		...changedSince(plan),
+		vector: Y.encodeStateVector(plan.document.doc),
+		sidecar: null,
+		sidecarText: "",
+		chat: durable.storedChat ?? chatPart([]),
+		anchors: { threads, revision: plan.revision, documentSeq: plan.document.seq },
+		anchored: { ...held, threads: new Map(plan.threads) },
+	};
+}
 
 export type Plan = {
 	builds: BuildRequest[];
@@ -687,6 +775,7 @@ function capture(
 		...(kept || sidecar.chat === plan.persistence?.storedChat
 			? { transcriptKept: true as const }
 			: {}),
+		anchored: anchoredOf(plan, chat),
 	};
 }
 
@@ -1310,6 +1399,23 @@ function scheduleCheckpoint(plan: Plan, changed = true): void {
 	}, checkpointDelay(durable.sequence - durable.journalFrom, now - durable.uncheckpointedSince));
 }
 
+/** `sidecar` as committed with typing's `anchors`: those threads, by id, and the counters. */
+function anchoredSidecar(
+	sidecar: JsonValue,
+	anchors: NonNullable<Captured["anchors"]>,
+): JsonValue {
+	let whole = sidecar as Record<string, JsonValue>;
+	let placed = new Map(anchors.threads.map(thread => [(thread as { id: string }).id, thread]));
+	return {
+		...whole,
+		threads: (whole.threads as JsonValue[]).map(thread =>
+			placed.get((thread as { id: string }).id) ?? thread
+		),
+		revision: anchors.revision,
+		documentSeq: anchors.documentSeq,
+	};
+}
+
 async function commitHosted(
 	plan: Plan,
 	update: Uint8Array | undefined,
@@ -1333,7 +1439,14 @@ async function commitHosted(
 		let previousSource = durable.committedSource;
 		let sourceChanged = captured.source !== previousSource;
 		let wasInSync = durable.committedSource === plan.live?.baseSource;
-		let openCards = sidecarOpenCards(captured.sidecar);
+		let anchors = captured.anchors;
+		let openCards = anchors ? undefined : sidecarOpenCards(captured.sidecar);
+		// What the commit stores of the sidecar: typing's threads and counters, or the whole of it.
+		let stored = anchors ? { anchors } : {
+			sidecar: captured.sidecar,
+			...(captured.transcriptKept ? { transcriptKept: true as const } : {}),
+			openCards: openCards!,
+		};
 		let retried = false;
 		// Each attempt sends the same save: the same operation, at the same time.
 		let now = new Date();
@@ -1347,9 +1460,7 @@ async function commitHosted(
 				epoch: captured.epoch,
 				...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
 				...(update ? { update } : {}),
-				sidecar: captured.sidecar,
-				...(captured.transcriptKept ? { transcriptKept: true } : {}),
-				openCards,
+				...stored,
 				...(captured.finalizeTitleReceipt ? { finalizeTitleReceipt: true } : {}),
 				events: [],
 				now,
@@ -1369,7 +1480,7 @@ async function commitHosted(
 			durable.revision = result.revision;
 			durable.sequence = result.sequence;
 		}
-		if (result.repeated && !landed && captured.sidecarText !== durable.lastSidecar) {
+		if (result.repeated && !landed && (anchors || captured.sidecarText !== durable.lastSidecar)) {
 			let stateOperation = `state:${crypto.randomUUID()}`;
 			let stateNow = new Date();
 			let stateResult = await saving(durable, () =>
@@ -1380,9 +1491,7 @@ async function commitHosted(
 					operationId: stateOperation,
 					epoch: captured.epoch,
 					...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
-					sidecar: captured.sidecar,
-					...(captured.transcriptKept ? { transcriptKept: true } : {}),
-					openCards,
+					...stored,
 					events: [],
 					now: stateNow,
 					...(allowArchived ? { allowArchived: true } : {}),
@@ -1390,14 +1499,20 @@ async function commitHosted(
 				}));
 			durable.revision = stateResult.revision;
 			durable.sequence = stateResult.sequence;
+			result = { ...result, threadsCurrent: stateResult.threadsCurrent };
 		}
 		if (sidecar !== undefined) {
 			captured.sidecar = sidecar;
 			captured.sidecarText = keyOf(sidecar);
 			captured.chat = chatOf(sidecar);
 		}
-		durable.lastSidecar = captured.sidecarText;
-		durable.storedChat = captured.chat;
+		if (anchors) durable.committedSidecar = anchoredSidecar(durable.committedSidecar, anchors);
+		else {
+			durable.lastSidecar = captured.sidecarText;
+			durable.storedChat = captured.chat;
+		}
+		// Only where storage says the threads it keeps beside the sidecar are true may typing write them alone.
+		durable.anchored = result.threadsCurrent ? captured.anchored : undefined;
 		durable.committedEpoch = captured.epoch;
 		durable.committedSource = captured.source;
 		if (captured.document) {
@@ -1410,12 +1525,12 @@ async function commitHosted(
 			durable.committed.vector = captured.vector;
 		}
 		dropTaken(durable, captured.taken);
-		durable.committedSidecar = captured.sidecar;
+		if (!anchors) durable.committedSidecar = captured.sidecar;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
 			durable.committedTitle = result.channel.title;
 			durable.pendingChannel = result.channel;
 		}
-		announceUnanswered(plan, openCards);
+		if (openCards) announceUnanswered(plan, openCards);
 		// A living document's sync status flips only here, between rebuilds.
 		if (plan.live && wasInSync !== (captured.source === plan.live.baseSource)) {
 			announceImplementation(plan);
@@ -1709,6 +1824,7 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 		durable.committedSource = captured.source;
 		durable.committed = { base: document, since: [], vector: captured.vector };
 		dropTaken(durable, captured.taken);
+		durable.anchored = result.threadsCurrent ? captured.anchored : undefined;
 		durable.committedSidecar = captured.sidecar;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
 			durable.committedTitle = result.channel.title;
@@ -2598,8 +2714,10 @@ async function commit(plan: Plan): Promise<void> {
 			plan,
 			merged,
 			operationId,
-			// An edit keeps the Chat storage holds: only Chat's own saves change Chat.
-			capture(plan, undefined, undefined, false, plan.persistence.storedChat),
+			// Typing's threads and counters alone, where that is all it changed; or the whole sidecar,
+			// keeping the Chat storage holds: only Chat's own saves change Chat.
+			captureAnchors(plan)
+				?? capture(plan, undefined, undefined, false, plan.persistence.storedChat),
 			false,
 			outcome.researchProjections,
 		);
