@@ -50,6 +50,7 @@ const STOP_BUSY_WAIT_MS = 1_000;
 const CLOCK_SKEW_LOG_NS = 1_000_000_000n;
 const SCANNED_BYTES = 8;
 const MEMORY_KEY_ID = /^[0-9a-f]{16}$/;
+const ATTACHMENT_TOKEN = /^[0-9a-f]{32}$/;
 const SNAPSHOT_ID = /^[A-Za-z0-9_-]{1,256}$/;
 const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const MEMORY_FILESYSTEMS = new Set([0x01021994, 0x858458f6]);
@@ -811,6 +812,10 @@ export async function guestWake(
 	let wakeDir = join(slotStaging, slotOwner.ownerId);
 	let handedToCaller = false;
 	let attachmentState: "none" | "confirmed" | "uncertain" = "none";
+	let ownedAttachment:
+		| { kind: "helper"; token: string | undefined }
+		| { kind: "engine" }
+		| undefined;
 	let memoryDirOwned = false;
 	let diskImageIdentity: string | undefined;
 	let usedLaunchIds = new Set<string>();
@@ -866,10 +871,44 @@ export async function guestWake(
 				`Guest image for slot ${slot} changed while owned by another wake; refusing to detach or remove it.`,
 			);
 		}
-		try {
-			await askHelper(options.paths.helper, { op: "detach", imageId: slot }, signal);
-		} catch (error) {
-			if (!isNotAttached(error)) throw error;
+		if (!ownedAttachment) {
+			throw new GuestWakeError(
+				"detach-incomplete",
+				`Guest slot ${slot} has no confirmed disk attachment owner; refusing to detach it.`,
+			);
+		}
+		if (ownedAttachment.kind === "engine") {
+			let detached = await runEngine({
+				engine: options.paths.engine,
+				cwd: wakeDir,
+				args: ["host", "detach", "--image", image, "--json"],
+				signal,
+				env: {
+					imageDir: options.paths.images,
+					mountHelper: options.paths.helper,
+					helperImageDir: options.paths.images,
+					helperSlotDir: options.paths.slotsDirectory,
+				},
+			});
+			let reply = snapshotObject(detached.value);
+			if (detached.code !== 0 || reply?.detached !== true) {
+				throw new GuestWakeError(
+					plainCode(commandError(detached.value)?.code ?? "detach-failed"),
+					`Couldn't detach the guest disk for slot ${slot}.`,
+				);
+			}
+		} else {
+			try {
+				await askHelper(
+					options.paths.helper,
+					ownedAttachment.token !== undefined
+						? { op: "detach", imageId: slot, attachment: ownedAttachment.token }
+						: { op: "detach", imageId: slot },
+					signal,
+				);
+			} catch (error) {
+				if (!isNotAttached(error)) throw error;
+			}
 		}
 		slotOwner.assertOwned();
 		let afterDetachId = fileIdentity(image);
@@ -901,6 +940,7 @@ export async function guestWake(
 			diskImageIdentity = undefined;
 		}
 		attachmentState = "none";
+		ownedAttachment = undefined;
 		return { forceSafe: true };
 	};
 
@@ -1148,8 +1188,9 @@ export async function guestWake(
 								"Couldn't build the Planner's initial disk image.",
 							);
 						}
+						let attached: unknown;
 						try {
-							await askHelper(
+							attached = await askHelper(
 								options.paths.helper,
 								{ op: "attach-disk", imageId: slot, generation: 0, record: diskGrant.record },
 								options.signal,
@@ -1158,6 +1199,7 @@ export async function guestWake(
 						} catch (error) {
 							if (isAlreadyAttached(error)) {
 								attachmentState = "none";
+								ownedAttachment = undefined;
 								cleanupFreshImageOnly();
 								throw new GuestWakeError(
 									"slot-attached",
@@ -1165,8 +1207,24 @@ export async function guestWake(
 								);
 							}
 							attachmentState = "uncertain";
+							ownedAttachment = undefined;
 							throw error;
 						}
+						let attachReply = snapshotObject(attached);
+						let rawAttachment = attachReply?.attachment;
+						if (
+							!attachReply
+							|| (rawAttachment !== undefined
+								&& (typeof rawAttachment !== "string" || !ATTACHMENT_TOKEN.test(rawAttachment)))
+						) {
+							attachmentState = "uncertain";
+							ownedAttachment = undefined;
+							throw new GuestWakeError(
+								"snapshot-refused",
+								"The pool image helper returned an invalid attach-disk reply.",
+							);
+						}
+						ownedAttachment = { kind: "helper", token: rawAttachment };
 						attachmentState = "confirmed";
 						rmSync(detachedPath, { force: true });
 						return { recorded: 0, skipped: undefined as number | undefined };
@@ -1200,11 +1258,13 @@ export async function guestWake(
 					} catch (error) {
 						if (dispatched && diskImageIdentity !== undefined) {
 							attachmentState = "uncertain";
+							ownedAttachment = undefined;
 						}
 						throw error;
 					}
 					if (restored.code !== 0 && isAlreadyAttached(restored.value)) {
 						attachmentState = "none";
+						ownedAttachment = undefined;
 						cleanupFreshImageOnly();
 						throw new GuestWakeError(
 							"slot-attached",
@@ -1242,11 +1302,13 @@ export async function guestWake(
 						} catch (error) {
 							if (dispatched && diskImageIdentity !== undefined) {
 								attachmentState = "uncertain";
+								ownedAttachment = undefined;
 							}
 							throw error;
 						}
 						if (restored.code !== 0 && isAlreadyAttached(restored.value)) {
 							attachmentState = "none";
+							ownedAttachment = undefined;
 							cleanupFreshImageOnly();
 							throw new GuestWakeError(
 								"slot-attached",
@@ -1259,6 +1321,7 @@ export async function guestWake(
 							&& answer.generation === begin.generation
 							&& answer.skippedUnacknowledged === diskGrant.generation + 1
 						) {
+							ownedAttachment = { kind: "engine" };
 							attachmentState = "confirmed";
 							rmSync(detachedPath, { force: true });
 							await alias.finish(begin.generation, options.signal);
@@ -1270,6 +1333,7 @@ export async function guestWake(
 								&& !isDefiniteHelperPreCommit(restored.value)
 							) {
 								attachmentState = "uncertain";
+								ownedAttachment = undefined;
 							} else {
 								cleanupFreshImageOnly();
 							}
@@ -1289,6 +1353,7 @@ export async function guestWake(
 							&& !isDefiniteHelperPreCommit(restored.value)
 						) {
 							attachmentState = "uncertain";
+							ownedAttachment = undefined;
 						} else {
 							cleanupFreshImageOnly();
 						}
@@ -1297,6 +1362,7 @@ export async function guestWake(
 							"Couldn't restore and attach the Planner's disk image.",
 						);
 					}
+					ownedAttachment = { kind: "engine" };
 					attachmentState = "confirmed";
 					rmSync(detachedPath, { force: true });
 					return { recorded, skipped };
@@ -1565,6 +1631,7 @@ export async function guestWake(
 							);
 							if (restored.code !== 0 && isAlreadyAttached(restored.value)) {
 								attachmentState = "none";
+								ownedAttachment = undefined;
 								cleanupFreshImageOnly();
 								throw new GuestWakeError(
 									"slot-attached",
@@ -1581,6 +1648,7 @@ export async function guestWake(
 								&& memoryReport?.snapshotId === memoryKey.snapshotId
 							) {
 								attachOk = true;
+								ownedAttachment = { kind: "engine" };
 								attachmentState = "confirmed";
 								rmSync(detachedPath, { force: true });
 							} else if (
@@ -1590,6 +1658,7 @@ export async function guestWake(
 								// Helper may have committed our attach or held a prior unowned VM disk: fail closed
 								// instead of issuing a name-only detach or retrying over an unknown helper state.
 								attachmentState = "uncertain";
+								ownedAttachment = undefined;
 								throw new GuestWakeError(
 									"attach-uncertain",
 									`Memory restore for slot ${slot} ended with an unconfirmed helper attachment; refusing to detach or reattach without explicit recovery.`,
@@ -1609,6 +1678,7 @@ export async function guestWake(
 							}
 							if (isAlreadyAttached(error)) {
 								attachmentState = "none";
+								ownedAttachment = undefined;
 								cleanupFreshImageOnly();
 								throw new GuestWakeError(
 									"slot-attached",
@@ -1617,6 +1687,7 @@ export async function guestWake(
 							}
 							if (memoryDispatched && diskImageIdentity !== undefined) {
 								attachmentState = "uncertain";
+								ownedAttachment = undefined;
 								throw new GuestWakeError(
 									"attach-uncertain",
 									`Memory restore for slot ${slot} failed after staging the guest disk; refusing to detach or reattach without explicit recovery.`,
@@ -1799,26 +1870,29 @@ export async function guestWake(
 		}
 	} finally {
 		if (!handedToCaller) {
-			rmSync(wakeDir, { recursive: true, force: true });
-			if (attachmentState === "confirmed") {
-				if (slotOwner.isOwned()) {
-					try {
-						await detachOwnedDisk(AbortSignal.timeout(30_000));
-						slotOwner.release();
-					} catch (error) {
-						if (error instanceof GuestWakeError && error.code === "slot-replaced") {
-							slotOwner.dropMemoryHold();
-						} else {
-							slotOwner.markUnconfirmed();
+			try {
+				if (attachmentState === "confirmed") {
+					if (slotOwner.isOwned()) {
+						try {
+							await detachOwnedDisk(AbortSignal.timeout(30_000));
+							slotOwner.release();
+						} catch (error) {
+							if (error instanceof GuestWakeError && error.code === "slot-replaced") {
+								slotOwner.dropMemoryHold();
+							} else {
+								slotOwner.markUnconfirmed();
+							}
 						}
+					} else {
+						slotOwner.dropMemoryHold();
 					}
+				} else if (attachmentState === "uncertain") {
+					slotOwner.markUnconfirmed();
 				} else {
-					slotOwner.dropMemoryHold();
+					slotOwner.release();
 				}
-			} else if (attachmentState === "uncertain") {
-				slotOwner.markUnconfirmed();
-			} else {
-				slotOwner.release();
+			} finally {
+				rmSync(wakeDir, { recursive: true, force: true });
 			}
 		}
 	}

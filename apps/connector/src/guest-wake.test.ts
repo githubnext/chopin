@@ -565,6 +565,9 @@ describe("guestWake and guestSave", () => {
 						},
 					};
 				}
+				if (opts.args[1] === "detach") {
+					return { code: 0, value: { detached: true, alreadyDetached: false } };
+				}
 				return { code: 0, value: { ok: true } };
 			},
 			askHelper: okHelper,
@@ -781,13 +784,26 @@ describe("guestWake and guestSave", () => {
 							},
 						};
 					}
+					if (opts.args[1] === "detach") {
+						expect(opts.args).toEqual([
+							"host",
+							"detach",
+							"--image",
+							join(f.paths.images, `${slot}.img`),
+							"--json",
+						]);
+						expect(existsSync(opts.cwd)).toBe(true);
+						detachCalls++;
+						let alreadyDetached = !diskAttachedInHelper;
+						diskAttachedInHelper = false;
+						return { code: 0, value: { detached: true, alreadyDetached } };
+					}
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: async (_helper, req) => {
 					if (req.op === "status") return { ok: true, op: "status", attached: false };
 					if (req.op === "detach") {
-						detachCalls++;
-						diskAttachedInHelper = false;
+						throw new Error("unexpected direct helper detach for engine-attached disk");
 					}
 					return { ok: true };
 				},
@@ -911,6 +927,9 @@ describe("guestWake and guestSave", () => {
 						},
 					};
 				}
+				if (opts.args[1] === "detach") {
+					return { code: 0, value: { detached: true, alreadyDetached: false } };
+				}
 				return { code: 0, value: { ok: true } };
 			},
 			askHelper: okHelper,
@@ -972,6 +991,8 @@ describe("guestWake and guestSave", () => {
 									attachedDisk: { resumesFromMemory: false },
 								},
 							}
+							: opts.args[1] === "detach"
+							? { code: 0, value: { detached: true, alreadyDetached: false } }
 							: { code: 0, value: { ok: true } },
 					askHelper: okHelper,
 					startVm: async () => vm.session,
@@ -1298,13 +1319,19 @@ describe("guestWake and guestSave", () => {
 						},
 					};
 				}
+				if (opts.args[1] === "detach") {
+					expect(existsSync(opts.cwd)).toBe(true);
+					detachCalls++;
+					let alreadyDetached = !helperAttached;
+					helperAttached = false;
+					return { code: 0, value: { detached: true, alreadyDetached } };
+				}
 				return { code: 0, value: { ok: true } };
 			},
 			askHelper: async (_helper, req) => {
 				if (req.op === "status") return { ok: true, op: "status", attached: false };
 				if (req.op === "detach") {
-					detachCalls++;
-					helperAttached = false;
+					throw new Error("unexpected direct helper detach for engine-attached disk");
 				}
 				return { ok: true };
 			},
@@ -1380,13 +1407,19 @@ describe("guestWake and guestSave", () => {
 							},
 						};
 					}
+					if (opts.args[1] === "detach") {
+						expect(existsSync(opts.cwd)).toBe(true);
+						detach2++;
+						let alreadyDetached = !attached2;
+						attached2 = false;
+						return { code: 0, value: { detached: true, alreadyDetached } };
+					}
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: async (_helper, req) => {
 					if (req.op === "status") return { ok: true, op: "status", attached: false };
 					if (req.op === "detach") {
-						detach2++;
-						attached2 = false;
+						throw new Error("unexpected direct helper detach for engine-attached disk");
 					}
 					return { ok: true };
 				},
@@ -1484,6 +1517,9 @@ describe("guestWake and guestSave", () => {
 							attachedDisk: { resumesFromMemory: false },
 						},
 					};
+				}
+				if (opts.args[1] === "detach") {
+					return { code: 0, value: { detached: true, alreadyDetached: false } };
 				}
 				return { code: 0, value: { ok: true } };
 			},
@@ -1744,6 +1780,8 @@ describe("guestWake and guestSave", () => {
 								attachedDisk: { resumesFromMemory: false },
 							},
 						}
+						: opts.args[1] === "detach"
+						? { code: 0, value: { detached: true, alreadyDetached: false } }
 						: { code: 0, value: { ok: true } },
 				askHelper: okHelper,
 				startVm: async () => vm.session,
@@ -1832,11 +1870,18 @@ describe("guestWake and guestSave", () => {
 							},
 						};
 					}
+					if (opts.args[1] === "detach") {
+						expect(existsSync(opts.cwd)).toBe(true);
+						detachCalls++;
+						return { code: 0, value: { detached: true, alreadyDetached: false } };
+					}
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: async (_helper, req) => {
 					if (req.op === "status") return { ok: true, op: "status", attached: false };
-					if (req.op === "detach") detachCalls++;
+					if (req.op === "detach") {
+						throw new Error("unexpected direct helper detach for engine-attached disk");
+					}
 					return { ok: true };
 				},
 				startVm: async (_helper, req) => (req.memory === false ? vm2.session : vm1.session),
@@ -1889,6 +1934,8 @@ describe("guestWake and guestSave", () => {
 								attachedDisk: { resumesFromMemory: false },
 							},
 						}
+						: opts.args[1] === "detach"
+						? { code: 0, value: { detached: true, alreadyDetached: false } }
 						: { code: 0, value: { ok: true } },
 				askHelper: okHelper,
 				startVm: async () => vm.session,
@@ -1946,6 +1993,8 @@ describe("guestWake and guestSave", () => {
 							attachedDisk: { resumesFromMemory: false },
 						},
 					}
+					: opts.args[1] === "detach"
+					? { code: 0, value: { detached: true, alreadyDetached: false } }
 					: { code: 0, value: { ok: true } },
 			askHelper: okHelper,
 			startVm: async () => vm.session,
@@ -2326,16 +2375,20 @@ exit 1
 							},
 						};
 					}
+					if (opts.args[1] === "detach") {
+						expect(opts.args).toEqual(["host", "detach", "--image", imagePath, "--json"]);
+						expect(existsSync(opts.cwd)).toBe(true);
+						detachCalls++;
+						let alreadyDetached = !helperAttached;
+						helperAttached = false;
+						return { code: 0, value: { detached: true, alreadyDetached } };
+					}
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: async (_helper, req) => {
 					if (req.op === "status") return { ok: true, op: "status", attached: false };
 					if (req.op === "detach") {
-						detachCalls++;
-						if (!helperAttached) {
-							throw new ConnectorError("pool-image-not-attached", "already detached");
-						}
-						helperAttached = false;
+						throw new Error("unexpected direct helper detach for engine-attached disk");
 					}
 					return { ok: true };
 				},
@@ -2461,17 +2514,21 @@ exit 1
 							},
 						};
 					}
+					if (opts.args[1] === "detach") {
+						expect(opts.args).toEqual(["host", "detach", "--image", imagePath, "--json"]);
+						expect(existsSync(opts.cwd)).toBe(true);
+						detachCalls++;
+						if (failDetach) throw new Error("helper unreachable");
+						let alreadyDetached = !helperAttached;
+						helperAttached = false;
+						return { code: 0, value: { detached: true, alreadyDetached } };
+					}
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: async (_helper, req) => {
 					if (req.op === "status") return { ok: true, op: "status", attached: false };
 					if (req.op === "detach") {
-						detachCalls++;
-						if (failDetach) throw new Error("helper unreachable");
-						if (!helperAttached) {
-							throw new ConnectorError("pool-image-not-attached", "already detached");
-						}
-						helperAttached = false;
+						throw new Error("unexpected direct helper detach for engine-attached disk");
 					}
 					return { ok: true };
 				},
@@ -2639,6 +2696,11 @@ exit 1
 									attachedDisk: { resumesFromMemory: false },
 								},
 							};
+						}
+						if (opts.args[1] === "detach") {
+							detachCalls++;
+							attachedBy = "none";
+							return { code: 0, value: { detached: true, alreadyDetached: false } };
 						}
 						return { code: 0, value: { ok: true } };
 					},
@@ -2911,6 +2973,9 @@ exit 1
 							},
 						};
 					}
+					if (opts.args[1] === "detach") {
+						return { code: 0, value: { detached: true, alreadyDetached: false } };
+					}
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: okHelper,
@@ -3014,6 +3079,9 @@ exit 1
 							},
 						};
 					}
+					if (opts.args[1] === "detach") {
+						return { code: 0, value: { detached: true, alreadyDetached: false } };
+					}
 					return { code: 0, value: { ok: true } };
 				},
 				askHelper: okHelper,
@@ -3026,5 +3094,406 @@ exit 1
 			}),
 		).rejects.toMatchObject({ code: "launch-reused" });
 		expect(dupStarts).toBe(1);
+	});
+
+	test("gen-0 direct attach-disk sends returned attachment token on stop, retry, and cleanup, omits it on legacy helpers, and refuses malformed tokens", async () => {
+		const TOKEN = "0123456789abcdef0123456789abcdef";
+		let slot = guestSlotId(DOC);
+
+		// 1. New helper returns 32-hex attachment: stop() and .detached-EIO retry send exact token; token never leaks.
+		{
+			let f = makeFixture();
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let detachedPath = join(f.paths.staging, `${slot}.detached`);
+			let detachRequests: Array<Record<string, unknown>> = [];
+			let attached = false;
+			let failFirstDetachedWrite = true;
+
+			let session = await guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f.paths,
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				writeFile: (path, content) => {
+					if (failFirstDetachedWrite && path === detachedPath) {
+						failFirstDetachedWrite = false;
+						throw new Error("EIO writing .detached");
+					}
+					writeOwn(path, content);
+				},
+				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 0 }) }),
+				runEngine: async opts => {
+					if (opts.args[1] === "fetch" && opts.args.includes(imagePath)) {
+						writeFileSync(imagePath, "gen0-disk");
+						return { code: 0, value: { ok: true } };
+					}
+					if (opts.args[1] === "save") {
+						return {
+							code: 0,
+							value: { saved: true, generation: 1, snapshotId: "snap-1", attestation: { v: 1 } },
+						};
+					}
+					if (opts.args[1] === "detach") {
+						throw new Error(
+							"gen-0 helper-attached disk must detach via askHelper, not host detach",
+						);
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: async (_helper, req) => {
+					if (req.op === "status") return { ok: true, op: "status", attached: false };
+					if (req.op === "attach-disk") {
+						attached = true;
+						return { ok: true, op: "attach-disk", memory: false, attachment: TOKEN };
+					}
+					if (req.op === "detach") {
+						detachRequests.push(req);
+						if (!attached) throw new ConnectorError("pool-image-not-attached", "already detached");
+						if (req.attachment !== TOKEN) {
+							throw new ConnectorError("pool-image-other-owner", "other-owner");
+						}
+						attached = false;
+						return { ok: true, op: "detach" };
+					}
+					return { ok: true };
+				},
+				startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			});
+			expect("kind" in session).toBe(false);
+			if ("kind" in session) throw new Error("unexpected legacy");
+			expect(JSON.stringify(session)).not.toContain(TOKEN);
+
+			// First stop detaches with TOKEN, then fails writing .detached.
+			await expect(session.stop()).rejects.toThrow("EIO writing .detached");
+			expect(detachRequests).toEqual([{ op: "detach", imageId: slot, attachment: TOKEN }]);
+			expect(attached).toBe(false);
+
+			// Retry sends exact TOKEN again, gets not-attached, writes .detached (without token), removes image.
+			await session.stop();
+			expect(detachRequests).toEqual([
+				{ op: "detach", imageId: slot, attachment: TOKEN },
+				{ op: "detach", imageId: slot, attachment: TOKEN },
+			]);
+			expect(readFileSync(detachedPath, "utf8")).not.toContain(TOKEN);
+			expect(existsSync(imagePath)).toBe(false);
+			expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(false);
+		}
+
+		// 2. Gen-0 other-owner refusal on detach propagates and preserves image + .owner (never writes .detached).
+		{
+			let f = makeFixture();
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let detachedPath = join(f.paths.staging, `${slot}.detached`);
+			let session = await guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f.paths,
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 0 }) }),
+				runEngine: async opts => {
+					if (opts.args[1] === "fetch" && opts.args.includes(imagePath)) {
+						writeFileSync(imagePath, "gen0-disk-other-owner");
+						return { code: 0, value: { ok: true } };
+					}
+					if (opts.args[1] === "save") {
+						return {
+							code: 0,
+							value: { saved: true, generation: 1, snapshotId: "snap-1", attestation: { v: 1 } },
+						};
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: async (_helper, req) => {
+					if (req.op === "status") return { ok: true, op: "status", attached: false };
+					if (req.op === "attach-disk") {
+						return { ok: true, op: "attach-disk", memory: false, attachment: TOKEN };
+					}
+					if (req.op === "detach") {
+						throw new ConnectorError(
+							"pool-image-helper-failed",
+							"The pool image helper refused detach (other-owner).",
+						);
+					}
+					return { ok: true };
+				},
+				startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			});
+			expect("kind" in session).toBe(false);
+			if ("kind" in session) throw new Error("unexpected legacy");
+			await expect(session.stop()).rejects.toThrow("other-owner");
+			expect(existsSync(detachedPath)).toBe(false);
+			expect(existsSync(imagePath)).toBe(true);
+			expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(true);
+		}
+
+		// 3. Legacy helper (attachment omitted) sends name-only detach with no attachment key.
+		{
+			let f = makeFixture();
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let detachRequests: Array<Record<string, unknown>> = [];
+			let session = await guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f.paths,
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 0 }) }),
+				runEngine: async opts => {
+					if (opts.args[1] === "fetch" && opts.args.includes(imagePath)) {
+						writeFileSync(imagePath, "gen0-legacy");
+						return { code: 0, value: { ok: true } };
+					}
+					if (opts.args[1] === "save") {
+						return {
+							code: 0,
+							value: { saved: true, generation: 1, snapshotId: "snap-1", attestation: { v: 1 } },
+						};
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: async (_helper, req) => {
+					if (req.op === "status") return { ok: true, op: "status", attached: false };
+					if (req.op === "attach-disk") return { ok: true, op: "attach-disk", memory: false };
+					if (req.op === "detach") {
+						detachRequests.push(req);
+						return { ok: true, op: "detach" };
+					}
+					return { ok: true };
+				},
+				startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			});
+			expect("kind" in session).toBe(false);
+			if ("kind" in session) throw new Error("unexpected legacy");
+			await session.stop();
+			expect(detachRequests).toEqual([{ op: "detach", imageId: slot }]);
+			expect("attachment" in detachRequests[0]!).toBe(false);
+		}
+
+		// 4. Malformed attachment token fails closed: marks .owner unconfirmed and sends zero detach calls.
+		for (
+			let bad of [
+				null,
+				"",
+				"0123456789ABCDEF0123456789abcdef",
+				"0123456789abcdef0123456789abcde",
+				"0123456789abcdef0123456789abcdef0",
+				1234,
+			]
+		) {
+			let f = makeFixture();
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let detachCalls = 0;
+			await expect(
+				guestWake({
+					url: "https://chopin.example",
+					machine: "m-token",
+					planner: "p-token",
+					document: DOC,
+					paths: f.paths,
+					keysFolder: f.keysFolder,
+					connectorBase: f.root,
+					tokenDirectory: f.tokenDirectory,
+					cpus: 4,
+					memoryMiB: 8192,
+					signal: new AbortController().signal,
+					facts: f.facts,
+					requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 0 }) }),
+					runEngine: async opts => {
+						if (opts.args[1] === "fetch" && opts.args.includes(imagePath)) {
+							writeFileSync(imagePath, "gen0-bad-token");
+							return { code: 0, value: { ok: true } };
+						}
+						if (opts.args[1] === "detach") {
+							detachCalls++;
+							return { code: 0, value: { detached: true, alreadyDetached: false } };
+						}
+						return { code: 0, value: { ok: true } };
+					},
+					askHelper: async (_helper, req) => {
+						if (req.op === "status") return { ok: true, op: "status", attached: false };
+						if (req.op === "attach-disk") {
+							return { ok: true, op: "attach-disk", memory: false, attachment: bad };
+						}
+						if (req.op === "detach") {
+							detachCalls++;
+							return { ok: true, op: "detach" };
+						}
+						return { ok: true };
+					},
+					startVm: async () => {
+						throw new Error("startVm must not run after malformed attachment");
+					},
+					askFence: async () => ({ open: true }),
+					openEgress: async () => {},
+				}),
+			).rejects.toMatchObject({ code: "snapshot-refused" });
+			expect(detachCalls).toBe(0);
+			let owner = JSON.parse(readFileSync(join(f.paths.staging, `${slot}.owner`), "utf8")) as {
+				state?: string;
+			};
+			expect(owner.state).toBe("unconfirmed");
+		}
+	});
+
+	test("engine-attached restore detaches via host detach with wakeDir intact during outer finally and refuses on host detach failure", async () => {
+		let slot = guestSlotId(DOC);
+
+		// 1. Failure after restore (outer finally): wakeDir still exists when host detach runs, then is removed.
+		{
+			let f = makeFixture();
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let detachedPath = join(f.paths.staging, `${slot}.detached`);
+			let seenDetachEnv: Record<string, unknown> | undefined;
+			let seenWakeDir: string | undefined;
+			let wakeDirExistedDuringDetach = false;
+			let directHelperDetaches = 0;
+
+			await expect(
+				guestWake({
+					url: "https://chopin.example",
+					machine: "m-token",
+					planner: "p-token",
+					document: DOC,
+					paths: f.paths,
+					keysFolder: f.keysFolder,
+					connectorBase: f.root,
+					tokenDirectory: f.tokenDirectory,
+					cpus: 4,
+					memoryMiB: 8192,
+					signal: new AbortController().signal,
+					facts: f.facts,
+					requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 2 }) }),
+					runEngine: async opts => {
+						if (opts.args[1] === "restore") {
+							writeFileSync(imagePath, "engine-restored");
+							return {
+								code: 0,
+								value: {
+									status: "restored",
+									chain: "planner-0",
+									generation: 2,
+									attachedDisk: { resumesFromMemory: false },
+								},
+							};
+						}
+						if (opts.args[1] === "detach") {
+							expect(opts.args).toEqual(["host", "detach", "--image", imagePath, "--json"]);
+							seenDetachEnv = opts.env;
+							seenWakeDir = opts.cwd;
+							wakeDirExistedDuringDetach = existsSync(opts.cwd);
+							return { code: 0, value: { detached: true, alreadyDetached: false } };
+						}
+						return { code: 0, value: { ok: true } };
+					},
+					askHelper: async (_helper, req) => {
+						if (req.op === "status") return { ok: true, op: "status", attached: false };
+						if (req.op === "detach") directHelperDetaches++;
+						return { ok: true };
+					},
+					startVm: async () => {
+						throw new VmRefused("boot-timeout", "guest did not boot");
+					},
+					askFence: async () => ({ open: true }),
+					openEgress: async () => {},
+				}),
+			).rejects.toThrow("guest did not boot");
+
+			expect(directHelperDetaches).toBe(0);
+			expect(wakeDirExistedDuringDetach).toBe(true);
+			expect(seenWakeDir && existsSync(seenWakeDir)).toBe(false);
+			expect(seenDetachEnv).toEqual({
+				imageDir: f.paths.images,
+				mountHelper: f.paths.helper,
+				helperImageDir: f.paths.images,
+				helperSlotDir: f.paths.slotsDirectory,
+			});
+			expect(existsSync(detachedPath)).toBe(true);
+			expect(existsSync(imagePath)).toBe(false);
+			expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(false);
+		}
+
+		// 2. host detach returning non-zero / other-owner fails stop() without writing .detached or deleting image.
+		{
+			let f = makeFixture();
+			let imagePath = join(f.paths.images, `${slot}.img`);
+			let detachedPath = join(f.paths.staging, `${slot}.detached`);
+			let session = await guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f.paths,
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 2 }) }),
+				runEngine: async opts => {
+					if (opts.args[1] === "restore") {
+						writeFileSync(imagePath, "engine-other-owner");
+						return {
+							code: 0,
+							value: {
+								status: "restored",
+								chain: "planner-0",
+								generation: 2,
+								attachedDisk: { resumesFromMemory: false },
+							},
+						};
+					}
+					if (opts.args[1] === "detach") {
+						return {
+							code: 1,
+							value: {
+								error: { code: "io", helperCode: "other-owner", message: "other-owner" },
+							},
+						};
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: okHelper,
+				startVm: async () => makeFakeVmSession({ restored: false, reseeds: true }).session,
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			});
+			expect("kind" in session).toBe(false);
+			if ("kind" in session) throw new Error("unexpected legacy");
+			await expect(session.stop()).rejects.toMatchObject({ code: "io" });
+			expect(existsSync(detachedPath)).toBe(false);
+			expect(existsSync(imagePath)).toBe(true);
+			expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(true);
+		}
 	});
 });
