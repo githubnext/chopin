@@ -243,6 +243,22 @@ describe("Copilot's answers about a person's GitHub token", () => {
 		}
 	});
 
+	it("ask again once Copilot refused a request sent with a token whose answer a process whose clock ran ahead kept, a minute after it was restored", async () => {
+		let setting = await world();
+		// The process that asked Copilot and kept its answer reads ten minutes ahead.
+		setting.step(10 * 60_000);
+		expect(await given(setting.start(), "U_mona")).toBe("github-copilot");
+		setting.step(-10 * 60_000);
+		let credentials = setting.start();
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(setting.state.asked).toBe(1);
+		setting.state.answer = "down";
+		setting.advance(60_000);
+		credentials.copilotRefused("ghu_U_mona", 401);
+		expect(await given(credentials, "U_mona")).toBe("nothing");
+		expect(setting.state.asked).toBe(2);
+	});
+
 	it("let the account's latest confirmed access stand for a token it was just given, while Copilot can't be asked", async () => {
 		let setting = await world();
 		let credentials = setting.start();
