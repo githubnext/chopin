@@ -5101,6 +5101,36 @@ describe("the pool", () => {
 		expect(said).not.toContain("memory");
 	});
 
+	it("hands a rollback's wake the guest base of the chain's base, as every other wake of it gets", async () => {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let guestBase = "ab".repeat(32);
+		let world = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+			snapshotGuestBase: guestBase,
+		});
+		let { second, send, storage, channel } = world;
+		let { digest } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		// A person asked to restore the saved point the head is: its wake is a rollback's.
+		await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: undefined,
+			state: { ...view.state!, rollback: { record: view.state!.head! } },
+		}));
+		let wake = await send("/api/connector/snapshot-store", {
+			bearer: second.token,
+			headers: CONNECTOR,
+			body: { planner: await second.credential() },
+		});
+		expect(wake.status).toBe(200);
+		let body = await wake.json();
+		expect(body.rollback).toBeDefined();
+		expect(verifySigned(body.record, trustedKeys([signing.publicKey]), "record", Date.now()).fields)
+			.toMatchObject({ document: channel.id, digest, guestBase });
+	});
+
 	it("boots the disk for a rollback, whose saved point starts from its files, and consumes nothing", async () => {
 		let store = fakeSnapshotStore();
 		let world = await pooled(undefined, {
