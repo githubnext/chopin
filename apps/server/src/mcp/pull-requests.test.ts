@@ -139,6 +139,28 @@ describe("the pull request tools on /mcp", () => {
 		expect(own.result.structuredContent).toMatchObject({ number: 1, draft: true, recorded: true });
 	});
 
+	test("read_pull_request exposes and returns the pull request body over /mcp", async () => {
+		let readTool = TOOLS.find(tool => tool.name === "read_pull_request")!;
+		let okBranch = (readTool.outputSchema as {
+			oneOf: Array<{ properties?: Record<string, unknown>; required?: string[] }>;
+		}).oneOf[0]!;
+		expect(okBranch.properties).toHaveProperty("body", { type: "string" });
+		expect(okBranch.required).toContain("body");
+		let github = world();
+		github.push(DOCUMENT, "chopin/fix", "c1");
+		await rpc(endpoint(launchCaller(github.tools())), "tools/call", {
+			name: "open_pull_request",
+			arguments: { head: "chopin/fix", base: "main", title: "Fix", body: "Section A" },
+		});
+		let read = await rpc(endpoint(launchCaller(github.tools())), "tools/call", {
+			name: "read_pull_request",
+			arguments: { pullNumber: 1 },
+		});
+		expect(read.result.isError).toBeUndefined();
+		expect(read.result.structuredContent.body).toContain("Section A");
+		expect(read.result.structuredContent.body).toContain("Requested by @mona");
+	});
+
 	test("a launch without the tools is told so and how to go on", async () => {
 		let answer = await rpc(endpoint(launchCaller()), "tools/call", {
 			name: "read_branch_rules",

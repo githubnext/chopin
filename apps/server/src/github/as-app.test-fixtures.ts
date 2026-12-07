@@ -118,7 +118,7 @@ export function world(options: { permissions?: Record<string, string>; installed
 	};
 
 	let view = (pull: Pull): PullRequestView => {
-		let { body: _body, reviewers: _reviewers, ...rest } = pull;
+		let { reviewers: _reviewers, ...rest } = pull;
 		return {
 			...rest,
 			head: {

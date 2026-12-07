@@ -12496,5 +12496,104 @@ test("a launch whose relay pushes for it is given a token that writes no code, a
 	let full = await asked();
 	expect(full.status).toBe(200);
 	expect((await full.json()).permissions).toMatchObject({ contents: "write" });
-	expect((await asked(["github-tools"])).status).toBe(400);
+	expect((await asked(["unknown-service"])).status).toBe(400);
+	expect((await asked(["relay-git", "relay-git"])).status).toBe(400);
+});
+
+test("protocol 9 refuses /api/connector/github-token only for launches that declared github-tools, and /api/connector/version advertises githubTools only when enabled", async () => {
+	let { app, minted } = fakeApp(new Set(["bob"]));
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let on = await setup(undefined, {
+		app,
+		githubTools: true,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	expect(CONNECTOR_PROTOCOLS.max).toBe(9);
+	expect(await (await on.request("/api/connector/version")).json()).toMatchObject({
+		protocol: CONNECTOR_PROTOCOLS,
+		gitRelay: true,
+		githubTools: true,
+	});
+	let off = await setup(undefined, { app });
+	expect(await (await off.request("/api/connector/version")).json()).not.toHaveProperty(
+		"githubTools",
+	);
+	let noApp = await setup(undefined, { githubTools: true });
+	expect(await (await noApp.request("/api/connector/version")).json()).not.toHaveProperty(
+		"githubTools",
+	);
+
+	let connection = await on.pairRunner(on.documentId, "bob");
+	let id = crypto.randomUUID();
+	builds.set(`${on.documentId} ${id}`, {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let ask = (
+		payload: Record<string, unknown>,
+		protocol: number = CONNECTOR_PROTOCOLS.max,
+	) =>
+		on.request(
+			"/api/connector/github-token",
+			payload,
+			undefined,
+			connection.machineToken,
+			{ ...CURRENT, [CONNECTOR_PROTOCOL_HEADER]: String(protocol) },
+		);
+	let runBase = {
+		repository: "org/repo",
+		purpose: "run",
+		run: id,
+		document: on.documentId,
+	};
+	let plannerBase = {
+		repository: "org/repo",
+		purpose: "planner",
+		document: on.documentId,
+	};
+	let mintedBefore = minted.length;
+
+	// Protocol 9 refuses both run and planner launches declaring github-tools without minting a token.
+	for (
+		let payload of [
+			{ ...runBase, uses: ["github-tools"] },
+			{ ...runBase, uses: ["relay-git", "github-tools"] },
+			{ ...plannerBase, uses: ["relay-git", "github-tools"] },
+		]
+	) {
+		let refused = await ask(payload, 9);
+		expect(refused.status).toBe(403);
+		expect(await refused.json()).toMatchObject({ error: "github-token-forbidden" });
+	}
+	expect(minted.length).toBe(mintedBefore);
+
+	// Protocol 9 still serves launches that did not declare github-tools (older clients and relay).
+	let narrowed = await ask({ ...runBase, uses: ["relay-git"] }, 9);
+	expect(narrowed.status).toBe(200);
+	expect((await narrowed.json()).permissions).toMatchObject({
+		contents: "read",
+		pull_requests: "write",
+	});
+	let full = await ask(runBase, 9);
+	expect(full.status).toBe(200);
+	expect((await full.json()).permissions).toMatchObject({ contents: "write" });
+
+	// Protocol 8 is not refused by the protocol-9 gate.
+	let older = await ask({ ...runBase, uses: ["relay-git", "github-tools"] }, 8);
+	expect(older.status).toBe(200);
+	expect((await older.json()).permissions).toMatchObject({
+		contents: "read",
+		pull_requests: "write",
+	});
+
+	// Duplicate or unknown uses entries still return 400.
+	expect((await ask({ ...runBase, uses: ["github-tools", "github-tools"] }, 9)).status).toBe(400);
+	expect((await ask({ ...runBase, uses: ["unknown-service"] }, 9)).status).toBe(400);
 });

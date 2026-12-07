@@ -20,6 +20,7 @@ export type PullRequestView = {
 	number: number;
 	url: string;
 	title: string;
+	body: string;
 	state: "open" | "closed";
 	draft: boolean;
 	merged: boolean;
@@ -167,6 +168,7 @@ export function pullRequestView(value: unknown): PullRequestView {
 		number: item.number as number,
 		url: item.html_url,
 		title: item.title,
+		body: typeof item.body === "string" ? item.body : "",
 		state: item.state,
 		draft: item.draft === true,
 		merged: item.merged === true || typeof item.merged_at === "string",

@@ -11,6 +11,7 @@ const PULL = {
 	number: 7,
 	html_url: "https://github.com/octo-org/score/pull/7",
 	title: "Fix",
+	body: "First line\n\nSecond line",
 	state: "open",
 	draft: true,
 	merged: false,
@@ -67,6 +68,7 @@ describe("GitHub's pull request endpoints, as Chopin's App calls them", () => {
 			number: 7,
 			url: "https://github.com/octo-org/score/pull/7",
 			title: "Fix",
+			body: "First line\n\nSecond line",
 			state: "open",
 			draft: true,
 			merged: false,
@@ -76,6 +78,15 @@ describe("GitHub's pull request endpoints, as Chopin's App calls them", () => {
 			base: { ref: "main", repositoryId: "R_score" },
 			author: "chopin-test[bot]",
 		});
+	});
+
+	test("a pull request with a null or omitted body reads as an empty string", async () => {
+		let { api } = github({
+			"GET /repos/octo-org/score/pulls/7": [200, { ...PULL, body: null }],
+			"GET /repos/octo-org/score/pulls/8": [200, (({ body: _b, ...rest }) => rest)(PULL)],
+		});
+		expect((await api.get("ghs_1", REPOSITORY, 7))?.body).toBe("");
+		expect((await api.get("ghs_1", REPOSITORY, 8))?.body).toBe("");
 	});
 
 	test("an edit sends only the title and body it was given", async () => {

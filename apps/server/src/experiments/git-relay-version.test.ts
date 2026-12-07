@@ -14,7 +14,7 @@ afterEach(async () => {
 	for (let stop of stops.splice(0)) await stop();
 });
 
-async function serveVersion(durable: boolean) {
+async function serveVersion(durable: boolean, extra: { githubTools?: true; app?: unknown } = {}) {
 	let storage = new MemoryStorage();
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let config = {
@@ -23,6 +23,7 @@ async function serveVersion(durable: boolean) {
 		clientId: "test",
 		clientSecret: "secret",
 		encryptionKey: new Uint8Array(32).fill(3),
+		...(extra.githubTools ? { githubTools: true as const } : {}),
 	};
 	let machines = new Machines(storage, now, {
 		key: durable ? config.encryptionKey : undefined,
@@ -49,6 +50,7 @@ async function serveVersion(durable: boolean) {
 		context: async () => ({ source: "", revision: 0 }),
 		canMutate: async () => true,
 		connectorVersion: "0.1.3",
+		...(extra.app ? { app: extra.app as never } : {}),
 	});
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -83,4 +85,14 @@ test("serverGitRelay agrees with the real GET /api/connector/version route with 
 		poolVmScaleSet: true,
 	});
 	expect(await serverGitRelay(legacyUrl, AbortSignal.timeout(5_000))).toBe(false);
+
+	let githubToolsUrl = await serveVersion(true, { githubTools: true, app: {} });
+	expect(await (await fetch(`${githubToolsUrl}/api/connector/version`)).json()).toEqual({
+		protocol: CONNECTOR_PROTOCOLS,
+		version: "0.1.3",
+		gitRelay: true,
+		githubTools: true,
+		poolMachineDeleted: true,
+		poolVmScaleSet: true,
+	});
 });

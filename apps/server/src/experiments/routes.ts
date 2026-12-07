@@ -700,8 +700,13 @@ const VOUCHED_MS = 30_000;
  * Protocol 8 runs every agent in an NVX microVM of its own, and says so on each request. An older
  * connector still pairs, but no connection of one is taken and it is handed no credential (see
  * `microvmsOnly`), so it stops.
+ * Protocol 9 withholds GitHub App tokens from launches that declare `github-tools` when this
+ * server advertises `githubTools`, and sets `CHOPIN_GITHUB_TOOLS=1` so they use `/mcp`'s pull
+ * request tools; `/api/connector/github-token` refuses protocol 9+ requests for `github-tools`
+ * launches.
  */
-export const CONNECTOR_PROTOCOLS: { min: number; max: number } = { min: 2, max: 8 };
+export const CONNECTOR_PROTOCOLS: { min: number; max: number } = { min: 2, max: 9 };
+const GITHUB_TOOLS_PROTOCOL = 9;
 
 /** A document's people read why a Planner backend keeps failing from this launch in a row on. */
 export const PLANNER_FAILURE_SHOWN_AT = 2;
@@ -5159,6 +5164,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// A launch whose connector's relay pushes for it asks for a token that writes no code
 			// (`/api/connector/github-token`'s `uses`), which a connector asks only where this says so.
 			...(auth.machines.durable ? { gitRelay: true } : {}),
+			// Launches that declare `github-tools` use `/mcp`'s pull request tools instead of a GitHub
+			// App token (`GITHUB_TOOLS=on`), which a connector withholds only where this says so.
+			...(auth.machines.durable && auth.config.githubTools && options.app && signer
+				? { githubTools: true }
+				: {}),
 			// The pool scaler says when a retired pool machine's VM is gone
 			// (`POST /api/pool/machines/:id/deleted`).
 			poolMachineDeleted: true,
@@ -6809,11 +6819,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				purpose: z.enum(["run", "planner", "check"]),
 				run: id.optional(),
 				document: id.optional(),
-				// The launch's relay pushes for it: its own token writes no code (`gitRelay`).
-				uses: z.array(z.literal("relay-git")).max(1).optional(),
+				// Services the launch declared: `relay-git` (its relay pushes for it, so its own token
+				// writes no code) and `github-tools` (uses `/mcp` pull request tools instead of a GitHub
+				// App token, refused at protocol 9 and later).
+				uses: z.array(z.enum(["relay-git", "github-tools"])).max(2).refine(
+					list => new Set(list).size === list.length,
+				).optional(),
 			}).strict(),
 			await body(request),
 		);
+		if (asked.uses?.includes("github-tools") && protocolOf(request) >= GITHUB_TOOLS_PROTOCOL) {
+			fail(
+				"github-token-forbidden",
+				"This launch declared github-tools, so Chopin gives it no GitHub App token. Use Chopin's "
+					+ "/mcp pull request tools instead.",
+			);
+		}
 		let purpose = asked.purpose;
 		// Contact is recorded first, so the token's checks are the last thing done before it goes out.
 		await auth.machines.seen(machine);

@@ -218,6 +218,7 @@ export type PullRequestSummary = {
 };
 
 export type PullRequestReport = PullRequestSummary & {
+	body: string;
 	mergeable: boolean | null;
 	mergeableState: string;
 	headSha: string;
@@ -850,6 +851,7 @@ export function githubAsApp(deps: GitHubAsAppDeps, actor: AppActor): GitHubTools
 					kind: "done",
 					value: {
 						...summary(pull),
+						body: pull.body,
 						mergeable: pull.mergeable,
 						mergeableState: pull.mergeableState,
 						headSha: sha,

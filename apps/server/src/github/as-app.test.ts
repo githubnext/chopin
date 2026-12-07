@@ -704,7 +704,14 @@ describe("read_pull_request and read_branch_rules read the launch's repository",
 	test("a pull request's state, checks, statuses and workflow runs, with reads only", async () => {
 		let github = world();
 		github.push(DOCUMENT, "chopin/fix", "c1");
-		done(await github.tools().openPullRequest({ head: "chopin/fix", base: "main", title: "Fix" }));
+		done(
+			await github.tools().openPullRequest({
+				head: "chopin/fix",
+				base: "main",
+				title: "Fix",
+				body: "Initial summary",
+			}),
+		);
 		let report = done(
 			await github.tools({ person: undefined, launch: { kind: "planner" } }).readPullRequest({
 				pullNumber: 1,
@@ -717,6 +724,8 @@ describe("read_pull_request and read_branch_rules read the launch's repository",
 			headSha: "c1",
 			mergeableState: "unknown",
 		});
+		expect(report.body).toContain("Initial summary");
+		expect(report.body).toContain("Requested by @mona");
 		expect(report.checkRuns).toEqual([{
 			name: "test",
 			status: "completed",
@@ -789,6 +798,63 @@ describe("read_pull_request and read_branch_rules read the launch's repository",
 		for (let write of github.writes) {
 			expect(github.minted.find(token => token.token === write.token)?.by).toBe("id");
 		}
+	});
+
+	test("a builder reads the body through read_pull_request and replaces one task section without gh, while another document is refused", async () => {
+		let github = world();
+		github.push(DOCUMENT, "chopin/build", "c1");
+		let opened = done(
+			await github.tools().openPullRequest({
+				head: "chopin/build",
+				base: "main",
+				title: "Build",
+				body: [
+					"<!-- task:t1 -->",
+					"Task 1 v1",
+					"<!-- /task:t1 -->",
+					"",
+					"<!-- task:t2 -->",
+					"Task 2 kept",
+					"<!-- /task:t2 -->",
+				].join("\n"),
+			}),
+		);
+		let before = done(await github.tools().readPullRequest({ pullNumber: opened.number }));
+		expect(before.body).toContain("Task 1 v1");
+		expect(before.body).toContain("Task 2 kept");
+		let updatedBody = before.body.replace(
+			/<!-- task:t1 -->[\s\S]*?<!-- \/task:t1 -->/,
+			"<!-- task:t1 -->\nTask 1 v2\n<!-- /task:t1 -->",
+		);
+		done(
+			await github.tools().updatePullRequest({
+				pullNumber: opened.number,
+				body: updatedBody,
+			}),
+		);
+		let after = done(await github.tools().readPullRequest({ pullNumber: opened.number }));
+		expect(after.body).toContain("Task 1 v2");
+		expect(after.body).toContain("Task 2 kept");
+		expect(after.body).not.toContain("Task 1 v1");
+		expect(after.body.match(/Requested by @mona/g)).toHaveLength(1);
+		// Another document's launch in the same repository cannot edit the PR or open from the branch.
+		expect(
+			code(
+				await github.tools({ documentId: OTHER }).updatePullRequest({
+					pullNumber: opened.number,
+					body: "hijacked",
+				}),
+			),
+		).toBe("not-this-documents");
+		expect(
+			code(
+				await github.tools({ documentId: OTHER }).openPullRequest({
+					head: "chopin/build",
+					base: "main",
+					title: "Other",
+				}),
+			),
+		).toBe("branch-not-owned");
 	});
 
 	test("a branch's rules", async () => {
