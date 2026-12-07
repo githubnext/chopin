@@ -4,7 +4,7 @@
 # machine down cleanly and convert its disk with convert-guest.sh. See docs/sessions/guest-image-windows.md.
 #
 #   .\prepare-guest.ps1 -VirtioWinGuestTools C:\setup\virtio-win-guest-tools.exe -VirtioWinSha256 SHA256 `
-#     -VirtioWinIso C:\setup\virtio-win.iso -VirtioWinIsoSha256 ISO_SHA256
+#     -VirtioWinIso C:\setup\virtio-win-VERSION.iso -VirtioWinIsoSha256 ISO_SHA256
 #
 # identity.ps1 and vsock-lock.ps1 must be in the same folder as this script.
 #
@@ -36,7 +36,8 @@
 #   - Registers a first-boot task for the two boots convert-guest.sh gives the disk. At the first, it removes the
 #     cloud provider's VM agent and the files the cloud left from provisioning (a cloud's own agent may be what runs
 #     this script), makes viostor a boot driver, and clears the serial ports Windows has seen; at the second, it
-#     starts the guest agent on Cloud Hypervisor's COM1. Then it deletes itself.
+#     starts the guest agent on Cloud Hypervisor's COM1, shuts the VirtIO socket device (vsock-lock.ps1 -Set), and
+#     checks that a launch account can create nothing directly in C:\ProgramData. Then it deletes itself.
 #
 # -GuestUser names the administrator account Planners sign in as over SSH. The first-boot task renames the built-in
 # administrator account (RID 500) to it and gives it a random password that nobody keeps: only SSH keys sign in.
@@ -222,8 +223,9 @@ foreach ($Name in 'SysMain', 'WSearch') {
 # account becomes $GuestUser with a password nobody keeps, viostor becomes a boot driver once Windows binds it to the
 # extra virtio disk, and every serial port Windows has seen is removed with its COM name, so Cloud Hypervisor's port
 # becomes COM1. Then Windows shuts down. The second boot (the Cloud Hypervisor boot): once COM1 is there, the guest
-# agent restarts and opens it, the virtio system disk's write cache is marked power-protected, and the task deletes
-# itself. The restart is needed because an agent that started
+# agent restarts and opens it, the virtio system disk's write cache is marked power-protected, the VirtIO socket
+# device is shut (vsock-lock.ps1 -Set), a throwaway launch account shows it can create nothing directly in
+# C:\ProgramData, and the task deletes itself. The restart is needed because an agent that started
 # before its COM port existed waits for a virtio-serial port to arrive, never for a COM port.
 $FirstBoot = Join-Path $State 'first-boot.ps1'
 @'
