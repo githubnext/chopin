@@ -1884,11 +1884,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		windows: CLOSED_BREAKER,
 	};
 	/**
-	 * Each OS's breaker's wall clock less its monotonic clock as of its last change: what turns its
-	 * times into the wall clock's, for people to read.
+	 * When each OS's breaker last opened, as the wall clock read then: what people are shown, kept as it
+	 * was however the wall clock steps after.
 	 */
-	let breakerOffsets: Record<RunnerOs, number> = { linux: 0, windows: 0 };
-	let breakerWall = (os: RunnerOs) => (at: number) => at + breakerOffsets[os];
+	let breakerOpened: Record<RunnerOs, number> = { linux: 0, windows: 0 };
+	/**
+	 * When an OS's open breaker opened and tries again, as the wall clock reads them: its try's time is
+	 * the wait it has left on the monotonic clock, from the wall clock's now.
+	 */
+	function breakerTimes(os: RunnerOs) {
+		let state = startBreakers[os];
+		if (state.phase === "closed") return undefined;
+		return {
+			openedAt: breakerOpened[os],
+			retryAt: auth.clock().getTime() + state.retryAt - monotonic(),
+		};
+	}
 	/**
 	 * The start breakers as the pool's demand and the Runners page tell them: each OS's
 	 * (`startBreakers`), and one for the pool (`startBreaker`, as before them): closed while every
@@ -1899,10 +1910,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			.toSorted((a, b) => retryOf(startBreakers[a]) - retryOf(startBreakers[b]));
 		return {
 			startBreaker: held.length
-				? { ...breakerView(startBreakers[held[0]!], breakerWall(held[0]!)), os: held[0]! }
+				? { ...breakerView(startBreakers[held[0]!], breakerTimes(held[0]!)), os: held[0]! }
 				: breakerView(CLOSED_BREAKER),
 			startBreakers: Object.fromEntries(
-				RUNNER_OSES.map(os => [os, breakerView(startBreakers[os], breakerWall(os))]),
+				RUNNER_OSES.map(os => [os, breakerView(startBreakers[os], breakerTimes(os))]),
 			) as Record<RunnerOs, ReturnType<typeof breakerView>>,
 		};
 	}
@@ -1914,9 +1925,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function breakerStep(event: StartBreakerEvent, os?: RunnerOs) {
 		let changed = false;
 		for (let each of os ? [os] : RUNNER_OSES) {
-			let now = monotonic();
-			let { state, change } = stepBreaker(startBreakers[each], event, now);
-			if (state !== startBreakers[each]) breakerOffsets[each] = auth.clock().getTime() - now;
+			let { state, change } = stepBreaker(startBreakers[each], event, monotonic());
+			if (change === "opened") breakerOpened[each] = auth.clock().getTime();
 			startBreakers[each] = state;
 			if (!change) continue;
 			changed = true;
@@ -1961,7 +1971,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (open && !closing(open)) return undefined;
 		return runnerWaits().some(value => value.item.documentId === documentId)
 			? undefined
-			: { os, openedAt: breaker.openedAt };
+			: { os, openedAt: breakerOpened[os] };
 	}
 	/** A Planner attached on the pool: Planners start there, and the breaker closes. */
 	function plannerStartedOnPool(os: RunnerOs) {
@@ -3297,7 +3307,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				failure: {
 					attempts: POOL_START_BREAKER_MISSES,
 					reason: START_REASONS["pool-start-paused"](held.os),
-					at: new Date(breakerWall(held.os)(held.openedAt)).toISOString(),
+					at: new Date(held.openedAt).toISOString(),
 					code: "pool-start-paused",
 				},
 			};
