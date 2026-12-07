@@ -15,7 +15,9 @@ export class MemoryCopilotAnswerStore implements CopilotAnswerStore {
 	async put(lease: Lease, answer: CopilotAnswerRecord, lasts?: number) {
 		this.deps.assertLease(lease);
 		let kept = copy(answer);
-		if (lasts !== undefined) kept.expiresAt = new Date(Date.now() + lasts);
+		if (lasts !== undefined) {
+			kept.expiresAt = new Date(Math.min(Date.now() + lasts, answer.expiresAt.getTime()));
+		}
 		this.#answers.set(answer.key, kept);
 	}
 	async get(key: string) {

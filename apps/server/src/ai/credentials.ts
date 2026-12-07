@@ -2401,7 +2401,11 @@ export class AiCredentials {
 		let failed = false;
 		try {
 			let found = this.#heard(entry.account) ? undefined : await this.#kept(key);
-			let stored = found?.stored;
+			// One still relied on expires as long after its question was put as storage says it has
+			// left: counted from before the read, so neither a slow clock nor a slow answer stretches it.
+			let stored = found?.left === undefined
+				? found?.stored
+				: { ...found.stored, expiresAt: new Date(entry.from + found.left) };
 			let kept = stored && restoredToken(stored, githubToken);
 			if (kept && !this.#standing.has(key) && !this.#refused.has(key)) {
 				this.#standing.set(key, {
@@ -2416,7 +2420,7 @@ export class AiCredentials {
 					entry.since = this.#completed;
 					entry.asked = ++this.#asks;
 				}
-				let restored = attempt === 0 && !fresh && found?.lasting ? stored : undefined;
+				let restored = attempt === 0 && !fresh && found?.left !== undefined ? stored : undefined;
 				let token: CopilotToken | undefined;
 				if (restored) {
 					token = restoredToken(restored, githubToken);
@@ -2452,7 +2456,7 @@ export class AiCredentials {
 						});
 						this.#refused.delete(key);
 					}
-					if (!restored) this.#keep(key, token, entry.until);
+					if (!restored) this.#keep(key, token, entry);
 					// A question that failed meanwhile, asked after this one, gives way to this answer,
 					// though a time Copilot named to ask again still binds: it serves this access till then.
 					let current = this.#copilotTokens.get(key);
@@ -2554,40 +2558,39 @@ export class AiCredentials {
 	}
 
 	/**
-	 * The answer storage kept for `key`, lapsed or not, and whether it is still relied on: judged in
-	 * the read, on storage's own clock where it has one, so no process's wall clock, set back, revives
-	 * an answer that has lapsed. One still relied on expires, on this process's clock, as long after
-	 * now as storage said it has left, so a slow clock doesn't keep it past its time either. None when
-	 * storage can't be read.
+	 * The answer storage kept for `key`, lapsed or not, and, while it is still relied on, how long it
+	 * has `left`: judged in the read, on storage's own clock where it has one, so no process's wall
+	 * clock, set back, revives an answer that has lapsed. None when storage can't be read.
 	 */
-	async #kept(key: string): Promise<{ stored: CopilotAnswerRecord; lasting: boolean } | undefined> {
+	async #kept(key: string): Promise<{ stored: CopilotAnswerRecord; left?: number } | undefined> {
 		let id = storedKey(key);
 		try {
 			let lasting = await this.#storage.copilotAnswers.lasting(
 				id,
 				this.#storage.now ? undefined : this.#clock(),
 			);
-			if (lasting) {
-				let expiresAt = new Date(this.#clock().getTime() + lasting.left);
-				return { stored: { ...lasting.answer, expiresAt }, lasting: true };
-			}
+			if (lasting) return { stored: lasting.answer, left: lasting.left };
 			let stored = await this.#storage.copilotAnswers.get(id);
-			return stored && { stored, lasting: false };
+			return stored && { stored };
 		} catch {
 			return undefined;
 		}
 	}
 
 	/**
-	 * Keeps Copilot's answer about a token in storage, relied on until `until`, so a process that
-	 * starts later need not ask Copilot again meanwhile. Only what Copilot answered about a GitHub token
-	 * itself is kept, never the token. A process without the writer lease keeps nothing, and a write
-	 * that fails is said in the log.
+	 * Keeps Copilot's answer about a token in storage, relied on as long as `entry` holds it, so a
+	 * process that starts later need not ask Copilot again meanwhile. Only what Copilot answered about
+	 * a GitHub token itself is kept, never the token. A process without the writer lease keeps
+	 * nothing, and a write that fails is said in the log. Where storage keeps its own time, it is told
+	 * how long the answer has left as the write goes out, counted from the question by both of this
+	 * process's clocks, and dates the expiry itself: a write that waited doesn't start its time anew.
 	 */
-	#keep(key: string, token: CopilotToken | undefined, until: number): void {
+	#keep(key: string, token: CopilotToken | undefined, entry: HeldAnswer): void {
 		if (token && !token.raw) return;
 		let lease = this.#heldLease();
 		if (!lease) return;
+		let { counted, until } = entry;
+		let lasts = until - entry.from;
 		let answer: CopilotAnswerRecord = {
 			key: storedKey(key),
 			access: token ? "access" : "none",
@@ -2595,13 +2598,14 @@ export class AiCredentials {
 			answeredAt: this.#clock(),
 			expiresAt: new Date(until),
 		};
-		// Where storage keeps its own time, it is told how long the answer lasts, and dates it itself.
-		let lasts = this.#storage.now
-			? Math.max(0, until - answer.answeredAt.getTime())
-			: undefined;
 		this.#write(
 			key,
-			() => this.#storage.copilotAnswers.put(lease, answer, lasts),
+			() =>
+				this.#storage.copilotAnswers.put(
+					lease,
+					answer,
+					this.#storage.now ? Math.max(0, counted.left(lasts)) : undefined,
+				),
 			"keep Copilot's answer about a token",
 		);
 	}
