@@ -86,7 +86,7 @@ function fieldNeeds(issue: z.core.$ZodIssue): string {
 export function unreadBody(error: unknown, schema?: z.ZodType) {
 	if (error instanceof SyntaxError) return "The request body isn't JSON.";
 	if (!(error instanceof z.ZodError)) return undefined;
-	let said = error.issues.flatMap(issue => found(issue, schema)).slice(0, 3).map(
+	let said = ofRightType(error.issues).flatMap(issue => found(issue, schema)).slice(0, 3).map(
 		({ issue, named, forms, takes }) => {
 			if (issue.code === "unrecognized_keys") {
 				// What it takes is said of the body, or of a field it names: of a field it can't name, it would
@@ -105,6 +105,20 @@ export function unreadBody(error: unknown, schema?: z.ZodType) {
 		},
 	);
 	return `The request doesn't fit this route: ${[...new Set(said)].join("; ")}.`;
+}
+
+/**
+ * `issues` without a size measured at a field that has the wrong type: zod checks a string given
+ * for a list against the list's bounds too, as characters, which says nothing of the field.
+ */
+function ofRightType(issues: readonly z.core.$ZodIssue[]) {
+	let wrong = new Set(
+		issues.filter(issue => issue.code === "invalid_type").map(issue => JSON.stringify(issue.path)),
+	);
+	return issues.filter(issue =>
+		(issue.code !== "too_big" && issue.code !== "too_small")
+		|| !wrong.has(JSON.stringify(issue.path))
+	);
 }
 
 /**
@@ -135,7 +149,7 @@ function found(
 			);
 			if (named.length === 1) {
 				let [index] = named as [number];
-				return issue.errors[index]!.flatMap(inner => found(inner, options[index]))
+				return ofRightType(issue.errors[index]!).flatMap(inner => found(inner, options[index]))
 					.map(said => ({
 						...said,
 						issue: { ...said.issue, path: [...issue.path, ...said.issue.path] },

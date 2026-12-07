@@ -58,6 +58,20 @@ describe("what a field that doesn't fit needs", () => {
 		["a word not one it takes, quoted", os, { os: "mac" }, '`os` takes one of "linux", "windows"'],
 		["a string missing", name, {}, "`name` needs a string"],
 		["a list that isn't one", documents, { documents: "d" }, "`documents` needs an array"],
+		// zod also measures a string given for a list against the list's bounds, a size the field
+		// never had: only that it needs a list is said.
+		[
+			"a list given a string longer than the list may be",
+			one,
+			{ documents: "relay-git" },
+			"`documents` needs an array",
+		],
+		[
+			"a list given a string shorter than the list must be",
+			z.object({ documents: z.array(z.string()).min(3) }).strict(),
+			{ documents: "ab" },
+			"`documents` needs an array",
+		],
 		[
 			"an object that isn't one",
 			z.object({ about: z.object({}) }),
