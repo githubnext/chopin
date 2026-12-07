@@ -10,7 +10,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { writeOwn } from "./ai-agent";
+import { readOwn, writeOwn } from "./ai-agent";
 import { background } from "./background";
 import type { GuestLauncher } from "./guest-channel";
 import { mirrorCredentials, readCredentials } from "./guest-credentials";
@@ -51,6 +51,7 @@ const CLOCK_SKEW_LOG_NS = 1_000_000_000n;
 const SCANNED_BYTES = 8;
 const MEMORY_KEY_ID = /^[0-9a-f]{16}$/;
 const SNAPSHOT_ID = /^[A-Za-z0-9_-]{1,256}$/;
+const LAUNCH_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const MEMORY_FILESYSTEMS = new Set([0x01021994, 0x858458f6]);
 const MEMORY_REFUSAL_SET = new Set<string>(MEMORY_REFUSALS);
 const STORE_ERRORS = new Set([
@@ -290,7 +291,103 @@ export type GuestWakeOptions = {
 	now?: () => number;
 	sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 	newLaunchId?: () => string;
+	writeFile?: typeof writeOwn;
 };
+
+const activeSlotOwners = new Map<string, string>();
+
+function fileIdentity(path: string): string | undefined {
+	let found = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+	if (!found) return undefined;
+	if (!found.isFile()) return "non-file";
+	return `${found.dev}:${found.ino}:${found.size}:${found.mtimeNs}:${found.ctimeNs}`;
+}
+
+function isNotAttached(error: unknown) {
+	return (error instanceof ConnectorError
+		&& (error.code === "pool-image-not-attached" || error.code === "not-attached"))
+		|| (error instanceof VmRefused && error.code === "not-attached");
+}
+
+function acquireSlotOwner(stagingRoot: string, slot: string, writeFile: typeof writeOwn) {
+	let key = join(resolve(stagingRoot), slot);
+	let ownerPath = join(stagingRoot, `${slot}.owner`);
+	if (activeSlotOwners.has(key)) {
+		throw new GuestWakeError(
+			"slot-busy",
+			`Guest slot ${slot} is already owned by an active wake or running session.`,
+		);
+	}
+	let ownerId = randomBytes(12).toString("hex");
+	let payload = JSON.stringify({ ownerId, state: "active" });
+	if (writeFile === writeOwn) {
+		try {
+			writeFileSync(ownerPath, payload, { mode: 0o600, flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+				throw new GuestWakeError(
+					"slot-attachment-unknown",
+					`Guest slot ${slot} has an unconfirmed prior owner record; refusing to attach or detach without explicit recovery.`,
+				);
+			}
+			throw error;
+		}
+	} else {
+		if (lstatSync(ownerPath, { throwIfNoEntry: false })) {
+			throw new GuestWakeError(
+				"slot-attachment-unknown",
+				`Guest slot ${slot} has an unconfirmed prior owner record; refusing to attach or detach without explicit recovery.`,
+			);
+		}
+		writeFile(ownerPath, payload);
+	}
+	activeSlotOwners.set(key, ownerId);
+	let released = false;
+	let isOwned = () => {
+		if (released || activeSlotOwners.get(key) !== ownerId) return false;
+		let raw = readOwn(ownerPath);
+		if (raw === undefined) return false;
+		try {
+			let parsed = snapshotObject(JSON.parse(raw));
+			return parsed?.ownerId === ownerId;
+		} catch {
+			return false;
+		}
+	};
+	return {
+		ownerId,
+		ownerPath,
+		isOwned,
+		assertOwned() {
+			if (!isOwned()) {
+				throw new GuestWakeError(
+					"slot-replaced",
+					`Guest slot ${slot} is no longer owned by this wake; refusing to detach or replace its disk.`,
+				);
+			}
+		},
+		dropMemoryHold() {
+			released = true;
+			if (activeSlotOwners.get(key) === ownerId) activeSlotOwners.delete(key);
+		},
+		markUnconfirmed() {
+			if (isOwned()) {
+				try {
+					writeFile(ownerPath, JSON.stringify({ ownerId, state: "unconfirmed" }));
+				} catch {}
+			}
+			released = true;
+			if (activeSlotOwners.get(key) === ownerId) activeSlotOwners.delete(key);
+		},
+		release() {
+			if (released) return;
+			let stillMine = isOwned();
+			released = true;
+			if (activeSlotOwners.get(key) === ownerId) activeSlotOwners.delete(key);
+			if (stillMine) rmSync(ownerPath, { force: true });
+		},
+	};
+}
 
 export function guestSlotId(document: string) {
 	return `planner-${createHash("sha256").update(document).digest("hex").slice(0, 48)}`;
@@ -365,16 +462,12 @@ function isSaveTooLarge(reportValue: unknown) {
 	return err.code === "save-too-large" || err.helperCode === "save-too-large";
 }
 
-function engineEnv(paths: HostSnapshotPaths, cwd: string, grant: SnapshotGrant) {
-	let credentialFile = join(cwd, "store.json");
-	let baseCredentialFile = join(cwd, "base-store.json");
-	writeOwn(credentialFile, JSON.stringify(grant.credential));
-	writeOwn(baseCredentialFile, JSON.stringify(grant.base.credential));
+function engineEnvPaths(paths: HostSnapshotPaths, cwd: string, grant: SnapshotGrant) {
 	return {
 		storeUrl: grant.url,
-		credentialFile,
+		credentialFile: join(cwd, "store.json"),
 		baseStoreUrl: grant.base.url,
-		baseCredentialFile,
+		baseCredentialFile: join(cwd, "base-store.json"),
 		imageDir: paths.images,
 		baseCacheDir: paths.baseCache,
 		mountHelper: paths.helper,
@@ -382,6 +475,15 @@ function engineEnv(paths: HostSnapshotPaths, cwd: string, grant: SnapshotGrant) 
 		helperSlotDir: paths.slotsDirectory,
 		chain: grant.chain,
 	};
+}
+
+function writeGrantCredentials(
+	env: ReturnType<typeof engineEnvPaths>,
+	grant: SnapshotGrant,
+	writeFile: typeof writeOwn,
+) {
+	writeFile(env.credentialFile, JSON.stringify(grant.credential));
+	writeFile(env.baseCredentialFile, JSON.stringify(grant.base.credential));
 }
 
 async function stopVmWithRetry(
@@ -445,6 +547,7 @@ export type GuestSaveContext = {
 	storageKeyArgs?: (baseOnly: boolean) => Promise<{ args: string[]; cleanup(): void }>;
 	facts: MemoryKeyFacts;
 	sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+	writeFile?: typeof writeOwn;
 	log?: GuestWakeLog;
 	onSaveTooLarge?: (info: { reason: "save-too-large"; detail: string }) => void;
 };
@@ -473,24 +576,37 @@ export async function guestSave(
 		: 9 * 60_000;
 	let deadline = AbortSignal.timeout(deadlineMs);
 	let signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
-	let env = engineEnv(context.paths, context.cwd, grant);
+	let writeFile = context.writeFile ?? writeOwn;
+	let env = engineEnvPaths(context.paths, context.cwd, grant);
 	let secretsFile = join(context.cwd, "scan.json");
 	let worktree = join(context.paths.slotsDirectory, `${context.slot}.root`);
 	let storageKeys: { args: string[]; cleanup(): void } | undefined;
 	try {
-		storageKeys = context.storageKeyArgs ? await context.storageKeyArgs(false) : undefined;
-		writeOwn(
-			secretsFile,
-			JSON.stringify({
-				values: [
-					...new Set([
-						...secretValues,
-						grant.credential.sas,
-						grant.base.credential.sas,
-					].filter(Boolean)),
-				],
-			}),
-		);
+		try {
+			writeGrantCredentials(env, grant, writeFile);
+			storageKeys = context.storageKeyArgs ? await context.storageKeyArgs(false) : undefined;
+			writeFile(
+				secretsFile,
+				JSON.stringify({
+					values: [
+						...new Set([
+							...secretValues,
+							grant.credential.sas,
+							grant.base.credential.sas,
+						].filter(Boolean)),
+					],
+				}),
+			);
+		} catch (error) {
+			if (isSleep) {
+				await stopVmWithRetry(context.session, context.sleep).catch(() => {});
+			}
+			return {
+				saved: false,
+				reason: "save-failed",
+				...(error instanceof Error ? { message: error.message } : {}),
+			};
+		}
 		let invoke = (memoryArgs: string[]) =>
 			context.runEngine({
 				engine: context.paths.engine,
@@ -645,6 +761,7 @@ export async function guestWake(
 	let now = options.now ?? (() => performance.now());
 	let sleep = options.sleep ?? delay;
 	let newLaunchId = options.newLaunchId ?? defaultLaunchId;
+	let writeFile = options.writeFile ?? writeOwn;
 	let restoreDeadlineMs = options.restoreDeadlineMs ?? RESTORE_DEADLINE_MS;
 	let fenceTimeoutMs = options.fenceTimeoutMs ?? FENCE_TIMEOUT_MS;
 	let sleepSaveMs = options.sleepSaveMs ?? SLEEP_SAVE_MS;
@@ -657,686 +774,820 @@ export async function guestWake(
 	let metrics: GuestWakeMetrics = { saveTooLargeCount: 0 };
 
 	prepareStaging(cwd);
+	let slotOwner = acquireSlotOwner(options.paths.staging, slot, writeFile);
+	let handedToCaller = false;
+	let diskAttachAttempted = false;
+	let diskImageIdentity: string | undefined;
+	let usedLaunchIds = new Set<string>();
 
-	let staleRestarts = 0;
-	let memoryAttempted = false;
-	let forceDiskAttach = false;
-	for (;;) {
-		options.signal.throwIfAborted();
-		let firstResult: SnapshotGrantResult = await requestGrant(
-			options.url,
-			options.machine,
-			options.planner,
-			options.document,
-			options.signal,
-			!memoryAttempted && options.runner ? { runner: options.runner } : undefined,
-		);
-		if (firstResult.kind === "legacy") return { kind: "legacy" };
-		if (firstResult.kind === "pending") {
+	let nextVmLaunchId = () => {
+		let id = newLaunchId();
+		if (!LAUNCH_ID.test(id)) {
+			throw new GuestWakeError("malformed", "A guest VM launch id must be a plain name.");
+		}
+		if (usedLaunchIds.has(id)) {
 			throw new GuestWakeError(
-				firstResult.reason,
-				`Snapshot wake pending (${firstResult.reason}).`,
+				"launch-reused",
+				`Launch id ${id} was already used by an earlier start in this wake.`,
 			);
 		}
-		let grant = firstResult.grant;
-		let writeKey = grant.memory?.writeKey;
+		usedLaunchIds.add(id);
+		return id;
+	};
 
-		let env = engineEnv(options.paths, cwd, grant);
-		let baseRecordFile = join(cwd, "base-record.json");
-		let recordFile = join(cwd, "record.json");
-		let baseImage = join(options.paths.images, `${grant.base.id}.img`);
-		let sameBase = [
-			"--expect-base",
-			grant.base.contentId,
-			"--expect-raw-sha256",
-			grant.base.rawSha256,
-			"--expect-compact-sha256",
-			grant.base.compactSha256,
-		];
-
-		let runWithStorageKeys = async (
-			args: string[],
-			baseOnly: boolean,
-			useSignal = options.signal,
-		) => {
-			let keys = options.storageKeyArgs ? await options.storageKeyArgs(baseOnly) : undefined;
-			try {
-				return await runEngine({
-					engine: options.paths.engine,
-					cwd,
-					args: [...args, ...(keys?.args ?? []), "--json"],
-					signal: useSignal,
-					env,
-				});
-			} finally {
-				keys?.cleanup();
-			}
-		};
-
+	let detachOwnedDisk = async (signal: AbortSignal): Promise<{ forceSafe: boolean }> => {
+		slotOwner.assertOwned();
+		let beforeDetachId = fileIdentity(image);
+		if (beforeDetachId !== diskImageIdentity) {
+			slotOwner.dropMemoryHold();
+			throw new GuestWakeError(
+				"slot-replaced",
+				`Guest image for slot ${slot} changed while owned by another wake; refusing to detach or remove it.`,
+			);
+		}
 		try {
-			let fetched = await runWithStorageKeys([
-				"host",
-				"fetch",
+			await askHelper(options.paths.helper, { op: "detach", imageId: slot }, signal);
+		} catch (error) {
+			if (!isNotAttached(error)) throw error;
+		}
+		diskAttachAttempted = false;
+		slotOwner.assertOwned();
+		let afterDetachId = fileIdentity(image);
+		if (afterDetachId === undefined) {
+			diskImageIdentity = undefined;
+			return { forceSafe: true };
+		}
+		if (diskImageIdentity !== undefined && afterDetachId === diskImageIdentity) {
+			rmSync(image, { force: true });
+			diskImageIdentity = undefined;
+			return { forceSafe: !lstatSync(image, { throwIfNoEntry: false }) };
+		}
+		slotOwner.dropMemoryHold();
+		throw new GuestWakeError(
+			"slot-replaced",
+			`Guest image for slot ${slot} was replaced during detach; refusing to overwrite it.`,
+		);
+	};
+
+	try {
+		let staleRestarts = 0;
+		let memoryAttempted = false;
+		let forceDiskAttach = false;
+		for (;;) {
+			options.signal.throwIfAborted();
+			slotOwner.assertOwned();
+			let firstResult: SnapshotGrantResult = await requestGrant(
+				options.url,
+				options.machine,
+				options.planner,
+				options.document,
+				options.signal,
+				!memoryAttempted && options.runner ? { runner: options.runner } : undefined,
+			);
+			if (firstResult.kind === "legacy") return { kind: "legacy" };
+			if (firstResult.kind === "pending") {
+				throw new GuestWakeError(
+					firstResult.reason,
+					`Snapshot wake pending (${firstResult.reason}).`,
+				);
+			}
+			let grant = firstResult.grant;
+			let writeKey = grant.memory?.writeKey;
+
+			let env = engineEnvPaths(options.paths, cwd, grant);
+			let baseRecordFile = join(cwd, "base-record.json");
+			let recordFile = join(cwd, "record.json");
+			let baseImage = join(options.paths.images, `${grant.base.id}.img`);
+			let sameBase = [
+				"--expect-base",
 				grant.base.contentId,
 				"--expect-raw-sha256",
 				grant.base.rawSha256,
 				"--expect-compact-sha256",
 				grant.base.compactSha256,
-				"--output",
-				baseImage,
-			], true);
-			if (fetched.code !== 0 || !snapshotObject(fetched.value)) {
-				throw new GuestWakeError(
-					plainCode(commandError(fetched.value)?.code),
-					"Couldn't fetch the Planner's base image.",
-				);
-			}
+			];
 
-			if (options.refreshAfterFetch) {
-				// Refresh omits `runner` so Chopin never re-consumes the memory image or rotates writeKey.
-				let refreshed = await requestGrant(
-					options.url,
-					options.machine,
-					options.planner,
-					options.document,
-					options.signal,
-				);
-				if (refreshed.kind !== "image") {
-					throw new GuestWakeError(
-						"snapshot-refused",
-						"Chopin stopped authorizing the image while its base was fetched.",
-					);
-				}
-				let next = refreshed.grant;
-				if (
-					next.chain !== grant.chain || next.generation !== grant.generation
-					|| next.base.id !== grant.base.id || next.base.contentId !== grant.base.contentId
-					|| next.base.rawSha256 !== grant.base.rawSha256
-					|| next.base.compactSha256 !== grant.base.compactSha256
-				) {
-					throw new GuestWakeError(
-						"snapshot-conflict",
-						"The document's snapshot chain changed while its base was fetched.",
-					);
-				}
-				grant = {
-					...next,
-					...(grant.memory ? { memory: grant.memory } : {}),
-					...(grant.memory?.resume === "memory"
-						? { record: grant.record, recordExpiresAt: grant.recordExpiresAt }
-						: {}),
-				};
-				env = engineEnv(options.paths, cwd, grant);
-			}
-
-			writeOwn(baseRecordFile, JSON.stringify(grant.base.record));
-			await askHelper(
-				options.paths.helper,
-				{ op: "adopt-base", baseId: grant.base.id, record: grant.base.record },
-				options.signal,
-				grant.recordExpiresAt,
-			);
-
-			let diskReason: { code: string; field?: string } | undefined = grant.memory?.resume === "disk"
-				? grant.memory.reason
-				: undefined;
-			let tryMemory = grant.generation > 0 && grant.memory?.resume === "memory";
-			let memoryRefusal: MemoryRefusalCode | undefined;
-
-			let requestDiskFallback = async (
-				triedGeneration: number,
-				code: MemoryRefusalCode,
-			): Promise<"stale" | SnapshotGrant> => {
-				let answer: SnapshotGrantResult;
+			let runWithStorageKeys = async (
+				args: string[],
+				baseOnly: boolean,
+				useSignal = options.signal,
+			) => {
+				let keys = options.storageKeyArgs ? await options.storageKeyArgs(baseOnly) : undefined;
 				try {
-					answer = await requestGrant(
+					return await runEngine({
+						engine: options.paths.engine,
+						cwd,
+						args: [...args, ...(keys?.args ?? []), "--json"],
+						signal: useSignal,
+						env,
+					});
+				} finally {
+					keys?.cleanup();
+				}
+			};
+
+			try {
+				writeGrantCredentials(env, grant, writeFile);
+				let fetched = await runWithStorageKeys([
+					"host",
+					"fetch",
+					grant.base.contentId,
+					"--expect-raw-sha256",
+					grant.base.rawSha256,
+					"--expect-compact-sha256",
+					grant.base.compactSha256,
+					"--output",
+					baseImage,
+				], true);
+				if (fetched.code !== 0 || !snapshotObject(fetched.value)) {
+					throw new GuestWakeError(
+						plainCode(commandError(fetched.value)?.code),
+						"Couldn't fetch the Planner's base image.",
+					);
+				}
+
+				if (options.refreshAfterFetch) {
+					// Refresh omits `runner` so Chopin never re-consumes the memory image or rotates writeKey.
+					let refreshed = await requestGrant(
 						options.url,
 						options.machine,
 						options.planner,
 						options.document,
 						options.signal,
-						{
-							...(options.runner ? { runner: options.runner } : {}),
-							memoryRefused: { generation: triedGeneration, code },
-						},
 					);
-				} catch (error) {
-					if (error instanceof ConnectorError && error.code === "snapshot-generation-stale") {
-						return "stale";
-					}
-					throw error;
-				}
-				if (answer.kind !== "image") {
-					throw new GuestWakeError(
-						"snapshot-refused",
-						"Chopin refused the disk fallback grant after a memory restore refusal.",
-					);
-				}
-				if (answer.grant.generation !== triedGeneration || answer.grant.chain !== grant.chain) {
-					throw new GuestWakeError(
-						"snapshot-conflict",
-						"Chopin returned a different generation on disk fallback.",
-					);
-				}
-				writeKey = answer.grant.memory?.writeKey ?? writeKey;
-				diskReason = answer.grant.memory?.resume === "disk"
-					? answer.grant.memory.reason
-					: { code: "consumed" };
-				return answer.grant;
-			};
-
-			let attachDiskOnly = async (diskGrant: SnapshotGrant, force = false) => {
-				env = engineEnv(options.paths, cwd, diskGrant);
-				writeOwn(recordFile, JSON.stringify(diskGrant.record));
-				if (diskGrant.generation === 0) {
-					let copied = await runWithStorageKeys([
-						"host",
-						"fetch",
-						diskGrant.base.contentId,
-						"--expect-raw-sha256",
-						diskGrant.base.rawSha256,
-						"--expect-compact-sha256",
-						diskGrant.base.compactSha256,
-						"--output",
-						image,
-					], true);
-					if (copied.code !== 0 || !snapshotObject(copied.value)) {
+					if (refreshed.kind !== "image") {
 						throw new GuestWakeError(
-							plainCode(commandError(copied.value)?.code),
-							"Couldn't build the Planner's initial disk image.",
+							"snapshot-refused",
+							"Chopin stopped authorizing the image while its base was fetched.",
 						);
 					}
-					await askHelper(
-						options.paths.helper,
-						{ op: "attach-disk", imageId: slot, generation: 0, record: diskGrant.record },
-						options.signal,
-						diskGrant.recordExpiresAt,
-					);
-					return { recorded: 0, skipped: undefined as number | undefined };
+					let next = refreshed.grant;
+					if (
+						next.chain !== grant.chain || next.generation !== grant.generation
+						|| next.base.id !== grant.base.id || next.base.contentId !== grant.base.contentId
+						|| next.base.rawSha256 !== grant.base.rawSha256
+						|| next.base.compactSha256 !== grant.base.compactSha256
+					) {
+						throw new GuestWakeError(
+							"snapshot-conflict",
+							"The document's snapshot chain changed while its base was fetched.",
+						);
+					}
+					grant = {
+						...next,
+						...(grant.memory ? { memory: grant.memory } : {}),
+						...(grant.memory?.resume === "memory"
+							? { record: grant.record, recordExpiresAt: grant.recordExpiresAt }
+							: {}),
+					};
+					env = engineEnvPaths(options.paths, cwd, grant);
+					writeGrantCredentials(env, grant, writeFile);
 				}
-				let selection = [
-					"host",
-					"restore",
-					"--attach-disk",
-					"--image",
-					image,
-					"--generation",
-					String(diskGrant.generation),
-					...(force ? ["--force"] : []),
-					"--expect",
-					recordFile,
-					"--expect-generation",
-					String(diskGrant.generation),
-					...sameBase,
-				];
-				let restored = await runWithStorageKeys(
-					[...selection, "--head-must-be", String(diskGrant.generation)],
-					false,
+
+				writeFile(baseRecordFile, JSON.stringify(grant.base.record));
+				await askHelper(
+					options.paths.helper,
+					{ op: "adopt-base", baseId: grant.base.id, record: grant.base.record },
+					options.signal,
+					grant.recordExpiresAt,
 				);
-				let failure = commandError(restored.value);
-				let recorded = diskGrant.generation;
-				let skipped: number | undefined;
-				if (
-					restored.code !== 0 && failure?.code === "chain-conflict"
-					&& failure.conflict === "head-advanced"
-					&& failure.headGeneration === diskGrant.generation + 1
-				) {
-					let begin = await alias.begin(options.signal);
-					if (
-						!begin || begin.fromGeneration !== diskGrant.generation
-						|| begin.generation !== diskGrant.generation + 2
-					) {
-						throw new GuestWakeError("snapshot-conflict", "Couldn't begin the restore alias.");
-					}
-					restored = await runWithStorageKeys(
-						[
-							...selection,
-							"--head-must-be",
-							String(diskGrant.generation + 1),
-							"--skip-unacknowledged",
-						],
-						false,
-					);
-					let answer = snapshotObject(restored.value);
-					if (
-						restored.code === 0 && answer?.generation === begin.generation
-						&& answer.skippedUnacknowledged === diskGrant.generation + 1
-					) {
-						await alias.finish(begin.generation, options.signal);
-						recorded = begin.generation;
-						skipped = diskGrant.generation + 1;
-					} else {
-						throw new GuestWakeError(
-							plainCode(commandError(restored.value)?.code),
-							"Couldn't complete the restore alias for the guest disk.",
-						);
-					}
-				}
-				let answer = snapshotObject(restored.value);
-				if (
-					restored.code !== 0 || !answer || answer.chain !== diskGrant.chain
-					|| answer.generation !== recorded
-				) {
-					throw new GuestWakeError(
-						plainCode(commandError(restored.value)?.code),
-						"Couldn't restore and attach the Planner's disk image.",
-					);
-				}
-				return { recorded, skipped };
-			};
 
-			let finishFencedSession = async (params: {
-				session: VmSession;
-				vmLaunchId: string;
-				launcher: GuestLauncher;
-				activeGrant: SnapshotGrant;
-				ledger: GuestWakeLedger;
-				restoredFromMemory: boolean;
-				reseeds: boolean;
-				skipped?: number;
-			}): Promise<"memory-fence-timeout" | GuestWakeSession> => {
-				let { session, vmLaunchId, launcher, activeGrant, restoredFromMemory, reseeds, skipped } =
-					params;
-				let mirrorStop: { stop(): Promise<void> } | undefined;
-				let mirrorAbort = new AbortController();
-				let mirrorError: Error | undefined;
-				let ready = false;
-				let wakeSignal = AbortSignal.any([options.signal, mirrorAbort.signal]);
-				let context: GuestSaveContext = {
-					paths: options.paths,
-					cwd,
-					slot,
-					image,
-					grant: activeGrant,
-					ledger: params.ledger,
-					reseeds,
-					writeKey,
-					keysFolder: options.keysFolder,
-					session,
-					metrics,
-					sleepSaveMs,
-					runEngine,
-					storageKeyArgs: options.storageKeyArgs,
-					facts,
-					sleep,
-					log: options.log,
-					onSaveTooLarge: options.onSaveTooLarge,
-				};
-				try {
-					if (!restoredFromMemory && activeGrant.generation === 0) {
-						await launcher.identity(activeGrant.chain, guestHostname(activeGrant.chain));
-						let ckpt0 = await guestSave(context, {
-							session: "initial",
-							turn: "initial-0",
-							kind: "turn",
-							sleep: false,
-							secrets: [],
-							signal: options.signal,
-						});
-						if (!ckpt0.saved) {
-							throw new GuestWakeError(
-								ckpt0.reason,
-								`Couldn't take the chain's initial checkpoint (${ckpt0.reason}).`,
-							);
-						}
-						await options.onFirstCheckpoint?.({
-							generation: ckpt0.generation,
-							snapshot: ckpt0.snapshot,
-							attestation: ckpt0.attestation,
-						});
-					}
+				let diskReason: { code: string; field?: string } | undefined =
+					grant.memory?.resume === "disk"
+						? grant.memory.reason
+						: undefined;
+				let tryMemory = grant.generation > 0 && grant.memory?.resume === "memory";
+				let memoryRefusal: MemoryRefusalCode | undefined;
 
-					mirrorStop = await mirror({
-						folder: options.tokenDirectory,
-						launch: credentialLaunchId,
-						launcher,
-						failed: error => {
-							mirrorError ??= error;
-							if (!mirrorAbort.signal.aborted) mirrorAbort.abort(error);
-							options.onCredentialsFailed?.(error);
-							if (ready) {
-								background(
-									"stop guest VM after credential mirror failure",
-									stopVmWithRetry(session, sleep).catch(() => {}),
-								);
-							}
-						},
-					});
-
-					if (mirrorError) throw mirrorError;
-
+				let requestDiskFallback = async (
+					triedGeneration: number,
+					code: MemoryRefusalCode,
+				): Promise<"stale" | SnapshotGrant> => {
+					let answer: SnapshotGrantResult;
 					try {
-						await awaitPlannerFence({
-							ask: askFence,
-							until: now() + fenceTimeoutMs,
-							signal: wakeSignal,
-							now,
-							sleep,
-						});
+						answer = await requestGrant(
+							options.url,
+							options.machine,
+							options.planner,
+							options.document,
+							options.signal,
+							{
+								...(options.runner ? { runner: options.runner } : {}),
+								memoryRefused: { generation: triedGeneration, code },
+							},
+						);
 					} catch (error) {
-						if (mirrorError) throw mirrorError;
-						if (
-							restoredFromMemory && error instanceof ConnectorError
-							&& error.code === "planner-fence-timeout"
-						) {
-							await mirrorStop.stop().catch(() => {});
-							launcher.close();
-							await stopVmWithRetry(session, sleep);
-							return "memory-fence-timeout";
+						if (error instanceof ConnectorError && error.code === "snapshot-generation-stale") {
+							return "stale";
 						}
 						throw error;
 					}
+					if (answer.kind !== "image") {
+						throw new GuestWakeError(
+							"snapshot-refused",
+							"Chopin refused the disk fallback grant after a memory restore refusal.",
+						);
+					}
+					if (answer.grant.generation !== triedGeneration || answer.grant.chain !== grant.chain) {
+						throw new GuestWakeError(
+							"snapshot-conflict",
+							"Chopin returned a different generation on disk fallback.",
+						);
+					}
+					writeKey = answer.grant.memory?.writeKey ?? writeKey;
+					diskReason = answer.grant.memory?.resume === "disk"
+						? answer.grant.memory.reason
+						: { code: "consumed" };
+					return answer.grant;
+				};
 
-					if (mirrorError) throw mirrorError;
+				let attachDiskOnly = async (diskGrant: SnapshotGrant, force = false) => {
+					slotOwner.assertOwned();
+					if (force && lstatSync(image, { throwIfNoEntry: false })) {
+						slotOwner.dropMemoryHold();
+						throw new GuestWakeError(
+							"slot-replaced",
+							`Unexpected guest image present for slot ${slot}; refusing to force-overwrite it.`,
+						);
+					}
+					env = engineEnvPaths(options.paths, cwd, diskGrant);
+					writeGrantCredentials(env, diskGrant, writeFile);
+					writeFile(recordFile, JSON.stringify(diskGrant.record));
+					if (diskGrant.generation === 0) {
+						let beforeImageId = fileIdentity(image);
+						let copied: Awaited<ReturnType<typeof runHostSnapshots>>;
+						try {
+							copied = await runWithStorageKeys([
+								"host",
+								"fetch",
+								diskGrant.base.contentId,
+								"--expect-raw-sha256",
+								diskGrant.base.rawSha256,
+								"--expect-compact-sha256",
+								diskGrant.base.compactSha256,
+								"--output",
+								image,
+							], true);
+						} finally {
+							let afterImageId = fileIdentity(image);
+							if (afterImageId !== undefined && afterImageId !== beforeImageId) {
+								diskImageIdentity = afterImageId;
+							}
+						}
+						if (copied.code !== 0 || !snapshotObject(copied.value)) {
+							throw new GuestWakeError(
+								plainCode(commandError(copied.value)?.code),
+								"Couldn't build the Planner's initial disk image.",
+							);
+						}
+						diskAttachAttempted = true;
+						await askHelper(
+							options.paths.helper,
+							{ op: "attach-disk", imageId: slot, generation: 0, record: diskGrant.record },
+							options.signal,
+							diskGrant.recordExpiresAt,
+						);
+						return { recorded: 0, skipped: undefined as number | undefined };
+					}
+					let selection = [
+						"host",
+						"restore",
+						"--attach-disk",
+						"--image",
+						image,
+						"--generation",
+						String(diskGrant.generation),
+						...(force ? ["--force"] : []),
+						"--expect",
+						recordFile,
+						"--expect-generation",
+						String(diskGrant.generation),
+						...sameBase,
+					];
+					let beforeImageId = fileIdentity(image);
+					diskAttachAttempted = true;
+					let restored: Awaited<ReturnType<typeof runHostSnapshots>>;
+					try {
+						restored = await runWithStorageKeys(
+							[...selection, "--head-must-be", String(diskGrant.generation)],
+							false,
+						);
+					} finally {
+						let afterImageId = fileIdentity(image);
+						if (afterImageId !== undefined && afterImageId !== beforeImageId) {
+							diskImageIdentity = afterImageId;
+						}
+					}
+					let failure = commandError(restored.value);
+					let recorded = diskGrant.generation;
+					let skipped: number | undefined;
+					if (
+						restored.code !== 0 && failure?.code === "chain-conflict"
+						&& failure.conflict === "head-advanced"
+						&& failure.headGeneration === diskGrant.generation + 1
+					) {
+						let begin = await alias.begin(options.signal);
+						if (
+							!begin || begin.fromGeneration !== diskGrant.generation
+							|| begin.generation !== diskGrant.generation + 2
+						) {
+							throw new GuestWakeError("snapshot-conflict", "Couldn't begin the restore alias.");
+						}
+						restored = await runWithStorageKeys(
+							[
+								...selection,
+								"--head-must-be",
+								String(diskGrant.generation + 1),
+								"--skip-unacknowledged",
+							],
+							false,
+						);
+						let answer = snapshotObject(restored.value);
+						if (
+							restored.code === 0 && answer?.generation === begin.generation
+							&& answer.skippedUnacknowledged === diskGrant.generation + 1
+						) {
+							await alias.finish(begin.generation, options.signal);
+							recorded = begin.generation;
+							skipped = diskGrant.generation + 1;
+						} else {
+							throw new GuestWakeError(
+								plainCode(commandError(restored.value)?.code),
+								"Couldn't complete the restore alias for the guest disk.",
+							);
+						}
+					}
+					let answer = snapshotObject(restored.value);
+					if (
+						restored.code !== 0 || !answer || answer.chain !== diskGrant.chain
+						|| answer.generation !== recorded
+					) {
+						throw new GuestWakeError(
+							plainCode(commandError(restored.value)?.code),
+							"Couldn't restore and attach the Planner's disk image.",
+						);
+					}
+					return { recorded, skipped };
+				};
 
-					await openVmEgress(options.paths.helper, slot, vmLaunchId, wakeSignal);
-
-					if (mirrorError) throw mirrorError;
-					ready = true;
-
-					let wakeReport: SnapshotWakeReport = activeGrant.generation === 0
-						? { restored: "base" }
-						: {
-							restored: "generation",
-							generation: context.ledger.generation,
-							...(activeGrant.turn ? { turn: activeGrant.turn } : {}),
-							...(skipped === undefined
-								? {}
-								: { skippedUnacknowledged: { generation: skipped } }),
-						};
-
-					return {
-						session,
+				let finishFencedSession = async (params: {
+					session: VmSession;
+					vmLaunchId: string;
+					launcher: GuestLauncher;
+					activeGrant: SnapshotGrant;
+					ledger: GuestWakeLedger;
+					restoredFromMemory: boolean;
+					reseeds: boolean;
+					skipped?: number;
+				}): Promise<"memory-fence-timeout" | GuestWakeSession> => {
+					let { session, vmLaunchId, launcher, activeGrant, restoredFromMemory, reseeds, skipped } =
+						params;
+					let mirrorStop: { stop(): Promise<void> } | undefined;
+					let mirrorAbort = new AbortController();
+					let mirrorError: Error | undefined;
+					let ready = false;
+					let wakeSignal = AbortSignal.any([options.signal, mirrorAbort.signal]);
+					let context: GuestSaveContext = {
+						paths: options.paths,
+						cwd,
 						slot,
 						image,
 						grant: activeGrant,
-						get ledger() {
-							return context.ledger;
-						},
-						wake: wakeReport,
-						restoredFromMemory,
-						...(restoredFromMemory || !diskReason ? {} : { diskReason }),
+						ledger: params.ledger,
 						reseeds,
-						...(writeKey ? { writeKey } : {}),
+						writeKey,
+						keysFolder: options.keysFolder,
+						session,
 						metrics,
-						save: saveInput => guestSave(context, saveInput),
-						spawn: (launch, launchId = credentialLaunchId, spawnSignal) => {
-							let plan = guestLaunchPlan(launch, {
-								launchId,
-								base: options.connectorBase,
-								tokens: options.tokenDirectory,
-							});
-							let proxyEnv: Record<string, string> = {
-								HTTP_PROXY: session.proxy,
-								HTTPS_PROXY: session.proxy,
-								ALL_PROXY: session.proxy,
-								http_proxy: session.proxy,
-								https_proxy: session.proxy,
-								all_proxy: session.proxy,
-								NO_PROXY: GUEST_NO_PROXY,
-								no_proxy: GUEST_NO_PROXY,
-							};
-							let files = launchId === credentialLaunchId
-								? undefined
-								: Object.fromEntries(readCredentials(options.tokenDirectory));
-							let spawned = spawnInGuest(
-								session,
-								launchId,
-								{
-									argv: plan.argv,
-									env: { ...plan.env, ...proxyEnv },
-									cwd: plan.cwd,
-									stdin: launch.stdin,
-									...(files ? { files } : {}),
-								},
-								spawnSignal,
-							);
-							spawned.on("error", () => {
-								background(
-									"stop guest VM after lost launch or unconfirmed settle",
-									stopVmWithRetry(session, sleep).catch(() => {}),
-								);
-							});
-							return spawned;
-						},
-						async stop(stopSignal?: AbortSignal) {
-							await mirrorStop?.stop().catch(() => {});
-							launcher.close();
-							await stopVmWithRetry(session, sleep, stopSignal);
-						},
+						sleepSaveMs,
+						runEngine,
+						storageKeyArgs: options.storageKeyArgs,
+						facts,
+						sleep,
+						writeFile,
+						log: options.log,
+						onSaveTooLarge: options.onSaveTooLarge,
 					};
-				} catch (error) {
-					await mirrorStop?.stop().catch(() => {});
-					launcher.close();
-					await stopVmWithRetry(session, sleep).catch(() => {});
-					throw error;
-				}
-			};
-
-			// Memory path: attempted at most once per wake.
-			if (tryMemory && !memoryAttempted && grant.memory?.resume === "memory") {
-				memoryAttempted = true;
-				let memoryKey = grant.memory.key;
-				let attachOk = false;
-				let restoreStartedAt = now();
-				let deadline = AbortSignal.timeout(restoreDeadlineMs);
-				let restoreSignal = AbortSignal.any([options.signal, deadline]);
-				if (grant.recordExpiresAt <= Date.now()) {
-					memoryRefusal = "restore-timeout";
-				} else if (!verifyMemoryKeyHost(options.keysFolder, facts)) {
-					memoryRefusal = "state-unavailable";
-				} else {
-					writeOwn(recordFile, JSON.stringify(grant.record));
-					rmSync(memoryDir, { recursive: true, force: true });
+					let sessionStopped = false;
 					try {
-						let restored = await withMemoryKeyFile(
-							options.keysFolder,
-							memoryKey,
-							facts,
-							keyFile =>
-								runWithStorageKeys(
-									[
-										"host",
-										"restore",
-										"--attach-disk",
-										"--image",
-										image,
-										"--generation",
-										String(grant.generation),
-										"--expect",
-										recordFile,
-										"--expect-generation",
-										String(grant.generation),
-										"--head-must-be",
-										String(grant.generation),
-										...sameBase,
-										"--memory-into",
-										memoryDir,
-										"--memory-encryption-key-file",
-										keyFile,
-										"--memory-snapshot",
-										memoryKey.snapshotId,
-									],
-									false,
-									restoreSignal,
-								),
-						);
-						let answer = snapshotObject(restored.value);
-						let attachedDisk = snapshotObject(answer?.attachedDisk);
-						let memoryReport = snapshotObject(answer?.memory);
-						if (
-							restored.code === 0 && answer?.chain === grant.chain
-							&& answer.generation === grant.generation
-							&& attachedDisk?.resumesFromMemory === true
-							&& memoryReport?.snapshotId === memoryKey.snapshotId
-						) {
-							attachOk = true;
-						} else {
+						if (!restoredFromMemory && activeGrant.generation === 0) {
+							await launcher.identity(activeGrant.chain, guestHostname(activeGrant.chain));
+							let ckpt0 = await guestSave(context, {
+								session: "initial",
+								turn: "initial-0",
+								kind: "turn",
+								sleep: false,
+								secrets: [],
+								signal: options.signal,
+							});
+							if (!ckpt0.saved) {
+								throw new GuestWakeError(
+									ckpt0.reason,
+									`Couldn't take the chain's initial checkpoint (${ckpt0.reason}).`,
+								);
+							}
+							await options.onFirstCheckpoint?.({
+								generation: ckpt0.generation,
+								snapshot: ckpt0.snapshot,
+								attestation: ckpt0.attestation,
+							});
+						}
+
+						mirrorStop = await mirror({
+							folder: options.tokenDirectory,
+							launch: credentialLaunchId,
+							launcher,
+							failed: error => {
+								mirrorError ??= error;
+								if (!mirrorAbort.signal.aborted) mirrorAbort.abort(error);
+								options.onCredentialsFailed?.(error);
+								if (ready) {
+									background(
+										"stop guest VM after credential mirror failure",
+										stopVmWithRetry(session, sleep).catch(() => {}),
+									);
+								}
+							},
+						});
+
+						if (mirrorError) throw mirrorError;
+
+						try {
+							await awaitPlannerFence({
+								ask: askFence,
+								until: now() + fenceTimeoutMs,
+								signal: wakeSignal,
+								now,
+								sleep,
+							});
+						} catch (error) {
+							if (mirrorError) throw mirrorError;
+							if (
+								restoredFromMemory && error instanceof ConnectorError
+								&& error.code === "planner-fence-timeout"
+							) {
+								await mirrorStop.stop().catch(() => {});
+								launcher.close();
+								await stopVmWithRetry(session, sleep);
+								return "memory-fence-timeout";
+							}
+							throw error;
+						}
+
+						if (mirrorError) throw mirrorError;
+
+						await openVmEgress(options.paths.helper, slot, vmLaunchId, wakeSignal);
+
+						if (mirrorError) throw mirrorError;
+						ready = true;
+
+						let wakeReport: SnapshotWakeReport = activeGrant.generation === 0
+							? { restored: "base" }
+							: {
+								restored: "generation",
+								generation: context.ledger.generation,
+								...(activeGrant.turn ? { turn: activeGrant.turn } : {}),
+								...(skipped === undefined
+									? {}
+									: { skippedUnacknowledged: { generation: skipped } }),
+							};
+
+						return {
+							session,
+							slot,
+							image,
+							grant: activeGrant,
+							get ledger() {
+								return context.ledger;
+							},
+							wake: wakeReport,
+							restoredFromMemory,
+							...(restoredFromMemory || !diskReason ? {} : { diskReason }),
+							reseeds,
+							...(writeKey ? { writeKey } : {}),
+							metrics,
+							save: saveInput => guestSave(context, saveInput),
+							spawn: (launch, launchId = credentialLaunchId, spawnSignal) => {
+								let plan = guestLaunchPlan(launch, {
+									launchId,
+									base: options.connectorBase,
+									tokens: options.tokenDirectory,
+								});
+								let proxyEnv: Record<string, string> = {
+									HTTP_PROXY: session.proxy,
+									HTTPS_PROXY: session.proxy,
+									ALL_PROXY: session.proxy,
+									http_proxy: session.proxy,
+									https_proxy: session.proxy,
+									all_proxy: session.proxy,
+									NO_PROXY: GUEST_NO_PROXY,
+									no_proxy: GUEST_NO_PROXY,
+								};
+								let files = launchId === credentialLaunchId
+									? undefined
+									: Object.fromEntries(readCredentials(options.tokenDirectory));
+								let spawned = spawnInGuest(
+									session,
+									launchId,
+									{
+										argv: plan.argv,
+										env: { ...plan.env, ...proxyEnv },
+										cwd: plan.cwd,
+										stdin: launch.stdin,
+										...(files ? { files } : {}),
+									},
+									spawnSignal,
+								);
+								spawned.on("error", () => {
+									background(
+										"stop guest VM after lost launch or unconfirmed settle",
+										stopVmWithRetry(session, sleep).catch(() => {}),
+									);
+								});
+								return spawned;
+							},
+							async stop(stopSignal?: AbortSignal) {
+								if (sessionStopped) return;
+								await mirrorStop?.stop().catch(() => {});
+								launcher.close();
+								await stopVmWithRetry(session, sleep, stopSignal);
+								if (diskAttachAttempted) {
+									try {
+										await detachOwnedDisk(stopSignal ?? AbortSignal.timeout(30_000));
+									} catch (error) {
+										if (error instanceof GuestWakeError && error.code === "slot-replaced") {
+											sessionStopped = true;
+										}
+										throw error;
+									}
+								}
+								slotOwner.release();
+								sessionStopped = true;
+							},
+						};
+					} catch (error) {
+						await mirrorStop?.stop().catch(() => {});
+						launcher.close();
+						await stopVmWithRetry(session, sleep).catch(() => {});
+						throw error;
+					}
+				};
+
+				// Memory path: attempted at most once per wake.
+				if (tryMemory && !memoryAttempted && grant.memory?.resume === "memory") {
+					memoryAttempted = true;
+					let memoryKey = grant.memory.key;
+					let attachOk = false;
+					let memoryAttachCalled = false;
+					let restoreStartedAt = now();
+					let deadline = AbortSignal.timeout(restoreDeadlineMs);
+					let restoreSignal = AbortSignal.any([options.signal, deadline]);
+					if (grant.recordExpiresAt <= Date.now()) {
+						memoryRefusal = "restore-timeout";
+					} else if (!verifyMemoryKeyHost(options.keysFolder, facts)) {
+						memoryRefusal = "state-unavailable";
+					} else {
+						writeFile(recordFile, JSON.stringify(grant.record));
+						rmSync(memoryDir, { recursive: true, force: true });
+						let beforeImageId = fileIdentity(image);
+						try {
+							memoryAttachCalled = true;
+							diskAttachAttempted = true;
+							let restored = await withMemoryKeyFile(
+								options.keysFolder,
+								memoryKey,
+								facts,
+								keyFile =>
+									runWithStorageKeys(
+										[
+											"host",
+											"restore",
+											"--attach-disk",
+											"--image",
+											image,
+											"--generation",
+											String(grant.generation),
+											"--expect",
+											recordFile,
+											"--expect-generation",
+											String(grant.generation),
+											"--head-must-be",
+											String(grant.generation),
+											...sameBase,
+											"--memory-into",
+											memoryDir,
+											"--memory-encryption-key-file",
+											keyFile,
+											"--memory-snapshot",
+											memoryKey.snapshotId,
+										],
+										false,
+										restoreSignal,
+									),
+							);
+							let answer = snapshotObject(restored.value);
+							let attachedDisk = snapshotObject(answer?.attachedDisk);
+							let memoryReport = snapshotObject(answer?.memory);
+							if (
+								restored.code === 0 && answer?.chain === grant.chain
+								&& answer.generation === grant.generation
+								&& attachedDisk?.resumesFromMemory === true
+								&& memoryReport?.snapshotId === memoryKey.snapshotId
+							) {
+								attachOk = true;
+							} else {
+								memoryRefusal = deadline.aborted && !options.signal.aborted
+									? "restore-timeout"
+									: mapMemoryRefusal(restored.value, "restore");
+							}
+						} catch (error) {
+							if (options.signal.aborted) throw error;
 							memoryRefusal = deadline.aborted && !options.signal.aborted
 								? "restore-timeout"
-								: mapMemoryRefusal(restored.value, "restore");
+								: mapMemoryRefusal(error, "restore");
+						} finally {
+							let afterImageId = fileIdentity(image);
+							if (afterImageId !== undefined && afterImageId !== beforeImageId) {
+								diskImageIdentity = afterImageId;
+							}
+							// Always remove the unpacked folder once attach-disk returns (copied into helper or failed).
+							rmSync(memoryDir, { recursive: true, force: true });
 						}
-					} catch (error) {
-						if (options.signal.aborted) throw error;
-						memoryRefusal = deadline.aborted && !options.signal.aborted
-							? "restore-timeout"
-							: mapMemoryRefusal(error, "restore");
-					} finally {
-						// Always remove the unpacked folder once attach-disk returns (copied into helper or failed).
-						rmSync(memoryDir, { recursive: true, force: true });
 					}
-				}
 
-				if (attachOk) {
-					let session: VmSession | undefined;
-					let launcher: GuestLauncher | undefined;
-					let memLaunchId = newLaunchId();
-					try {
-						session = await options.startVm(
-							options.paths.helper,
-							{
-								imageId: slot,
-								cpus: options.cpus,
-								memoryMiB: options.memoryMiB,
-								tap: true,
-								launchId: memLaunchId,
-								fenced: true,
-							},
-							restoreSignal,
-						);
-						if (!session.restored) {
-							throw new GuestWakeError("restore-failed", "The VM did not resume from memory.");
+					if (attachOk) {
+						let session: VmSession | undefined;
+						let launcher: GuestLauncher | undefined;
+						let memLaunchId = nextVmLaunchId();
+						try {
+							session = await options.startVm(
+								options.paths.helper,
+								{
+									imageId: slot,
+									cpus: options.cpus,
+									memoryMiB: options.memoryMiB,
+									tap: true,
+									launchId: memLaunchId,
+									fenced: true,
+								},
+								restoreSignal,
+							);
+							if (!session.restored) {
+								throw new GuestWakeError("restore-failed", "The VM did not resume from memory.");
+							}
+							launcher = await session.connectLauncher(restoreSignal);
+							let hello = await withAbort(launcher.hello(), restoreSignal, () => launcher?.close());
+							if (deadline.aborted || now() - restoreStartedAt > restoreDeadlineMs) {
+								throw new GuestWakeError("restore-timeout", "The restored VM answered too late.");
+							}
+							if (!hello.reseeds) {
+								throw new GuestWakeError(
+									"restore-failed",
+									"The restored guest does not reseed its random generator.",
+								);
+							}
+							let remainingMs = restoreDeadlineMs - (now() - restoreStartedAt);
+							metrics.clockSkewMs = await readLinuxClockSkewMs(session, remainingMs, options.log);
+						} catch (error) {
+							launcher?.close();
+							if (session) await stopVmWithRetry(session, sleep);
+							if (options.signal.aborted) throw error;
+							memoryRefusal = deadline.aborted && !options.signal.aborted
+								? "restore-timeout"
+								: mapMemoryRefusal(error, "start");
+							session = undefined;
+							launcher = undefined;
 						}
-						launcher = await session.connectLauncher(restoreSignal);
-						let hello = await withAbort(launcher.hello(), restoreSignal, () => launcher?.close());
-						if (deadline.aborted || now() - restoreStartedAt > restoreDeadlineMs) {
-							throw new GuestWakeError("restore-timeout", "The restored VM answered too late.");
+
+						if (session && launcher) {
+							let finished = await finishFencedSession({
+								session,
+								vmLaunchId: memLaunchId,
+								launcher,
+								activeGrant: grant,
+								ledger: {
+									document: options.document,
+									chain: grant.chain,
+									base: grant.base.id,
+									attached: grant.generation,
+									generation: grant.generation,
+									...(grant.turn ? { turn: grant.turn } : {}),
+								},
+								restoredFromMemory: true,
+								reseeds: true,
+							});
+							if (finished !== "memory-fence-timeout") {
+								handedToCaller = true;
+								return finished;
+							}
+							memoryRefusal = "restore-timeout";
 						}
-						if (!hello.reseeds) {
+					}
+
+					if (memoryAttachCalled) {
+						// Detach any attachment the helper may have committed (including lost/late replies) before fallback.
+						let detached = await detachOwnedDisk(options.signal);
+						forceDiskAttach = detached.forceSafe;
+					}
+
+					// Fallback to disk-only via Chopin's `memoryRefused` grant (never attempt memory twice).
+					let fallback = await requestDiskFallback(
+						grant.generation,
+						memoryRefusal ?? "restore-failed",
+					);
+					if (fallback === "stale") {
+						if (++staleRestarts > 1) {
 							throw new GuestWakeError(
-								"restore-failed",
-								"The restored guest does not reseed its random generator.",
+								"snapshot-conflict",
+								"The document's generation kept advancing during disk fallback.",
 							);
 						}
-						let remainingMs = restoreDeadlineMs - (now() - restoreStartedAt);
-						metrics.clockSkewMs = await readLinuxClockSkewMs(session, remainingMs, options.log);
-					} catch (error) {
-						launcher?.close();
-						if (session) await stopVmWithRetry(session, sleep);
-						if (options.signal.aborted) throw error;
-						memoryRefusal = deadline.aborted && !options.signal.aborted
-							? "restore-timeout"
-							: mapMemoryRefusal(error, "start");
-						session = undefined;
-						launcher = undefined;
+						continue;
 					}
+					grant = fallback;
+				}
 
-					if (session && launcher) {
-						let finished = await finishFencedSession({
-							session,
-							vmLaunchId: memLaunchId,
-							launcher,
-							activeGrant: grant,
-							ledger: {
-								document: options.document,
-								chain: grant.chain,
-								base: grant.base.id,
-								attached: grant.generation,
-								generation: grant.generation,
-								...(grant.turn ? { turn: grant.turn } : {}),
-							},
-							restoredFromMemory: true,
-							reseeds: true,
-						});
-						if (finished !== "memory-fence-timeout") return finished;
-						memoryRefusal = "restore-timeout";
-					}
-
-					// Detach the VM disk record before falling back to a fresh disk-only attach-disk.
-					await askHelper(
+				// Disk-only cold boot path (gen 0, disk-only decision, or after memory fallback).
+				let { recorded, skipped } = await attachDiskOnly(grant, forceDiskAttach);
+				let session: VmSession | undefined;
+				let launcher: GuestLauncher | undefined;
+				let diskLaunchId = nextVmLaunchId();
+				let handedToFinish = false;
+				try {
+					session = await options.startVm(
 						options.paths.helper,
-						{ op: "detach", imageId: slot },
+						{
+							imageId: slot,
+							cpus: options.cpus,
+							memoryMiB: options.memoryMiB,
+							tap: true,
+							launchId: diskLaunchId,
+							fenced: true,
+							memory: false,
+						},
 						options.signal,
 					);
-					rmSync(image, { force: true });
-					forceDiskAttach = true;
-				}
-
-				// Fallback to disk-only via Chopin's `memoryRefused` grant (never attempt memory twice).
-				let fallback = await requestDiskFallback(
-					grant.generation,
-					memoryRefusal ?? "restore-failed",
-				);
-				if (fallback === "stale") {
-					if (++staleRestarts > 1) {
-						throw new GuestWakeError(
-							"snapshot-conflict",
-							"The document's generation kept advancing during disk fallback.",
+					launcher = await session.connectLauncher(options.signal);
+					let hello = await withAbort(launcher.hello(), options.signal, () => launcher?.close());
+					handedToFinish = true;
+					let finished = await finishFencedSession({
+						session,
+						vmLaunchId: diskLaunchId,
+						launcher,
+						activeGrant: grant,
+						ledger: {
+							document: options.document,
+							chain: grant.chain,
+							base: grant.base.id,
+							attached: grant.generation,
+							generation: recorded,
+							...(grant.turn ? { turn: grant.turn } : {}),
+						},
+						restoredFromMemory: false,
+						reseeds: hello.reseeds,
+						skipped,
+					});
+					if (finished === "memory-fence-timeout") {
+						throw new ConnectorError(
+							"planner-fence-timeout",
+							"Chopin didn't let the Planner's machine reach the network in time.",
 						);
 					}
-					continue;
+					handedToCaller = true;
+					return finished;
+				} catch (error) {
+					if (!handedToFinish) {
+						launcher?.close();
+						if (session) await stopVmWithRetry(session, sleep).catch(() => {});
+					}
+					throw error;
 				}
-				grant = fallback;
+			} finally {
+				rmSync(memoryDir, { recursive: true, force: true });
+				for (let file of [env.credentialFile, env.baseCredentialFile, baseRecordFile, recordFile]) {
+					rmSync(file, { force: true });
+				}
 			}
-
-			// Disk-only cold boot path (gen 0, disk-only decision, or after memory fallback).
-			let { recorded, skipped } = await attachDiskOnly(grant, forceDiskAttach);
-			let session: VmSession | undefined;
-			let launcher: GuestLauncher | undefined;
-			let diskLaunchId = newLaunchId();
-			let handedToFinish = false;
-			try {
-				session = await options.startVm(
-					options.paths.helper,
-					{
-						imageId: slot,
-						cpus: options.cpus,
-						memoryMiB: options.memoryMiB,
-						tap: true,
-						launchId: diskLaunchId,
-						fenced: true,
-						memory: false,
-					},
-					options.signal,
-				);
-				launcher = await session.connectLauncher(options.signal);
-				let hello = await withAbort(launcher.hello(), options.signal, () => launcher?.close());
-				handedToFinish = true;
-				let finished = await finishFencedSession({
-					session,
-					vmLaunchId: diskLaunchId,
-					launcher,
-					activeGrant: grant,
-					ledger: {
-						document: options.document,
-						chain: grant.chain,
-						base: grant.base.id,
-						attached: grant.generation,
-						generation: recorded,
-						...(grant.turn ? { turn: grant.turn } : {}),
-					},
-					restoredFromMemory: false,
-					reseeds: hello.reseeds,
-					skipped,
-				});
-				if (finished === "memory-fence-timeout") {
-					throw new ConnectorError(
-						"planner-fence-timeout",
-						"Chopin didn't let the Planner's machine reach the network in time.",
-					);
+		}
+	} finally {
+		if (!handedToCaller) {
+			if (diskAttachAttempted) {
+				if (slotOwner.isOwned()) {
+					try {
+						await detachOwnedDisk(AbortSignal.timeout(30_000));
+						slotOwner.release();
+					} catch (error) {
+						if (error instanceof GuestWakeError && error.code === "slot-replaced") {
+							slotOwner.dropMemoryHold();
+						} else {
+							slotOwner.markUnconfirmed();
+						}
+					}
+				} else {
+					slotOwner.dropMemoryHold();
 				}
-				return finished;
-			} catch (error) {
-				if (!handedToFinish) {
-					launcher?.close();
-					if (session) await stopVmWithRetry(session, sleep).catch(() => {});
-				}
-				throw error;
-			}
-		} finally {
-			rmSync(memoryDir, { recursive: true, force: true });
-			for (let file of [env.credentialFile, env.baseCredentialFile, baseRecordFile, recordFile]) {
-				rmSync(file, { force: true });
+			} else {
+				slotOwner.release();
 			}
 		}
 	}
