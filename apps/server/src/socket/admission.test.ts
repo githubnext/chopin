@@ -1,6 +1,6 @@
 import { REFUSAL_HEADER } from "@chopin/protocol/restart";
 import { Machines } from "../auth/machines";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 
 import { Sessions } from "../auth/session";
 import { Admission } from "../auth/admission";
@@ -23,6 +23,8 @@ class FakeGitHub implements GitHub {
 	repositoryId = "R_score";
 	push = false;
 	failure: number | undefined;
+	/** What happens while repository access is asked, as a suspend would. */
+	during: (() => void) | undefined;
 
 	authorize(): string {
 		return "";
@@ -71,6 +73,7 @@ class FakeGitHub implements GitHub {
 
 	async repositoryAccess(token: string, owner: string, name: string): Promise<Repository> {
 		if (this.failure) throw new GitHubError("unavailable", this.failure);
+		this.during?.();
 		return this.repository(token, owner, name);
 	}
 
@@ -222,5 +225,20 @@ describe("socket admission", () => {
 			status: 503,
 			reason: "repository access is temporarily unavailable",
 		});
+
+		// An answer that came too late to rely on, as across a suspend while it was asked, admits
+		// nobody: the wall clock moves on 30 seconds, the monotonic clock doesn't.
+		github.failure = undefined;
+		github.during = () => setSystemTime(new Date(Date.now() + 30_000));
+		try {
+			expect(await admit(request, url, auth)).toEqual({
+				status: 503,
+				reason: "repository access is temporarily unavailable",
+			});
+		} finally {
+			setSystemTime();
+		}
+		github.during = undefined;
+		expect("data" in await admit(request, url, auth)).toBe(true);
 	});
 });

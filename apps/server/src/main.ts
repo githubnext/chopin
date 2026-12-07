@@ -151,7 +151,6 @@ import { type Stopper, stopper } from "./handover/stop";
 import { finishTurns } from "./handover/turns";
 import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
-import { TwoClockMoment } from "./two-clocks";
 import { Router } from "./http/router";
 import { applyRequestTimeout, serverIdleTimeoutSeconds } from "./http/timeout";
 import { JobExecutionError, JobRegistry } from "./jobs/registry";
@@ -249,6 +248,7 @@ import {
 } from "./research/service";
 import { placeResearchReference as placeResearch } from "./research/placement";
 import * as Rooms from "./rooms";
+import { ACCESS_RECHECK_MS, accessHolds, askAccess } from "./socket/access";
 import { admit, admitSidebar, refused } from "./socket/admission";
 import { buildOf, cooling, Overflowed, pageOf } from "./socket/overflowed";
 import { refreshAuthorization } from "./socket/authorization";
@@ -363,11 +363,6 @@ const REFUSAL_RECHECK_MS = 15_000;
 const PENDING_SWEEP_MS = 5 * 60_000;
 /** How often this process looks whether the work resting on each login still runs (`sweepRests`). */
 const REST_SWEEP_MS = 15_000;
-/**
- * How long what GitHub said a socket's person may do in its repository is relied on, by both the wall
- * and the monotonic clock (`SocketData.accessChecked`), and how often a socket asks GitHub again.
- */
-const ACCESS_RECHECK_MS = 60_000;
 const RESEARCH_RECOVERY_RETRY_MS = 10_000;
 
 let server: Server<SocketData>;
@@ -3206,27 +3201,31 @@ async function checkAccess(ws: Socket, forceGitHub: boolean): Promise<Authorizat
 		if (deletingChannels.has(data.room)) return "unavailable";
 		let channel = await storage.channels.get(data.room);
 		if (!channel || channel.repositoryId !== data.repositoryId) return "denied";
-		if (!forceGitHub && data.accessChecked.left(ACCESS_RECHECK_MS) > 0) {
+		if (!forceGitHub && accessHolds(data.accessChecked)) {
 			applyChannelAccess(ws, channel, data.canManage);
 			return "allowed";
 		}
 		let access = await hostedAuth.sessions.use(
 			session,
 			token =>
-				hostedAuth.github.repositoryAccess(
-					token,
-					data.repositoryOwner!,
-					data.repositoryName!,
+				askAccess(() =>
+					hostedAuth.github.repositoryAccess(
+						token,
+						data.repositoryOwner!,
+						data.repositoryName!,
+					)
 				),
 		);
-		let repository = access.value;
+		// An answer that came too late to rely on, as across a suspend, is no answer.
+		if (!access.value) return "unavailable";
+		let repository = access.value.value;
 		if (!repository || repository.id !== data.repositoryId || !repository.permissions.pull) {
 			return "denied";
 		}
 		if (channel.repositoryId !== repository.id) return "denied";
 		let canManage = repository.permissions.push || repository.permissions.admin;
 		applyChannelAccess(ws, channel, canManage);
-		data.accessChecked = new TwoClockMoment();
+		data.accessChecked = access.value.asked;
 		data.authorizedUntil = access.authenticated.session.expiresAt.getTime();
 		data.repositoryDefaultBranch = repository.defaultBranch;
 		return "allowed";

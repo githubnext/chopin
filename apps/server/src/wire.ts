@@ -50,9 +50,8 @@ export type SocketData = Identity & {
 	repositoryName: string;
 	repositoryDefaultBranch: string;
 	/**
-	 * When GitHub last said what this socket's person may do in the repository: relied on for
-	 * `ACCESS_RECHECK_MS` by both the wall and the monotonic clock, so neither setting the wall clock
-	 * back nor a suspend stretches it.
+	 * When this socket last asked GitHub what its person may do in the repository, the answer it
+	 * relies on while `accessHolds` (`socket/access.ts`), by both the wall and the monotonic clock.
 	 */
 	accessChecked: TwoClockMoment;
 	authorizationTimer?: ReturnType<typeof setTimeout>;
