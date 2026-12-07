@@ -1968,20 +1968,19 @@ export class MemoryStorage implements StorageAdapter {
 
 	/**
 	 * The stored sidecar with `anchors`' threads in place of those of the same id, and its revision
-	 * and sequence: refused where it holds no such thread, which a commit of anchors never adds.
+	 * and sequence. Refused where it holds no threads kept beside it (`holdsThreads`), as PostgreSQL
+	 * refuses where its rows are not true, and where it holds no such thread, which a commit of
+	 * anchors never adds.
 	 */
 	#anchored(channelId: string, anchors: NonNullable<CommitChannel["anchors"]>): JsonValue {
 		let stored = this.#sidecars.get(channelId);
-		let threads = stored && typeof stored === "object" && !Array.isArray(stored)
-			? (stored as Record<string, JsonValue>).threads ?? []
-			: undefined;
-		if (!Array.isArray(threads)) throw conflict(`channel ${channelId} keeps no sidecar to anchor`);
-		let next = [...threads];
+		if (!holdsThreads(stored)) throw conflict(`channel ${channelId} keeps no threads to anchor`);
+		let next = [...(stored as { threads: Array<{ id: string }> }).threads];
 		for (let thread of anchors.threads) {
 			let id = (thread as { id?: unknown }).id;
-			let at = next.findIndex(value => (value as { id?: unknown } | null)?.id === id);
+			let at = next.findIndex(value => value.id === id);
 			if (at === -1) throw conflict(`channel ${channelId} keeps no thread ${String(id)}`);
-			next[at] = json(thread);
+			next[at] = json(thread) as { id: string };
 		}
 		return {
 			...(stored as Record<string, JsonValue>),
