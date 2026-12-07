@@ -40,6 +40,27 @@ test("a snapshot store setting Chopin can't use turns snapshots off with one lin
 	}
 });
 
+test("a wrapping key refuses to start where snapshot images are off or no snapshot store can be used, never running unencrypted", () => {
+	let key = { SNAPSHOT_KEY_VAULT_KEY: "https://v.vault.azure.net/keys/k" };
+	let refusal =
+		"SNAPSHOT_KEY_VAULT_KEY or SNAPSHOT_KEY_FILE turns snapshot encryption on, which needs SNAPSHOT_IMAGES=on and a SNAPSHOT_STORE_URL Chopin can use: set them, or unset the key";
+	let url = "https://acct1.blob.core.windows.net/snapshots";
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		for (
+			let env of [
+				{ ...key, SNAPSHOT_STORE_URL: url },
+				{ ...key, SNAPSHOT_IMAGES: "on" },
+				{ ...key, SNAPSHOT_IMAGES: "on", SNAPSHOT_STORE_URL: "not a url" },
+			]
+		) {
+			expect(() => configured(env), JSON.stringify(env)).toThrow(refusal);
+		}
+	} finally {
+		logged.mockRestore();
+	}
+});
+
 test("the startup line names the container and the identity Chopin signs in as", () => {
 	let url = "https://acct1.blob.core.windows.net/snapshots";
 	let line = (env: Record<string, string>) =>

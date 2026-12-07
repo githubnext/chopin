@@ -448,12 +448,16 @@ function snapshotStore(): { snapshotStore?: SnapshotStoreConfig } {
  * setting Chopin can't use stops it starting, as Planners' saved files would otherwise be kept
  * without the encryption it was asked for.
  */
-function snapshotKeys(): { snapshotKeys?: SnapshotKeyWrapper } {
+function snapshotKeys(
+	store: SnapshotStoreConfig | undefined,
+): { snapshotKeys?: SnapshotKeyWrapper } {
 	let wrapper = snapshotKeyWrapper(process.env);
 	if (!wrapper) return {};
-	if (process.env.SNAPSHOT_IMAGES !== "on") {
+	// A store Chopin can't use turns snapshots off and Chopin starts all the same, but not where a key
+	// asked for encryption: that deployment would run with none of what it asked for.
+	if (process.env.SNAPSHOT_IMAGES !== "on" || !store) {
 		throw new Error(
-			"SNAPSHOT_KEY_VAULT_KEY or SNAPSHOT_KEY_FILE turns snapshot encryption on, which needs SNAPSHOT_IMAGES=on and SNAPSHOT_STORE_URL: set them, or unset the key",
+			"SNAPSHOT_KEY_VAULT_KEY or SNAPSHOT_KEY_FILE turns snapshot encryption on, which needs SNAPSHOT_IMAGES=on and a SNAPSHOT_STORE_URL Chopin can use: set them, or unset the key",
 		);
 	}
 	return { snapshotKeys: wrapper };
@@ -534,6 +538,7 @@ export function load(): Config {
 	}
 	let selection = harnessSelection();
 	let serverPort = port();
+	let store = snapshotStore();
 	return {
 		...selection,
 		port: serverPort,
@@ -569,8 +574,8 @@ export function load(): Config {
 		handover: handover(),
 		storage: storageConfig(),
 		machineStore: machineStoreConfig(process.env),
-		...snapshotStore(),
-		...snapshotKeys(),
+		...store,
+		...snapshotKeys(store.snapshotStore),
 		auth: loadAuth(serverPort, selection.host),
 	};
 }
