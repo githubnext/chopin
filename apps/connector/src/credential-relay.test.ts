@@ -1239,7 +1239,8 @@ ws.addEventListener("error", () => process.exit(1));
 							sock.pause();
 							return;
 						}
-						tail = Buffer.concat([tail.subarray(Math.max(0, tail.length - 64)), chunk]);
+						let bytes = typeof chunk === "string" ? Buffer.from(chunk, "latin1") : chunk;
+						tail = Buffer.concat([tail.subarray(Math.max(0, tail.length - 64)), bytes]);
 					});
 					sock.once("end", () => {
 						if (draining) finish();
