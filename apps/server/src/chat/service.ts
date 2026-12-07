@@ -7180,20 +7180,23 @@ async function startQueued(
 		}
 		if (refused) {
 			// What waits for its machine ends once nothing is starting it, or once its hour is up, as
-			// the start stands now. A kept instruction held while its caller can't be told about waits
-			// for its own turn in line to ask for its machine, unless its hour is up.
+			// the start stands now.
 			let at = Date.now();
 			let ends = endsMachineWait(refused);
-			let unknown = new Set(
-				chat.queue.filter(waiting => waiting.caller && held(chat, waiting)).map(waiting =>
+			// Every other kept instruction waits for its own turn in line, where its caller is asked
+			// about and its machine asked for through the gate: nothing asked for one yet.
+			let kept = new Set(
+				chat.queue.filter(waiting => waiting.caller && waiting !== item).map(waiting =>
 					waiting.entry
 				),
 			);
 			await endWaitingForMachine(
 				context,
 				machineDidntStart(ends ? refused : undefined),
-				entry => (ends && !unknown.has(entry.id)) || machineWaitOver(entry, at),
+				entry => (ends && !kept.has(entry.id)) || machineWaitOver(entry, at),
 			);
+			// Ended, so the next in line, a kept instruction among them, is looked at in its turn.
+			if (ends && !chat.queue.includes(item)) continue;
 			return "held";
 		}
 		let writes = context.writes
