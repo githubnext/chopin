@@ -22,7 +22,9 @@ const manifestSchema = z.object({
 	snapshotId,
 	generation,
 	baseId,
-	attestation: z.unknown(),
+	// Only on a generation a save recorded through the helper's checkpoint: none on one a restore,
+	// an alias or a fork published.
+	attestation: z.unknown().optional(),
 	rolledBackFromGeneration: generation.optional(),
 	forkedFrom: z.unknown().optional(),
 	history: z.array(z.object({ generation, baseId })).optional(),
@@ -59,6 +61,8 @@ export type AliasSource = ExpectedBase & {
 	/** The SHA-256 of the manifest's bytes as Chopin accepted them; a manifest that differs is refused. */
 	manifestSha256?: string;
 	attestationFingerprint: string;
+	/** The generation this one restored, where a restore or an alias published it. */
+	aliasedFrom?: number;
 };
 export type AliasPreparation =
 	| { kind: "ready"; contentHash: string }
@@ -186,6 +190,24 @@ function contentHash(raw: unknown): string | undefined {
 	}
 }
 
+/**
+ * Whether `manifest` is `source`'s own, as Chopin accepted it: a save's carries the attestation its
+ * record names; a generation a restore or an alias published carries none, and names the generation
+ * it restored. Its content is the one Chopin checked against that saved point's signed record.
+ */
+function isSource(
+	manifest: { data: z.infer<typeof manifestSchema>; raw: unknown },
+	chain: string,
+	id: string,
+	source: AliasSource,
+) {
+	return matches(manifest, chain, id, source.generation, source)
+		&& (source.aliasedFrom === undefined
+			? checkpointFingerprint(manifest.data.attestation) === source.attestationFingerprint
+			: manifest.data.attestation === undefined
+				&& manifest.data.rolledBackFromGeneration === source.aliasedFrom);
+}
+
 export async function readCheckpointHead(
 	chain: string,
 	expected: ExpectedBase & { generation: number },
@@ -262,8 +284,7 @@ export async function readAliasPreparation(
 	if (sourceManifest === "unreachable") return { kind: "unreachable" };
 	if (
 		typeof sourceManifest === "string"
-		|| !matches(sourceManifest, chain, source.snapshotId, source.generation, source)
-		|| checkpointFingerprint(sourceManifest.data.attestation) !== source.attestationFingerprint
+		|| !isSource(sourceManifest, chain, source.snapshotId, source)
 	) return { kind: "skipped" };
 	let content = contentHash(sourceManifest.raw);
 	return content ? { kind: "ready", contentHash: content } : { kind: "skipped" };
@@ -286,7 +307,9 @@ export async function readAliasCandidate(
 		|| !matches(manifest, chain, head.snapshotId, expected.generation + 2, expected)
 		|| manifest.data.rolledBackFromGeneration !== expected.generation
 		|| manifest.data.forkedFrom !== undefined
-		|| checkpointFingerprint(manifest.data.attestation) !== expected.attestationFingerprint
+		// The engine writes a restored generation with no attestation of its own: no checkpoint
+		// produced it. What binds it to the saved point is its content, equal to the source's.
+		|| manifest.data.attestation !== undefined
 		|| contentHash(manifest.raw) !== expected.contentHash
 	) return { kind: "skipped" };
 	return {
@@ -299,9 +322,10 @@ export async function readAliasCandidate(
 /**
  * The saved point `source` restored as generation `generation`, one or two after `head` (two where
  * the store held one save Chopin never accepted): accepted only where the store's head is that
- * generation of this chain, on the expected base, says it was restored from `source`, and holds
- * exactly `source`'s content and signed record, read from `source`'s own manifest as Chopin accepted
- * it.
+ * generation of this chain, on the expected base, says it was restored from `source`, carries no
+ * attestation (the engine writes a restored generation with none, as no checkpoint produced it), and
+ * holds exactly `source`'s content, read from `source`'s own manifest as Chopin accepted it and checked
+ * against its signed record.
  */
 export async function readRollbackCandidate(
 	chain: string,
@@ -317,8 +341,7 @@ export async function readRollbackCandidate(
 	if (sourceManifest === "unreachable") return { kind: "unreachable" };
 	if (
 		typeof sourceManifest === "string"
-		|| !matches(sourceManifest, chain, source.snapshotId, source.generation, source)
-		|| checkpointFingerprint(sourceManifest.data.attestation) !== source.attestationFingerprint
+		|| !isSource(sourceManifest, chain, source.snapshotId, source)
 	) return { kind: "skipped" };
 	let content = contentHash(sourceManifest.raw);
 	if (!content) return { kind: "skipped" };
@@ -332,7 +355,9 @@ export async function readRollbackCandidate(
 		|| !matches(manifest, chain, head.snapshotId, generation, source)
 		|| manifest.data.rolledBackFromGeneration !== source.generation
 		|| manifest.data.forkedFrom !== undefined
-		|| checkpointFingerprint(manifest.data.attestation) !== source.attestationFingerprint
+		// No attestation of its own, as the engine writes a restored generation: its content, equal
+		// to the source manifest's that Chopin checked above, is what binds it to the saved point.
+		|| manifest.data.attestation !== undefined
 		|| contentHash(manifest.raw) !== content
 	) return { kind: "skipped" };
 	return {
