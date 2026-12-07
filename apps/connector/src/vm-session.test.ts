@@ -12,6 +12,7 @@ import {
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GuestChannelError } from "./guest-channel";
 import { serveLauncher } from "./guest-launcher";
 import { CREDENTIALS_ROOT } from "./guest-protocol";
 import {
@@ -52,6 +53,8 @@ function guestAgent(socket: Socket, said: string[]) {
 						Buffer.from(`{"return": ${command.arguments.id}}\n`),
 					]),
 				);
+			} else if (command.execute === "guest-get-time") {
+				socket.write(`{"return": 1700000000000000000}\n`);
 			} else if (command.execute === "guest-shutdown") socket.end();
 		}
 	});
@@ -67,6 +70,16 @@ function helper(
 	onStart?: () => void,
 	/** What each relay asked for is answered first, until none is left. */
 	relays: Array<Record<string, unknown>> = [],
+	/**
+	 * How many relays to the launcher end at once with nothing sent, as at a boot before the
+	 * launcher listens; `partly`, after sending half a line.
+	 */
+	launcherAway: { count: number; partly?: true } = { count: 0 },
+	/**
+	 * Relays opened but never answered: the launcher's (`hello`), or the agent's (its resync); or the
+	 * launcher's, answered `hello` alone (`afterHello`).
+	 */
+	silent: { launcher?: true; agent?: true; afterHello?: true } = {},
 ) {
 	let root = mkdtempSync("/dev/shm/chopin-vm-session-");
 	let launcherSocket = join(root, "launcher.sock");
@@ -78,6 +91,9 @@ function helper(
 	let sockets = new Set<Socket>();
 	/** The launch whose machine runs, as the helper knows it: a relay is only ever to it. */
 	let running: string | undefined;
+	/** The connections to the guest's agent open now: it serves one at a time, as qemu-ga does. */
+	let agentClients = 0;
+	let agentMost = 0;
 	let server: Server = createServer(socket => {
 		sockets.add(socket);
 		socket.once("data", chunk => {
@@ -97,16 +113,40 @@ function helper(
 			} else if (request.op === "vsock" && request.launchId !== running) {
 				let code = typeof request.launchId !== "string" ? "malformed" : "other-launch";
 				socket.end(`${JSON.stringify({ ok: false, op: "vsock", code })}\n`);
+			} else if (request.op === "vsock" && request.port === 1002 && silent.launcher) {
+				socket.write(`${JSON.stringify({ ok: true, op: "vsock" })}\n`);
+			} else if (request.op === "vsock" && request.port === 1002 && launcherAway.count > 0) {
+				launcherAway.count--;
+				socket.write(`${JSON.stringify({ ok: true, op: "vsock" })}\n`);
+				if (launcherAway.partly) socket.end('{"id":1,"ok":tr');
+				else socket.end();
 			} else if (request.op === "vsock" && request.port === 1002) {
 				let guest = connect(launcherSocket);
 				sockets.add(guest);
 				guest.once("connect", () => {
 					socket.write(`${JSON.stringify({ ok: true, op: "vsock" })}\n`);
-					socket.pipe(guest).pipe(socket);
+					guest.pipe(socket);
+					if (!silent.afterHello) return void socket.pipe(guest);
+					// The launcher hears hello, and nothing after it, until the connector hangs up.
+					socket.once("close", () => guest.destroy());
+					let heard = "";
+					let hear = (chunk: Buffer) => {
+						heard += chunk.toString("latin1");
+						if (!heard.includes("\n")) return;
+						socket.off("data", hear);
+						guest.write(heard.slice(0, heard.indexOf("\n") + 1), "latin1");
+					};
+					socket.on("data", hear);
 				});
+			} else if (request.op === "vsock" && request.port === 1001 && agentClients > 0) {
+				// As the helper answers while its own step, or another client, holds the agent.
+				socket.end(`${JSON.stringify({ ok: false, op: "vsock", code: "busy" })}\n`);
 			} else if (request.op === "vsock" && request.port === 1001) {
+				agentClients++;
+				agentMost = Math.max(agentMost, agentClients);
+				socket.once("close", () => agentClients--);
 				socket.write(`${JSON.stringify({ ok: true, op: "vsock" })}\n`);
-				guestAgent(socket, agent);
+				if (!silent.agent) guestAgent(socket, agent);
 			} else socket.end(`${JSON.stringify({ ok: false, op: request.op, code: "bad-request" })}\n`);
 		});
 	});
@@ -120,7 +160,41 @@ function helper(
 		() => rmSync(root, { recursive: true, force: true }),
 		() => rmSync(folder, { recursive: true, force: true }),
 	);
-	return { path, asked, agent, root };
+	return {
+		path,
+		asked,
+		agent,
+		root,
+		/** How many connections to the guest's agent are open now, and the most ever at once. */
+		agentClients: () => agentClients,
+		agentMost: () => agentMost,
+		/**
+		 * The helper's checkpoint: it holds the agent for its freeze, once no one else does, waiting a
+		 * bounded time for that, as the helper does; answers whether it got it.
+		 */
+		async checkpoint(waitMs = 2_000) {
+			let until = performance.now() + waitMs;
+			while (performance.now() <= until) {
+				if (agentClients === 0) break;
+				await Bun.sleep(5);
+			}
+			if (agentClients > 0) return false;
+			agentClients++;
+			await Bun.sleep(20);
+			agentClients--;
+			return true;
+		},
+	};
+}
+
+/** Waits, a second at most, for every connection to the guest's agent to be gone. */
+async function letGo(machine: { agentClients(): number }) {
+	for (let until = performance.now() + 1_000; machine.agentClients() > 0;) {
+		if (performance.now() > until) {
+			throw new Error("A connection to the guest's agent stayed open.");
+		}
+		await Bun.sleep(5);
+	}
 }
 
 const request = { imageId: "planner-1", cpus: 2, memoryMiB: 2048, tap: true, launchId: "launch-1" };
@@ -159,11 +233,11 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 			proxy: "http://172.29.0.1:3128",
 			restored: true,
 		});
-		// The helper is asked for the machine and for its two guest ports, nothing else.
+		// The helper is asked for the machine and for its launcher's port, nothing else: the agent's is
+		// opened only to ask it something.
 		expect(asked).toEqual([
 			{ op: "start-vm", ...request, os: "linux", fenced: true },
 			{ op: "vsock", imageId: "planner-1", port: 1002, launchId: "launch-1" },
-			{ op: "vsock", imageId: "planner-1", port: 1001, launchId: "launch-1" },
 		]);
 		// A credential file the launcher keeps is where the session says, in the guest's tmpfs.
 		await session.launcher.put("echo-1", "planner-token", Buffer.from("token"));
@@ -197,6 +271,113 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		]);
 	});
 
+	test("holds no connection to the guest's agent between its asks, so the helper's checkpoint gets it once an ask is answered", async () => {
+		let machine = helper([started]);
+		let session = await startVm(machine.path, request, new AbortController().signal);
+		expect(machine.agentClients()).toBe(0);
+		// The helper checkpoints while the connector asks the agent the time: each in turn.
+		let [time, checkpointed] = await Promise.all([
+			session.agent!("guest-get-time"),
+			machine.checkpoint(),
+		]);
+		expect(time).toBe(1700000000000000000);
+		expect(checkpointed).toBe(true);
+		// Answered, its connection goes.
+		await letGo(machine);
+		// An ask while the helper holds the agent waits its turn rather than failing.
+		let holding = machine.checkpoint();
+		await Bun.sleep(1);
+		expect(await session.agent!("guest-get-time")).toBe(1700000000000000000);
+		await holding;
+		expect(machine.agentMost()).toBe(1);
+		// Its stop still asks the guest to shut down, then lets the agent go.
+		await session.stop(new AbortController().signal);
+		expect(machine.agent).toEqual([
+			"guest-sync-delimited",
+			"guest-get-time",
+			"guest-sync-delimited",
+			"guest-get-time",
+			"guest-sync-delimited",
+			"guest-shutdown",
+		]);
+		await letGo(machine);
+	});
+
+	test("asks its launcher again when a relay ended with nothing from the guest, as at boot before it listens, but not after any of an answer", async () => {
+		let early = helper([started], [], undefined, [], { count: 2 });
+		let session = await startVm(early.path, request, new AbortController().signal);
+		expect(early.asked.filter(item => item.op === "vsock").map(item => item.port)).toEqual([
+			1002,
+			1002,
+			1002,
+		]);
+		await session.stop(new AbortController().signal);
+		// Half an answer, then the end: something answered, so the start fails, and the machine goes.
+		let partly = helper([started], [], undefined, [], { count: 1, partly: true });
+		let error = await startVm(partly.path, request, new AbortController().signal).catch(e => e);
+		expect(error).toBeInstanceOf(GuestChannelError);
+		expect(partly.asked.filter(item => item.op === "vsock")).toHaveLength(1);
+		expect(partly.asked.filter(item => item.op === "stop-vm")).toHaveLength(1);
+	});
+
+	test("a start whose launcher never answers ends with its caller's deadline, and takes its machine down", async () => {
+		let { path, asked } = helper([started], [], undefined, [], { count: 0 }, { launcher: true });
+		let at = performance.now();
+		let error = await startVm(path, request, AbortSignal.timeout(300)).catch(e => e);
+		expect(performance.now() - at).toBeLessThan(2_000);
+		expect(error).toBeDefined();
+		expect(asked.filter(item => item.op === "stop-vm")).toHaveLength(1);
+	});
+
+	test(
+		"a launcher that answered hello at once gives each later request its own deadline, not what was left of the start's",
+		async () => {
+			let machine = helper([started], [], undefined, [], { count: 0 }, { afterHello: true });
+			let session = await startVm(machine.path, request, new AbortController().signal);
+			let at = performance.now();
+			let error = await session.launcher.put("launch-1", "token", new Uint8Array([1])).catch(e =>
+				e
+			);
+			let took = performance.now() - at;
+			expect((error as GuestChannelError).code).toBe("timeout");
+			// A request's own 10 s, not the 40 s the start had left.
+			expect(took).toBeGreaterThan(9_000);
+			expect(took).toBeLessThan(15_000);
+			await session.stop(AbortSignal.abort());
+		},
+		30_000,
+	);
+
+	test("an ask of the guest's agent ends whole at its deadline or its caller's abort, its connection closed, and a stopped machine's agent isn't asked", async () => {
+		let machine = helper([started], [], undefined, [], { count: 0 }, { agent: true });
+		let session = await startVm(machine.path, request, new AbortController().signal);
+		// The agent never resyncs: the ask ends at its deadline, all of it.
+		let at = performance.now();
+		let error = await session.agent!("guest-get-time", undefined, { timeoutMs: 300 }).catch(e => e);
+		expect(performance.now() - at).toBeLessThan(2_000);
+		expect((error as VmRefused).code).toBe("timeout");
+		await letGo(machine);
+		// Its caller gives up between the connection's opening and the command: it ends then.
+		let giving = new AbortController();
+		let asking = session.agent!("guest-get-time", undefined, { signal: giving.signal }).catch(e =>
+			e
+		);
+		for (let until = performance.now() + 2_000; machine.agentClients() === 0;) {
+			if (performance.now() > until) throw new Error("The agent's connection never opened.");
+			await Bun.sleep(5);
+		}
+		giving.abort(new Error("Given up."));
+		expect(((await asking) as Error).message).toBe("Given up.");
+		await letGo(machine);
+		await session.stop(AbortSignal.abort());
+		let opened = machine.asked.filter(item => item.op === "vsock" && item.port === 1001).length;
+		let stopped = await session.agent!("guest-get-time").catch(e => e);
+		expect((stopped as VmRefused).code).toBe("stopped");
+		expect(machine.asked.filter(item => item.op === "vsock" && item.port === 1001)).toHaveLength(
+			opened,
+		);
+	});
+
 	test("is down only once the helper says so of this stop, and a stop that failed may be tried again", async () => {
 		for (
 			let [what, answer] of [
@@ -225,7 +406,9 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 		let { path, asked, agent } = helper([started]);
 		let session = await startVm(path, request, new AbortController().signal);
 		await session.stop(AbortSignal.abort());
-		expect(agent).toEqual(["guest-sync-delimited"]);
+		// The guest's agent isn't even asked.
+		expect(agent).toEqual([]);
+		expect(asked.filter(item => item.op === "vsock" && item.port === 1001)).toEqual([]);
 		expect(asked.filter(item => item.op === "stop-vm")).toHaveLength(1);
 	});
 
@@ -428,7 +611,7 @@ describe.skipIf(!linux)("a guest machine started through the pool image helper",
 			new AbortController().signal,
 		).catch(e => e);
 		expect((error as VmRefused).code).toBe("launch-unrecorded");
-		expect(asked.map(item => item.op)).toEqual(["start-vm", "vsock", "vsock", "stop-vm"]);
+		expect(asked.map(item => item.op)).toEqual(["start-vm", "vsock", "stop-vm"]);
 		expect(readdirSync(folder)).toEqual([]);
 	});
 
@@ -1066,12 +1249,11 @@ describe.skipIf(!linux)("a relay into a guest machine", () => {
 		let refused = { ok: false, op: "vsock", code: "guest-refused" };
 		let { path, asked } = helper([started], [], undefined, [refused, busy]);
 		let session = await startVm(path, request, new AbortController().signal);
-		// The launcher's relay, asked three times; then the agent's.
+		// The launcher's relay, asked three times.
 		expect(asked.filter(item => item.op === "vsock").map(item => item.port)).toEqual([
 			1002,
 			1002,
 			1002,
-			1001,
 		]);
 		await session.stop(new AbortController().signal);
 		// A refusal of another kind ends the start at once.
