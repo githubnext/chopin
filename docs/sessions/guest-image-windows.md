@@ -194,3 +194,4 @@ The machine's security identifier (SID) never changes. Windows outside a domain 
 ## What's next
 
 - Compare how pool machines isolate launches in [Isolated agent sessions](README.md).
+- Free a guest's file cache just before its host saves its memory with [the standby purge](../../apps/standby-purge/README.md).

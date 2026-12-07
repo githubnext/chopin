@@ -19,15 +19,15 @@ Nothing in this repository runs it. The host that saves a guest's memory has to 
 
   The sizes are bytes: the standby list, and the free and zeroed lists together, before the purge and at the last reading. `ms` is how long it took. When something went wrong, the line also has `"error"`, which says what.
 
-It takes no arguments, reads and writes no files, and opens no network connection.
+It takes no arguments and refuses any, reads and writes no files, and opens no network connection.
 
 ## Exit codes
 
-| Code | Meaning                                                                                                                         |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `0`  | It purged the standby list, or the list was too small to need it.                                                               |
-| `1`  | Windows refused the purge. The line's `"error"` has Windows' status.                                                            |
-| `2`  | It couldn't run: Windows didn't grant `SeProfileSingleProcessPrivilege` (run it as `SYSTEM`), or a reading of the lists failed. |
+| Code | Meaning                                                                                                                                                                          |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`  | It purged the standby list, or the list was too small to need it.                                                                                                                |
+| `1`  | It failed: Windows refused the purge, didn't grant `SeProfileSingleProcessPrivilege` (run it as `SYSTEM`), or a reading of the lists failed. The line's `"error"` says which.    |
+| `2`  | It was given an argument. It takes none, so it does nothing, prints no line, and says on standard error: `chopin-standby-purge takes no arguments: run it with none, as SYSTEM.` |
 
 Whatever the code, log the line and the code and save the guest's memory all the same, so a purge never stops a save.
 
@@ -46,4 +46,4 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-The tests cover when a purge is needed, when the freed memory has settled, and the JSON line, so they also run on Linux and macOS. The program itself runs on Windows only.
+The tests cover when a purge is needed, when the freed memory has settled, the JSON line, and the program refusing an argument, so they also run on Linux and macOS. The program itself runs on Windows only.
