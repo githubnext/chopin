@@ -2400,7 +2400,8 @@ export class AiCredentials {
 	): Promise<CopilotToken | undefined> {
 		let failed = false;
 		try {
-			let stored = this.#heard(entry.account) ? undefined : await this.#kept(key);
+			let found = this.#heard(entry.account) ? undefined : await this.#kept(key);
+			let stored = found?.stored;
 			let kept = stored && restoredToken(stored, githubToken);
 			if (kept && !this.#standing.has(key) && !this.#refused.has(key)) {
 				this.#standing.set(key, {
@@ -2415,10 +2416,7 @@ export class AiCredentials {
 					entry.since = this.#completed;
 					entry.asked = ++this.#asks;
 				}
-				let restored = attempt === 0 && !fresh && stored
-						&& stored.expiresAt.getTime() > this.#clock().getTime()
-					? stored
-					: undefined;
+				let restored = attempt === 0 && !fresh && found?.lasting ? stored : undefined;
 				let token: CopilotToken | undefined;
 				if (restored) {
 					token = restoredToken(restored, githubToken);
@@ -2555,9 +2553,24 @@ export class AiCredentials {
 		this.#answers.set(entry.account, latest);
 	}
 
-	/** The answer storage kept for `key`, lapsed or not; none when storage can't be read. */
-	async #kept(key: string): Promise<CopilotAnswerRecord | undefined> {
-		return this.#storage.copilotAnswers.get(storedKey(key)).catch((): undefined => undefined);
+	/**
+	 * The answer storage kept for `key`, lapsed or not, and whether it is still relied on: judged in
+	 * the read, on storage's own clock where it has one, so no process's wall clock, set back, revives
+	 * an answer that has lapsed. None when storage can't be read.
+	 */
+	async #kept(key: string): Promise<{ stored: CopilotAnswerRecord; lasting: boolean } | undefined> {
+		let id = storedKey(key);
+		try {
+			let lasting = await this.#storage.copilotAnswers.lasting(
+				id,
+				this.#storage.now ? undefined : this.#clock(),
+			);
+			if (lasting) return { stored: lasting, lasting: true };
+			let stored = await this.#storage.copilotAnswers.get(id);
+			return stored && { stored, lasting: false };
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**

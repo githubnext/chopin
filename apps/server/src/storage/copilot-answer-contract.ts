@@ -74,6 +74,42 @@ export function copilotAnswerContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("says an answer is still relied on only until its expiry, at a time given or by storage's own clock", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let lease = await testLease(storage);
+				let ahead = key();
+				let lapsed = key();
+				let soon = new Date(Date.now() + 60 * 60_000);
+				let past = new Date(Date.now() - 60 * 60_000);
+				let lasting: CopilotAnswerRecord = {
+					key: ahead,
+					access: "access",
+					answeredAt: AT,
+					expiresAt: soon,
+				};
+				await storage.copilotAnswers.put(lease, lasting);
+				await storage.copilotAnswers.put(lease, {
+					key: lapsed,
+					access: "access",
+					answeredAt: AT,
+					expiresAt: past,
+				});
+				// By storage's own clock, where no time is given.
+				expect(await storage.copilotAnswers.lasting(ahead)).toEqual(lasting);
+				expect(await storage.copilotAnswers.lasting(lapsed)).toBeUndefined();
+				// At the time given, however far it is from storage's clock.
+				expect((await storage.copilotAnswers.lasting(lapsed, new Date(past.getTime() - 1)))?.key)
+					.toBe(lapsed);
+				expect(await storage.copilotAnswers.lasting(ahead, soon)).toBeUndefined();
+				// Lapsed or not, it is still read whole.
+				expect((await storage.copilotAnswers.get(lapsed))?.expiresAt).toEqual(past);
+				expect(await storage.copilotAnswers.lasting(key())).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("removes only the answers relied on until before a time", async () => {
 			let storage = await openedStorage(factory);
 			try {

@@ -20,6 +20,10 @@ export class MemoryCopilotAnswerStore implements CopilotAnswerStore {
 		let found = this.#answers.get(key);
 		return found && copy(found);
 	}
+	async lasting(key: string, at = new Date()) {
+		let found = this.#answers.get(key);
+		return found && found.expiresAt > at ? copy(found) : undefined;
+	}
 	async delete(lease: Lease, key: string) {
 		this.deps.assertLease(lease);
 		this.#answers.delete(key);

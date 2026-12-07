@@ -45,6 +45,16 @@ export class PostgresCopilotAnswerStore implements CopilotAnswerStore {
 			return row && answer(row);
 		});
 	}
+	lasting(key: string, at?: Date) {
+		return this.run("read Copilot's answer about a token", async () => {
+			let [row] = await this.sql<Row[]>`
+				SELECT key, access, models, answered_at AS "answeredAt", expires_at AS "expiresAt"
+				FROM copilot_answers
+				WHERE key = ${key} AND expires_at > COALESCE(${at ?? null}::timestamptz, clock_timestamp())
+			`;
+			return row && answer(row);
+		});
+	}
 	delete(lease: Lease, key: string) {
 		return this.run("forget Copilot's answer about a token", () =>
 			this.sql.begin(async sql => {
