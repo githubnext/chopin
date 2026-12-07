@@ -3451,6 +3451,9 @@ async function deliver(
 	}
 	let entry = chat.entries.find(value => value.id === message.entry);
 	if (!entry) return "unread";
+	// Its caller was told, as the Chat closed, that no turn read it (`shut`): it doesn't go in line for
+	// the Chat that opens next, which would read it after all. A retry of the caller delivers it.
+	if (message.waiter && !chat.deliveries?.has(message.waiter)) return "unread";
 	let item: Queued = {
 		entry: entry.id,
 		handle: message.handle,

@@ -840,6 +840,51 @@ test("an instruction whose place in line is being saved as its Chat closes is to
 	expect(call.posted()).toHaveLength(1);
 });
 
+test("an instruction given to a turn whose session is still opening as its Chat closes, its caller told it wasn't read, isn't kept for the Chat opened next, and a retry with its key there runs it once", async () => {
+	let h = harness();
+	let instruction = "Read this when you can.";
+	let call = keyed(h, instruction);
+	let opening = Promise.withResolvers<void>();
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		await opening.promise;
+		return open(...args);
+	};
+	let saved = structuredClone(h.chat.entries);
+	h.context.persist = async () => {
+		saved = structuredClone(h.chat.entries);
+	};
+	try {
+		await Chat.send(h.context, socket(), member("@chopin first turn"));
+		await until(() => !!h.chat.steering);
+		let first = call.invoke();
+		await until(() => h.chat.deliveries?.size === 1);
+		let closing = Chat.close(h.chat);
+		expect(await first).toEqual(UNAVAILABLE);
+		opening.resolve();
+		await closing;
+		// The document's last save comes after the close.
+		await h.context.persist();
+	} finally {
+		opening.resolve();
+	}
+	expect((await call.record())?.invokedAt).toBeUndefined();
+	let next = await reopened({ ...h, chat: { ...h.chat, entries: saved } } as typeof h);
+	expect(next.chat.queue.map(item => item.text)).not.toContain(instruction);
+	Chat.resume(next.context);
+	await Bun.sleep(10);
+	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toEqual([]);
+	// Its caller asks again, with its key, and it runs once there.
+	call.reopen(next);
+	call.restart();
+	await until(() => !next.chat.busy);
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	await until(() => next.prompts.some(prompt => prompt.includes(instruction)));
+	await Bun.sleep(10);
+	expect(next.prompts.filter(prompt => prompt.includes(instruction))).toHaveLength(1);
+	expect(call.posted()).toHaveLength(1);
+});
+
 /**
  * Asserts the call waits on a hand-off the Chat holds, then that `shutdown` tells it its instruction
  * reached no turn, leaving nothing in the Chat still waiting.
