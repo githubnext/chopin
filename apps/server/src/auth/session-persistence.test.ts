@@ -301,7 +301,7 @@ describe("encrypted hosted sessions", () => {
 		expect(sessions.isLive(later.id)).toBe(false);
 	});
 
-	it("serves nothing of a sign-in a refusal's delete got no answer for until storage is read again, and ends it then if storage deleted it", async () => {
+	it("serves nothing of a sign-in a refusal's delete got no answer for until the recheck's end of them is answered, and ends it then if storage deleted it", async () => {
 		let { storage, clock, advance } = await fixture();
 		let ended: unknown[] = [];
 		let sessions = new Sessions(storage, true, clock, {
@@ -312,8 +312,9 @@ describe("encrypted hosted sessions", () => {
 		let at = clock();
 		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
 		// The delete lands, and its answer is lost.
-		let remove = storage.sessions.deleteRefusedOf.bind(storage.sessions);
+		let remove = storage.sessions.deleteRefusedOf;
 		storage.sessions.deleteRefusedOf = async (...args) => {
+			storage.sessions.deleteRefusedOf = remove;
 			await remove(...args);
 			throw new Error("the connection ended");
 		};
@@ -323,8 +324,9 @@ describe("encrypted hosted sessions", () => {
 		expect(await sessions.inspect(mine.id)).toBeUndefined();
 		expect(await sessions.forUser("U_test")).toBeUndefined();
 		expect(ended).toEqual([]);
-		// The next recheck reads it again: storage keeps it no more, so it ends here, as the refusal's.
+		// The next recheck ends them again, and storage answers: it keeps it no more, so it ends here.
 		await sessions.recheckRefusals();
+		await sessions.refusalEnds();
 		expect(ended).toEqual([{ id: mine.id, userId: "U_test", because: "refused", before: at }]);
 		expect(sessions.isLive(mine.id)).toBe(false);
 		expect(await sessions.inspect(mine.id)).toBeUndefined();
@@ -336,18 +338,111 @@ describe("encrypted hosted sessions", () => {
 		let refusedAt = clock();
 		expect(await storage.githubRefusals.refuse("U_test", refusedAt, refusedAt)).toBe(true);
 		storage.sessions.deleteRefusedOf = async () => {
+			storage.sessions.deleteRefusedOf = remove;
 			throw new Error("storage is unavailable");
 		};
 		await expect(sessions.revokedAtGitHub("U_test", refusedAt)).rejects.toThrow();
 		expect(sessions.isLive(again.id)).toBe(false);
 		expect(await sessions.inspect(again.id)).toBeUndefined();
-		// A sign-in since lifts that refusal: storage keeps the sign-in, so once read again it serves.
+		// A sign-in since lifts that refusal: made again, the end finds storage keeping it, and it serves.
 		advance(1_000);
 		await storage.githubRefusals.signedIn("U_test", clock());
 		await sessions.recheckRefusals();
+		await sessions.refusalEnds();
 		expect(sessions.isLive(again.id)).toBe(true);
 		expect((await sessions.inspect(again.id))?.access.token).toBe("ghu_again");
 		expect(ended).toHaveLength(1);
+	});
+
+	it("serves nothing of a sign-in that joins after a refusal's delete without an answer removed it, until an end that asked about it is answered", async () => {
+		let { storage, clock } = await fixture();
+		let ended: unknown[] = [];
+		let sessions = new Sessions(storage, true, clock, {
+			persistence,
+			onRevoked: async (id, end) => void ended.push({ id, ...end }),
+		});
+		// A sign-in's row is stored, and its answer is slow to come back.
+		let create = storage.sessions.create;
+		let created = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		storage.sessions.create = async (...args) => {
+			storage.sessions.create = create;
+			await create(...args);
+			created.resolve();
+			await answer.promise;
+		};
+		let signingIn = sessions.issue("U_test", { ...grant, accessToken: "ghu_late" });
+		await created.promise;
+		// GitHub's refusal covers it, and its delete removes the row, but that answer is lost.
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		let remove = storage.sessions.deleteRefusedOf;
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			let result = await remove(...args);
+			expect(result.deleted).toHaveLength(2);
+			throw new Error("the connection ended");
+		};
+		await expect(sessions.revokedAtGitHub("U_test", at, at)).rejects.toThrow();
+		// The recheck ends them again, and the sign-in joins while that end's answer comes back.
+		let asked = Promise.withResolvers<void>();
+		let go = Promise.withResolvers<void>();
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			storage.sessions.deleteRefusedOf = remove;
+			let result = await remove(...args);
+			asked.resolve();
+			await go.promise;
+			return result;
+		};
+		await sessions.recheckRefusals();
+		await asked.promise;
+		answer.resolve();
+		let late = await signingIn;
+		expect(await storage.sessions.get(late.id, clock())).toBeUndefined();
+		expect(sessions.isLive(late.id)).toBe(false);
+		expect(await sessions.inspect(late.id)).toBeUndefined();
+		go.resolve();
+		await sessions.refusalEnds();
+		expect(sessions.isLive(late.id)).toBe(false);
+		expect(await sessions.inspect(late.id)).toBeUndefined();
+		// The next recheck asks about it: storage keeps it no more, so it ends.
+		await sessions.recheckRefusals();
+		await sessions.refusalEnds();
+		expect(ended).toContainEqual({ id: late.id, userId: "U_test", because: "refused", before: at });
+		expect(sessions.isLive(late.id)).toBe(false);
+	});
+
+	it("serves nothing of their sign-ins after a delete that got no answer though an end begun before it is answered later", async () => {
+		let { storage, sessions, clock, advance } = await fixture();
+		let at = clock();
+		expect(await storage.githubRefusals.refuse("U_test", at, at)).toBe(true);
+		advance(1_000);
+		let later = await sessions.issue("U_test", { ...grant, accessToken: "ghu_later" });
+		advance(1_000);
+		expect(await storage.githubRefusals.refuse("U_test", clock(), clock())).toBe(true);
+		// The first refusal's delivery keeps the later sign-in, and its answer is slow; the recheck's end
+		// deletes it then, and its answer is lost.
+		let remove = storage.sessions.deleteRefusedOf;
+		let asked = Promise.withResolvers<void>();
+		let go = Promise.withResolvers<void>();
+		storage.sessions.deleteRefusedOf = async (...args) => {
+			storage.sessions.deleteRefusedOf = async (...args) => {
+				storage.sessions.deleteRefusedOf = remove;
+				await remove(...args);
+				throw new Error("the connection ended");
+			};
+			let result = await remove(...args);
+			asked.resolve();
+			await go.promise;
+			return result;
+		};
+		let delivery = sessions.revokedAtGitHub("U_test", at, at);
+		await asked.promise;
+		await expect(sessions.revokedAtGitHub("U_test", clock())).rejects.toThrow();
+		expect(await storage.sessions.get(later.id, clock())).toBeUndefined();
+		go.resolve();
+		await delivery;
+		expect(sessions.isLive(later.id)).toBe(false);
+		expect(await sessions.inspect(later.id)).toBeUndefined();
 	});
 
 	it("can't say whether GitHub takes a sign-in storage keeps but can't open, nor one that changed while asked", async () => {
