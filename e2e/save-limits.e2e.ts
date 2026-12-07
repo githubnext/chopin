@@ -35,6 +35,21 @@ async function holdSaves(page: Page) {
 	};
 }
 
+/** The size of each edit (`plan:update`) the page sends, in the order it sends them. */
+async function edits(page: Page): Promise<number[]> {
+	let sizes: number[] = [];
+	await page.routeWebSocket("**/ws?**", socket => {
+		let server = socket.connectToServer();
+		socket.onMessage(message => {
+			let frame = typeof message === "string" ? JSON.parse(message) as { kind: string } : undefined;
+			if (frame?.kind === "plan:update") sizes.push(message.length);
+			server.send(message);
+		});
+		server.onMessage(message => socket.send(message));
+	});
+	return sizes;
+}
+
 /**
  * `text`, or that many lines of 1,200 `letter`s. Lines, as a long paste is: a single line as long
  * takes the editor's link detection minutes.
@@ -158,11 +173,12 @@ test(
 
 test(
 	"an edit too large to save is undone before another tab has it, however it is made",
-	async ({ baseURL, join, room }) => {
+	async ({ baseURL, join, page, room }) => {
 		test.setTimeout(180_000);
 		let port = Number(new URL(baseURL!).port);
 		// 120,001 letters, each a separate item: deleting them all is an update of about 600 KB.
 		await seedScatteredChannel(port, room, Array(60_001).fill("x").join(" "));
+		let sent = await edits(page);
 		let ana = await join("ana");
 		let bo = await join("bo");
 		let editor = content(ana);
@@ -177,6 +193,7 @@ test(
 		await drop(editor, " Dropped.");
 		await expect(content(bo)).toContainText("Pasted. Dropped.");
 		let shown = await letters(ana);
+		let before = sent.length;
 		for (let [make, letter] of [[paste, "x"], [drop, "y"]] as const) {
 			await make(editor, { lines: 500, letter });
 			await expect(refused).toBeVisible();
@@ -190,11 +207,14 @@ test(
 		await expect(refused).toBeVisible();
 		expect(await letters(ana)).toBe(shown);
 
-		// The tab still saves, and the other tab never had what was undone.
+		// The tab still saves, and nothing it sent since the first edit too large was larger than a few
+		// words: the edit that reached the other tab is sent after any it could have sent before.
 		await ana.keyboard.press("ArrowRight");
 		await ana.keyboard.press("ControlOrMeta+End");
 		await ana.keyboard.type(" Still saving.");
 		await expect(content(bo)).toContainText("Dropped. Still saving.");
+		expect(sent.length).toBeGreaterThan(before);
+		expect(Math.max(...sent.slice(before))).toBeLessThan(16 * 1024);
 		expect(await letters(bo, "x")).toBe(60_001);
 		expect(await letters(bo)).toBe(shown + " Still saving.".length);
 		let source = await readSource(port, room);
