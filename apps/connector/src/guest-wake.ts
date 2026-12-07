@@ -912,7 +912,7 @@ export async function guestWake(
 				"The pool image helper returned an invalid status reply.",
 			);
 		}
-		if (statusObj.attached) {
+		if (statusObj.attached || statusObj.disk) {
 			throw new GuestWakeError(
 				"slot-attached",
 				`Guest slot ${slot} is already attached in the pool image helper; refusing to detach or replace it.`,
@@ -1249,9 +1249,12 @@ export async function guestWake(
 						}
 						let answer = snapshotObject(restored.value);
 						if (
-							restored.code === 0 && answer?.generation === begin.generation
+							restored.code === 0 && answer?.chain === diskGrant.chain
+							&& answer.generation === begin.generation
 							&& answer.skippedUnacknowledged === diskGrant.generation + 1
 						) {
+							attachmentState = "confirmed";
+							rmSync(detachedPath, { force: true });
 							await alias.finish(begin.generation, options.signal);
 							recorded = begin.generation;
 							skipped = diskGrant.generation + 1;

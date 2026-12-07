@@ -1315,6 +1315,78 @@ describe("guestWake and guestSave", () => {
 		expect(detachCalls).toBe(1);
 		expect(helperAttached).toBe(false);
 		expect(existsSync(imagePath)).toBe(false);
+
+		// If alias.finish() rejects after the alias restore attached the disk, outer cleanup detaches it.
+		let f2 = makeFixture();
+		let imagePath2 = join(f2.paths.images, `${slot}.img`);
+		let vm2 = makeFakeVmSession({ restored: false, reseeds: true });
+		let attempt2 = 0;
+		let attached2 = false;
+		let detach2 = 0;
+		await expect(
+			guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f2.paths,
+				keysFolder: f2.keysFolder,
+				connectorBase: f2.root,
+				tokenDirectory: f2.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				signal: new AbortController().signal,
+				facts: f2.facts,
+				alias: {
+					begin: async () => ({ fromGeneration: 4, generation: 6 }),
+					finish: async () => {
+						throw new Error("alias finish network failure");
+					},
+				},
+				requestGrant: async () => ({ kind: "image", grant: makeGrant({ generation: 4 }) }),
+				runEngine: async opts => {
+					if (opts.args[1] === "restore") {
+						attempt2++;
+						if (attempt2 === 1) {
+							return {
+								code: 1,
+								value: {
+									error: { code: "chain-conflict", conflict: "head-advanced", headGeneration: 5 },
+								},
+							};
+						}
+						writeFileSync(imagePath2, "alias-restored-image-2");
+						attached2 = true;
+						return {
+							code: 0,
+							value: {
+								status: "restored",
+								chain: "planner-0",
+								generation: 6,
+								skippedUnacknowledged: 5,
+								attachedDisk: { resumesFromMemory: false },
+							},
+						};
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: async (_helper, req) => {
+					if (req.op === "status") return { ok: true, op: "status", attached: false };
+					if (req.op === "detach") {
+						detach2++;
+						attached2 = false;
+					}
+					return { ok: true };
+				},
+				startVm: async () => vm2.session,
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			}),
+		).rejects.toThrow("alias finish network failure");
+		expect(detach2).toBe(1);
+		expect(attached2).toBe(false);
+		expect(existsSync(imagePath2)).toBe(false);
+		expect(existsSync(join(f2.paths.staging, `${slot}.owner`))).toBe(false);
 	});
 
 	test("mapMemoryRefusal branches on structured codes only and never parses message strings", () => {
@@ -2589,6 +2661,7 @@ exit 1
 		for (
 			let scenario of [
 				"status-mounted",
+				"status-vm-disk",
 				"disk-attached-refusal",
 				"gen0-attached-refusal",
 				"memory-precommit-then-attached",
@@ -2663,6 +2736,14 @@ exit 1
 					},
 					askHelper: async (_helper, req) => {
 						if (req.op === "status") {
+							if (scenario === "status-vm-disk") {
+								return {
+									ok: true,
+									op: "status",
+									attached: false,
+									disk: { document: DOC, generation: 4, memory: false },
+								};
+							}
 							return { ok: true, op: "status", attached: scenario === "status-mounted" };
 						}
 						if (req.op === "attach-disk" && priorAttached) {
@@ -2685,7 +2766,9 @@ exit 1
 
 			expect(detachCalls, scenario).toBe(0);
 			expect(priorAttached, scenario).toBe(true);
-			if (scenario === "status-mounted") expect(restoreCalls, scenario).toBe(0);
+			if (scenario === "status-mounted" || scenario === "status-vm-disk") {
+				expect(restoreCalls, scenario).toBe(0);
+			}
 			expect(existsSync(join(f.paths.staging, `${slot}.detached`)), scenario).toBe(false);
 			expect(existsSync(join(f.paths.staging, `${slot}.owner`)), scenario).toBe(false);
 		}
