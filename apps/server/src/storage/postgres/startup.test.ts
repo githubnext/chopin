@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import * as Service from "../../plan/service";
-import { freePort } from "../../testing/free-port";
 import { backgroundJob } from "../contract-support";
 import { PostgresStorage } from "./adapter";
 
@@ -38,8 +37,10 @@ afterEach(async () => {
 	running = [];
 });
 
+/** Binds each server's listener to a port the kernel picks, and has it print the port (`listenedOn`). */
+let anyPort = join(import.meta.dir, "../../testing/listen-on-any-port.ts");
+
 function spawn(
-	port: number,
 	stderr: "ignore" | "pipe" = "ignore",
 	extra: Record<string, string> = {},
 	stdout: "ignore" | "pipe" = "ignore",
@@ -47,6 +48,8 @@ function spawn(
 ): Subprocess {
 	let child = Bun.spawn([
 		"bun",
+		"--preload",
+		anyPort,
 		...(preload ? ["--preload", preload] : []),
 		join(import.meta.dir, "../../main.ts"),
 	], {
@@ -54,7 +57,8 @@ function spawn(
 			...process.env,
 			AGENT: "off",
 			JEV_API_KEY: "synthetic-test-key",
-			APP_ORIGIN: `http://127.0.0.1:${port}`,
+			// The port configured, which the preload swaps for one the kernel picks.
+			APP_ORIGIN: "http://127.0.0.1:9071",
 			CLIENT_DIR: client,
 			DATABASE_URL: database!,
 			GITHUB_APP_SLUG: "chopin-test",
@@ -65,7 +69,7 @@ function spawn(
 			GITHUB_ALLOWED_TEAMS: "",
 			// No proxy checks these servers, so a stop has no window to wait out.
 			HANDOVER_UNREADY_MS: "0",
-			PORT: String(port),
+			PORT: "9071",
 			SESSION_ENCRYPTION_KEY: "22".repeat(32),
 			SERVER_HOST: "127.0.0.1",
 			STORAGE_DRIVER: "postgres",
@@ -77,6 +81,13 @@ function spawn(
 	});
 	running.push(child);
 	return child;
+}
+
+/** The port a server says it listens on, in what it printed (`started`). */
+function listenedOn(said: string): number {
+	let port = Number(said.match(/^test listening on (\d+)$/m)?.[1]);
+	if (!port) throw new Error(`the server printed no port it listens on:\n${said}`);
+	return port;
 }
 
 /** Resolves with what the server printed once it has started serving. */
@@ -119,9 +130,8 @@ if (database) {
 			let setup = new PostgresStorage(database);
 			await setup.migrate();
 			await setup.close();
-			let port = freePort();
-			let first = spawn(port, "ignore", {}, "pipe");
-			await started(first);
+			let first = spawn("ignore", {}, "pipe");
+			let port = listenedOn(await started(first));
 			await ready(port);
 			let session = await fetch(`http://127.0.0.1:${port}/api/session`);
 			expect(await session.json()).toEqual({ user: null, agent: false });
@@ -177,8 +187,7 @@ if (database) {
 
 			// A running server renews its lease: one started beside it waits out the time the lease
 			// had left, finds it renewed, and is refused, saying until when it's held and what to do.
-			let replacementPort = freePort();
-			let refused = spawn(replacementPort, "pipe", {}, "pipe");
+			let refused = spawn("pipe", {}, "pipe");
 			expect(await refused.exited).toBe(1);
 			let said = await new Response(refused.stdout as ReadableStream).text();
 			expect(said).toMatch(/waiting up to \d+s for the previous server's writer lease to expire/);
@@ -196,9 +205,8 @@ if (database) {
 
 			first.kill("SIGTERM");
 			expect(await first.exited).toBe(0);
-			let replacement = spawn(replacementPort, "ignore", {}, "pipe");
-			await started(replacement);
-			await ready(replacementPort);
+			let replacement = spawn("ignore", {}, "pipe");
+			await ready(listenedOn(await started(replacement)));
 			expect(await storage.sessions.get(sessionId, now)).toBeUndefined();
 			expect(await storage.sessions.get(persistentId, now)).toBeDefined();
 			expect((await storage.collaboration.load(channelId, now))!.agent).toMatchObject({
@@ -223,7 +231,6 @@ if (database) {
 				let held = (await setup.leases.acquire("chopin:writer", "stopped-instance", 8_000))!;
 				await setup.close();
 				let sql = new SQL(database);
-				let port = freePort();
 				let most: number, least: number, waiting: string, child: Subprocess;
 				try {
 					// The stopped server's lease as storage keeps it, to the microsecond: once it expires the started
@@ -241,7 +248,7 @@ if (database) {
 						return Number(row!.seconds);
 					};
 					// Its start held for a second and a half, as a busy runner's can be, before it reads the lease.
-					child = spawn(port, "ignore", {}, "pipe", heldStart);
+					child = spawn("ignore", {}, "pipe", heldStart);
 					await Bun.sleep(1_500);
 					most = await secondsLeft();
 					let stdin = child.stdin as FileSink;
@@ -267,8 +274,7 @@ if (database) {
 					`chopin: waiting up to ${seconds}s for the previous server's writer lease to expire (held until `
 						+ `${held.expiresAt.toISOString()}); if a running server still renews it, this one exits 5 seconds after that`,
 				);
-				await printed(child, "chopin http", waiting);
-				await ready(port);
+				await ready(listenedOn(await printed(child, "chopin http", waiting)));
 			},
 			30_000,
 		);
@@ -279,19 +285,17 @@ if (database) {
 				let setup = new PostgresStorage(database);
 				await setup.migrate();
 				await setup.close();
-				let port = freePort();
-				let first = spawn(port, "ignore", {}, "pipe");
-				await started(first);
-				await ready(port);
+				let first = spawn("ignore", {}, "pipe");
+				await ready(listenedOn(await started(first)));
 				first.kill("SIGKILL");
 				await first.exited;
 				await Bun.sleep(5_000);
-				let next = spawn(port, "ignore", {}, "pipe");
+				let next = spawn("ignore", {}, "pipe");
 				let said = await started(next);
 				expect(said).toMatch(
 					/chopin: waiting up to \d+s for the previous server's writer lease to expire/,
 				);
-				await ready(port);
+				await ready(listenedOn(said));
 			},
 			60_000,
 		);
@@ -308,7 +312,7 @@ if (database) {
 				return row?.owner;
 			};
 			let before = await held();
-			let child = spawn(freePort(), "pipe");
+			let child = spawn("pipe");
 			let owner: string | undefined;
 			for (let attempt = 0; attempt < 2_000 && (!owner || owner === before); attempt++) {
 				owner = await held();
@@ -371,10 +375,8 @@ if (database) {
 				return source.split(`<Research id="${workspaceId}" />`).length - 1;
 			};
 			for (let start = 0; start < 2; start++) {
-				let port = freePort();
-				let child = spawn(port, "ignore", {}, "pipe");
-				await started(child);
-				await ready(port);
+				let child = spawn("ignore", {}, "pipe");
+				await ready(listenedOn(await started(child)));
 				// Recovery runs once the server is ready, so a proxy never waits for it.
 				for (let attempt = 0; attempt < 400; attempt++) {
 					let current = await storage.research.get(channelId, workspaceId);
@@ -463,10 +465,8 @@ if (database) {
 
 			let noticeId = `research-failed:${workspaceId}:${queued.job.id}`;
 			for (let start = 0; start < 2; start++) {
-				let port = freePort();
-				let child = spawn(port, "ignore", {}, "pipe");
-				await started(child);
-				await ready(port);
+				let child = spawn("ignore", {}, "pipe");
+				await ready(listenedOn(await started(child)));
 				child.kill("SIGTERM");
 				expect(await child.exited).toBe(0);
 				let durable = await storage.collaboration.load(channelId, new Date());
@@ -565,10 +565,8 @@ if (database) {
 				let source = (await Service.readStored(stored)).source;
 				return source.split(`<Research id="${workspaceId}" />`).length - 1;
 			};
-			let port = freePort();
-			let child = spawn(port, "pipe", { AGENT: "on" }, "pipe");
-			await started(child);
-			await ready(port);
+			let child = spawn("pipe", { AGENT: "on" }, "pipe");
+			await ready(listenedOn(await started(child)));
 			expect(await countCards()).toBe(0);
 			expect((await storage.research.get(channelId, workspaceId))?.workspace.inlineReference)
 				.toBe("pending");
@@ -615,10 +613,8 @@ if (database) {
 			child.kill("SIGTERM");
 			expect(await child.exited).toBe(0);
 
-			let replacementPort = freePort();
-			let replacement = spawn(replacementPort, "pipe", { AGENT: "on" }, "pipe");
-			await started(replacement);
-			await ready(replacementPort);
+			let replacement = spawn("pipe", { AGENT: "on" }, "pipe");
+			await ready(listenedOn(await started(replacement)));
 			expect(await countCards()).toBe(1);
 			expect(await researchJobs()).toHaveLength(1);
 			replacement.kill("SIGTERM");
