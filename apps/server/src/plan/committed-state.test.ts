@@ -135,6 +135,43 @@ describe("the committed state of a document", () => {
 		30_000,
 	);
 
+	it(
+		"checkpoints every change the server's editor made on its own before an edit, not just the first",
+		async () => {
+			let { plan, storage, channel, now, type, catchUp } = await typing();
+			try {
+				await type("one");
+				// Two changes in no update anybody sent, each reported by the document on its own.
+				for (let text of ["First unsent.", "Second unsent."]) {
+					plan.document.editor.update(() => {
+						$getRoot().append($createParagraphNode().append($createTextNode(text)));
+					}, { discrete: true });
+					await Room.settle();
+				}
+				await catchUp();
+				await type("two");
+				await Service.settle(plan);
+				let stored = (await storage.collaboration.load(channel.id, now))!;
+				let restored = await Room.restore(
+					stored.snapshot!.epoch,
+					stored.snapshot!.document,
+					stored.snapshot!.source,
+					[],
+				);
+				try {
+					expect(Room.project(restored)).toBe(
+						"# Release\n\nFirst paragraph.\n\none\n\nFirst unsent.\n\nSecond unsent.\n\ntwo\n",
+					);
+				} finally {
+					restored.doc.destroy();
+				}
+			} finally {
+				await Service.close(plan);
+			}
+		},
+		20_000,
+	);
+
 	it("checkpoints exactly what was committed, whatever committed it", async () => {
 		let { plan, server, storage, channel, now, type, send, catchUp } = await typing();
 		/** The document the checkpoint written now holds, as source. */
