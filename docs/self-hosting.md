@@ -631,7 +631,7 @@ The following table lists what the snapshot store's routes answer, and the serve
   - control a running member, for example through VM extensions or Run Command;
   - submit the scaler's mappings, which means holding a scaler token.
 
-  Role assignments on the scale set alone don't cover all of these. Audit them before you turn snapshot encryption on.
+  Role assignments on the scale set alone don't cover all of these. Audit them before you turn snapshot encryption on. Give the copier set a resource group of its own, and scale it with an identity that scales nothing else. Roles granted on your pool's resource group, such as your pool scaler's, then don't reach the copiers.
 
   Chopin gives a copier no Planner, build, investigation or base build, whatever labels it reports, and hands a copy only to a machine that has never been leased as a runner or a base builder. Unset while snapshot encryption is on, no document starts from a saved point: every request to start one answers `409 fork-unavailable`, naming `POOL_COPIER_SCALE_SET`. Its connector adds the `snapshot:fork` label itself once its snapshot engine can copy. Until the pool has an unspent machine of the copier set whose connector reports `snapshot:fork`, a request to start a document from a saved point answers `409 fork-unavailable`, with the message "Chopin can't start a document from a saved point while snapshot encryption is on and the pool has no copier: a machine of its copier set copies sealed saved points. Its operator adds the copier set.", and no document is made.
 
