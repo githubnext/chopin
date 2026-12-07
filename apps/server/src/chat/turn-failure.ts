@@ -5,7 +5,7 @@ import { ulid } from "@chopin/dialect";
 import { textOutput } from "./activity";
 
 import { ChopinTurnError, ProviderFailure } from "../harness/turn-errors";
-import { isPlannerDisconnectedError } from "../harness/remote/link";
+import { isPlannerDisconnectedError, ReplyUnsavedError } from "../harness/remote/link";
 import { isToolBoundaryError, PlannerReplyError, ReplyFailedError } from "./reply-policy";
 
 type Input = {
@@ -56,7 +56,9 @@ export function turnFailureOf(input: Input): Wire.TurnFailure {
 		let account = (error as { code?: unknown }).code === "no-ai-account";
 		return {
 			kind: "error",
-			detail: error.reason,
+			detail: error instanceof ReplyUnsavedError
+				? error.reasonFor(input.request !== undefined)
+				: error.reason,
 			...account ? { code: "no-ai-account" as const } : {},
 			...turn,
 		};

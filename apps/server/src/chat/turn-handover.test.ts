@@ -1795,6 +1795,85 @@ describe("a remote turn armed as it started, whose process is killed", () => {
 		expect(Plan.source(a.first.plan).match(/Applied once\./g)).toHaveLength(1);
 	});
 
+	it("says it stopped before its next change, and that its sender can retry it, when its row can't record that a write began", async () => {
+		let failing = false;
+		let a = await armed({ failHoldWrites: () => failing });
+		let asked = a.first.context.chat.entries.find(entry => entry.text === "write it")!.id;
+		failing = true;
+		a.client.tools();
+		a.client.call("call-edit", "edit_plan", {
+			revision: a.first.plan.revision,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		await a.raw.next("abort");
+		await until(() => !a.first.context.chat.busy);
+		let last = a.first.context.chat.entries.at(-1)!;
+		expect(last.text).toBe(
+			"Chopin couldn't save how far this reply got, so it stopped the reply before its next change "
+				+ "was made. Whoever sent the message can retry it.",
+		);
+		expect(last.turnFailure).toMatchObject({ kind: "error", request: asked });
+	});
+
+	it("says it stopped after its last change, to check the document, and that its sender can retry it, when its row can't record what a write came to", async () => {
+		let a = await armed({
+			holdWrite: hold =>
+				hold.sessions.some(session =>
+						session.turn?.decided.some(call => call.toolCallId === "call-edit")
+					)
+					? Promise.reject(new Error("the database is not there"))
+					: undefined,
+		});
+		let asked = a.first.context.chat.entries.find(entry => entry.text === "write it")!.id;
+		a.client.tools();
+		a.client.call("call-edit", "edit_plan", {
+			revision: a.first.plan.revision,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		await a.raw.next("abort");
+		await until(() => !a.first.context.chat.busy);
+		let last = a.first.context.chat.entries.at(-1)!;
+		expect(last.text).toBe(
+			"Chopin couldn't save how far this reply got, so it stopped the reply after its last change "
+				+ "was made. Check the document, then whoever sent the message can retry it.",
+		);
+		expect(last.turnFailure).toMatchObject({ kind: "error", request: asked });
+	});
+
+	it("says nothing of a retry when a turn no message asked for stops because its row can't record that a write began", async () => {
+		let a = await armed();
+		a.client.tools();
+		a.client.text("t1", "Done.");
+		a.client.finish();
+		a.client.end();
+		await until(() => !a.first.context.chat.busy);
+		void Chat.instruct(a.first.context, "member", "Tidy the plan.", "", {
+			payer: { userId: "U_member", handle: "member" },
+		});
+		let start = await a.raw.next("start");
+		a.raw.send({ type: "started", session: start.session });
+		let turn = await a.raw.next("turn");
+		expect(turn.reattachWithinMs).toBe(120_000);
+		let tidy = frames(a.raw, start.session, turn.turn, 1);
+		// The row can't be written from here on.
+		spyOn(a.linked.storage.plannerHolds, "put").mockRejectedValue(
+			new Error("the database is not there"),
+		);
+		tidy.tools();
+		tidy.call("call-edit", "edit_plan", {
+			revision: a.first.plan.revision,
+			operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+		});
+		await a.raw.next("abort");
+		await until(() => !a.first.context.chat.busy);
+		let last = a.first.context.chat.entries.at(-1)!;
+		expect(last.text).toBe(
+			"Chopin couldn't save how far this reply got, so it stopped the reply before its next change "
+				+ "was made.",
+		);
+		expect(last.turnFailure?.request).toBeUndefined();
+	});
+
 	for (
 		let [ending, end] of [
 			["a writer resets its Planner", (next: Process) => next.attachments.ownerReset(next.plan.id)],
