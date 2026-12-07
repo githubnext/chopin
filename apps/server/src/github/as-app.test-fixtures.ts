@@ -87,12 +87,13 @@ export function world(options: { permissions?: Record<string, string>; installed
 		async token(installation, name, wanted) {
 			let token = `ghs_${installation}_${name}_${minted.length + 1}`;
 			minted.push({ token, permissions: wanted, by: "name" });
-			return { token, expiresAt: NOW + 3_600_000, permissions: wanted };
+			// GitHub's tokens last an hour from when they are asked for, by the clock that judges them.
+			return { token, expiresAt: Date.now() + 3_600_000, permissions: wanted };
 		},
 		async writeToken(installation, id, wanted) {
 			let token = `ghs_${installation}_${id}_${minted.length + 1}`;
 			minted.push({ token, permissions: wanted, by: "id" });
-			return { token, expiresAt: NOW + 3_600_000, permissions: wanted };
+			return { token, expiresAt: Date.now() + 3_600_000, permissions: wanted };
 		},
 		// GitHub's number for the repository at that name, while its node ID is the one asked about.
 		async repositoryNumber(_installation, _owner, _name, nodeId) {
