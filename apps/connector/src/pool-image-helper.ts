@@ -32,6 +32,20 @@ export function plainCode(code: unknown) {
 	return typeof code === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(code) ? code : "unknown";
 }
 
+/** The longest of the helper's own words a person is shown. */
+const MAX_SHOWN_WORDS = 300;
+
+/**
+ * The helper's own words, where they are one plain line a person can be shown: printable ASCII, no
+ * path separator, at most {@link MAX_SHOWN_WORDS} characters; undefined for anything else.
+ */
+function plainWords(message: unknown) {
+	return typeof message === "string" && message.length <= MAX_SHOWN_WORDS
+			&& /^[\x20-\x7e]+$/.test(message) && !/[/\\]/.test(message)
+		? message
+		: undefined;
+}
+
 function helperError(message: string, code = "pool-image-helper") {
 	return new ConnectorError(code, message);
 }
@@ -114,6 +128,16 @@ export async function askImageHelper(
 		if (reply.code === "imds-unavailable") {
 			throw helperError(
 				"The pool image helper couldn't reach Azure metadata. Check the VM's managed identity and the helper's service logs.",
+			);
+		}
+		// An image larger than the helper can check (its size, or the data its digest would read) stays
+		// so however often it is asked: its own error, in the helper's words, which name the size and
+		// the limit.
+		if (reply.code === "too-large") {
+			throw helperError(
+				plainWords(reply.message)
+					?? "The pool image helper found the image too large to check (too-large). Check the helper's service logs.",
+				"pool-image-too-large",
 			);
 		}
 		if (reply.code === "caller-refused") {

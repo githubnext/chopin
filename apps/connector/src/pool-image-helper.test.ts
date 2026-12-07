@@ -3,14 +3,16 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ConnectorError } from "./mcp";
 import { askImageHelper, helperLogHint } from "./pool-image-helper";
 
-/** A helper that refuses every request with `code`. */
-async function refusingHelper(code: unknown) {
+/** A helper that refuses every request with `code`, saying `said` (none where it is undefined). */
+async function refusingHelper(code: unknown, ...said: [unknown?]) {
+	let message = said.length ? said[0] : "x";
 	let folder = await mkdtemp(join(tmpdir(), "helper-"));
 	let path = join(folder, "helper.sock");
 	let server = createServer(socket => {
-		socket.once("data", () => socket.end(`${JSON.stringify({ ok: false, code, message: "x" })}\n`));
+		socket.once("data", () => socket.end(`${JSON.stringify({ ok: false, code, message })}\n`));
 	});
 	await new Promise<void>(resolve => server.listen(path, resolve));
 	return {
@@ -50,6 +52,56 @@ test.skipIf(process.platform === "win32")(
 					.catch((error: Error) => error.message);
 				expect(refused).toBe(
 					"The pool image helper refused attach (unknown). Check the helper's service logs.",
+				);
+			} finally {
+				await helper.close();
+			}
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"an image too large for the helper to check is said in the helper's own words, as its own error",
+	async () => {
+		let said =
+			"The digest of the image planner-1 would read 25.3 GiB of data, more than the 24.0 GiB the helper can check before the connector stops waiting, so it isn't checked.";
+		for (let op of ["attach", "checkpoint", "adopt-base"]) {
+			let helper = await refusingHelper("too-large", said);
+			try {
+				let error = await askImageHelper(helper.path, { op }, new AbortController().signal)
+					.catch((error: ConnectorError) => error);
+				expect((error as ConnectorError).code, op).toBe("pool-image-too-large");
+				expect((error as ConnectorError).message, op).toBe(said);
+			} finally {
+				await helper.close();
+			}
+		}
+		// Words that aren't one plain line, or that name a path, aren't repeated; the error is still
+		// the size's.
+		for (
+			let message of [
+				"The image /var/lib/chopin-snapshots/images/planner-1.img is 30 GiB.",
+				"The image C:\\images\\planner-1.img is 30 GiB.",
+				"too large\u001b[31m",
+				"too large\nsecond line",
+				"x".repeat(301),
+				"",
+				7,
+				undefined,
+			]
+		) {
+			let helper = await refusingHelper("too-large", message);
+			try {
+				let error = await askImageHelper(
+					helper.path,
+					{ op: "attach" },
+					new AbortController().signal,
+				).catch((error: ConnectorError) => error);
+				expect((error as ConnectorError).code, JSON.stringify(message)).toBe(
+					"pool-image-too-large",
+				);
+				expect((error as ConnectorError).message, JSON.stringify(message)).toBe(
+					"The pool image helper found the image too large to check (too-large). Check the helper's service logs.",
 				);
 			} finally {
 				await helper.close();
