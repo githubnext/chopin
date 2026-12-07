@@ -12412,15 +12412,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * A document was archived: nobody asks for its Planner any more, and no answer to a machine's poll
 	 * that read the document before the archive offers it, as its stop epoch moves on for every machine
-	 * told of it or placed for it. The next poll reads it archived and withdraws it.
+	 * told of it, placed for it, or holding its Planner (a hold restored after a restart may be the
+	 * only reason a machine is offered it, until the hold ends). The next poll reads it archived and
+	 * withdraws it.
 	 */
 	function documentArchived(documentId: string): void {
 		forgetPlannerRequest(documentId);
+		let machines = new Set<string>();
 		let placed = poolQueue.machineOf(plannerItem(documentId));
-		if (placed !== undefined) bumpStopEpoch(placed, documentId);
-		for (let [machineId, told] of dispatched) {
-			if (told.has(documentId) && machineId !== placed) bumpStopEpoch(machineId, documentId);
-		}
+		if (placed !== undefined) machines.add(placed);
+		let holder = options.attachments?.()?.holding(documentId)?.machineId;
+		if (holder !== undefined) machines.add(holder);
+		for (let [machineId, told] of dispatched) if (told.has(documentId)) machines.add(machineId);
+		for (let machineId of machines) bumpStopEpoch(machineId, documentId);
 	}
 
 	/**
