@@ -3711,7 +3711,7 @@ function drain(graceful: boolean): Promise<void> {
 		let serving = graceful && readiness.status() === "ready";
 		if (!serving) readiness.draining();
 		leaseWait?.abort();
-		if (standbyWarmup) await attempt(() => standbyWarmup!.close());
+		standbyWarmup?.stop();
 		requests.close();
 		hostedAuth.sessions.stopRefreshing();
 		// Each refresh GitHub has already answered is stored before the lease goes, however the drain
@@ -5904,7 +5904,7 @@ try {
 	}
 	if (warming) clearTimeout(warming);
 	if (!acquired) {
-		await standbyWarmup?.close().catch(() => {});
+		standbyWarmup?.stop();
 		let found = await storage.leases.peek("chopin:writer").catch(() => undefined);
 		throw new Error(writerRefusal(found, LEASE_TTL_MS));
 	}
@@ -5944,7 +5944,7 @@ try {
 	}
 } catch (err) {
 	await shutdownHarnesses();
-	await standbyWarmup?.close().catch(() => {});
+	standbyWarmup?.stop();
 	if (writerLease.held) await storage.leases.release(writerLease.held).catch(() => {});
 	if (listening) await listening.stop(true).catch(() => {});
 	await storage.close().catch(() => {});
@@ -6112,7 +6112,7 @@ try {
 	ownerBindings.revokeAll();
 	await stoppingJobs.catch(() => {});
 	await shutdownHarnesses();
-	await standbyWarmup?.close().catch(() => {});
+	standbyWarmup?.stop();
 	if (writerLease.held) await storage.leases.release(writerLease.held).catch(() => {});
 	await storage.close().catch(() => {});
 	throw err;
