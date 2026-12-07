@@ -1089,9 +1089,216 @@ test("an instruction said maybe unread, retried, whose turn's machine says it to
 	}
 	expect(await invoking).toMatchObject({ kind: "invoked" });
 	expect(next.chat.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
+	// Everyone in the room is told so.
+	let shown = next.frames
+		.filter(frame => frame.kind === "chat:message")
+		.map(frame => frame.entry as Wire.Entry)
+		.filter(entry => entry.id === id);
+	expect(shown.at(-1)).toBeDefined();
+	expect(shown.at(-1)?.unconfirmed).toBeUndefined();
 	// Killed then, with nothing else saved since: what was saved says so too.
 	let again = Chat.restore(structuredClone(stored), false, await next.line.list("room"));
 	expect(again.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
+});
+
+test("an instruction waiting in line, its start not recorded, is still waiting after a retry with its key, once", async () => {
+	let h = harness();
+	let instruction = "Also check the appendix.";
+	let call = keyed(h, instruction);
+	await Chat.send(h.context, socket(), member("@chopin first turn"));
+	await until(() => h.prompts.length === 1);
+	h.context.steers = () => false;
+	let complete = spyOn(MemoryMcpInvocationStore.prototype, "complete").mockImplementationOnce(
+		() => Promise.reject(new Error("the record can't be written now")),
+	);
+	try {
+		await expect(call.invoke()).rejects.toThrow("the record can't be written now");
+	} finally {
+		complete.mockRestore();
+	}
+	expect(h.chat.queue.map(item => item.text)).toEqual([instruction]);
+	// A retry with its key, in the next process, while it still waits: it isn't put in line again.
+	call.restart();
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	expect(h.chat.queue.map(item => item.text)).toEqual([instruction]);
+	expect(call.posted()).toHaveLength(1);
+});
+
+test("an instruction said maybe unread, whose retry under its key is put in line, stored waiting with its row by another save before its own, waits after a restart and isn't said maybe unread", async () => {
+	let h = harness();
+	let instruction = "Read this when you can.";
+	let call = keyed(h, instruction);
+	let opening = Promise.withResolvers<void>();
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		await opening.promise;
+		return open(...args);
+	};
+	let saved = structuredClone(h.chat.entries);
+	h.context.persist = async () => {
+		saved = structuredClone(h.chat.entries);
+	};
+	try {
+		await Chat.send(h.context, socket(), member("@chopin first turn"));
+		await until(() => !!h.chat.steering);
+		let first = call.invoke();
+		await until(() => h.chat.deliveries?.size === 1);
+		let closing = Chat.close(h.chat);
+		expect(await first).toEqual(UNAVAILABLE);
+		opening.resolve();
+		await closing;
+		await h.context.persist();
+	} finally {
+		opening.resolve();
+	}
+	let next = await reopened({ ...h, chat: { ...h.chat, entries: saved } } as typeof h);
+	let id = call.posted()[0]!.id;
+	call.reopen(next);
+	// A turn of someone else's runs there that takes nothing mid-run, so the retry goes in line.
+	next.context.steers = () => false;
+	await Chat.send(next.context, socket(), member("@chopin another turn"));
+	await until(() => next.prompts.length === 1);
+	let stored = structuredClone(next.chat.entries);
+	next.context.persist = async () => {
+		stored = structuredClone(next.chat.entries);
+	};
+	// Another change saves while its row is written; the process is killed once the row is saved,
+	// before its own save of its place.
+	let put = next.line.put.bind(next.line);
+	let restoredThen: ReturnType<typeof Chat.restore> | undefined;
+	next.line.put = async (lease, row) => {
+		if (row.entryId === id) await next.context.persist();
+		await put(lease, row);
+		if (row.entryId === id) {
+			restoredThen = Chat.restore(structuredClone(stored), false, await next.line.list("room"));
+		}
+	};
+	call.restart();
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	expect(restoredThen?.queue.map(item => item.entry)).toContain(id);
+	expect(restoredThen?.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
+});
+
+test("an instruction said maybe unread, whose retry under its key falls into line as the turn it was given to had ended, isn't said maybe unread once its place there is saved", async () => {
+	let h = harness();
+	let instruction = "Read this when you can.";
+	let call = keyed(h, instruction);
+	let opening = Promise.withResolvers<void>();
+	let open = h.context.openPlannerSession!;
+	h.context.openPlannerSession = async (...args) => {
+		await opening.promise;
+		return open(...args);
+	};
+	let saved = structuredClone(h.chat.entries);
+	h.context.persist = async () => {
+		saved = structuredClone(h.chat.entries);
+	};
+	try {
+		await Chat.send(h.context, socket(), member("@chopin first turn"));
+		await until(() => !!h.chat.steering);
+		let first = call.invoke();
+		await until(() => h.chat.deliveries?.size === 1);
+		let closing = Chat.close(h.chat);
+		expect(await first).toEqual(UNAVAILABLE);
+		opening.resolve();
+		await closing;
+		await h.context.persist();
+	} finally {
+		opening.resolve();
+	}
+	let next = await reopened({ ...h, chat: { ...h.chat, entries: saved } } as typeof h);
+	let id = call.posted()[0]!.id;
+	call.reopen(next);
+	// A turn runs there whose machine refuses the retried instruction unread: it goes in line.
+	await Chat.send(next.context, socket(), member("@chopin another turn"));
+	await until(() => next.prompts.length === 1);
+	next.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	call.restart();
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	expect(next.chat.queue.map(item => item.entry)).toEqual([id]);
+	expect(next.chat.entries.find(entry => entry.id === id)?.unconfirmed).toBeUndefined();
+	let shown = next.frames
+		.filter(frame => frame.kind === "chat:message")
+		.map(frame => frame.entry as Wire.Entry)
+		.filter(entry => entry.id === id);
+	expect(shown.at(-1)?.unconfirmed).toBeUndefined();
+});
+
+test("an instruction whose place in line is still being saved when its closing Chat stops waiting for it is told it may have been read", async () => {
+	let h = harness();
+	let instruction = "Also check the appendix.";
+	let call = keyed(h, instruction);
+	await Chat.send(h.context, socket(), member("@chopin first turn"));
+	await until(() => h.prompts.length === 1);
+	h.chat.agent!.steer = () => Promise.reject(new SteerUnsent("The turn has ended."));
+	// The save of its place in line is held past the close's wait.
+	let saving = Promise.withResolvers<void>();
+	let hold = Promise.withResolvers<void>();
+	let persist = h.context.persist;
+	h.context.persist = async (...args) => {
+		if (call.posted()[0]?.queued?.position !== undefined) {
+			h.context.persist = persist;
+			saving.resolve();
+			await hold.promise;
+		}
+		return await persist(...args);
+	};
+	try {
+		let invoking = call.invoke();
+		await saving.promise;
+		await Chat.close(h.chat);
+		expect(await invoking).toEqual({ ...UNAVAILABLE, message: UNCONFIRMED });
+	} finally {
+		hold.resolve();
+	}
+});
+
+test("an instruction in line whose start is saved as its Chat closes lets its caller's hold go, its turn never beginning there", async () => {
+	let h = harness();
+	await Chat.send(h.context, socket(), member("@chopin first turn"));
+	await until(() => h.prompts.length === 1);
+	// The running turn takes nothing mid-run: the instruction waits in line.
+	h.context.steers = () => false;
+	let entryId = crypto.randomUUID();
+	let settled = 0;
+	expect(
+		await Chat.invoke(
+			h.context,
+			BO,
+			"Also check the appendix.",
+			undefined,
+			undefined,
+			() => settled++,
+			undefined,
+			{ entryId },
+		),
+	).toBeUndefined();
+	expect(h.chat.queue.map(item => item.entry)).toEqual([entryId]);
+	// The running turn ends; the line starts the instruction, and its start's save is held.
+	let starting = Promise.withResolvers<void>();
+	let startSaved = Promise.withResolvers<void>();
+	let persist = h.context.persist;
+	h.context.persist = async (...args) => {
+		let entry = h.chat.entries.find(value => value.id === entryId);
+		if (entry?.queued?.started === undefined) return await persist(...args);
+		h.context.persist = persist;
+		starting.resolve();
+		await startSaved.promise;
+		return await persist(...args);
+	};
+	try {
+		h.emit("session.idle");
+		await starting.promise;
+		let closing = Chat.close(h.chat);
+		await until(() => h.chat.closed);
+		startSaved.resolve();
+		await closing;
+	} finally {
+		startSaved.resolve();
+	}
+	await Bun.sleep(10);
+	expect(settled).toBe(1);
+	expect(h.prompts).toHaveLength(1);
 });
 
 /**

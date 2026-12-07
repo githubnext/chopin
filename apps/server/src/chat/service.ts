@@ -3527,7 +3527,8 @@ async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Prom
 	};
 	let rowKept = await saveRow(context, item).then(() => true, unsaved);
 	// No longer given to a turn, nor said maybe unread: it waits in line with its row, or it is let go,
-	// which says so.
+	// which says so. Everyone is told as it is saved so.
+	let wasUnconfirmed = !!entry.unconfirmed;
 	delete (entry as MemberEntry).turnGiven;
 	delete entry.unconfirmed;
 	// Closing: whether it waits for the Chat that opens next is for the close's save to say, not this;
@@ -3547,7 +3548,10 @@ async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Prom
 			delete (entry as MemberEntry).turnRunning;
 			delete (entry as MemberEntry).turnWrote;
 		} else {
-			if (placeKept) return "reached";
+			if (placeKept) {
+				if (wasUnconfirmed) announce(context.server, context.room, entry);
+				return "reached";
+			}
 			chat.queue.splice(at, 1);
 			reline(context);
 		}
@@ -3984,16 +3988,10 @@ export async function invoke(
 		// Its caller asked again: once it is delivered now, what said it may not have been read (as one
 		// whose caller heard it wasn't, as its Chat closed) no longer holds. Not before: delivering it may
 		// still fail. Until then it is marked as one being given (`turnGiven`), which each way of
-		// delivering it clears in the save that makes it so, and which a process that dies first turns
-		// back into the same notice.
+		// delivering it clears in the save that makes it so (`markEntry`, the line's save, `lineUpSaved`,
+		// `tookGiven`), and which a process that dies first turns back into the same notice.
 		let unconfirmed = !!posted?.unconfirmed;
 		if (unconfirmed) (posted as MemberEntry).turnGiven = true;
-		let confirmed = () => {
-			if (!unconfirmed) return;
-			unconfirmed = false;
-			delete posted!.unconfirmed;
-			announce(server, room, posted!);
-		};
 		if (idle) reserve();
 		let source = invoked.orchestrated
 			? { source: invoked.orchestrated.source, from: invoked.orchestrated.from }
@@ -4109,7 +4107,6 @@ export async function invoke(
 			// Its caller hears how that went, from it (`Waiter.lining`).
 			if (waiter) waiter.lining = true;
 			let reached = await lineUpSaved(context, entry, behind);
-			if (reached === "reached") confirmed();
 			waiter?.tell(reached);
 		} else if (steer) {
 			announce(server, room, entry);
@@ -4136,7 +4133,6 @@ export async function invoke(
 			if (settled) item.settled = settled;
 			if (interrupt) interrupt(place(context, item, invoked.orchestrated!, started.promise));
 			else joinLine(context, item);
-			confirmed();
 			announce(server, room, entry);
 			keep?.waiting();
 			waiter?.tell("reached");
@@ -4156,11 +4152,14 @@ export async function invoke(
 					...(focus ? { focus } : {}),
 					...(source ? { orchestrated: source.source } : {}),
 					...(rowKept ? { rowKept: true as const } : {}),
-					delivered: began => {
-						if (began === true) confirmed();
-						waiter?.tell(began === true ? "reached" : "unread");
-						started.resolve(began);
-					},
+					...(waiter || interrupt
+						? {
+							delivered: began => {
+								waiter?.tell(began === true ? "reached" : "unread");
+								started.resolve(began);
+							},
+						}
+						: {}),
 				},
 				[],
 			);
