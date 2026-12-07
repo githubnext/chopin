@@ -24,6 +24,7 @@ const DOCUMENT = {
 };
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
 
 function json(value: unknown, headers: Record<string, string> = {}, status = 200): Response {
 	return new Response(JSON.stringify(value), {
@@ -45,11 +46,13 @@ function network(
 	} = {},
 ) {
 	let now = new Date("2026-09-01T09:00:00.000Z");
+	let steady = 0;
 	let lookups: string[] = [];
 	let connections: { url: string; address: string }[] = [];
 	let documents = new ClientDocuments({
 		origin: ORIGIN,
 		clock: () => now,
+		monotonic: () => steady,
 		timeoutMs: 200,
 		lookup: async host => {
 			lookups.push(host);
@@ -67,6 +70,11 @@ function network(
 		lookups,
 		connections,
 		advance(ms: number) {
+			now = new Date(now.getTime() + ms);
+			steady += ms;
+		},
+		/** The wall clock alone moves by `ms`: set back, or a suspend the monotonic clock doesn't count. */
+		step(ms: number) {
 			now = new Date(now.getTime() + ms);
 		},
 	};
@@ -712,6 +720,45 @@ describe("keeping client documents", () => {
 			why: "Chopin is reading too many app descriptions right now.",
 		});
 		expect((await documents.resolve(numbered(0))).kind).toBe("client");
+		advance(MINUTE + SECOND);
+		expect((await documents.resolve(numbered(FETCHES_PER_MINUTE))).kind).toBe("client");
+	});
+
+	test("keeps a document no longer than its headers allow when the wall clock is set back an hour", async () => {
+		let { documents, connections, advance, step } = network({
+			serve: () => json(DOCUMENT, { "cache-control": "max-age=600" }),
+		});
+		await documents.resolve(ID);
+		step(-HOUR);
+		advance(599 * SECOND);
+		await documents.resolve(ID);
+		expect(connections).toHaveLength(1);
+		advance(SECOND);
+		await documents.resolve(ID);
+		expect(connections).toHaveLength(2);
+	});
+
+	test("keeps a document no longer than its headers allow across a suspend, which only the wall clock counts", async () => {
+		let { documents, connections, step } = network({
+			serve: () => json(DOCUMENT, { "cache-control": "max-age=600" }),
+		});
+		await documents.resolve(ID);
+		step(599 * SECOND);
+		await documents.resolve(ID);
+		expect(connections).toHaveLength(1);
+		step(SECOND);
+		await documents.resolve(ID);
+		expect(connections).toHaveLength(2);
+	});
+
+	test("counts its minute of fetches on the monotonic clock, so a wall clock set back an hour refuses none for the hour", async () => {
+		let { documents, advance, step } = network({
+			serve: url => json({ ...DOCUMENT, client_id: url.href }),
+		});
+		for (let index = 0; index < FETCHES_PER_MINUTE; index++) {
+			await documents.resolve(numbered(index));
+		}
+		step(-HOUR);
 		advance(MINUTE + SECOND);
 		expect((await documents.resolve(numbered(FETCHES_PER_MINUTE))).kind).toBe("client");
 	});
