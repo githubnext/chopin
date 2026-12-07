@@ -4,7 +4,7 @@ import { CredentialKeyUnavailable } from "./sealing";
 import { demoRoster } from "../demo/roster";
 import { Admission, AdmissionDenied } from "./admission";
 import { ownOrigin } from "./config";
-import { AuthorizationEnded, OAuthAttempts, Sessions } from "./session";
+import { AuthorizationEnded, OAuthAttempts, Sessions, SignInUnsettled } from "./session";
 import { Machines } from "./machines";
 import { DeviceAuthorization } from "./device";
 import { LocalAuth } from "./local";
@@ -537,8 +537,12 @@ export function registerAuthRoutes(
 						return response;
 					}
 				} catch (err) {
-					// Not stored: what GitHub gave is revoked, as nothing holds it.
-					await sessions.signInLost(signIn, { grant });
+					// Not stored: what GitHub gave is revoked, as nothing holds it. Where storage didn't say
+					// whether it kept the login, it isn't.
+					await sessions.signInLost(
+						signIn,
+						err instanceof SignInUnsettled ? { unsettled: true } : { grant },
+					);
 					throw err;
 				}
 				dependencies.onSignedIn?.(signedIn);

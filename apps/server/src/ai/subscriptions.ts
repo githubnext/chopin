@@ -362,10 +362,12 @@ export async function finishSignIn(
 			502,
 		);
 	}
-	if (reply.status < 200 || reply.status >= 300) {
-		throw new SignInFailed(`${name} didn't accept this sign-in. Start again.`, 422, true);
+	if (reply.status < 200 || reply.status >= 300 || !reply.body) {
+		// Only a 4xx naming an OAuth error is the provider refusing: it gave nothing. A redirect, or an
+		// answer without one, says nothing of what it gave.
+		let refused = reply.status >= 400 && reply.status < 500 && errorCode(reply.body) !== undefined;
+		throw new SignInFailed(`${name} didn't accept this sign-in. Start again.`, 422, refused);
 	}
-	if (!reply.body) throw new SignInFailed(`${name} didn't accept this sign-in. Start again.`);
 	let tokens = pending.provider === "chatgpt"
 		? chatgptTokens(reply.body, answer.clientId!, options.now)
 		: claudeTokens(reply.body, options.now);

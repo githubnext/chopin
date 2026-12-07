@@ -1,7 +1,7 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn } from "bun:test";
 
 import { keyVaultKeyId } from "../azure/key-vault";
-import { KeyVaultHold } from "../auth/key-vault-hold";
+import { HELD_AT_MOST, KeyVaultHold } from "../auth/key-vault-hold";
 import { testLease } from "../storage/contract-support";
 import { credentialForm } from "../storage/credential-forms";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -167,9 +167,64 @@ it("an AI sign-in's custody record goes where the provider refuses its code, and
 	expect(await storage.credentialForms.custody()).toEqual([]);
 	claude.control.status = 503;
 	await finish();
+	// A redirect says nothing of what it gave either.
+	claude.control.status = 302;
+	await finish();
 	await Bun.sleep(5);
 	let custody = await storage.credentialForms.custody();
 	expect(custody.map(record => [record.kind, record.unknownAt instanceof Date])).toEqual([
 		["ai-sign-in", true],
+		["ai-sign-in", true],
 	]);
+});
+
+it("an AI renewal storage couldn't take yet keeps its place under the hold's bound until it is saved", async () => {
+	let now = new Date("2026-10-09T12:00:00.000Z");
+	let storage = new MemoryStorage();
+	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "avatar", now });
+	let lease = await testLease(storage);
+	let { key } = versionedKeys();
+	let claude = claudeTokens();
+	let hold = new KeyVaultHold({ log: () => {} });
+	let credentials = new AiCredentials({
+		storage,
+		machineMay: storedMachineMay(storage.machines),
+		key: new Uint8Array(32).fill(5),
+		vault: { key, seal: "key-vault" },
+		origin: "https://chopin.test",
+		clock: () => now,
+		githubToken: async () => undefined,
+		copilotToken: async () => undefined,
+		signIns: { claude: { token: claude.url } },
+		lease: () => lease,
+		hold,
+	});
+	let started = new URL(credentials.startSignIn("U_mona", "claude").url);
+	await credentials.completeSignIn(
+		"U_mona",
+		"claude",
+		`claude-code#${started.searchParams.get("state")}`,
+	);
+	// Every place but one is taken by renewals under way elsewhere.
+	let others = Array.from({ length: HELD_AT_MOST - 1 }, () => hold.admit(60_000)!);
+	now = new Date(now.getTime() + 2 * 60 * 60_000);
+	let refreshed = storage.aiCredentials.refreshed.bind(storage.aiCredentials);
+	storage.aiCredentials.refreshed = async () => {
+		throw new Error("database unavailable");
+	};
+	let warn = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		await credentials.list("U_mona");
+		// Renewed, and kept for the connection until storage takes it: it keeps its place.
+		expect(hold.admit(60_000)).toBeUndefined();
+		storage.aiCredentials.refreshed = refreshed;
+		await credentials.list("U_mona");
+		let freed = hold.admit(60_000);
+		expect(freed).toBeDefined();
+		freed!.release();
+	} finally {
+		warn.mockRestore();
+		for (let place of others) place.release();
+	}
+	expect(await storage.credentialForms.custody()).toEqual([]);
 });

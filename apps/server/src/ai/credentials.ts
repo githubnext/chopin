@@ -2174,14 +2174,24 @@ export class AiCredentials {
 	async #due(record: AiCredentialRecord, identity: string, refused: string): Promise<void> {
 		let current = await this.#record(record.userId, record.provider);
 		if (!current || connection(current) !== identity || current.rejectedAt) return;
-		let tokens = this.#unsaved.get(identity)?.tokens ?? await this.#tokens(current);
+		let unsaved = this.#unsaved.get(identity);
+		let tokens = unsaved?.tokens ?? await this.#tokens(current);
 		if (!tokens || tokens.access !== refused || !this.#current(tokens)) return;
 		let due = { ...tokens, expires: 0 };
+		// The same pair, only made due: a renewal's pair storage hasn't taken yet keeps its custody
+		// record and its place under the hold's bound.
 		let pending: UnsavedTokens = {
 			tokens: due,
 			sealed: await this.#sealer.seal(aad(record.userId, record.provider), {
 				tokens: due,
 			}),
+			...(unsaved?.tokens === tokens
+				? {
+					...(unsaved.attempt ? { attempt: unsaved.attempt } : {}),
+					...(unsaved.form ? { form: unsaved.form } : {}),
+					...(unsaved.place ? { place: unsaved.place } : {}),
+				}
+				: {}),
 		};
 		this.#hold(identity, pending);
 		await this.#save(current, identity, pending);
@@ -2233,8 +2243,9 @@ export class AiCredentials {
 		try {
 			return await this.#renewIn(place, record, identity, current, tokens);
 		} finally {
-			// Stored, let go of, or held, which took its place over: its place is free.
-			place.release();
+			// Stored, let go of, or held, which took its place over, its place is free; a pair storage
+			// couldn't take yet keeps it, as it may yet have to be held, until it is saved or dropped.
+			if (this.#unsaved.get(identity)?.place !== place) place.release();
 		}
 	}
 
@@ -2389,6 +2400,7 @@ export class AiCredentials {
 			this.#pairs++;
 		}
 		if (this.#unsaved.get(identity) === pending) this.#unsaved.delete(identity);
+		pending.place?.release();
 		return saved ? "saved" : "lost";
 	}
 
@@ -2433,9 +2445,13 @@ export class AiCredentials {
 
 	/** Holds `pending` as the pair a sign-in's connection has now, until storage takes it. */
 	#hold(identity: string, pending: UnsavedTokens): void {
-		// A pair held before was renewed from: nothing of it waits to be stored any more.
+		// A pair held before was renewed from: nothing of it waits to be stored any more. One only made
+		// due is the same pair, and keeps its record and place.
 		let before = this.#unsaved.get(identity);
-		if (before && before !== pending) this.#settleAttempt(before.attempt);
+		if (before && before !== pending && before.attempt !== pending.attempt) {
+			this.#settleAttempt(before.attempt);
+		}
+		if (before && before !== pending && before.place !== pending.place) before.place?.release();
 		this.#unsaved.set(identity, pending);
 		this.#pairs++;
 	}
@@ -2449,6 +2465,7 @@ export class AiCredentials {
 		let dropped = this.#unsaved.get(identity);
 		if (!dropped) return;
 		this.#unsaved.delete(identity);
+		dropped.place?.release();
 		if (refused) this.#settleAttempt(dropped.attempt);
 		else this.#unknownAttempt(dropped.attempt);
 		this.#pairs++;
