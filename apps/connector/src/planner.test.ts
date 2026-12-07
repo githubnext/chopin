@@ -1,6 +1,8 @@
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
-import { awaitingStart, NoRoom } from "./sandbox";
+import { awaitingStart, NoRoom, type Sandbox, type Spawned } from "./sandbox";
 import { roomRefusal } from "@chopin/protocol/agent-failure";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1173,6 +1175,116 @@ test("on Windows a stopped backend's process tree is ended with taskkill", async
 	// Where taskkill cannot end it, the backend itself still is.
 	await stopBackend(backend, { platform: "win32", run: async () => 1, graceMs: 5_000 });
 	expect(backend.kill).toHaveBeenCalledTimes(1);
+});
+
+test("stopBackend awaits stopSession for a session launch without invoking taskkill", async () => {
+	let stopped: number[] = [];
+	let backend = {
+		pid: 4321,
+		kill: mock(() => true),
+		stopSession: async (graceMs: number) => {
+			stopped.push(graceMs);
+		},
+	};
+	let run = mock(async (_command: string[]) => 0);
+	await stopBackend(backend, { platform: "win32", run, graceMs: 5_000 });
+	await stopBackend(backend, { platform: "linux", run, graceMs: 2_500 });
+	expect(stopped).toEqual([5_000, 2_500]);
+	expect(run).not.toHaveBeenCalled();
+	expect(backend.kill).not.toHaveBeenCalled();
+});
+
+test("a session Planner that exits on its own still awaits stopSession before dispatchedPlanners.stop returns", async () => {
+	let root = await checkout();
+	let directory = await mkdtemp(join(scratch, "planner-stop-session-"));
+	let chopin = serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch() {
+			return Response.json({
+				token: `chopin_p_${"P".repeat(43)}`,
+				expiresAt: Date.now() + 60_000,
+				document: { id: "doc-self-exit", repository: "octo-org/score" },
+			});
+		},
+	});
+	let releaseStopSession = Promise.withResolvers<void>();
+	let stopSessionCalled = Promise.withResolvers<void>();
+	let stopSessionDone = false;
+	let exitedSelf = Promise.withResolvers<void>();
+	let sessionSandbox: Sandbox = {
+		report: { engine: "windows" },
+		work: process.cwd(),
+		bridge: { command: process.execPath, args: [] },
+		spawn() {
+			let child = Object.assign(new EventEmitter(), {
+				stdin: null,
+				stdout: new PassThrough(),
+				stderr: new PassThrough(),
+				pid: 9_999_992,
+				exitCode: null as number | null,
+				signalCode: null as NodeJS.Signals | null,
+				kill: () => true,
+				stopSession: async () => {
+					stopSessionCalled.resolve();
+					await releaseStopSession.promise;
+					stopSessionDone = true;
+				},
+			});
+			setTimeout(() => {
+				child.emit("workload");
+				child.exitCode = 0;
+				child.emit("exit", 0, null);
+				child.stdout.end();
+				child.stderr.end();
+				child.emit("close", 0, null);
+				exitedSelf.resolve();
+			}, 10);
+			return child as unknown as Spawned;
+		},
+		close: async () => {},
+	};
+	let abort = new AbortController();
+	let planners = dispatchedPlanners({
+		url: chopin.url.origin,
+		machine: MACHINE,
+		command: ["planner-backend"],
+		checkouts: localCheckouts({ "octo-org/score": root }),
+		directory,
+		output: createOutput(),
+		signal: abort.signal,
+		sandbox: sessionSandbox,
+	});
+	try {
+		planners.assign([{
+			id: "doc-self-exit",
+			url: `${chopin.url.origin}/documents/octo-org/score/self`,
+		}]);
+		await exitedSelf.promise;
+		abort.abort();
+		let stopped = false;
+		let stopping = planners.stop().then(() => {
+			stopped = true;
+		});
+		await Promise.race([
+			stopSessionCalled.promise,
+			Bun.sleep(1_000).then(() => {
+				throw new Error("stopSession was not called after self-exit");
+			}),
+		]);
+		await Bun.sleep(40);
+		expect(stopped).toBe(false);
+		expect(stopSessionDone).toBe(false);
+		releaseStopSession.resolve();
+		await stopping;
+		expect(stopped).toBe(true);
+		expect(stopSessionDone).toBe(true);
+	} finally {
+		releaseStopSession.resolve();
+		abort.abort();
+		await planners.stop().catch(() => {});
+		await chopin.stop(true);
+	}
 });
 
 test("--planner-command splits into words as a shell would, quotes and escapes included", () => {

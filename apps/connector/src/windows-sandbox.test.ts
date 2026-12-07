@@ -66,6 +66,7 @@ function fakeSessions(
 	ends: {
 		fail?: string;
 		failStop?: string;
+		failStopCount?: { left: number; message: string };
 		running?: boolean;
 		/** What a launch's repository's preparing in its session says as it fails. */
 		prepareFails?: string;
@@ -150,6 +151,10 @@ function fakeSessions(
 		async end(session: Session, stopped?: () => Promise<void>) {
 			log.push(`stop ${session.agentUserName}`);
 			// As the real one: a session Windows won't stop goes no further.
+			if (ends.failStopCount && ends.failStopCount.left > 0) {
+				ends.failStopCount.left--;
+				throw new Error(ends.failStopCount.message);
+			}
 			if (ends.failStop) throw new Error(ends.failStop);
 			alive.get(session.agentUserName)?.();
 			alive.delete(session.agentUserName);
@@ -174,6 +179,8 @@ function fakeHelper(
 	ended: Ended = new Map(),
 	old = false,
 	answering?: () => Promise<void>,
+	detaching?: () => Promise<void>,
+	onAttach?: () => void,
 ): SessionHelper {
 	return {
 		async ended() {
@@ -185,6 +192,7 @@ function fakeHelper(
 		async attach(request) {
 			if (request.memoryMib === undefined) {
 				log.push(`attach ${request.agentUserName}`);
+				onAttach?.();
 				return { compartment: 2 };
 			}
 			if (old && request.kind) {
@@ -196,6 +204,7 @@ function fakeHelper(
 					request.kind ? ` as ${request.kind}` : ""
 				}`,
 			);
+			onAttach?.();
 			return {
 				compartment: 2,
 				job: { name: `Global\\chopin-launch-${request.agentUserName}`, launcher: LAUNCHER },
@@ -212,6 +221,8 @@ function fakeHelper(
 			log.push(`drop ${group}`);
 		},
 		async detach(agentUserName) {
+			log.push(`detach-start ${agentUserName}`);
+			await detaching?.();
 			log.push(`detach ${agentUserName}`);
 		},
 		async sweep() {
@@ -237,6 +248,7 @@ async function sandboxFor(
 	options: {
 		fail?: string;
 		failStop?: string;
+		failStopCount?: { left: number; message: string };
 		running?: boolean;
 		prepareFails?: string;
 		execThrows?: string;
@@ -246,6 +258,10 @@ async function sandboxFor(
 		oldHelper?: boolean;
 		/** What the helper waits for before it says what ended. */
 		answering?: () => Promise<void>;
+		/** What the helper waits for before finishing detach. */
+		detaching?: () => Promise<void>;
+		/** Runs synchronously right as helper.attach returns. */
+		onAttach?: () => void;
 		unended?: (what: string, why: string) => void;
 		base?: string;
 		/** Folders whose next lend fails, as one cut short would. */
@@ -308,7 +324,14 @@ async function sandboxFor(
 		wxcExec: "wxc-exec.exe",
 		...options.mxc ? { mxc: options.mxc } : {},
 		download: (() => {}) as unknown as Downloader,
-		helper: fakeHelper(log, options.ended, options.oldHelper, options.answering),
+		helper: fakeHelper(
+			log,
+			options.ended,
+			options.oldHelper,
+			options.answering,
+			options.detaching,
+			options.onAttach,
+		),
 		sessions: fakeSessions(log, options),
 		tools,
 		folders: {
@@ -1255,5 +1278,200 @@ describe("a build the helper ended because its pool's memory was full", () => {
 		spawned.once("exit", () => heard.push("exit"));
 		await new Promise<void>(resolve => spawned.once("close", () => resolve()));
 		expect(heard).toEqual(["exit"]);
+	});
+});
+
+describe("session detach completes before launch stop and sandbox close return", () => {
+	let build: Launch = {
+		kind: "build",
+		what: "the build 1",
+		command: ["atomic-acp"],
+		cwd: "C:\\chopin-work\\shop",
+		env: {},
+		stdin: "ignore",
+	};
+
+	test("sandbox.close waits for an exited launch's in-flight detach and deprovision, and refuses later spawns", async () => {
+		let log: Log = [];
+		let finishDetach = Promise.withResolvers<void>();
+		let { sandbox } = await sandboxFor(log, { detaching: () => finishDetach.promise });
+		let spawned = sandbox.spawn(build);
+		await new Promise<void>(resolve => spawned.once("exit", () => resolve()));
+		await logged(log, "detach-start A1-B1", 2_000);
+
+		let closed = false;
+		let closing = sandbox.close().then(() => {
+			closed = true;
+		});
+		await Bun.sleep(40);
+		expect(closed).toBe(false);
+		expect(() => sandbox.spawn(build)).toThrow();
+
+		finishDetach.resolve();
+		await closing;
+		expect(closed).toBe(true);
+		expect(log).toContain("detach A1-B1");
+		expect(log).toContain("deprovision A1-B1");
+		expect(log.filter(line => line === "detach A1-B1")).toHaveLength(1);
+	});
+
+	test("sandbox.close stops and detaches a still-running launch before returning", async () => {
+		let log: Log = [];
+		let finishDetach = Promise.withResolvers<void>();
+		let { sandbox } = await sandboxFor(log, {
+			running: true,
+			detaching: () => finishDetach.promise,
+		});
+		let spawned = sandbox.spawn(build);
+		await new Promise(resolve => spawned.once("workload", resolve));
+
+		let closed = false;
+		let closing = sandbox.close().then(() => {
+			closed = true;
+		});
+		await logged(log, "detach-start A1-B1", 2_000);
+		expect(closed).toBe(false);
+
+		finishDetach.resolve();
+		await closing;
+		expect(closed).toBe(true);
+		expect(log).toContain("stop A1-B1");
+		expect(log).toContain("detach A1-B1");
+		expect(log).toContain("deprovision A1-B1");
+		expect(log.filter(line => line === "detach A1-B1")).toHaveLength(1);
+	});
+
+	test("stopSession awaits detach after a self-exit and is idempotent with sandbox.close", async () => {
+		let log: Log = [];
+		let finishDetach = Promise.withResolvers<void>();
+		let { sandbox } = await sandboxFor(log, { detaching: () => finishDetach.promise });
+		let spawned = sandbox.spawn(build);
+		await new Promise<void>(resolve => spawned.once("exit", () => resolve()));
+		await logged(log, "detach-start A1-B1", 2_000);
+
+		expect(typeof spawned.stopSession).toBe("function");
+		let stopped = false;
+		let stopping = spawned.stopSession!(0).then(() => {
+			stopped = true;
+		});
+		let closing = sandbox.close();
+		await Bun.sleep(40);
+		expect(stopped).toBe(false);
+
+		finishDetach.resolve();
+		await Promise.all([stopping, closing]);
+		expect(stopped).toBe(true);
+		expect(log).toContain("deprovision A1-B1");
+		expect(log.filter(line => line === "detach A1-B1")).toHaveLength(1);
+	});
+
+	test("stopSession while a launch is preparing waits for its session to detach and deprovision", async () => {
+		let log: Log = [];
+		let finishDetach = Promise.withResolvers<void>();
+		let { sandbox, base } = await sandboxFor(log, {
+			prepareHangs: true,
+			detaching: () => finishDetach.promise,
+		});
+		let source = join(base, "repo.git");
+		mkdirSync(source, { recursive: true });
+		let spawned = sandbox.spawn({
+			...build,
+			repository: { source, path: "C:\\chopin-work\\shop" },
+		});
+		let deadline = Date.now() + 2_000;
+		while (!log.some(line => line.startsWith("prepare "))) {
+			if (Date.now() > deadline) throw new Error(`prepare wasn't logged: ${log.join("; ")}`);
+			await Bun.sleep(5);
+		}
+
+		let stopped = false;
+		let stopping = spawned.stopSession!(0).then(() => {
+			stopped = true;
+		});
+		await logged(log, "detach-start A1-B1", 2_000);
+		expect(stopped).toBe(false);
+
+		finishDetach.resolve();
+		await stopping;
+		expect(stopped).toBe(true);
+		expect(log).toContain("detach A1-B1");
+		expect(log).toContain("deprovision A1-B1");
+		expect(log.filter(line => line === "detach A1-B1")).toHaveLength(1);
+	});
+
+	test("sandbox.close racing at the prepare-to-start handoff refuses to spawn the guest and drains release", async () => {
+		let log: Log = [];
+		let finishDetach = Promise.withResolvers<void>();
+		let closing: Promise<void> | undefined;
+		let closed = false;
+		let sandboxRef: Sandbox | undefined;
+		let { sandbox } = await sandboxFor(log, {
+			detaching: () => finishDetach.promise,
+			onAttach: () => {
+				// Queue close right after helper.attach resolves (after prep's abort check, before start()).
+				queueMicrotask(() => {
+					closing = sandboxRef!.close().then(() => {
+						closed = true;
+					});
+				});
+			},
+		});
+		sandboxRef = sandbox;
+		let spawned = sandbox.spawn(build);
+		let exited = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+		await logged(log, "detach-start A1-B1", 2_000);
+		expect(closed).toBe(false);
+		expect(log.some(line => line.startsWith("exec A1-B1 "))).toBe(false);
+
+		finishDetach.resolve();
+		await Promise.all([exited, closing!]);
+		expect(closed).toBe(true);
+		expect(log.some(line => line.startsWith("exec A1-B1 "))).toBe(false);
+		expect(log).toContain("detach A1-B1");
+		expect(log).toContain("deprovision A1-B1");
+	});
+
+	test("sandbox.close awaits an in-flight retry pass and terminates cleanly if session stop persistently fails", async () => {
+		// Case 1: first end fails (parks in holding), retry begins and blocks in detach, close awaits retry.
+		let log1: Log = [];
+		let unended1: Array<[string, string]> = [];
+		let finishRetryDetach = Promise.withResolvers<void>();
+		let { sandbox: sandbox1 } = await sandboxFor(log1, {
+			failStopCount: { left: 1, message: "transient stop failure" },
+			retryEndMs: 20,
+			detaching: () => finishRetryDetach.promise,
+			unended: (what, why) => unended1.push([what, why]),
+		});
+		let spawned1 = sandbox1.spawn(build);
+		await new Promise<void>(resolve => spawned1.once("exit", () => resolve()));
+		await logged(log1, "detach-start A1-B1", 2_000);
+		expect(unended1).toEqual([["the build 1", "transient stop failure"]]);
+
+		let closed1 = false;
+		let closing1 = sandbox1.close().then(() => {
+			closed1 = true;
+		});
+		await Bun.sleep(40);
+		expect(closed1).toBe(false);
+
+		finishRetryDetach.resolve();
+		await closing1;
+		expect(closed1).toBe(true);
+		expect(log1).toContain("detach A1-B1");
+		expect(log1).toContain("deprovision A1-B1");
+
+		// Case 2: persistent failure does not hang close(); unended is reported and record stays un-deprovisioned.
+		let log2: Log = [];
+		let unended2: Array<[string, string]> = [];
+		let { sandbox: sandbox2 } = await sandboxFor(log2, {
+			failStop: "persistent stop failure",
+			unended: (what, why) => unended2.push([what, why]),
+		});
+		let spawned2 = sandbox2.spawn(build);
+		await new Promise<void>(resolve => spawned2.once("exit", () => resolve()));
+		await sandbox2.close();
+		expect(unended2).toEqual([["the build 1", "persistent stop failure"]]);
+		expect(log2).not.toContain("detach A1-B1");
+		expect(log2).not.toContain("deprovision A1-B1");
 	});
 });

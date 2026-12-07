@@ -900,6 +900,26 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	 * helper may find one must end (`SessionHelper.ended`), which it asks every `ENDED_EVERY_MS`
 	 * while any runs.
 	 */
+	let closing = new AbortController();
+	let active = new Map<Held, () => Promise<void>>();
+	let releasing = new Set<Promise<void>>();
+	let preparing = new Set<Promise<unknown>>();
+	let track = (work: () => Promise<void>) => {
+		let done!: Promise<void>;
+		done = (async () => {
+			try {
+				await work();
+			} finally {
+				releasing.delete(done);
+			}
+		})();
+		releasing.add(done);
+		return done;
+	};
+	let releaseTracked = (held: Held, what: string) =>
+		track(async () => {
+			await release(held, what).catch(() => {});
+		});
 	let running = new Map<string, (ended: { reason: string; outOfMemory: boolean }) => void>();
 	let watching = every("ask which launches must end", ENDED_EVERY_MS, () => {
 		if (!running.size) return;
@@ -965,24 +985,32 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			});
 		held.observe = observe;
 		let stopping: Promise<void> | undefined;
-		let stop = (graceMs: number) =>
-			stopping ??= (async () => {
-				child.stdin?.end();
-				if (child.exitCode === null) {
-					await new Promise(resolve => {
-						let timer = later(
-							"stop waiting for a launch to end",
-							graceMs,
-							() => resolve(undefined),
-						);
-						child.once("exit", () => {
-							clearTimeout(timer);
-							resolve(undefined);
+		let cutGrace: (() => void) | undefined;
+		let stop = (graceMs: number) => {
+			if (graceMs <= 0) cutGrace?.();
+			return stopping ??= (() => {
+				let done = track(async () => {
+					child.stdin?.end();
+					if (child.exitCode === null && child.signalCode === null && graceMs > 0) {
+						await new Promise(resolve => {
+							let finish = () => {
+								clearTimeout(timer);
+								child.off("exit", finish);
+								cutGrace = undefined;
+								resolve(undefined);
+							};
+							let timer = later("stop waiting for a launch to end", graceMs, finish);
+							cutGrace = finish;
+							child.once("exit", finish);
 						});
-					});
-				}
-				await release(held, launch.what ?? "an agent").catch(() => {});
+					}
+					await release(held, launch.what ?? "an agent").catch(() => {});
+				});
+				active.delete(held);
+				return done;
 			})();
+		};
+		active.set(held, () => stop(0));
 		// Its stderr, and what chopin says there of why it ended it.
 		let errors = new PassThrough();
 		child.stderr!.pipe(errors);
@@ -1041,6 +1069,9 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		report: { engine: "windows" },
 		...options.mxc ? { staged: { mxc: options.mxc, tools: tools.keys() } } : {},
 		spawn(launch) {
+			if (closing.signal.aborted) {
+				throw new SandboxRefused("Not run: the Windows sandbox is closing.");
+			}
 			let program = guestProgram(launch.command[programAt(launch.command)] ?? "", "win32");
 			if (!tools.has(program)) {
 				throw new SandboxRefused(
@@ -1053,92 +1084,129 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 				);
 			}
 			let { pool } = options;
-			return awaitingStart(launch.stdin, async signal => {
-				let made = await tools.tools(program);
-				let admission = await pool.admit({
-					kind: launch.kind,
-					...launch.what ? { what: launch.what } : {},
-					signal,
-				});
-				let held: Held | undefined;
-				try {
-					held = await prepare(
-						async (session, held) => {
-							// The launch's folder is made the connector's, in the folder of launches, which is;
-							// the launch is lent what it uses in it, folder by folder, before its session signs
-							// in, so it can never put a link where a folder the connector uses is.
-							held.folder = join(launches, session.id);
-							await folders.own(held.folder);
-							// Each lent folder is noted as it is lent, so a failure takes back exactly what was given.
-							let lend = async (path: string, mode: "read" | "change" | "see") => {
-								await folders.lend(path, session.agentUserSid, mode);
-								held.lent.push(path);
-							};
-							// Its programs may see where they are: the folder's own attributes, not what is in
-							// it, without which git can't start a repository in its work folder, and a program
-							// can't find the real path of where it runs.
-							await lend(held.folder, "see");
-							for (let name of ["tmp", "homes", "reads"]) mkdirSync(join(held.folder, name));
-							await lend(join(held.folder, "tmp"), "change");
-							// Lent while empty, so what is seeded in it takes the access as it is made.
-							await lend(join(held.folder, "homes"), "change");
-							held.homes = await seedHomes(made, join(held.folder, "homes"));
-							if (launch.disk) {
-								held.work = await joinPlanner({ ...launch, disk: launch.disk }, session, held);
-							} else {
-								// Its working directory is in it, so it is there even for a launch with no
-								// repository to clone, which Windows won't start a program in otherwise.
-								held.work = join(held.folder, "work");
-								mkdirSync(held.work);
-								await lend(held.work, "change");
-								let writes = new Set([
-									...launch.writable ?? [],
-									...launch.agentHome ? [launch.agentHome] : [],
-								]);
-								for (let path of new Set([...launch.own ?? [], ...writes])) {
-									await lend(path, writes.has(path) ? "change" : "read");
-									await showWay(path);
-								}
-							}
-							for (let [index, path] of (launch.reads ?? []).entries()) {
-								held.projections.push(
-									await checkout(path, readsFolder(held, index), session.agentUserSid),
-								);
-							}
-							if (launch.repository) {
-								held.projections.push(
-									await checkout(
-										launch.repository.source,
-										sourceFolder(held),
-										session.agentUserSid,
-									),
-								);
-							}
-						},
-						admission,
-						launch.kind,
-					);
-					if (launch.repository) await prepareRepository(launch, made, held, signal);
-				} catch (error) {
-					// One that failed to prepare let go of its share as it let go of the rest.
-					if (held) await release(held, launch.what ?? "an agent").catch(() => {});
-					throw error;
-				}
-				let ready = held;
-				return {
-					start: () => {
+			return awaitingStart(
+				launch.stdin,
+				signal => {
+					let launchSignal = AbortSignal.any([signal, closing.signal]);
+					let prep = (async () => {
+						let made = await tools.tools(program);
+						let admission = await pool.admit({
+							kind: launch.kind,
+							...launch.what ? { what: launch.what } : {},
+							signal: launchSignal,
+						});
+						let held: Held | undefined;
 						try {
-							return begin(launch, made, ready, admission);
+							held = await prepare(
+								async (session, held) => {
+									// The launch's folder is made the connector's, in the folder of launches, which is;
+									// the launch is lent what it uses in it, folder by folder, before its session signs
+									// in, so it can never put a link where a folder the connector uses is.
+									held.folder = join(launches, session.id);
+									await folders.own(held.folder);
+									// Each lent folder is noted as it is lent, so a failure takes back exactly what was given.
+									let lend = async (path: string, mode: "read" | "change" | "see") => {
+										await folders.lend(path, session.agentUserSid, mode);
+										held.lent.push(path);
+									};
+									// Its programs may see where they are: the folder's own attributes, not what is in
+									// it, without which git can't start a repository in its work folder, and a program
+									// can't find the real path of where it runs.
+									await lend(held.folder, "see");
+									for (let name of ["tmp", "homes", "reads"]) mkdirSync(join(held.folder, name));
+									await lend(join(held.folder, "tmp"), "change");
+									// Lent while empty, so what is seeded in it takes the access as it is made.
+									await lend(join(held.folder, "homes"), "change");
+									held.homes = await seedHomes(made, join(held.folder, "homes"));
+									if (launch.disk) {
+										held.work = await joinPlanner({ ...launch, disk: launch.disk }, session, held);
+									} else {
+										// Its working directory is in it, so it is there even for a launch with no
+										// repository to clone, which Windows won't start a program in otherwise.
+										held.work = join(held.folder, "work");
+										mkdirSync(held.work);
+										await lend(held.work, "change");
+										let writes = new Set([
+											...launch.writable ?? [],
+											...launch.agentHome ? [launch.agentHome] : [],
+										]);
+										for (let path of new Set([...launch.own ?? [], ...writes])) {
+											await lend(path, writes.has(path) ? "change" : "read");
+											await showWay(path);
+										}
+									}
+									for (let [index, path] of (launch.reads ?? []).entries()) {
+										held.projections.push(
+											await checkout(path, readsFolder(held, index), session.agentUserSid),
+										);
+									}
+									if (launch.repository) {
+										held.projections.push(
+											await checkout(
+												launch.repository.source,
+												sourceFolder(held),
+												session.agentUserSid,
+											),
+										);
+									}
+								},
+								admission,
+								launch.kind,
+							);
+							if (launch.repository) await prepareRepository(launch, made, held, launchSignal);
+							launchSignal.throwIfAborted();
 						} catch (error) {
-							background("let go of a launch's session", release(ready, launch.what ?? "an agent"));
+							// One that failed to prepare let go of its share as it let go of the rest.
+							if (held) await releaseTracked(held, launch.what ?? "an agent");
 							throw error;
 						}
-					},
-					cancel: () => {
-						background("let go of a launch's session", release(ready, launch.what ?? "an agent"));
-					},
-				};
-			});
+						let ready = held;
+						// Keep this session tracked across the microtask handoff until start() registers it
+						// in `active` or cancelReady() registers it in `releasing`.
+						let handedOver = Promise.withResolvers<void>();
+						preparing.add(handedOver.promise);
+						let handoffDone = false;
+						let finishHandoff = () => {
+							if (handoffDone) return;
+							handoffDone = true;
+							preparing.delete(handedOver.promise);
+							handedOver.resolve();
+						};
+						let cancelWork: Promise<void> | undefined;
+						let cancelReady = () => {
+							cancelWork ??= releaseTracked(ready, launch.what ?? "an agent");
+							finishHandoff();
+							return cancelWork;
+						};
+						return {
+							start: () => {
+								if (closing.signal.aborted) {
+									background("let go of a launch's session", cancelReady());
+									throw new SandboxRefused("Not run: the Windows sandbox is closing.");
+								}
+								try {
+									let spawned = begin(launch, made, ready, admission);
+									finishHandoff();
+									return spawned;
+								} catch (error) {
+									background("let go of a launch's session", cancelReady());
+									throw error;
+								}
+							},
+							cancel: cancelReady,
+						};
+					})();
+					preparing.add(prep);
+					return (async () => {
+						try {
+							return await prep;
+						} finally {
+							preparing.delete(prep);
+						}
+					})();
+				},
+				{ session: true },
+			);
 		},
 		/**
 		 * A Planner's disk, which on Windows is a file saying where its folder is. A disk made afresh is
@@ -1177,6 +1245,18 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		close: async () => {
 			clearInterval(watching);
 			clearInterval(retrying);
+			closing.abort(new Error("sandbox closed"));
+			let activeRetry = () => trying;
+			while (active.size || releasing.size || preparing.size || activeRetry()) {
+				let stops = [...active.values()].map(end => end());
+				let inflightRetry = activeRetry();
+				await Promise.allSettled([
+					...stops,
+					...releasing,
+					...preparing,
+					...(inflightRetry ? [inflightRetry] : []),
+				]);
+			}
 			await proxy.close();
 			await aiRelay.close();
 		},
