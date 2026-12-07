@@ -30,6 +30,7 @@ import { PostgresDecisionAnswerStore } from "./decision-answers";
 import { historyRows, writeHistory } from "./decision-history";
 import {
 	readTranscript,
+	readTranscriptDelta,
 	readTranscriptEntries,
 	storedSidecar,
 	transcriptCore,
@@ -866,6 +867,30 @@ const LEASE_NOTIFY_TIMEOUT_MS = 200;
 /** The latest time any `PostgresStorage.now` has answered in this process (`latestNow`). */
 let latestNow = 0;
 
+/**
+ * Maximum combined payload bytes and row count aggregated inside `#catchUp`'s single-statement
+ * CTE before falling back to the row-wise `REPEATABLE READ` path. Keeps PostgreSQL backend memory
+ * strictly bounded while normal handover documents stay on the 1-RTT fast path.
+ */
+const CATCHUP_AGGREGATE_MAX_BYTES = 16 * 1024 * 1024;
+const CATCHUP_AGGREGATE_MAX_ROWS = 10_000;
+
+/** Whether `value` is valid PostgreSQL `text` (no NUL or unpaired UTF-16 surrogates). */
+function isValidPostgresText(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		let code = value.charCodeAt(i);
+		if (code === 0) return false;
+		if (code >= 0xd800 && code <= 0xdbff) {
+			let next = value.charCodeAt(i + 1);
+			if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+			i++;
+		} else if (code >= 0xdc00 && code <= 0xdfff) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /** PostgreSQL is the reference implementation, not part of the storage contract. */
 export class PostgresStorage implements StorageAdapter {
 	readonly driver = "postgres";
@@ -873,12 +898,29 @@ export class PostgresStorage implements StorageAdapter {
 	readonly #pool: { recycle(): Promise<void> };
 	readonly #aiCutoffs = new AiCutoffs();
 	readonly #url: string;
+	readonly #catchUpMaxBytes: number;
+	readonly #catchUpMaxRows: number;
 	// Renewal has its own connection so a busy pool cannot delay it past the lease.
 	#renewal: LeaseConnection;
 	readonly #leaseWatchers = new Set<() => Promise<void>>();
 
-	constructor(url: string, options: { connections?: number } = {}) {
+	constructor(
+		url: string,
+		options: {
+			connections?: number;
+			catchUpAggregateMaxBytes?: number;
+			catchUpAggregateMaxRows?: number;
+		} = {},
+	) {
 		this.#url = url;
+		this.#catchUpMaxBytes = Math.max(
+			0,
+			options.catchUpAggregateMaxBytes ?? CATCHUP_AGGREGATE_MAX_BYTES,
+		);
+		this.#catchUpMaxRows = Math.max(
+			0,
+			options.catchUpAggregateMaxRows ?? CATCHUP_AGGREGATE_MAX_ROWS,
+		);
 		let max = options.connections ?? 10;
 		let pool = recyclable(() =>
 			new SQL(url, { connectionTimeout: 10, idleTimeout: 30, max, connection: poolTagged(url) })
@@ -2950,9 +2992,17 @@ export class PostgresStorage implements StorageAdapter {
 		includeChatQueue = true,
 	): Promise<CatchUpResult> {
 		let hasTranscriptDigests = Boolean(cursor.transcriptDigests);
+		// PostgreSQL `text` cannot store NUL or unpaired UTF-16 surrogates, so cursor digest pairs
+		// containing them can never match a stored `chat_entries` row; drop them before JSONB parsing.
 		let prevDigestsJson = cursor.transcriptDigests
-			? JSON.stringify([...cursor.transcriptDigests].map(([id, meta]) => [id, meta.digest]))
+			? JSON.stringify(
+				[...cursor.transcriptDigests]
+					.filter(([id, meta]) => isValidPostgresText(id) && isValidPostgresText(meta.digest))
+					.map(([id, meta]) => [id, meta.digest]),
+			)
 			: "[]";
+		let maxBytes = this.#catchUpMaxBytes;
+		let maxRows = this.#catchUpMaxRows;
 		return this.#run("catch up pre-read channel", async () => {
 			type CatchUpWireRow = ChannelRow & {
 				nextSequence: Integer | null;
@@ -2975,6 +3025,9 @@ export class PostgresStorage implements StorageAdapter {
 				agentUpdatedAt: Timestamp | null;
 				agentOwnerActive: boolean | null;
 				stateChannelId: string | null;
+				stateHasCore: boolean;
+				stateTranscriptRevision: Integer | null;
+				stateThreadsRevision: Integer | null;
 				sidecarRaw: unknown;
 				statePlanRevision: Integer | null;
 				stateDocumentSeq: Integer | null;
@@ -2983,13 +3036,15 @@ export class PostgresStorage implements StorageAdapter {
 				transcriptRows: boolean;
 				threadsCurrent: boolean;
 				canDelta: boolean;
+				aggFits: boolean;
 				threadsJson: unknown;
 				transcriptDeltaJson: unknown;
 				updatesJson: unknown;
 			};
 
 			// Single read-only CTE statement executes under one atomic PostgreSQL MVCC snapshot
-			// in 1 wire round trip (no BEGIN/COMMIT) for missing, unchanged, delta, and checkpoint.
+			// in 1 wire round trip (no BEGIN/COMMIT) for bounded missing, unchanged, delta, and
+			// checkpoint outcomes; oversized histories fall back cleanly to `#catchUpRowWise`.
 			let [row] = await this.#sql<CatchUpWireRow[]>`
 				WITH
 					ch AS (
@@ -3049,6 +3104,10 @@ export class PostgresStorage implements StorageAdapter {
 						FROM agent_state a
 						WHERE a.channel_id = ${channelId}
 					),
+					prev_digests AS (
+						SELECT elem->>0 AS id, elem->>1 AS digest
+						FROM jsonb_array_elements(${prevDigestsJson}::text::jsonb) AS elem
+					),
 					flags AS (
 						SELECT
 							(
@@ -3097,6 +3156,75 @@ export class PostgresStorage implements StorageAdapter {
 						FROM ch
 						LEFT JOIN snap ON true
 						LEFT JOIN st ON true
+					),
+					budget AS (
+						SELECT
+							(
+								(
+									CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND flags."threadsCurrent"
+										THEN (SELECT COUNT(*) FROM channel_threads t WHERE t.channel_id = ${channelId})
+										ELSE 0
+									END
+									+ CASE WHEN flags.eligible AND NOT flags."isUnchanged"
+										AND flags."transcriptRows" AND ${hasTranscriptDigests}
+										THEN (SELECT COUNT(*) FROM chat_entries ce WHERE ce.channel_id = ${channelId})
+										ELSE 0
+									END
+									+ CASE WHEN flags.eligible AND NOT flags."isUnchanged"
+										THEN (
+											SELECT COUNT(*)
+											FROM channel_updates u
+											WHERE u.channel_id = ${channelId}
+												AND u.sequence > CASE WHEN flags."canDelta"
+													THEN ${cursor.sequence}
+													ELSE snap."throughSequence"
+												END
+										)
+										ELSE 0
+									END
+								) <= ${maxRows}
+								AND (
+									CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND flags."threadsCurrent"
+										THEN coalesce((
+											SELECT SUM(octet_length(t.record) + 8)
+											FROM channel_threads t
+											WHERE t.channel_id = ${channelId}
+										), 0)
+										ELSE 0
+									END
+									+ CASE WHEN flags.eligible AND NOT flags."isUnchanged"
+										AND flags."transcriptRows" AND ${hasTranscriptDigests}
+										THEN coalesce((
+											SELECT SUM(
+												octet_length(ce.id) + octet_length(ce.digest)
+												+ CASE WHEN prev.digest IS DISTINCT FROM ce.digest
+													THEN octet_length(ce.entry)
+													ELSE 0
+												END
+												+ 48
+											)
+											FROM chat_entries ce
+											LEFT JOIN prev_digests prev ON prev.id = ce.id
+											WHERE ce.channel_id = ${channelId}
+										), 0)
+										ELSE 0
+									END
+									+ CASE WHEN flags.eligible AND NOT flags."isUnchanged"
+										THEN coalesce((
+											SELECT SUM(((octet_length(u.update) + 2) / 3) * 4 + 96)
+											FROM channel_updates u
+											WHERE u.channel_id = ${channelId}
+												AND u.sequence > CASE WHEN flags."canDelta"
+													THEN ${cursor.sequence}
+													ELSE snap."throughSequence"
+												END
+										), 0)
+										ELSE 0
+									END
+								) <= ${maxBytes}
+							) AS "aggFits"
+						FROM flags
+						LEFT JOIN snap ON true
 					)
 				SELECT
 					ch.*,
@@ -3105,13 +3233,13 @@ export class PostgresStorage implements StorageAdapter {
 					snap.revision AS "snapRevision",
 					snap."throughSequence" AS "snapThroughSequence",
 					snap.epoch AS "snapEpoch",
-					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta"
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta" AND budget."aggFits"
 						THEN snap.source ELSE NULL END AS "snapSource",
-					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta"
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta" AND budget."aggFits"
 						THEN snap."sourceHash" ELSE NULL END AS "snapSourceHash",
-					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta"
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta" AND budget."aggFits"
 						THEN snap.document ELSE NULL END AS "snapDocument",
-					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta"
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND NOT flags."canDelta" AND budget."aggFits"
 						THEN snap."createdAt" ELSE NULL END AS "snapCreatedAt",
 					ag."channelId" AS "agentChannelId",
 					ag."ownerSessionId" AS "agentOwnerSessionId",
@@ -3122,7 +3250,10 @@ export class PostgresStorage implements StorageAdapter {
 					ag."updatedAt" AS "agentUpdatedAt",
 					ag."ownerActive" AS "agentOwnerActive",
 					st."channelId" AS "stateChannelId",
-					CASE WHEN flags.eligible AND NOT flags."isUnchanged" THEN
+					(st.core IS NOT NULL AND st.core <> 'null'::jsonb) AS "stateHasCore",
+					st."transcriptRevision" AS "stateTranscriptRevision",
+					st."threadsRevision" AS "stateThreadsRevision",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND budget."aggFits" THEN
 						CASE WHEN flags."transcriptRows" THEN st.core ELSE st."legacySidecar" END
 					ELSE NULL END AS "sidecarRaw",
 					st."planRevision" AS "statePlanRevision",
@@ -3132,7 +3263,8 @@ export class PostgresStorage implements StorageAdapter {
 					flags."transcriptRows",
 					flags."threadsCurrent",
 					flags."canDelta",
-					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND flags."threadsCurrent" THEN
+					budget."aggFits",
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND flags."threadsCurrent" AND budget."aggFits" THEN
 						coalesce((
 							SELECT json_agg(t.record ORDER BY t.ord)
 							FROM channel_threads t
@@ -3140,7 +3272,7 @@ export class PostgresStorage implements StorageAdapter {
 						), '[]'::json)
 					ELSE NULL END AS "threadsJson",
 					CASE WHEN flags.eligible AND NOT flags."isUnchanged"
-						AND flags."transcriptRows" AND ${hasTranscriptDigests} THEN
+						AND flags."transcriptRows" AND ${hasTranscriptDigests} AND budget."aggFits" THEN
 						coalesce((
 							SELECT json_agg(
 								json_build_object(
@@ -3152,14 +3284,11 @@ export class PostgresStorage implements StorageAdapter {
 								ORDER BY ce.ord
 							)
 							FROM chat_entries ce
-							LEFT JOIN (
-								SELECT elem->>0 AS id, elem->>1 AS digest
-								FROM jsonb_array_elements(${prevDigestsJson}::text::jsonb) AS elem
-							) prev ON prev.id = ce.id
+							LEFT JOIN prev_digests prev ON prev.id = ce.id
 							WHERE ce.channel_id = ${channelId}
 						), '[]'::json)
 					ELSE NULL END AS "transcriptDeltaJson",
-					CASE WHEN flags.eligible AND NOT flags."isUnchanged" THEN
+					CASE WHEN flags.eligible AND NOT flags."isUnchanged" AND budget."aggFits" THEN
 						coalesce((
 							SELECT json_agg(
 								json_build_object(
@@ -3184,12 +3313,14 @@ export class PostgresStorage implements StorageAdapter {
 				LEFT JOIN st ON true
 				LEFT JOIN ag ON true
 				JOIN flags ON true
+				JOIN budget ON true
 			`;
 
 			if (!row) return { kind: "missing" };
 			let nextSequence = integer(row.nextSequence ?? 1, "channel sequence");
 			if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
 			let latestSequence = nextSequence - 1;
+			let currentRevision = integer(row.revision, "channel revision");
 			let hasChatQueue = includeChatQueue && Boolean(row.hasChatQueue);
 
 			if (!row.eligible || row.snapChannelId === null || row.snapThroughSequence === null) {
@@ -3258,7 +3389,21 @@ export class PostgresStorage implements StorageAdapter {
 			if (row.stateChannelId === null) {
 				throw corrupt(`channel ${channelId} has no sidecar state`);
 			}
-			let transcriptRows = Boolean(row.transcriptRows);
+			// Preserve exact `#readSidecarInTx` revision-marker validation at the same read gates
+			// so invalid markers (`< 0` or `> MAX_SAFE_INTEGER`) fail closed as `corrupt`.
+			let transcriptRows = Boolean(row.stateHasCore)
+				&& row.stateTranscriptRevision !== null
+				&& integer(row.stateTranscriptRevision, "transcript revision") === currentRevision;
+			let threadsMarkerCurrent = row.stateThreadsRevision !== null
+				&& row.statePlanRevision !== null
+				&& row.stateDocumentSeq !== null
+				&& integer(row.stateThreadsRevision, "threads revision") === currentRevision;
+
+			// Oversized histories bypass single-value `json_agg` and use the row-wise read path.
+			if (!row.aggFits) {
+				return this.#catchUpRowWise(channelId, cursor, now, includeChatQueue);
+			}
+
 			let sidecar = json(
 				row.sidecarRaw,
 				transcriptRows ? "channel sidecar core" : "channel sidecar",
@@ -3266,7 +3411,7 @@ export class PostgresStorage implements StorageAdapter {
 			if (sidecar === null) {
 				return this.#catchUpFullFallback(channelId, now, includeChatQueue);
 			}
-			let threadsCurrent = Boolean(row.threadsCurrent)
+			let threadsCurrent = threadsMarkerCurrent
 				&& typeof sidecar === "object"
 				&& !Array.isArray(sidecar);
 			if (threadsCurrent) {
@@ -3371,6 +3516,143 @@ export class PostgresStorage implements StorageAdapter {
 		});
 	}
 
+	/** Complete row-wise `REPEATABLE READ` catch-up used when a history exceeds the CTE aggregate bound. */
+	#catchUpRowWise(
+		channelId: string,
+		cursor: PreReadCursor,
+		now: Date,
+		includeChatQueue: boolean,
+	): Promise<CatchUpResult> {
+		return this.#sql.begin("isolation level repeatable read read only", async transaction => {
+			let [channelRow] = includeChatQueue
+				? await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
+					SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
+						(EXISTS (SELECT 1 FROM chat_queue WHERE channel_id = channels.id)
+							OR EXISTS (SELECT 1 FROM chat_queue_kept WHERE channel_id = channels.id)) AS "hasChatQueue"
+					FROM channels WHERE id = ${channelId}
+				`
+				: await transaction<(ChannelRow & { hasChatQueue: boolean })[]>`
+					SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}, next_sequence AS "nextSequence",
+						false AS "hasChatQueue"
+					FROM channels WHERE id = ${channelId}
+				`;
+			if (!channelRow) return { kind: "missing" };
+			let { hasChatQueue: rawHasQueue, nextSequence: rawNextSeq, ...cleanChannelRow } = channelRow;
+			let hasChatQueue = includeChatQueue && Boolean(rawHasQueue);
+			let nextSequence = integer(rawNextSeq ?? 1, "channel sequence");
+			if (nextSequence < 1) throw corrupt("storage returned an invalid channel sequence");
+			let latestSequence = nextSequence - 1;
+			let currentRevision = integer(cleanChannelRow.revision, "channel revision");
+			let [snapMeta] = await transaction<
+				{ generation: string; revision: Integer; throughSequence: Integer; epoch: string }[]
+			>`
+				SELECT generation, revision, through_sequence AS "throughSequence", epoch
+				FROM channel_snapshots WHERE channel_id = ${channelId}
+			`;
+			let storedAgent = await this.#readAgentInTx(transaction, channelId, now);
+			let fullFallback = async (): Promise<CatchUpResult> => {
+				let loaded = await this.#loadInTx(
+					transaction,
+					channelId,
+					now,
+					true,
+					{ ...cleanChannelRow, nextSequence: rawNextSeq },
+					storedAgent,
+					true,
+				);
+				if (!loaded) return { kind: "missing" };
+				return { kind: "full", loaded, hasChatQueue };
+			};
+			if (
+				!snapMeta || snapMeta.epoch !== cursor.epoch
+				|| latestSequence < cursor.sequence || currentRevision < cursor.revision
+			) {
+				return fullFallback();
+			}
+			let through = integer(snapMeta.throughSequence, "snapshot sequence");
+			let storedChannel = channel(cleanChannelRow);
+			if (currentRevision === cursor.revision && latestSequence === cursor.sequence) {
+				return {
+					kind: "unchanged",
+					channel: storedChannel,
+					latestSequence,
+					throughSequence: through,
+					agent: storedAgent,
+					hasChatQueue,
+				};
+			}
+			let sidecarState = await this.#readSidecarInTx(
+				transaction,
+				channelId,
+				currentRevision,
+				true,
+			);
+			if (sidecarState.sidecar === null) return fullFallback();
+			let transcriptDelta: TranscriptDelta | undefined;
+			if (sidecarState.transcriptRows && cursor.transcriptDigests) {
+				transcriptDelta = await readTranscriptDelta(
+					transaction,
+					channelId,
+					cursor.transcriptDigests,
+				);
+			}
+			let canDelta = through <= cursor.sequence;
+			if (!canDelta) {
+				let [prefix] = await transaction<{ ok: number }[]>`
+					SELECT 1 AS ok FROM channel_updates
+					WHERE channel_id = ${channelId} AND sequence <= ${cursor.sequence + 1}
+					LIMIT 1
+				`;
+				canDelta = !!prefix;
+			}
+			if (canDelta) {
+				let updateRows = await transaction<UpdateRow[]>`
+					SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
+					FROM channel_updates
+					WHERE channel_id = ${channelId} AND sequence > ${cursor.sequence}
+					ORDER BY sequence ASC
+				`;
+				return {
+					kind: "delta",
+					channel: storedChannel,
+					latestSequence,
+					throughSequence: through,
+					updates: updateRows.map(update),
+					sidecar: sidecarState.sidecar,
+					...(sidecarState.transcriptRows ? { transcriptRows: true as const } : {}),
+					...(sidecarState.threadsCurrent ? { threadsCurrent: true as const } : {}),
+					...(transcriptDelta ? { transcriptDelta } : {}),
+					agent: storedAgent,
+					hasChatQueue,
+				};
+			}
+			let [snapshotRow] = await transaction<SnapshotRow[]>`
+				SELECT ${transaction.unsafe(SNAPSHOT_COLUMNS_LEAN)}
+				FROM channel_snapshots WHERE channel_id = ${channelId}
+			`;
+			if (!snapshotRow) return fullFallback();
+			let updateRows = await transaction<UpdateRow[]>`
+				SELECT ${transaction.unsafe(UPDATE_COLUMNS)}
+				FROM channel_updates
+				WHERE channel_id = ${channelId} AND sequence > ${through}
+				ORDER BY sequence ASC
+			`;
+			return {
+				kind: "checkpoint",
+				channel: storedChannel,
+				latestSequence,
+				snapshot: snapshot(snapshotRow),
+				updates: updateRows.map(update),
+				sidecar: sidecarState.sidecar,
+				...(sidecarState.transcriptRows ? { transcriptRows: true as const } : {}),
+				...(sidecarState.threadsCurrent ? { threadsCurrent: true as const } : {}),
+				...(transcriptDelta ? { transcriptDelta } : {}),
+				agent: storedAgent,
+				hasChatQueue,
+			};
+		});
+	}
+
 	#catchUpFullFallback(
 		channelId: string,
 		now: Date,
@@ -3390,13 +3672,14 @@ export class PostgresStorage implements StorageAdapter {
 					FROM channels WHERE id = ${channelId}
 				`;
 			if (!channelRow) return { kind: "missing" };
-			let hasChatQueue = includeChatQueue && Boolean(channelRow.hasChatQueue);
+			let { hasChatQueue: rawHasQueue, ...loadChannelRow } = channelRow;
+			let hasChatQueue = includeChatQueue && Boolean(rawHasQueue);
 			let loaded = await this.#loadInTx(
 				transaction,
 				channelId,
 				now,
 				true,
-				channelRow,
+				loadChannelRow,
 				undefined,
 				false,
 			);
