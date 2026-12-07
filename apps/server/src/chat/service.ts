@@ -3472,7 +3472,8 @@ async function deliver(
  * row or place could not be saved is let go at once, and Chat says so: as last saved, nothing would
  * keep it waiting were this process to stop. That one, once that is saved, one a document being
  * archived or deleted lets go, and one let go meanwhile answer `unread`; one let go whose notice
- * couldn't be saved either answers `unknown`, as what was last saved may yet run it.
+ * couldn't be saved either answers `unknown`, as what was last saved may yet run it, as does one put
+ * in line as its Chat closes, whose fate the close's own save decides.
  */
 async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Promise<Reached> {
 	let { chat } = context;
@@ -3507,7 +3508,9 @@ async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Prom
 	let rowKept = await saveRow(context, item).then(() => true, unsaved);
 	// No longer given to a turn: it waits in line with its row, or it is let go, which says so.
 	delete (entry as MemberEntry).turnGiven;
-	if (closing && rowKept) return "reached";
+	// Closing: whether it waits for the Chat that opens next is for the close's save to say, not this;
+	// whoever waited to hear was told as the Chat closed (`shut`).
+	if (closing && rowKept) return "unknown";
 	let placeKept = rowKept && !closing && await context.persist().then(() => true, unsaved);
 	if (!closing) {
 		let at = chat.queue.indexOf(item);
@@ -3537,8 +3540,8 @@ async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Prom
 		ts: now(),
 	});
 	announce(context.server, context.room, entry);
-	// Closing, the close saves it, and no row of it was kept.
-	if (closing) return "unread";
+	// Closing, the close saves it, and no row of it was kept; whether that save is made is for it to say.
+	if (closing) return "unknown";
 	// Only once that is saved does its row go, and is it known not to be read: until then, a save that
 	// another change made meanwhile may have kept it waiting, with its row, for the next process to run.
 	let said = await context.persist().then(
