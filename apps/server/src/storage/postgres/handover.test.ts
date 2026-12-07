@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { freePort } from "../../testing/free-port";
 import { PostgresStorage } from "./adapter";
 
 import type { Subprocess } from "bun";
@@ -24,7 +25,7 @@ afterEach(async () => {
 
 type Server = { child: Subprocess; port: number; output: () => string };
 
-function spawn(port: number, extra: Record<string, string> = {}): Server {
+function spawn(extra: Record<string, string> = {}, port = freePort()): Server {
 	let child = Bun.spawn(["bun", join(import.meta.dir, "../../main.ts")], {
 		env: {
 			...process.env,
@@ -107,29 +108,29 @@ if (database) {
 			"a second process waits in standby beside the holder, answers files at once, and holds the rest",
 			async () => {
 				await migrate();
-				let holder = spawn(9161, { HANDOVER: "wait" });
+				let holder = spawn({ HANDOVER: "wait" });
 				await until(
 					"the holder to be ready",
-					async () => (await health(9161, "ready"))?.[0] === 200,
+					async () => (await health(holder.port, "ready"))?.[0] === 200,
 				);
 				let before = await lease();
-				let waiting = spawn(9162, { HANDOVER: "wait" });
+				let waiting = spawn({ HANDOVER: "wait" });
 				await until(
 					"the standby to answer",
-					async () => (await health(9162, "live"))?.[1] === "standby",
+					async () => (await health(waiting.port, "live"))?.[1] === "standby",
 				);
 
-				expect(await health(9162, "ready")).toEqual([503, "standby"]);
-				let asset = await fetch("http://127.0.0.1:9162/assets/app-abcd1234.js");
+				expect(await health(waiting.port, "ready")).toEqual([503, "standby"]);
+				let asset = await fetch(`http://127.0.0.1:${waiting.port}/assets/app-abcd1234.js`);
 				expect([asset.status, await asset.text()]).toEqual([200, "export {};"]);
-				let missing = await fetch("http://127.0.0.1:9162/assets/gone-abcd1234.js");
+				let missing = await fetch(`http://127.0.0.1:${waiting.port}/assets/gone-abcd1234.js`);
 				expect(missing.status).toBe(404);
 
-				let held = fetch("http://127.0.0.1:9162/api/session");
+				let held = fetch(`http://127.0.0.1:${waiting.port}/api/session`);
 				let answered = false;
 				void held.then(() => answered = true);
 				// An upgrade is held before the server decides about it, as any request is.
-				let socket = new WebSocket("ws://127.0.0.1:9162/ws?room=none");
+				let socket = new WebSocket(`ws://127.0.0.1:${waiting.port}/ws?room=none`);
 				let upgradeAnswered = false;
 				socket.addEventListener("error", () => upgradeAnswered = true);
 				socket.addEventListener("close", () => upgradeAnswered = true);
@@ -148,7 +149,7 @@ if (database) {
 				expect(await holder.child.exited).toBe(0);
 				await until(
 					"the second process to be ready",
-					async () => (await health(9162, "ready"))?.[0] === 200,
+					async () => (await health(waiting.port, "ready"))?.[0] === 200,
 				);
 				let session = await held;
 				expect(session.status).toBe(200);
@@ -166,15 +167,15 @@ if (database) {
 			"takes the lease within a second of the holder's release, and is ready within the budget of it",
 			async () => {
 				await migrate();
-				let holder = spawn(9163, { HANDOVER: "wait" });
+				let holder = spawn({ HANDOVER: "wait" });
 				await until(
 					"the holder to be ready",
-					async () => (await health(9163, "ready"))?.[0] === 200,
+					async () => (await health(holder.port, "ready"))?.[0] === 200,
 				);
-				let waiting = spawn(9164, { HANDOVER: "wait" });
+				let waiting = spawn({ HANDOVER: "wait" });
 				await until(
 					"the standby to answer",
-					async () => (await health(9164, "live"))?.[1] === "standby",
+					async () => (await health(waiting.port, "live"))?.[1] === "standby",
 				);
 
 				let first = await lease();
@@ -191,7 +192,7 @@ if (database) {
 				});
 				let ready = await until(
 					"ready",
-					async () => (await health(9164, "ready"))?.[0] === 200 && performance.now(),
+					async () => (await health(waiting.port, "ready"))?.[0] === 200 && performance.now(),
 				);
 				console.info(
 					`hand-over: lease taken ${Math.round(took - released)} ms after the release was seen, `
@@ -209,10 +210,10 @@ if (database) {
 			"the holder answers no request with an error through its cut, and nothing after it releases the lease",
 			async () => {
 				await migrate();
-				let holder = spawn(9165, { HANDOVER: "wait", HANDOVER_UNREADY_MS: "300" });
+				let holder = spawn({ HANDOVER: "wait", HANDOVER_UNREADY_MS: "300" });
 				await until(
 					"the holder to be ready",
-					async () => (await health(9165, "ready"))?.[0] === 200,
+					async () => (await health(holder.port, "ready"))?.[0] === 200,
 				);
 				let answers: { at: number; status: number; close: string | null }[] = [];
 				let refused: number[] = [];
@@ -221,7 +222,9 @@ if (database) {
 					while (!probe.stopped) {
 						let path = answers.length % 2 ? "/api/session" : "/api/health/live";
 						try {
-							let response = await fetch(`http://127.0.0.1:9165${path}`, { keepalive: false });
+							let response = await fetch(`http://127.0.0.1:${holder.port}${path}`, {
+								keepalive: false,
+							});
 							answers.push({
 								at: performance.now(),
 								status: response.status,
@@ -238,10 +241,10 @@ if (database) {
 				let ready: string[] = [];
 				// One check before the signal, so the order below does not depend on how fast the loop starts.
 				ready.push("200 ready");
-				expect(await health(9165, "ready")).toEqual([200, "ready"]);
+				expect(await health(holder.port, "ready")).toEqual([200, "ready"]);
 				let checking = (async () => {
 					while (!probe.stopped) {
-						let answer = await health(9165, "ready");
+						let answer = await health(holder.port, "ready");
 						if (answer) ready.push(`${answer[0]} ${answer[1]}`);
 						await Bun.sleep(20);
 					}
@@ -285,51 +288,59 @@ if (database) {
 			"a process stopped while it waits leaves at once, taking nothing and leaving the holder's lease alone",
 			async () => {
 				await migrate();
-				spawn(9166, { HANDOVER: "wait" });
+				let holder = spawn({ HANDOVER: "wait" });
 				await until(
 					"the holder to be ready",
-					async () => (await health(9166, "ready"))?.[0] === 200,
+					async () => (await health(holder.port, "ready"))?.[0] === 200,
 				);
 				let before = await lease();
-				let waiting = spawn(9167, { HANDOVER: "wait" });
+				let waiting = spawn({ HANDOVER: "wait" });
 				await until(
 					"the standby to answer",
-					async () => (await health(9167, "live"))?.[1] === "standby",
+					async () => (await health(waiting.port, "live"))?.[1] === "standby",
 				);
 				waiting.child.kill("SIGTERM");
 				expect(await waiting.child.exited).toBe(0);
-				expect(await health(9167, "live")).toBeUndefined();
+				expect(await health(waiting.port, "live")).toBeUndefined();
 				expect(await lease()).toMatchObject({ owner: before!.owner, fencing: before!.fencing });
-				expect(await health(9166, "ready")).toEqual([200, "ready"]);
+				expect(await health(holder.port, "ready")).toEqual([200, "ready"]);
 			},
 			40_000,
 		);
 
 		it("takes over from a holder that died, as soon as its lease has expired", async () => {
 			await migrate();
-			let holder = spawn(9168, { HANDOVER: "wait" });
-			await until("the holder to be ready", async () => (await health(9168, "ready"))?.[0] === 200);
-			spawn(9169, { HANDOVER: "wait" });
+			let holder = spawn({ HANDOVER: "wait" });
+			await until(
+				"the holder to be ready",
+				async () => (await health(holder.port, "ready"))?.[0] === 200,
+			);
+			let standby = spawn({ HANDOVER: "wait" });
 			await until(
 				"the standby to answer",
-				async () => (await health(9169, "live"))?.[1] === "standby",
+				async () => (await health(standby.port, "live"))?.[1] === "standby",
 			);
 			holder.child.kill("SIGKILL");
 			await holder.child.exited;
 			// The lease stays held until its time runs out, and the waiting process only waits.
 			await Bun.sleep(300);
-			expect(await health(9169, "ready")).toEqual([503, "standby"]);
+			expect(await health(standby.port, "ready")).toEqual([503, "standby"]);
 			await sql`UPDATE storage_leases SET expires_at = clock_timestamp() WHERE name = 'chopin:writer'`;
 			await until(
 				"the standby to be ready",
-				async () => (await health(9169, "ready"))?.[0] === 200,
+				async () => (await health(standby.port, "ready"))?.[0] === 200,
 			);
 		}, 40_000);
 
 		it("keeps the writer lease until the running experiment sweep finishes", async () => {
 			await migrate();
-			let holder = spawn(9172, { HANDOVER: "wait" });
-			await until("the holder to be ready", async () => (await health(9172, "ready"))?.[0] === 200);
+			let holder = spawn({ HANDOVER: "wait" });
+			// The port of the process started once the sweep waits, which outlives the block that starts it.
+			let successor = freePort();
+			await until(
+				"the holder to be ready",
+				async () => (await health(holder.port, "ready"))?.[0] === 200,
+			);
 			let first = await lease();
 			let unlock = Promise.withResolvers<void>();
 			let locking = sql.begin(async transaction => {
@@ -345,16 +356,16 @@ if (database) {
 					`;
 					return blocked;
 				}, 20_000);
-				spawn(9173, { HANDOVER: "wait" });
+				spawn({ HANDOVER: "wait" }, successor);
 				await until(
 					"standby to answer",
-					async () => (await health(9173, "live"))?.[1] === "standby",
+					async () => (await health(successor, "live"))?.[1] === "standby",
 				);
 				holder.child.kill("SIGTERM");
 				let prematureExit = await Promise.race([holder.child.exited, Bun.sleep(1_000)]);
 				expect(prematureExit).toBeUndefined();
-				expect(await health(9172, "ready")).toEqual([200, "ready"]);
-				expect(await health(9173, "ready")).toEqual([503, "standby"]);
+				expect(await health(holder.port, "ready")).toEqual([200, "ready"]);
+				expect(await health(successor, "ready")).toEqual([503, "standby"]);
 				expect(await lease()).toMatchObject({ owner: first!.owner, free: false });
 			} finally {
 				unlock.resolve();
@@ -363,7 +374,7 @@ if (database) {
 			expect(await holder.child.exited).toBe(0);
 			await until(
 				"the successor to be ready",
-				async () => (await health(9173, "ready"))?.[0] === 200,
+				async () => (await health(successor, "ready"))?.[0] === 200,
 			);
 		}, 40_000);
 
@@ -371,13 +382,13 @@ if (database) {
 			"without HANDOVER=wait a second process still exits 1 while a running holder keeps the lease",
 			async () => {
 				await migrate();
-				spawn(9170);
+				let holder = spawn();
 				await until(
 					"the holder to be ready",
-					async () => (await health(9170, "ready"))?.[0] === 200,
+					async () => (await health(holder.port, "ready"))?.[0] === 200,
 				);
 				// It waits out the time the lease had left, as for a holder that stopped, and finds it renewed.
-				let second = spawn(9171);
+				let second = spawn();
 				expect(await second.child.exited).toBe(1);
 				expect(second.output()).toContain("for the previous server's writer lease to expire");
 				expect(second.output()).toContain(
