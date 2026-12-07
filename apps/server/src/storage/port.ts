@@ -911,6 +911,18 @@ export interface MachineStore {
 		reason?: "too-large",
 	): Promise<boolean>;
 	/**
+	 * What is left, in milliseconds, of the `retryMs` after the newest builder lease of `key` ended with
+	 * no base, by storage's own clock (`now` only for storage with no clock of its own): ended as its
+	 * builder reported (`endBuilder`), or as its lease ran out on a machine that wasn't revoked. None
+	 * where that lease recorded a base, is still open, its machine was revoked first, or the time has
+	 * passed. Whichever process holds the writer lease waits it out before asking for that base again.
+	 */
+	baseRetryLeft(
+		key: { repositoryId: string; os: PoolOs; image: string },
+		retryMs: number,
+		now: Date,
+	): Promise<number | undefined>;
+	/**
 	 * Whether builders on two distinct attested pool VMs (`vmId`) said `key`'s base at `commit` was
 	 * too large for their pool image helper to check (`endBuilder`), and no builder lease at that
 	 * commit leased since recorded a base. One VM's word, however often it is paired again, never is.

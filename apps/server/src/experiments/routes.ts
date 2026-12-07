@@ -141,6 +141,7 @@ import {
 	BASE_DESCRIPTOR_BYTES,
 	BASE_PUSH_EVERY_MS,
 	BASE_REFRESH_MS,
+	BASE_RETRY_MS,
 	BaseBuilds,
 	BaseRefused,
 	builderLeaseFor,
@@ -1144,6 +1145,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					auth.clock(),
 				),
 			monotonic,
+			key => auth.storage.machines.baseRetryLeft(key, BASE_RETRY_MS, auth.clock()),
 		)
 		: undefined;
 	/**

@@ -1590,6 +1590,91 @@ if (shared) {
 		}
 	});
 
+	it("keeps the hour after a build that left no base by the database's clock, however far a process's clock runs ahead", async () => {
+		let storage = new PostgresStorage(url);
+		let sql = new SQL(url);
+		try {
+			await storage.migrate();
+			let suffix = crypto.randomUUID();
+			let userId = `retry-user-${suffix}`;
+			await storage.users.put({ id: userId, login: "retry", avatarUrl: "", now: new Date() });
+			let lease = await testLease(storage);
+			let hour = 60 * 60_000;
+			/** A pool machine with a helper key, leased as the builder of its own repository's base. */
+			let leased = async () => {
+				let input = machine(userId, {
+					owner: { kind: "pool" },
+					repositories: [],
+					autoRun: false,
+					vmId: crypto.randomUUID(),
+				});
+				delete input.credentials;
+				await storage.machines.create(input);
+				await sql`UPDATE machines SET helper_public_key = ${"k".repeat(43)} WHERE id = ${input.id}`;
+				let at = new Date();
+				let built = {
+					id: crypto.randomUUID(),
+					machineId: input.id,
+					baseId: crypto.randomUUID(),
+					repositoryId: `retry-repository-${crypto.randomUUID()}`,
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					commit: "a".repeat(40),
+					os: "linux" as const,
+					image: "2026.1205.1345",
+					keyId: "0123456789abcdef",
+					leasedAt: at,
+					expiresAt: new Date(at.getTime() + hour),
+				};
+				expect(await storage.machines.leaseBuilder(lease, built, at, input.tokenHash)).toBe(true);
+				let key = { repositoryId: built.repositoryId, os: built.os, image: built.image };
+				return { input, built, key };
+			};
+			// Its builder said it made no base just now: the hour is the database's, whatever time the
+			// asking process's clock reads, a day ahead or a day behind.
+			let failed = await leased();
+			expect(
+				await storage.machines.endBuilder(
+					lease,
+					failed.built.id,
+					new Date(),
+					failed.input.tokenHash,
+				),
+			).toBe(true);
+			for (let skew of [24 * hour, -24 * hour]) {
+				let left = await storage.machines.baseRetryLeft(
+					failed.key,
+					hour,
+					new Date(Date.now() + skew),
+				);
+				expect(left).toBeGreaterThan(hour - 60_000);
+				expect(left).toBeLessThanOrEqual(hour);
+			}
+			// Its lease ran out ten minutes ago with no base: fifty minutes left; two hours ago: none.
+			let expired = await leased();
+			await sql`
+				UPDATE builder_leases SET leased_at = clock_timestamp() - interval '70 minutes',
+					expires_at = clock_timestamp() - interval '10 minutes'
+				WHERE id = ${expired.built.id}
+			`;
+			let left = await storage.machines.baseRetryLeft(expired.key, hour, new Date());
+			expect(left).toBeGreaterThan(50 * 60_000 - 60_000);
+			expect(left).toBeLessThanOrEqual(50 * 60_000);
+			await sql`
+				UPDATE builder_leases SET leased_at = clock_timestamp() - interval '3 hours',
+					expires_at = clock_timestamp() - interval '2 hours'
+				WHERE id = ${expired.built.id}
+			`;
+			expect(await storage.machines.baseRetryLeft(expired.key, hour, new Date())).toBeUndefined();
+			// Still open: nothing to wait for.
+			let open = await leased();
+			expect(await storage.machines.baseRetryLeft(open.key, hour, new Date())).toBeUndefined();
+		} finally {
+			await storage.close();
+			await sql.close();
+		}
+	});
+
 	it("spaces the builds pushes ask for by the database's clock, however far a process's clock runs ahead", async () => {
 		let storage = new PostgresStorage(url);
 		let sql = new SQL(url);
@@ -3245,6 +3330,7 @@ if (shared) {
 				"131_machine_deleted",
 				"132_fork_copies",
 				"133_pool_vm_scale_sets",
+				"134_builder_lease_ended",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

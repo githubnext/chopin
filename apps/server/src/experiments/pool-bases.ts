@@ -241,12 +241,14 @@ export function attestedBase(
  * The base builds Chopin wants, as one process keeps them: those waiting for a builder (oldest
  * first), and those a builder holds, by builder lease. At most one per repository, OS and image
  * waits or builds at a time. A build asked for where a base is current and less than a day old
- * isn't; one that left no base isn't asked for again for `BASE_RETRY_MS`.
+ * isn't; one that left no base isn't asked for again for `BASE_RETRY_MS`, here or, by storage's
+ * clock, after another process saw it end.
  */
 export class BaseBuilds {
 	#waits = new Map<string, BaseWait>();
 	/** The builds builders hold, by builder lease; `spaced` for a build a push asked for. */
 	#building = new Map<string, Omit<BaseWait, "at" | "notBefore"> & { spaced?: true }>();
+	/** When a build of each key last left no base here, or as storage says one did (`retryLeft`). */
 	#failed = new Map<string, number>();
 	/** Keys whose build running now started before a change asked for another (`rebuild`). */
 	#again = new Set<string>();
@@ -277,6 +279,11 @@ export class BaseBuilds {
 		 * start or be asked again. Storage's clock spaces the builds pushes ask for (`leaseBuilder`).
 		 */
 		private now: () => number,
+		/**
+		 * What is left of `BASE_RETRY_MS` after the newest build of a key ended with no base, by
+		 * storage's own clock (`baseRetryLeft`), on whichever process saw it end; none where none did.
+		 */
+		private retryLeft: (key: BaseKey) => Promise<number | undefined>,
 	) {}
 
 	/**
@@ -293,10 +300,12 @@ export class BaseBuilds {
 	): Promise<{ base?: SnapshotBase; building: boolean }> {
 		let text = keyText(key);
 		let current: { base: SnapshotBase; due: boolean } | undefined;
+		let retryLeft: number | undefined;
 		// A build that ends during the read may have recorded a newer base than it read.
 		for (let ends = -1; ends !== (this.#ends.get(text) ?? 0);) {
 			ends = this.#ends.get(text) ?? 0;
 			current = await this.current(key);
+			retryLeft = !current || current.due ? await this.retryLeft(key) : undefined;
 		}
 		let base = current?.base;
 		let held = [...this.#building.values()].find(value => keyText(value.key) === text);
@@ -318,6 +327,11 @@ export class BaseBuilds {
 		if (current && !current.due) return answer(false);
 		let failed = this.#failed.get(text);
 		if (failed !== undefined && now - failed < BASE_RETRY_MS) return answer(false);
+		// Another process saw it leave no base: the rest of the hour, by storage's clock.
+		if (retryLeft !== undefined) {
+			this.#failed.set(text, now - (BASE_RETRY_MS - retryLeft));
+			return answer(false);
+		}
 		let wait: BaseWait = {
 			key: { ...key },
 			repository: { ...repository },
