@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "bun:test";
 import { $getRoot, $isParagraphNode, $isTextNode } from "lexical";
 import * as Y from "yjs";
@@ -8,6 +10,7 @@ import { Readiness } from "../http/health";
 import * as room from "../plan/room";
 import * as Service from "../plan/service";
 import { contractId } from "../storage/contract-support";
+import { WriterLeaseLost } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { PostgresStorage } from "../storage/postgres/adapter";
 import { cut } from "./cut";
@@ -200,6 +203,8 @@ function runUnreadyAckSuite(name: string, createStorage: () => Promise<StorageAd
 				let postCommitBytes = await makeUpdate(oldPlan, 1, "PostCommitEdit");
 				let unreadyAckedBeforeCommit = false;
 				let oldReleasedAt: number | undefined;
+				let oldEpochBeforeClose = oldPlan.document.epoch;
+				let oldRevisionBeforeClose = oldPlan.revision;
 				let unreadyDone = Promise.withResolvers<void>();
 
 				let cuttingRun = cut(
@@ -232,6 +237,8 @@ function runUnreadyAckSuite(name: string, createStorage: () => Promise<StorageAd
 							await submitThroughAdmit(wsOld, oldPlan!, "upd-after-commit", postCommitBytes);
 
 							await Service.drain(oldPlan!);
+							oldEpochBeforeClose = oldPlan!.document.epoch;
+							oldRevisionBeforeClose = oldPlan!.revision;
 							await Service.close(oldPlan!);
 							oldPlan = undefined;
 						},
@@ -264,18 +271,18 @@ function runUnreadyAckSuite(name: string, createStorage: () => Promise<StorageAd
 				expect(acksOld).toEqual(["upd-unready"]);
 				expect([...outbox.keys()]).toEqual(["upd-after-commit"]);
 
-				// Stale old lease is rejected by storage fencing if anything ever tried to write after release.
-				await expect(
-					storage.collaboration.commit({
-						channelId,
-						lease: oldLease,
-						expectedRevision: 1,
-						operationId: `stale:${crypto.randomUUID()}`,
-						epoch: "stale",
-						events: [],
-						now: new Date(),
-					}),
-				).rejects.toThrow();
+				// Stale old lease is rejected specifically by writer-lease fencing (using valid epoch
+				// and expected revision so no other validation error can mask the lease check).
+				let staleError = await storage.collaboration.commit({
+					channelId,
+					lease: oldLease,
+					expectedRevision: oldRevisionBeforeClose,
+					operationId: `stale:${crypto.randomUUID()}`,
+					epoch: oldEpochBeforeClose,
+					events: [],
+					now: new Date(),
+				}).then(() => undefined, err => err);
+				expect(staleError).toBeInstanceOf(WriterLeaseLost);
 
 				// Next writer acquires the writer lease with bumped fencing token and opens the document.
 				newLease = (await storage.leases.acquire(leaseName, "writer-2", 30_000))!;
@@ -358,3 +365,21 @@ if (process.env.TEST_DATABASE_URL) {
 		return storage;
 	});
 }
+
+describe("main.ts cut phase binding", () => {
+	it("sets cutting = true only in cut.commit, never during unready, stopListening, or finishRequests", () => {
+		let mainSource = readFileSync(join(import.meta.dir, "../main.ts"), "utf8");
+		let cutStart = mainSource.indexOf("let report = await cut({");
+		expect(cutStart).toBeGreaterThan(-1);
+		let commitStart = mainSource.indexOf("commit: async () => {", cutStart);
+		expect(commitStart).toBeGreaterThan(cutStart);
+		let persistStart = mainSource.indexOf("persistLinkState: async () => {", commitStart);
+		expect(persistStart).toBeGreaterThan(commitStart);
+
+		let beforeCommit = mainSource.slice(cutStart, commitStart);
+		let commitBody = mainSource.slice(commitStart, persistStart);
+		expect(beforeCommit).toContain("unready: () => readiness.draining()");
+		expect(beforeCommit).not.toContain("cutting = true");
+		expect(commitBody).toContain("cutting = true");
+	});
+});
