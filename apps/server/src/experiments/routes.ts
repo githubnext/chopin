@@ -11240,11 +11240,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return !!channel
 				&& !(capabilities && lacking(capabilities, needsOnPool(channel.needs)).length);
 		};
-		// The settle's read says yes for most runners. A no closes the runner, which can't be undone,
-		// and the document's needs may have changed since the settle read them: storage says so first,
-		// then the machine's capabilities, read after it, as a reconnect may have changed them meanwhile.
+		// A read already made for this request, the settle's or the channel its caller read, says yes for
+		// most runners. A no closes the runner, which can't be undone, and the document's needs may have
+		// changed since that read: storage says so first, then the machine's capabilities, read after it,
+		// as a reconnect may have changed them meanwhile.
 		if (reads && await covers(await reads.channel(documentId))) return true;
-		// So does the channel its caller already read.
 		if (known?.id === documentId && await covers(known)) return true;
 		return await covers(await auth.storage.channels.get(documentId));
 	}
