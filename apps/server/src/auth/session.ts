@@ -675,6 +675,12 @@ export class Sessions {
 	readonly #owedSignOuts = new Set<string>();
 	/** The turns resting on each login (`rest`), each with the id of its latest write. */
 	readonly #rests = new Map<string, LoginRest[]>();
+	/**
+	 * The turn each agent session is starting (`rest`), from before its write until it is known
+	 * here: storage may already have let go of the session's earlier turns' rests, so those serve
+	 * and renew nothing meanwhile (`#movedOn`).
+	 */
+	readonly #startingTurns = new Map<string, string>();
 	/** Since when this process has seen each rest's turn not running (`sweep`), by its write. */
 	readonly #quiet = new Map<string, number>();
 	#refreshing = true;
@@ -1610,22 +1616,48 @@ export class Sessions {
 		if (!this.#sessions.has(id) || !this.#browsed(id) || this.#pendingDeletes.has(id)) {
 			return false;
 		}
-		let rested = await this.#storage.sessions.rest(id, work, turn, this.#clock(), this.#fence());
-		for (let ended of rested.ended) await this.#endStored(ended);
-		if (!rested.restId) return false;
-		for (let [other, rests] of this.#rests) {
-			let left = rests.filter(rest =>
-				rest.turn.session !== turn.session
-				|| rest.turn.turn === turn.turn && !(other === id && rest.work === work)
+		// The session's earlier turns are over from here: its write may let go of their rests before
+		// it comes back, and nothing renews or serves them meanwhile (`#movedOn`).
+		this.#startingTurns.set(turn.session, turn.turn);
+		try {
+			let rested = await this.#storage.sessions.rest(
+				id,
+				work,
+				turn,
+				this.#clock(),
+				this.#fence(),
 			);
-			if (left.length) this.#rests.set(other, left);
-			else this.#rests.delete(other);
+			// Kept here as storage now keeps them, before anything else is awaited.
+			if (rested.restId) {
+				for (let [other, rests] of this.#rests) {
+					let left = rests.filter(rest =>
+						rest.turn.session !== turn.session
+						|| rest.turn.turn === turn.turn && !(other === id && rest.work === work)
+					);
+					if (left.length) this.#rests.set(other, left);
+					else this.#rests.delete(other);
+				}
+				this.#rests.set(id, [
+					...this.#rests.get(id) ?? [],
+					{ work, restId: rested.restId, turn: { ...turn } },
+				]);
+			}
+			for (let ended of rested.ended) await this.#endStored(ended);
+			return !!rested.restId;
+		} finally {
+			if (this.#startingTurns.get(turn.session) === turn.turn) {
+				this.#startingTurns.delete(turn.session);
+			}
 		}
-		this.#rests.set(id, [
-			...this.#rests.get(id) ?? [],
-			{ work, restId: rested.restId, turn: { ...turn } },
-		]);
-		return true;
+	}
+
+	/**
+	 * Whether `rest` is a turn its agent session has moved on from: one whose next turn is starting
+	 * here (`rest`), as storage may already have let go of it. It renews and serves nothing.
+	 */
+	#movedOn(rest: LoginRest): boolean {
+		let starting = this.#startingTurns.get(rest.turn.session);
+		return starting !== undefined && starting !== rest.turn.turn;
 	}
 
 	/**
@@ -2365,7 +2397,9 @@ export class Sessions {
 	 */
 	#renewable(id: string): boolean {
 		return this.#browsed(id)
-			|| (this.#rests.get(id) ?? []).some(rest => this.#options.workRunning?.(rest) ?? true);
+			|| (this.#rests.get(id) ?? []).some(rest =>
+				!this.#movedOn(rest) && (this.#options.workRunning?.(rest) ?? true)
+			);
 	}
 
 	/**
@@ -2475,7 +2509,9 @@ export class Sessions {
 			let rest = (this.#rests.get(id) ?? []).find(other =>
 				other.restId === scope.rest.restId && other.work === scope.rest.work
 			);
-			if (!rest || !(this.#options.workRunning?.(rest) ?? true)) return undefined;
+			if (!rest || this.#movedOn(rest) || !(this.#options.workRunning?.(rest) ?? true)) {
+				return undefined;
+			}
 		}
 		let handed = this.#authenticated(current);
 		this.#scopes.set(handed, scope);

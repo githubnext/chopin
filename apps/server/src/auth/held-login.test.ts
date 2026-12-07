@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 
 import { MemoryStorage } from "../storage/memory/adapter";
 import {
@@ -409,6 +409,48 @@ describe("what a held login serves", () => {
 		expect(sessions.held(issued.id)).toBe(false);
 		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 		expect(await sessions.forWork("U_test", paying)).toBeUndefined();
+	});
+
+	it("no GitHub renewal for a turn its session has moved on from, while that move is still being stored", async () => {
+		let { storage, issued, request, clock, options, advance } = await fixture();
+		let gh = github();
+		// This process still takes the earlier turn for running, as one whose view of it lags does.
+		let sessions = new Sessions(
+			storage,
+			true,
+			clock,
+			options({ workRunning: () => true, refresh: gh.refresh }),
+		);
+		expect(await sessions.restoreSealed()).toBe(1);
+		await sessions.rest(issued.id, planning, turn);
+		await sessions.revoke(request);
+		let served = await sessions.forWork("U_test", { ...document, session: "S_planner" });
+		expect(served?.session.id).toBe(issued.id);
+		// They sign in again on another browser.
+		let again = await sessions.issue("U_test", { ...grant, accessToken: "ghu_again" });
+		// The held login's token is due for renewal.
+		advance(grant.accessExpiresIn * 1_000);
+		// The session's next turn starts on the live login: storage has moved the session's rest off
+		// the held login, and the turn's start hasn't come back yet.
+		let stored = storage.sessions.rest.bind(storage.sessions);
+		let moved = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		spyOn(storage.sessions, "rest").mockImplementationOnce(async (...args) => {
+			let rested = await stored(...args);
+			moved.resolve();
+			await gate.promise;
+			return rested;
+		});
+		let next = sessions.rest(again.id, planning, { ...turn, turn: "T_2" });
+		await moved.promise;
+		let call = async (token: string) => token;
+		await expect(sessions.use(served!, call)).rejects.toMatchObject({ status: 401 });
+		expect(gh.asked).toEqual([]);
+		gate.resolve();
+		expect(await next).toBe(true);
+		// With nothing left resting on it, the held login goes, and only its ending asks GitHub.
+		expect(sessions.held(issued.id)).toBe(false);
+		expect(await storage.sessions.get(issued.id, clock())).toBeUndefined();
 	});
 
 	it("no browser request, nor new work, that was being checked as its browser signed out", async () => {
