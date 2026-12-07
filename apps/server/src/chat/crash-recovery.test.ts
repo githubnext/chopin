@@ -1319,3 +1319,75 @@ test("a message given to a thread's running turn that was also sent to Chat is s
 	expect(top.entries[0]?.unconfirmed).toBeUndefined();
 	expect(top.entries[0]).not.toHaveProperty("turnGiven");
 });
+
+test("a message given to the running turn that the turn hasn't taken yet as it ends stays marked given, so a kill then says it may not have been read", async () => {
+	let { h, given, release } = await steeredThenKilled();
+	try {
+		// The turn ends while its machine is still being given the message.
+		h.emit("session.idle");
+		await until(() => !h.chat.busy);
+		expect(h.saved().find(entry => entry.id === given)).toHaveProperty("turnGiven", true);
+		let next = await killed(h);
+		expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBe(true);
+	} finally {
+		release();
+	}
+});
+
+test("a message going into line from the turn it was given to as the Chat closes, its row saved, waits for the Chat that opens next and isn't said to be unread", async () => {
+	let { h, given, release } = await steeredThenKilled(["read_plan"], true);
+	let closing = Chat.close(h.chat);
+	release();
+	await closing;
+	await until(() => [...h.line.rows.values()].some(row => row.entryId === given));
+	// The close saves the entry with its place.
+	await h.context.persist();
+	let next = await killed(h);
+	expect(next.chat.queue.map(item => item.entry)).toContain(given);
+	expect(next.chat.entries.find(entry => entry.id === given)?.unconfirmed).toBeUndefined();
+});
+
+test("a turn handed to this process whose record of the messages it took isn't a list isn't held for its client", () => {
+	let entry: Wire.Entry = {
+		id: "message",
+		text: "draft it",
+		ts: 0,
+		author: { kind: "member", handle: "ana" },
+		to: "planner",
+	};
+	let handed = (given: unknown) =>
+		new HandedTurn({
+			channelId: "room",
+			sessionId: "s",
+			userId: "U_ana",
+			login: "ana",
+			adoptable: true,
+			until: new Date(Date.now() + 60_000),
+			held: {
+				id: "turn",
+				after: 0,
+				withinMs: 10_000,
+				decided: [],
+				rerun: [],
+				hostIds: [],
+				own: [],
+				ownCalls: [],
+				chat: {
+					turn: { id: "turn", handle: "ana", started: 0, entryOffset: 1, responded: false },
+					messageIds: [],
+					toolEntries: [],
+					captured: [],
+					given,
+					entries: [],
+					guard: guard([entry], []),
+					request: { entryId: entry.id, userId: "U_ana" },
+				} as never,
+			},
+		});
+	let listed = handed([]);
+	expect(Chat.restore([structuredClone(entry)], false, [], "", { handed: listed }).busy).toBe(true);
+	listed.refuse();
+	let named = handed("message");
+	expect(Chat.restore([structuredClone(entry)], false, [], "", { handed: named }).busy).toBe(false);
+	expect(named.state).toBe("ended");
+});
