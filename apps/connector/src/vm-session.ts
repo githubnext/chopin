@@ -908,7 +908,9 @@ function proxyAddress(proxy: string): { host: string; port: number } | undefined
  * Has the helper replace the fence on machine `imageId`'s slot with its usual rules, so its guest may
  * reach its own proxy and nothing else: only once Chopin said the guest may have the network
  * (`awaitPlannerFence`). Anything but the helper's answer that it did throws `VmRefused` with the
- * helper's code, and the machine stays fenced.
+ * helper's code. That leaves the machine's network unconfirmed, not fenced: the helper may have
+ * changed its rules and lost its answer, so the caller stops the machine and confirms it down before
+ * anything runs in it.
  */
 export async function openEgress(helper: string, imageId: string, signal: AbortSignal) {
 	if (!LAUNCH_ID.test(imageId)) {
@@ -924,7 +926,7 @@ export async function openEgress(helper: string, imageId: string, signal: AbortS
 			: reply.ok === false && reply.op === "open-egress"
 			? plainCode(reply.code)
 			: "malformed",
-		"The pool image helper didn't let the guest machine reach its proxy, so it stays without a network.",
+		"The pool image helper didn't confirm it opened the guest machine's network, so nothing runs in it.",
 	);
 }
 
