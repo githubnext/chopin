@@ -66,7 +66,14 @@ CREATE TABLE credential_custody (
 	form text NOT NULL CHECK (form = 'local' OR form LIKE 'kv:%'),
 	created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
 	-- Set once its attempt can't tell what the provider did: its answer was lost.
-	unknown_at timestamptz
+	unknown_at timestamptz,
+	-- The process that wrote it, as the start of its connections' `application_name`
+	-- (`chopin fence-v1 <pid>.<random>`): while one of them is open, its attempt may still store
+	-- what it got, so only a record whose process is gone, or whose outcome is unknown, is
+	-- acknowledged.
+	process text NOT NULL DEFAULT array_to_string(
+		(string_to_array(current_setting('application_name'), ' '))[1:3], ' '
+	)
 );
 CREATE INDEX credential_custody_form ON credential_custody (form, created_at);
 

@@ -110,3 +110,20 @@ test("it counts the readiness checks it refuses once a drain has begun, and no o
 	await ready();
 	expect(readiness.refusedWhileDraining).toBe(2);
 });
+
+test("says how many renewals it holds for Key Vault, and how long the oldest has waited, to a caller with no credentials", async () => {
+	let held = { count: 0, oldestSeconds: 0 };
+	let router = new Router();
+	registerHealthRoutes(router, new Readiness(() => true), () => held);
+	let get = async () => {
+		let response = (await router.handle(new Request("http://chopin.test/api/health/credentials")))!;
+		return { status: response.status, body: await response.json(), response };
+	};
+	expect((await get()).body).toEqual({ heldForKeyVault: { count: 0, oldestSeconds: 0 } });
+	held = { count: 3, oldestSeconds: 95 };
+	let { status, body, response } = await get();
+	expect(status).toBe(200);
+	expect(body).toEqual({ heldForKeyVault: { count: 3, oldestSeconds: 95 } });
+	expect(response.headers.get("cache-control")).toBe("no-store");
+	expect(response.headers.get("set-cookie")).toBeNull();
+});

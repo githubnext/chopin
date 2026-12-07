@@ -304,6 +304,39 @@ if (url) {
 			}
 		});
 
+		test("a custody record is acknowledged only once its process is gone or its outcome is unknown", async () => {
+			let address = await database();
+			let storage = new PostgresStorage(address);
+			await storage.migrate();
+			// Another process of this release, as its connections name it.
+			let other = new SQL(address, {
+				max: 1,
+				connection: fenceTagged("chopin fence-v1 4242.0badcafe"),
+			});
+			try {
+				let attempt = crypto.randomUUID();
+				await other`
+					INSERT INTO credential_custody (attempt, kind, target_table, target_row, form)
+					VALUES (${attempt}::uuid, 'login-renewal', 'web_sessions', ${id("session")}, 'local')
+				`;
+				let [record] = (await storage.credentialForms.custody()).filter(found =>
+					found.attempt === attempt
+				);
+				expect([record?.process, record?.running]).toEqual(["chopin fence-v1 4242.0badcafe", true]);
+				expect(await storage.credentialForms.acknowledge(attempt)).toBe("running");
+				await other.close();
+				let [gone] = (await storage.credentialForms.custody()).filter(found =>
+					found.attempt === attempt
+				);
+				expect(gone?.running).toBe(false);
+				expect(await storage.credentialForms.acknowledge(attempt)).toBe("acknowledged");
+				expect(await storage.credentialForms.acknowledge(attempt)).toBe("none");
+			} finally {
+				await other.close();
+				await storage.close();
+			}
+		});
+
 		test("the census names the connections that aren't this release's, and values that name no form", async () => {
 			let address = await database();
 			let storage = new PostgresStorage(address);

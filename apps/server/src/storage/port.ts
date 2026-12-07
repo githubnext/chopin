@@ -223,6 +223,13 @@ export type CustodyRecord = CustodyIntent & {
 	createdAt: Date;
 	/** Since when its attempt can't tell what the provider did: its answer was lost. */
 	unknownAt?: Date;
+	/** The process that wrote it, as its connections name it. */
+	process?: string;
+	/**
+	 * Whether that process is still connected to storage: its attempt may then still store what it
+	 * got, as one waiting for Key Vault does, so the record isn't acknowledged.
+	 */
+	running: boolean;
 };
 
 /**
@@ -321,9 +328,11 @@ export interface CredentialFormStore {
 	census(form: CredentialForm): Promise<CredentialCensus>;
 	/**
 	 * An operator's acknowledgement that `attempt`'s outcome is unknown and what it got, if anything,
-	 * is lost: its record goes. True where there was one.
+	 * is lost: its record goes, in one write, only where its attempt marked it unknown or its process
+	 * is no longer connected (`acknowledged`). One still running is left as it is (`running`), as it
+	 * may yet store what it got; `none` where there is no such record.
 	 */
-	acknowledge(attempt: string): Promise<boolean>;
+	acknowledge(attempt: string): Promise<"acknowledged" | "running" | "none">;
 	/**
 	 * An operator's acknowledgement that the earlier release's claims on login `sessionId` are
 	 * resolved, as its process is gone: they go. How many went.

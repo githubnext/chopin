@@ -785,14 +785,21 @@ function recyclable(open: () => SQL): { sql: SQL; recycle(): Promise<void> } {
  * 111), and an `application_name` beginning `chopin fence-v1`, which `pg_stat_activity` shows of
  * every connection, so a retirement lists those that aren't this release's.
  */
-export function fenceTagged(name = `chopin fence-v1 ${process.pid}`): Record<string, string> {
+export function fenceTagged(name = `chopin fence-v1 ${PROCESS}`): Record<string, string> {
 	return { application_name: name, "chopin.fence": "v1" };
 }
+
+/**
+ * This process, as the `application_name` of each of its connections begins after `chopin fence-v1`:
+ * its pid and random characters of its own, so a custody record it writes names it, and storage
+ * sees whether it is still connected.
+ */
+const PROCESS = `${process.pid}.${crypto.randomUUID().slice(0, 8)}`;
 
 function leaseConnection(url: string): LeaseConnection {
 	// A name unique to this connection lets the main pool find and end its session; PostgreSQL keeps
 	// 63 bytes of it.
-	let name = `chopin fence-v1 lease ${crypto.randomUUID()}`;
+	let name = `chopin fence-v1 ${PROCESS} lease ${crypto.randomUUID().slice(0, 8)}`;
 	let sql = new SQL(url, {
 		connectionTimeout: 5,
 		idleTimeout: 30,

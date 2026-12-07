@@ -1,0 +1,273 @@
+import { describe, expect, it } from "bun:test";
+
+import { keyVaultKeyId } from "../azure/key-vault";
+import { GitHubTokenError } from "../github/client";
+import { credentialForm } from "../storage/credential-forms";
+import { MemoryStorage } from "../storage/memory/adapter";
+import { KeyVaultHold } from "./key-vault-hold";
+import { Sessions } from "./session";
+
+import type { GitHubTokenGrant } from "../github/client";
+import type { Lease } from "../storage/model";
+import type { CredentialVault } from "./sealing";
+
+const KEY = "https://chopin.vault.azure.net/keys/credentials";
+const V1 = "11111111111111111111111111111111";
+const V2 = "22222222222222222222222222222222";
+
+let persistence = {
+	key: new Uint8Array(32).fill(7),
+	origin: "https://chopin.test",
+	clientId: "test-app",
+};
+
+/**
+ * A Key Vault key with versions, which wraps a data key by keeping it: a new key is wrapped with
+ * the `current` version, and every call fails while it isn't `up`.
+ */
+function versionedKeys() {
+	let state = { up: true, current: V1, kept: new Map<string, Uint8Array>() };
+	let key: CredentialVault["key"] = {
+		id: keyVaultKeyId(KEY, "CREDENTIAL_KEY_VAULT_KEY"),
+		wrap: async (_algorithm, dataKey) => {
+			if (!state.up) throw new Error("Key Vault refused");
+			let handle = crypto.getRandomValues(new Uint8Array(256));
+			state.kept.set(Buffer.from(handle).toString("hex"), dataKey.slice());
+			return { keyId: `${KEY}/${state.current}`, value: handle };
+		},
+		unwrap: async (_algorithm, wrapped, keyId) => {
+			if (!state.up) throw new Error("Key Vault refused");
+			return { keyId, value: state.kept.get(Buffer.from(wrapped).toString("hex"))!.slice() };
+		},
+	};
+	return { key, state };
+}
+
+/** GitHub's tokens for one authorization: spending a refresh token ends it. */
+class GitHubTokens {
+	readonly #live = new Map<string, string>();
+	readonly revoked: string[] = [];
+	#minted = 0;
+	/** Runs as GitHub is asked to refresh, before it answers. */
+	whileAsked: () => Promise<void> = async () => {};
+
+	grant(name: string): GitHubTokenGrant {
+		let minted = {
+			accessToken: `ghu_${name}`,
+			accessExpiresIn: 28_800,
+			refreshToken: `ghr_${name}`,
+			refreshExpiresIn: 15_897_600,
+		};
+		this.#live.set(minted.refreshToken, minted.accessToken);
+		return minted;
+	}
+
+	refresh = async (refreshToken: string): Promise<GitHubTokenGrant> => {
+		await this.whileAsked();
+		if (!this.#live.delete(refreshToken)) {
+			throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+		}
+		return this.grant(`rotated_${++this.#minted}`);
+	};
+
+	revokeToken = async (accessToken: string): Promise<"revoked"> => {
+		this.revoked.push(accessToken);
+		for (let [refresh, access] of this.#live) {
+			if (access === accessToken) this.#live.delete(refresh);
+		}
+		return "revoked";
+	};
+}
+
+/** A hold whose waits pass only as the test lets them, one at a time. */
+function steppedHold() {
+	let waiting: (() => void)[] = [];
+	let hold = new KeyVaultHold({
+		wait: () => new Promise<void>(resolve => waiting.push(resolve)),
+		log: () => {},
+	});
+	/** Lets the hold's next wait pass, and lets what it then does settle. */
+	let step = async () => {
+		for (let tries = 0; waiting.length === 0 && tries < 100; tries++) await Bun.sleep(1);
+		waiting.shift()?.();
+		await Bun.sleep(5);
+	};
+	return { hold, step };
+}
+
+async function world() {
+	let { key, state } = versionedKeys();
+	let storage = new MemoryStorage();
+	let now = new Date("2026-08-13T12:00:00.000Z");
+	let clock = () => now;
+	await storage.users.put({ id: "U_test", login: "mona", avatarUrl: "", now });
+	let github = new GitHubTokens();
+	let process = (hold: KeyVaultHold, lease?: Lease) =>
+		new Sessions(storage, true, clock, {
+			persistence: { ...persistence, vault: { key, seal: "key-vault" } },
+			refresh: github.refresh,
+			revokeToken: github.revokeToken,
+			hold,
+			...(lease ? { lease: () => lease } : {}),
+		});
+	return {
+		state,
+		storage,
+		github,
+		process,
+		clock,
+		advance: (ms: number) => {
+			now = new Date(now.getTime() + ms);
+		},
+	};
+}
+
+const RETIRED = `kv:${KEY}/${V1}`;
+
+describe("a sign-in renewed while its form is retired and Key Vault doesn't answer", () => {
+	it("is held, stored under the newest version once Key Vault answers, and its custody record goes with it, so the retirement certifies", async () => {
+		let { state, storage, github, process, advance } = await world();
+		let { hold, step } = steppedHold();
+		let sessions = process(hold);
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		advance(8 * 60 * 60_000 - 4 * 60_000);
+		// While GitHub is asked, the operator adds a key version, retires the one this renewal was
+		// prepared under, and Key Vault stops answering.
+		github.whileAsked = async () => {
+			github.whileAsked = async () => {};
+			state.current = V2;
+			await storage.credentialForms.retire(RETIRED);
+			expect("fencedAt" in await storage.credentialForms.fence(RETIRED)).toBe(true);
+			state.up = false;
+		};
+		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
+		// Held: it serves from here, and the census waits for its record.
+		expect(hold.status().count).toBe(1);
+		let waiting = await storage.credentialForms.census(RETIRED);
+		expect(waiting.custody.map(record => [record.kind, record.row])).toEqual([
+			["login-renewal", issued.id],
+		]);
+		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
+		// Tried again while Key Vault still doesn't answer: still held.
+		await step();
+		expect(hold.status().count).toBe(1);
+		state.up = true;
+		await step();
+		expect(hold.status().count).toBe(0);
+		let stored = await storage.sessions.get(issued.id, new Date("2026-08-13T20:00:00.000Z"));
+		expect(stored?.credentials?.revision).toBe(2);
+		expect(credentialForm(stored!.credentials!.ciphertext)).toBe(`kv:${KEY}/${V2}`);
+		let certified = await storage.credentialForms.census(RETIRED);
+		expect(certified.fencedAt).toBeInstanceOf(Date);
+		expect([certified.sealed, certified.unknown, certified.custody]).toEqual([[], [], []]);
+		// A process that takes over opens what was stored.
+		let next = process(new KeyVaultHold());
+		expect(await next.restoreSealed()).toBe(1);
+		expect((await next.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
+	});
+
+	it("is lost if its process stops before Key Vault answers: its record still keeps the retirement from certifying, and the sign-in needs a new sign-in", async () => {
+		let { state, storage, github, process, advance, clock } = await world();
+		let { hold } = steppedHold();
+		let sessions = process(hold);
+		let issued = await sessions.issue("U_test", github.grant("phone"));
+		advance(8 * 60 * 60_000 - 4 * 60_000);
+		github.whileAsked = async () => {
+			github.whileAsked = async () => {};
+			state.current = V2;
+			await storage.credentialForms.retire(RETIRED);
+			await storage.credentialForms.fence(RETIRED);
+			state.up = false;
+		};
+		expect((await sessions.resolve(issued.id))?.access.token).toBe("ghu_rotated_1");
+		expect(hold.status().count).toBe(1);
+		// Its process stops while it holds the renewal; Key Vault answers again afterwards.
+		state.up = true;
+		let next = process(new KeyVaultHold());
+		expect(await next.restoreSealed()).toBe(1);
+		let census = await storage.credentialForms.census(RETIRED);
+		expect(census.custody.map(record => [record.kind, record.row])).toEqual([
+			["login-renewal", issued.id],
+		]);
+		// GitHub spent the refresh token storage keeps: once its access token runs out, the sign-in
+		// can't be renewed, and its person signs in again.
+		advance(10 * 60_000);
+		expect(await next.resolve(issued.id).catch(() => undefined)).toBeUndefined();
+		expect((await storage.sessions.get(issued.id, clock()))?.credentials?.revision).toBe(1);
+		// Its record still keeps the retirement from certifying: only an operator's acknowledgement,
+		// once its process is gone, lets it go on.
+		expect((await storage.credentialForms.census(RETIRED)).custody.map(record => record.attempt))
+			.toEqual(census.custody.map(record => record.attempt));
+	});
+});
+
+describe("a grant GitHub gives only to be revoked, while its form is retired", () => {
+	it("is revoked at once where its store is refused, and GitHub's confirmation settles its custody record", async () => {
+		let { state, storage, github, process, advance } = await world();
+		let writerLease = async () =>
+			(await storage.leases.acquire(`writer-${crypto.randomUUID()}`, "owner", 60_000))!;
+		let leaving = process(new KeyVaultHold(), await writerLease());
+		let issued = await leaving.issue("U_test", github.grant("phone"));
+		let cookie = issued.cookie.split(";", 1)[0]!;
+		let request = new Request(`${persistence.origin}/api/session`, { headers: { cookie } });
+		// Signed out as the writer drains, once its access token has run out: the next writer revokes
+		// what is owed by its refresh token.
+		advance(8 * 60 * 60_000 + 60_000);
+		leaving.stopRefreshing();
+		expect(await leaving.revoke(request)).toBe(issued.id);
+		await leaving.revocations();
+		let next = process(new KeyVaultHold(), await writerLease());
+		// While GitHub is asked, the form the grant was prepared under is retired, and Key Vault stops
+		// answering: the grant can't be kept where it is owed, so it is revoked at once.
+		github.whileAsked = async () => {
+			github.whileAsked = async () => {};
+			state.current = V2;
+			await storage.credentialForms.retire(RETIRED);
+			await storage.credentialForms.fence(RETIRED);
+			state.up = false;
+		};
+		expect(await next.revokeOwed()).toBe(1);
+		expect(github.revoked).toEqual(["ghu_rotated_1"]);
+		let census = await storage.credentialForms.census(RETIRED);
+		expect([census.sealed, census.custody]).toEqual([[], []]);
+		expect((await storage.revocationsOwed.count()).count).toBe(0);
+	});
+});
+
+describe("a sign-in's grant, while its form is retired", () => {
+	it("is recorded before its code is redeemed, and stored under the newest version where its form was fenced meanwhile, which settles it", async () => {
+		let { state, storage, github, process } = await world();
+		let sessions = process(new KeyVaultHold());
+		let signIn = (await sessions.signingIn())!;
+		expect(signIn.sealing.form).toBe(RETIRED);
+		expect((await storage.credentialForms.custody()).map(record => [record.kind, record.row]))
+			.toEqual([["login-sign-in", signIn.id]]);
+		// The code is redeemed while the operator retires the form its seal was prepared under.
+		state.current = V2;
+		await storage.credentialForms.retire(RETIRED);
+		await storage.credentialForms.fence(RETIRED);
+		let issued = await sessions.issue("U_test", github.grant("phone"), undefined, signIn);
+		expect(issued.id).toBe(signIn.id);
+		let stored = await storage.sessions.get(issued.id, new Date("2026-08-13T12:00:00.000Z"));
+		expect(credentialForm(stored!.credentials!.ciphertext)).toBe(`kv:${KEY}/${V2}`);
+		expect(await storage.credentialForms.custody()).toEqual([]);
+	});
+
+	it("settles as GitHub refuses its code, is revoked where it isn't stored, and stands as unknown where GitHub's answer was lost", async () => {
+		let { storage, github, process } = await world();
+		let sessions = process(new KeyVaultHold());
+		let refused = (await sessions.signingIn())!;
+		await sessions.signInLost(refused, {
+			error: new GitHubTokenError("GitHub rejected the OAuth exchange", 502),
+		});
+		let unstored = (await sessions.signingIn())!;
+		await sessions.signInLost(unstored, { grant: github.grant("elsewhere") });
+		expect(github.revoked).toEqual(["ghu_elsewhere"]);
+		let lost = (await sessions.signingIn())!;
+		await sessions.signInLost(lost, { error: new Error("GitHub OAuth is unavailable") });
+		await Bun.sleep(5);
+		let custody = await storage.credentialForms.custody();
+		expect(custody.map(record => record.attempt)).toEqual([lost.attempt]);
+		expect(custody[0]?.unknownAt).toBeInstanceOf(Date);
+	});
+});

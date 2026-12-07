@@ -346,8 +346,13 @@ export function credentialFormContract(name: string, factory: StorageFactory) {
 				).toBe(true);
 				expect(await attempts(storage)).not.toContain(third.attempt);
 				await storage.credentialForms.unretire(fencedForm);
-				expect(await storage.credentialForms.acknowledge(first.attempt)).toBe(true);
-				expect(await storage.credentialForms.acknowledge(first.attempt)).toBe(false);
+				// Its process still runs, so it may yet store what it got: an operator can't acknowledge it.
+				expect(await storage.credentialForms.acknowledge(first.attempt)).toBe("running");
+				expect(await attempts(storage)).toContain(first.attempt);
+				// Once its attempt knows its outcome is unknown, they can.
+				await storage.credentialForms.unknown(first.attempt);
+				expect(await storage.credentialForms.acknowledge(first.attempt)).toBe("acknowledged");
+				expect(await storage.credentialForms.acknowledge(first.attempt)).toBe("none");
 			} finally {
 				await storage.close();
 			}

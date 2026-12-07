@@ -72,6 +72,8 @@ type CustodyRow = {
 	form: string;
 	createdAt: Date | string;
 	unknownAt: Date | string | null;
+	process: string;
+	running: boolean;
 };
 
 type LegacyRow = {
@@ -89,8 +91,16 @@ type ConnectionRow = {
 	lastQueryAt: Date | string | null;
 };
 
+/** SQL that is true while `custody`'s process has a connection open to this database. */
+const RUNNING = `EXISTS (
+	SELECT 1 FROM pg_stat_activity connection
+	WHERE connection.datname = current_database()
+		AND (connection.application_name = custody.process
+			OR starts_with(connection.application_name, custody.process || ' '))
+)`;
+
 const CUSTODY = `attempt::text AS attempt, kind, target_table AS "table", target_row AS "row", form,
-	created_at AS "createdAt", unknown_at AS "unknownAt"`;
+	created_at AS "createdAt", unknown_at AS "unknownAt", process, ${RUNNING} AS running`;
 
 function custody(row: CustodyRow): CustodyRecord {
 	return {
@@ -101,6 +111,8 @@ function custody(row: CustodyRow): CustodyRecord {
 		form: row.form,
 		createdAt: new Date(row.createdAt),
 		...(row.unknownAt ? { unknownAt: new Date(row.unknownAt) } : {}),
+		...(row.process ? { process: row.process } : {}),
+		running: row.running,
 	};
 }
 
@@ -164,7 +176,8 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 	custody() {
 		return this.run("read custody records", async () => {
 			let rows = await this.sql<CustodyRow[]>`
-				SELECT ${this.sql.unsafe(CUSTODY)} FROM credential_custody ORDER BY created_at, attempt
+				SELECT ${this.sql.unsafe(CUSTODY)} FROM credential_custody custody
+				ORDER BY created_at, attempt
 			`;
 			return rows.map(custody);
 		});
@@ -256,7 +269,7 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 						for (let row of rows) used.set(row.form, (used.get(row.form) ?? 0) + row.count);
 					}
 					let records = await transaction.unsafe(
-						`SELECT ${CUSTODY} FROM credential_custody WHERE ${covering("form")}
+						`SELECT ${CUSTODY} FROM credential_custody custody WHERE ${covering("form")}
 					ORDER BY created_at, attempt`,
 						[form],
 					) as CustodyRow[];
@@ -283,7 +296,20 @@ export class PostgresCredentialFormStore implements CredentialFormStore {
 	}
 
 	acknowledge(attempt: string) {
-		return this.settle(attempt);
+		return this.run("acknowledge an attempt's unknown outcome", async () => {
+			// One write decides: a record whose process is still connected may yet be settled by it.
+			let [row] = await this.sql.unsafe(
+				`WITH gone AS (
+					DELETE FROM credential_custody custody
+					WHERE attempt = $1::uuid AND (unknown_at IS NOT NULL OR NOT ${RUNNING})
+					RETURNING attempt
+				)
+				SELECT EXISTS (SELECT 1 FROM gone) AS acknowledged,
+					EXISTS (SELECT 1 FROM credential_custody WHERE attempt = $1::uuid) AS found`,
+				[attempt],
+			) as { acknowledged: boolean; found: boolean }[];
+			return row!.acknowledged ? "acknowledged" : row!.found ? "running" : "none";
+		});
 	}
 
 	acknowledgeLegacy(sessionId: string) {

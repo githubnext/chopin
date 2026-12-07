@@ -2,7 +2,7 @@ import { createHash, hkdfSync, timingSafeEqual } from "node:crypto";
 
 import { GitHubError, GitHubTokenError } from "../github/client";
 
-import { StorageError } from "../storage/errors";
+import { CredentialFormFenced, StorageError } from "../storage/errors";
 import {
 	CredentialKeyUnavailable,
 	CredentialSealer,
@@ -13,9 +13,10 @@ import {
 } from "./sealing";
 import { REVOCATION_LOGINS } from "../storage/port";
 import { SUPERSEDED, whileStill } from "../external-calls";
+import { KeyVaultHold } from "./key-vault-hold";
 
 import type { GitHubTokenGrant } from "../github/client";
-import type { OwedRevocation, StorageAdapter } from "../storage/port";
+import type { CustodyIntent, OwedRevocation, StorageAdapter } from "../storage/port";
 import type { CredentialVault, PreparedSeal } from "./sealing";
 import type {
 	Lease,
@@ -246,6 +247,9 @@ export type IssuedSession = {
 	expiresAt: Date;
 };
 
+/** A sign-in made ready before its code is redeemed (`Sessions.signingIn`). */
+export type SignIn = { id: string; attempt: string; sealing: PreparedSeal };
+
 export type OAuthAttempt = {
 	state: string;
 	verifier: string;
@@ -377,7 +381,18 @@ type SessionOptions = {
 	invalidate?: (accessToken: string) => void;
 	persist?: (sessionId: string, grant: GitHubTokenGrant, revision: number) => Promise<void>;
 	cookieSuffix?: string;
+	/**
+	 * The renewals this process holds while Key Vault doesn't answer, as a retirement refused their
+	 * store (`KeyVaultHold`): one for the process, shared with every other kind of credential.
+	 */
+	hold?: KeyVaultHold;
 };
+
+/**
+ * How long a GitHub App's user access token lives: what a renewal asked for now would bring, so no
+ * renewal is asked for once Key Vault has gone unanswered longer than that (`KeyVaultHold.admits`).
+ */
+const ACCESS_LIFETIME_MS = 8 * 60 * 60_000;
 
 /**
  * How ending a login went: ended for good (`revoked`); only let go of here, past the writer lease,
@@ -446,6 +461,8 @@ type OwedGrant = {
 	grant: GitHubTokenGrant;
 	askedAt: Date;
 	authorizedAt: Date | undefined;
+	/** The custody record of the attempt GitHub gave it to: settled as it is kept, or revoked. */
+	attempt?: string;
 };
 
 /**
@@ -549,6 +566,8 @@ export class Sessions {
 	readonly #scopes = new WeakMap<AuthenticatedSession, UseScope>();
 	/** What seals and opens stored logins' GitHub tokens. */
 	readonly #sealer: CredentialSealer | undefined;
+	/** Renewals held while Key Vault doesn't answer, after a retirement refused their store. */
+	readonly #hold: KeyVaultHold;
 	/**
 	 * Stored logins `restoreSealed` couldn't open because Key Vault couldn't open them, by person:
 	 * `forUser` tries them again, at most every `REOPEN_EVERY_MS`, rather than saying there is none,
@@ -706,6 +725,7 @@ export class Sessions {
 		this.cookieName = `${secure ? "__Host-chopin_session" : "chopin_session"}${
 			options.cookieSuffix ?? ""
 		}`;
+		this.#hold = options.hold ?? new KeyVaultHold();
 	}
 
 	/**
@@ -744,17 +764,64 @@ export class Sessions {
 	}
 
 	/**
+	 * Gets a sign-in ready before GitHub is asked to redeem its code: its login's id, a seal prepared
+	 * under the form new logins are sealed under, and its custody record, written now, which stands
+	 * until its login is stored (`issue`), or GitHub answers that it gave nothing, or what it gave is
+	 * revoked (`signInLost`). Nothing without stored logins. Throws where Key Vault can't prepare the
+	 * seal: GitHub is then asked nothing, and the code is left unspent.
+	 */
+	async signingIn(): Promise<SignIn | undefined> {
+		if (!this.#key) return undefined;
+		let sealing = await this.#sealer!.prepare();
+		let signIn = { id: crypto.randomUUID(), attempt: crypto.randomUUID(), sealing };
+		await this.#storage.credentialForms.intend({
+			attempt: signIn.attempt,
+			kind: "login-sign-in",
+			table: "web_sessions",
+			row: signIn.id,
+			form: sealing.form,
+		});
+		return signIn;
+	}
+
+	/**
+	 * Settles `signIn`, whose login wasn't stored. Where GitHub answered its code with an error, it
+	 * gave nothing. Where it gave `grant`, that is revoked, as nothing holds it, and GitHub's
+	 * confirmation settles it. Otherwise, as where GitHub's answer was lost, its custody record stands
+	 * as one whose outcome nobody knows, until an operator acknowledges it.
+	 */
+	async signInLost(
+		signIn: SignIn | undefined,
+		outcome: { grant: GitHubTokenGrant } | { error: unknown },
+	): Promise<void> {
+		if (!signIn) return;
+		if ("error" in outcome) {
+			if (outcome.error instanceof GitHubTokenError) this.#settleAttempt(signIn.attempt);
+			else this.#unknownAttempt(signIn.attempt);
+			return;
+		}
+		let revoked = this.#options.revokeToken
+			? await this.#revoked(outcome.grant.accessToken).catch(() => false)
+			: false;
+		if (revoked) this.#settleAttempt(signIn.attempt);
+		else this.#unknownAttempt(signIn.attempt);
+	}
+
+	/**
 	 * A new login of `userId` on `grant`, which GitHub gave by `authorizedAt`: when its code began
 	 * to be exchanged (`stamp`), or now. A refusal of theirs Chopin recorded since then stands, and
 	 * this login is never made, even where a newer sign-in cleared that refusal first: it is refused
-	 * (`AuthorizationEnded`) before anything holds it, so they sign in again.
+	 * (`AuthorizationEnded`) before anything holds it, so they sign in again. With `signIn`, made
+	 * ready before the code was redeemed (`signingIn`), the login takes its id and seal, and its
+	 * custody record goes as it is stored; where it isn't, the caller settles it (`signInLost`).
 	 */
 	async issue(
 		userId: string,
 		grant: GitHubTokenGrant,
 		authorizedAt?: Date,
+		signIn?: SignIn,
 	): Promise<IssuedSession> {
-		let id = crypto.randomUUID();
+		let id = signIn?.id ?? crypto.randomUUID();
 		let secret = random(SECRET_BYTES);
 		let now = this.#clock();
 		let expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
@@ -768,16 +835,29 @@ export class Sessions {
 		let current = this.#fromGrant(session, user, hash(secret), grant, 1, now);
 		current.validAt = new Date(stamped);
 		current.authorizedAt = new Date(authorizedAt ?? stamped);
-		let credentials = this.#key ? await this.#encrypt(current) : undefined;
-		let stored = { ...session, ...(credentials ? { credentials } : {}) };
 		// GitHub refused them at or after this sign-in's authorization was given, as a newer sign-in
 		// may have lifted since: it is refused before anything holds it, and they sign in again. A tie
-		// can't tell which came first, and is refused.
-		if (authorizedAt) {
-			if (!await this.#storage.sessions.createAuthorized(stored, authorizedAt)) {
-				throw new AuthorizationEnded();
+		// can't tell which came first, and is refused. The sign-in's custody record goes with its login.
+		let create = async (sealing?: PreparedSeal) => {
+			let credentials = this.#key ? await this.#encrypt(current, sealing) : undefined;
+			let stored = { ...session, ...(credentials ? { credentials } : {}) };
+			if (!authorizedAt) {
+				await this.#storage.sessions.create(stored, signIn?.attempt);
+				return true;
 			}
-		} else await this.#storage.sessions.create(stored);
+			return this.#storage.sessions.createAuthorized(stored, authorizedAt, signIn?.attempt);
+		};
+		let created: boolean;
+		try {
+			created = await create(signIn?.sealing);
+		} catch (err) {
+			// The form its seal was prepared under was fenced since, as an operator retires it: sealed
+			// again under the form new ones are sealed under. Where that fails, its caller revokes what
+			// GitHub gave (`signInLost`).
+			if (!(err instanceof CredentialFormFenced) || !signIn) throw err;
+			created = await create();
+		}
+		if (!created) throw new AuthorizationEnded();
 		this.#refusedAlone.delete(userId);
 		this.#sessions.set(id, current);
 		return {
@@ -2161,6 +2241,13 @@ export class Sessions {
 		if (!this.#renewable(id)) {
 			return current.accessExpiresAt > now && rejectedRevision === undefined ? current : undefined;
 		}
+		// Nothing this process might have to hold is asked for while it holds as many as it may, or once
+		// Key Vault has gone unanswered longer than the token GitHub would give lives (`KeyVaultHold`):
+		// the login keeps the token it has.
+		if (this.#key && !this.#hold.admits(ACCESS_LIFETIME_MS)) {
+			if (current.accessExpiresAt > now && rejectedRevision === undefined) return current;
+			throw new GitHubTokenError("GitHub token renewal waits for Key Vault to answer", 503);
+		}
 		// Settled once this renewal has kept GitHub's grant as the login's or revoked it.
 		let renewal = Promise.withResolvers<void>();
 		let answered: GitHubTokenGrant | undefined;
@@ -2170,9 +2257,14 @@ export class Sessions {
 		let claim = this.#key ? claimFor(current.refreshToken) : undefined;
 		let marked = false;
 		let settledMark = Promise.withResolvers<void>();
-		// Whether GitHub was asked, and whether it refused the token outright.
+		// Whether GitHub was asked, whether it refused the token outright, and whether it answered for
+		// good that it issued nothing.
 		let dispatched = false;
 		let refused = false;
+		let terminal = false;
+		// This attempt's custody record, written with its claim, which stands until what GitHub gives
+		// is stored or revoked, or GitHub answers that it gave nothing (`CredentialFormStore`).
+		let attempt = this.#key ? crypto.randomUUID() : undefined;
 		let sealing: PreparedSeal | undefined;
 		// When GitHub was asked, by this process's clock: its tokens' lifetimes count from then, however
 		// late its answer arrives.
@@ -2201,7 +2293,32 @@ export class Sessions {
 				if (!this.#key) return true;
 				if (!this.#refreshing || this.#options.writer?.() === false) return false;
 				let { sessions } = this.#storage;
-				marked = await sessions.present(id, current.revision, claim!, undefined, this.#clock());
+				let intent: CustodyIntent = {
+					attempt: attempt!,
+					kind: "login-renewal",
+					table: "web_sessions",
+					row: id,
+					form: sealing!.form,
+				};
+				try {
+					marked = await sessions.present(
+						id,
+						current.revision,
+						claim!,
+						undefined,
+						this.#clock(),
+						intent,
+					);
+				} catch (err) {
+					if (!(err instanceof CredentialFormFenced)) throw err;
+					// Fenced since it was prepared, as an operator retires that form: nothing is claimed or
+					// asked, and the next renewal prepares again under the form new ones are sealed under.
+					throw new StorageError(
+						"unavailable",
+						"the form this renewal was prepared under is being retired; it is renewed again",
+						{ cause: err },
+					);
+				}
 				if (marked) this.#markedHere.set(id, settledMark.promise);
 				return marked;
 			};
@@ -2217,6 +2334,7 @@ export class Sessions {
 				dispatched = true;
 				return refresh(current.refreshToken).then(value => answered = value, error => {
 					refused = error instanceof GitHubTokenError && error.terminal && error.status === 401;
+					terminal = error instanceof GitHubTokenError && error.terminal;
 					throw error;
 				});
 			});
@@ -2253,22 +2371,43 @@ export class Sessions {
 			// What GitHub answers is evidence from when it was asked, however late the answer arrives.
 			replacement.validAt = new Date(stampedAt);
 			if (this.#key) {
+				let saved: boolean | "held" | "failed";
 				try {
-					let saved = await this.#storage.sessions.rotate(
+					saved = await this.#storage.sessions.rotate(
 						id,
 						current.revision,
 						await this.#encrypt(replacement, sealing),
+						undefined,
+						undefined,
+						attempt,
 					);
-					if (!saved) {
-						if (this.#sessions.get(id) === current) this.#sessions.delete(id);
-						this.#options.invalidate?.(current.accessToken);
-						return undefined;
-					}
-					stored = true;
-				} catch {
+				} catch (err) {
+					// Its form was fenced after it was prepared, as an operator retires that form: sealed
+					// again under the form new ones are sealed under, or held here until Key Vault answers.
+					saved = err instanceof CredentialFormFenced
+						? await this.#rotateAgain(current, replacement, {
+							session: current.session,
+							secretHash: current.secretHash,
+							revision: current.revision,
+							claim: claim!,
+							grant,
+							askedAt,
+							authorizedAt: current.authorizedAt,
+							attempt: attempt!,
+						}, sealing!.form)
+						: "failed";
+				}
+				if (saved === "failed") {
 					await this.#revokeExact(current);
 					throw new GitHubTokenError("Could not persist refreshed credentials", 503, true);
 				}
+				if (!saved) {
+					if (this.#sessions.get(id) === current) this.#sessions.delete(id);
+					this.#options.invalidate?.(current.accessToken);
+					return undefined;
+				}
+				// Held, it serves from here as stored ones do, and is stored once Key Vault answers.
+				stored = saved === true;
 				if (this.#sessions.get(id) !== current) return this.#sessions.get(id);
 			}
 			if (this.#options.persist) {
@@ -2312,13 +2451,21 @@ export class Sessions {
 			// spent: its claim stays, so no process presents it again.
 			if (marked && (!dispatched || refused)) {
 				// The login's record first, then what its delete may have owed meanwhile: whichever
-				// order the delete comes in, this attempt's claim goes, and no other's.
+				// order the delete comes in, this attempt's claim goes, and no other's. GitHub was asked
+				// nothing, or gave nothing: the attempt's custody record goes with its claim.
 				try {
-					await this.#storage.sessions.unpresent(id, claim!);
-					await this.#storage.revocationsOwed.unpresent(id, claim!);
+					await this.#storage.sessions.unpresent(id, claim!, attempt);
+					await this.#storage.revocationsOwed.unpresent(id, claim!, attempt);
 				} catch {
 					// Storage didn't answer: the token stays claimed, which only spares it.
 				}
+			} else if (marked && terminal) {
+				// GitHub answered for good that it gave nothing: nothing is held for the record to wait on.
+				this.#settleAttempt(attempt);
+			} else if (marked && !answered) {
+				// GitHub may have given a grant whose answer was lost: what it gave, if anything, is
+				// nobody's, and the record waits for an operator to acknowledge that.
+				this.#unknownAttempt(attempt);
 			}
 			// GitHub's answer is the login's newest grant. It is the login's while this process holds
 			// it, as this renewal kept it or as a read took it from storage, or while storage keeps it
@@ -2340,6 +2487,7 @@ export class Sessions {
 					grant: unheld!,
 					askedAt: askedAt!,
 					authorizedAt: current.authorizedAt,
+					...(attempt ? { attempt } : {}),
 				}
 				: undefined;
 			// Sealed afresh: the seal this renewal prepared may have gone to its own write already.
@@ -2357,6 +2505,71 @@ export class Sessions {
 			} else if (unheld) this.#revokeToken(current.user.login, unheld.accessToken);
 			renewal.resolve();
 		}
+	}
+
+	/**
+	 * Stores `replacement`, the renewal of `current` that a retirement's fence refused, sealed again
+	 * under the form new values are sealed under, its custody record settled in the same write. Where
+	 * Key Vault doesn't answer, it is held here (`KeyVaultHold`), serving as stored ones do, and stored
+	 * once Key Vault answers; its custody record stands meanwhile, so the retirement waits for it.
+	 * Where the login ended meanwhile, what GitHub gave is kept where its revocation is owed, or ended
+	 * from here, as `owed` describes it. Answers "held" then; else whether `rotate` stored it, or
+	 * "failed" where storage failed.
+	 */
+	async #rotateAgain(
+		current: MemorySession,
+		replacement: MemorySession,
+		owed: OwedGrant,
+		form: string,
+	): Promise<boolean | "held" | "failed"> {
+		let id = current.session.id;
+		let store = async () =>
+			this.#storage.sessions.rotate(
+				id,
+				current.revision,
+				await this.#encrypt(replacement, await this.#sealer!.prepare()),
+				undefined,
+				undefined,
+				owed.attempt,
+			);
+		try {
+			return await store();
+		} catch (err) {
+			if (!(err instanceof CredentialKeyUnavailable) && !(err instanceof CredentialFormFenced)) {
+				return "failed";
+			}
+		}
+		void this.#hold.hold({ table: "web_sessions", row: id, form }, async () => {
+			if (await store()) return "stored";
+			// The login ended while held: what GitHub gave is kept where its revocation is owed, or,
+			// where nothing is owed under this attempt's claim, ended from here.
+			let kept = await this.#keepOwed(owed, undefined);
+			if (kept === "failed") return "retry";
+			if (kept === "not owed") void this.#endOrphan(owed);
+			if (this.#sessions.get(id) === replacement) this.#sessions.delete(id);
+			return "gone";
+		});
+		return "held";
+	}
+
+	/** Settles `attempt`'s custody record, where there is one: its outcome is known. */
+	#settleAttempt(attempt: string | undefined): void {
+		if (!attempt) return;
+		void this.#storage.credentialForms.settle(attempt).catch((error: unknown) => {
+			console.warn(
+				`[sessions] could not settle the custody record of attempt ${attempt}; it stands until acknowledged -`,
+				error instanceof Error ? error.message : String(error),
+			);
+		});
+	}
+
+	/** Marks `attempt`'s custody record as one whose outcome nobody knows: an operator acknowledges it. */
+	#unknownAttempt(attempt: string | undefined): void {
+		if (!attempt) return;
+		console.warn(
+			`[sessions] GitHub's answer to attempt ${attempt} was lost; whatever it gave is nobody's, and its custody record stands until an operator acknowledges it`,
+		);
+		void this.#storage.credentialForms.unknown(attempt).catch(() => {});
 	}
 
 	/**
@@ -3257,6 +3470,7 @@ export class Sessions {
 				id,
 				{ revision: held.revision, claim: held.claim },
 				lease,
+				held.attempt,
 			);
 		}
 		// Only what was read is done with: a grant kept in its place since, or a claim made since,
@@ -3339,6 +3553,17 @@ export class Sessions {
 		// Ready to seal before GitHub is asked: what it gives is then kept with local work alone.
 		let sealing = await this.#sealer!.prepare();
 		let claim = claimFor(tokens.refreshToken);
+		// This attempt's custody record, written with its claim: it stands until what GitHub gives is
+		// kept or revoked, or GitHub answers that it gave nothing. Refused with the claim where the
+		// form it prepared is fenced: nothing is asked, and the next pass prepares again.
+		let attempt = crypto.randomUUID();
+		let intent: CustodyIntent = {
+			attempt,
+			kind: "login-revocation",
+			table: "web_sessions",
+			row: id,
+			form: sealing.form,
+		};
 		// A claim taken over only once storage's clock says it has had its time.
 		let claimed = takeover
 			? await this.#storage.revocationsOwed.reclaim(
@@ -3349,8 +3574,16 @@ export class Sessions {
 				CLAIM_SETTLE_MS,
 				lease,
 				this.#clock(),
+				intent,
 			)
-			: await this.#storage.revocationsOwed.present(id, revision, claim, lease, this.#clock());
+			: await this.#storage.revocationsOwed.present(
+				id,
+				revision,
+				claim,
+				lease,
+				this.#clock(),
+				intent,
+			);
 		if (!claimed) return false;
 		// From here until what GitHub answers is kept, or held here, a drain waits for it (`settled`).
 		let keeping = Promise.withResolvers<void>();
@@ -3375,16 +3608,20 @@ export class Sessions {
 							await this.#revoked(tokens.accessToken).catch(() => false);
 						}
 					}
-					await this.#storage.revocationsOwed.done(id, { revision, claim }, lease);
+					await this.#storage.revocationsOwed.done(id, { revision, claim }, lease, attempt);
 					return true;
 				}
+				// GitHub answered for good that it gave nothing; any other failure may have lost a grant.
+				if (err instanceof GitHubTokenError && err.terminal) this.#settleAttempt(attempt);
+				else this.#unknownAttempt(attempt);
 				throw err;
 			}
 			if (grant === SUPERSEDED) {
 				// Asked nothing: its claim is cleared, but one taken over stays, as it stands for the
 				// attempt before, whose outcome nothing recorded. A writer takes it over once it has had
-				// its time again, and presents the token.
-				if (!takeover) await this.#storage.revocationsOwed.unpresent(id, claim);
+				// its time again, and presents the token. Either way this attempt's record goes.
+				if (!takeover) await this.#storage.revocationsOwed.unpresent(id, claim, attempt);
+				else this.#settleAttempt(attempt);
 				return false;
 			}
 			if (takeover) this.#tookOver(id, "GitHub gave a grant, which is revoked");
@@ -3398,6 +3635,7 @@ export class Sessions {
 				grant,
 				askedAt,
 				authorizedAt: tokens.authorizedAt,
+				attempt,
 			};
 			kept = await this.#keepOwed(owed, sealing);
 		} finally {
@@ -3417,6 +3655,7 @@ export class Sessions {
 			id,
 			kept === "kept" ? { revision: revision + 1 } : { revision, claim },
 			lease,
+			attempt,
 		);
 		return true;
 	}
@@ -3457,6 +3696,8 @@ export class Sessions {
 			return false;
 		}).then(ended => {
 			orphan.ending = undefined;
+			if (ended) this.#settleAttempt(orphan.owed.attempt);
+			else if (orphan.presented === orphan.owed.grant) this.#unknownAttempt(orphan.owed.attempt);
 			if (ended || orphan.presented === orphan.owed.grant) {
 				this.#orphans.delete(key);
 			} else {
@@ -3537,7 +3778,12 @@ export class Sessions {
 				revision: revision + 1,
 				authorizedAt: owed.authorizedAt ?? new Date(session.createdAt),
 			}, sealing);
-			let kept = await this.#storage.revocationsOwed.restage(session.id, claim, credentials);
+			let kept = await this.#storage.revocationsOwed.restage(
+				session.id,
+				claim,
+				credentials,
+				owed.attempt,
+			);
 			return kept ? "kept" : "not owed";
 		} catch (error) {
 			console.warn(
@@ -3564,6 +3810,8 @@ export class Sessions {
 			try {
 				let ended = await this.#revoked(owed.grant.accessToken);
 				if (ended && this.#unkept.get(id) === held) this.#unkept.delete(id);
+				// GitHub revoked what the attempt got: nothing is held for its record to wait on.
+				if (ended) this.#settleAttempt(owed.attempt);
 				return ended;
 			} finally {
 				held.revoking = false;

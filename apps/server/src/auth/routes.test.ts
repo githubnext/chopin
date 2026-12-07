@@ -468,11 +468,17 @@ describe("hosted authentication routes", () => {
 		let now = new Date("2026-09-01T09:00:00.000Z");
 		// An earlier release signs octocat in, keeping their sign-in without saying which clock its
 		// times are on.
-		let seal = CredentialSealer.prototype.seal;
-		let sealing = spyOn(CredentialSealer.prototype, "seal").mockImplementation(
-			function(this: CredentialSealer, aad, value) {
-				let { clock: _clock, ...earlier } = value as Record<string, unknown>;
-				return seal.call(this, aad, earlier);
+		let prepare = CredentialSealer.prototype.prepare;
+		let sealing = spyOn(CredentialSealer.prototype, "prepare").mockImplementation(
+			async function(this: CredentialSealer) {
+				let prepared = await prepare.call(this);
+				return {
+					...prepared,
+					seal: (aad, value) => {
+						let { clock: _clock, ...earlier } = value as Record<string, unknown>;
+						return prepared.seal(aad, earlier);
+					},
+				};
 			},
 		);
 		let cookie: string;

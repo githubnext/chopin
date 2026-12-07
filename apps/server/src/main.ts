@@ -151,6 +151,7 @@ import { type Stopper, stopper } from "./handover/stop";
 import { finishTurns } from "./handover/turns";
 import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
+import { KeyVaultHold } from "./auth/key-vault-hold";
 import { Router } from "./http/router";
 import { applyRequestTimeout, serverIdleTimeoutSeconds } from "./http/timeout";
 import { JobExecutionError, JobRegistry } from "./jobs/registry";
@@ -378,7 +379,12 @@ const readiness = new Readiness(() => writerLease.holds(), {
 	standby: config.handover.wait,
 });
 /** The paths that need no lease, so a process waiting for it answers them at once. */
-const HEALTH_PATHS = new Set(["/api/health/live", "/api/health/ready"]);
+const HEALTH_PATHS = new Set(["/api/health/live", "/api/health/ready", "/api/health/credentials"]);
+/**
+ * The renewals this process holds while Key Vault doesn't answer, after a retirement refused their
+ * store: one hold for every kind of credential, so its bound is the process's.
+ */
+const credentialHold = new KeyVaultHold();
 const requests = new Requests({
 	holdMs: config.handover.holdMs,
 	exempt: async (request, url) => {
@@ -4863,6 +4869,7 @@ githubApp = config.auth.app ? new GitHubAppClient(config.auth.app) : undefined;
 let hostedAuth = registerAuthRoutes(router, {
 	config: config.auth,
 	storage,
+	hold: credentialHold,
 	...(githubApp ? { app: githubApp } : {}),
 	agent: config.agent,
 	onSessionRevoked: sessionRevoked,
@@ -5618,6 +5625,7 @@ let heldPlannerLaunches = new Set<string>();
 let connectedAi = new AiCredentials({
 	storage,
 	machineMay,
+	hold: credentialHold,
 	key: config.auth.encryptionKey,
 	...(config.auth.credentialVault ? { vault: config.auth.credentialVault } : {}),
 	origin: config.auth.origin,
@@ -5718,7 +5726,7 @@ registerConnectorScript(router, {
 	bundle: join(import.meta.dir, "../../connector/dist/connector.js"),
 	source: join(import.meta.dir, "../../connector/src/main.ts"),
 });
-registerHealthRoutes(router, readiness);
+registerHealthRoutes(router, readiness, () => credentialHold.status());
 
 try {
 	await untilReachable(() => storage.health(), { where: databaseHost(config.storage.url) });
