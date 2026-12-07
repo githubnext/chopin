@@ -361,7 +361,8 @@ describe("signed objects", () => {
 		let envelope = key.sign("record", 2_000, {});
 		for (
 			let keyId of [
-				key.keyId.toUpperCase(),
+				// Upper-case hex: an ID of digits alone, 1 in about 1,800, reads the same upper-cased.
+				`${key.keyId.slice(0, 15)}A`,
 				key.keyId.slice(1),
 				`${key.keyId}0`,
 				"\ud800",
