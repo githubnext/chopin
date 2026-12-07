@@ -20,7 +20,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { background, later } from "./background";
 import {
 	BadRequest,
@@ -807,13 +807,20 @@ function writeCredential(
 }
 
 if (import.meta.main) {
+	let [given, ...more] = process.argv.slice(2);
 	// The tools disk's check that this launcher runs on the Node beside it: it loads, says so, and
 	// serves nothing.
-	if (process.argv[2] === "--self-check") {
+	if (given === "--self-check" && !more.length) {
 		console.log(JSON.stringify({ ok: true, node: process.version }));
 		process.exit(0);
 	}
-	let socket = process.argv[2] ?? join(CREDENTIALS_ROOT, "launcher.sock");
+	// Anything else but one absolute socket path is called wrongly: a mistyped check never serves,
+	// nor removes a name, where it was run.
+	if (more.length || (given !== undefined && !isAbsolute(given))) {
+		console.error("launcher.mjs takes one absolute socket path, or --self-check.");
+		process.exit(2);
+	}
+	let socket = given ?? join(CREDENTIALS_ROOT, "launcher.sock");
 	rmSync(socket, { force: true });
 	serveLauncher({ socket, log: line => console.error(line) });
 }
