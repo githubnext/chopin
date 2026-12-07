@@ -415,6 +415,17 @@ const LOGIN_POLL_MS = 50;
  */
 const HOLD_STALE_MS = 60 * 60_000;
 
+/**
+ * Every one of `work` once each has settled, or the first failure, thrown only then: nothing one
+ * started is still running when a caller hears that another failed.
+ */
+async function settled<T>(work: Promise<T>[]): Promise<T[]> {
+	let results = await Promise.allSettled(work);
+	let failed = results.find(result => result.status === "rejected");
+	if (failed) throw failed.reason;
+	return results.map(result => (result as PromiseFulfilledResult<T>).value);
+}
+
 export class PlannerAttachments {
 	#auth: AttachmentAuth;
 	#graceMs: number;
@@ -928,16 +939,21 @@ export class PlannerAttachments {
 	 */
 	async restore(rows: StoredPlannerLinkHold[]): Promise<void> {
 		let now = this.#auth.clock();
-		await Promise.all(rows.map(row => this.#restoreRow(row, now)));
+		// Every hold is judged, by reads alone, before any is rebuilt: one that can't be judged fails the
+		// restore at once, having taken back nothing, not another hold's one-use window or turn for a
+		// process that won't serve. Rebuilding does take them back, so a failure there is heard only
+		// once every hold's rebuilding has ended.
+		let stale = await Promise.all(rows.map(row => this.#stale(row, now)));
+		await settled(rows.map((row, index) => this.#restoreRow(row, stale[index]!, now)));
 	}
 
-	/** One document's hold, as `restore` rebuilds it. */
-	async #restoreRow(row: StoredPlannerLinkHold, now: Date): Promise<void> {
+	/** Whether a hold the cut kept is no longer its client's: its document, machine or owner is gone. */
+	async #stale(row: StoredPlannerLinkHold, now: Date): Promise<boolean> {
 		let channel = await this.#auth.storage.channels.get(row.channelId);
 		let agent = row.ownerSessionId !== undefined
 			? (await this.#auth.storage.channels.readAgent(row.channelId, now))?.agent
 			: undefined;
-		let stale = !channel || channel.archivedAt
+		return !channel || !!channel.archivedAt
 			|| (row.machineId !== undefined
 				&& !await this.#options.machineMay(
 					row.machineId,
@@ -947,6 +963,10 @@ export class PlannerAttachments {
 				))
 			|| (row.ownerSessionId !== undefined
 				&& (agent?.ownerSessionId !== row.ownerSessionId || agent.generation !== row.generation));
+	}
+
+	/** One document's hold, as `restore` rebuilds it once every hold is judged (`stale`). */
+	async #restoreRow(row: StoredPlannerLinkHold, stale: boolean, now: Date): Promise<void> {
 		let hold: Hold = {
 			channelId: row.channelId,
 			userId: row.userId,

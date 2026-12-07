@@ -934,6 +934,60 @@ describe("the holds a cut left, as the next process restores them", () => {
 		expect(performance.now() - start).toBeLessThan(200);
 		for (let row of rows) expect(attachments.reconnecting(row.channelId)).toBe(true);
 	});
+
+	it("take back no hold's window when one can't be judged, not even one judged after the failure", async () => {
+		let { auth } = await linkAuth();
+		let rows: StoredPlannerLinkHold[] = [];
+		for (let index = 0; index < 2; index++) {
+			let channel = await auth.storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId: "R_score",
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: `Document ${index}`,
+				createdBy: "U_member",
+				now: new Date(),
+			});
+			rows.push({
+				channelId: channel.id,
+				userId: "U_member",
+				login: "member",
+				generation: 0,
+				sessions: [],
+				suspendedAt: new Date(),
+				handoverUntil: new Date(Date.now() + 60_000),
+				fencing: 1,
+			});
+		}
+		let [broken, gated] = rows as [StoredPlannerLinkHold, StoredPlannerLinkHold];
+		// The first hold's document can't be read; the second's is read only once the first has failed.
+		let failed = Promise.withResolvers<void>();
+		let get = auth.storage.channels.get.bind(auth.storage.channels);
+		auth.storage.channels.get = async (...args: Parameters<typeof get>) => {
+			if (args[0] === broken.channelId) {
+				failed.resolve();
+				throw new Error("the database is not there");
+			}
+			await failed.promise;
+			await Bun.sleep(20);
+			return await get(...args);
+		};
+		let written: string[] = [];
+		let attachments = new PlannerAttachments(auth as never, 60_000, {
+			machineMay: holdsMachineMay(auth.storage),
+			store: {
+				put: async hold => void written.push(hold.channelId),
+				delete: async () => {},
+			},
+		});
+		cleanups.push(() => attachments.close());
+		await expect(attachments.restore(rows)).rejects.toThrow("the database is not there");
+		// Once the second hold's document has been read, its window, which only this process could
+		// take, is still left for the next.
+		await Bun.sleep(60);
+		expect(written).toEqual([]);
+		expect(attachments.reconnecting(gated.channelId)).toBe(false);
+	});
 });
 
 describe("a hold an earlier release wrote with a session it kept only for a workflow run", () => {
