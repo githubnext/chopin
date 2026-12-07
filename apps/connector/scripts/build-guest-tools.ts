@@ -303,14 +303,47 @@ export async function buildGuestTools(out: string) {
 /** Every file's time in a Windows asset: the first a zip can say, so no build's own time is in it. */
 const ZIP_TIME = new Date("1980-01-01T00:00:00Z");
 
+/** Names a Windows device takes, with or without an extension, which no file of a FAT32 disk may. */
+const DEVICE = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+
+/**
+ * Refuses a path a Windows guest's FAT32 disk can't hold as it is named, or that `zip -@` couldn't
+ * be given whole: each name 1 to 255 characters of printable ASCII but `<>:"\\|?*`, not ending in a
+ * space or a dot, and not a device's name (`CON`, `aux.js`); and no two paths the same but for case,
+ * as Windows reads them.
+ */
+export function checkFatPaths(paths: readonly string[]) {
+	let seen = new Map<string, string>();
+	for (let path of paths) {
+		for (let name of path.split("/")) {
+			if (
+				!/^[\x20-\x7e]{1,255}$/.test(name) || /[<>:"\\|?*]/.test(name) || /[ .]$/.test(name)
+				|| DEVICE.test(name)
+			) {
+				throw new Error(
+					`${JSON.stringify(path)} isn't a path a Windows guest's FAT32 disk can hold.`,
+				);
+			}
+		}
+		let folded = path.toLowerCase();
+		let other = seen.get(folded);
+		if (other !== undefined) {
+			throw new Error(`${JSON.stringify(path)} and ${JSON.stringify(other)} differ only in case.`);
+		}
+		seen.set(folded, path);
+	}
+}
+
 /**
  * Writes the files under `root` into zip `asset`, the same bytes for the same files: names in
- * order, no folder entries, no owner or extra fields, and every file's time `ZIP_TIME` in UTC.
+ * order, no folder entries, no owner or extra fields, and every file's time `ZIP_TIME` in UTC. Each
+ * path is one a FAT32 disk holds and `zip -@` takes whole, a line each, with no wildcard read.
  */
 export async function plainZip(root: string, asset: string) {
 	let files = (await guestToolsManifest(root, false)).map(file => file.path);
+	checkFatPaths(files);
 	for (let file of files) await utimes(join(root, file), ZIP_TIME, ZIP_TIME);
-	let zipped = Bun.spawnSync(["zip", "-X", "-D", "-q", "-9", asset, "-@"], {
+	let zipped = Bun.spawnSync(["zip", "-X", "-D", "-nw", "-q", "-9", asset, "-@"], {
 		cwd: root,
 		env: { ...process.env, TZ: "UTC" },
 		stdin: Buffer.from(`${files.join("\n")}\n`),
@@ -355,6 +388,7 @@ export async function buildWindowsGuestTools(
 		);
 		await plainModes(root);
 		let manifest = await guestToolsManifest(root, false);
+		checkFatPaths(manifest.map(file => file.path));
 		await writeFile(
 			join(root, "manifest.json"),
 			`${JSON.stringify({ node: NODE_WINDOWS_RELEASE.version, files: manifest }, null, "\t")}\n`,
