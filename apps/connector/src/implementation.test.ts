@@ -75,8 +75,12 @@ test("build and rebuild prompts switch from gh to Chopin's /mcp pull request too
 	expect(rebuild).toContain("read_branch_rules");
 	expect(rebuild).toContain("headInRepository is true");
 	expect(rebuild).toContain("headInRepository is false");
-	expect(rebuild).toContain("git rev-parse origin/<head>");
-	expect(rebuild).toContain("git fetch origin <head>");
+	expect(rebuild).toContain(
+		"never open an extra replacement pull request for an open fork pull request",
+	);
+	expect(rebuild).toContain('git fetch origin -- "refs/heads/<head>"');
+	expect(rebuild).toContain("git rev-parse FETCH_HEAD");
+	expect(rebuild).toContain('git checkout -B "<head>" FETCH_HEAD');
 	expect(rebuild).toContain("Do not run gh");
 	expect(rebuild).not.toContain("gh pr");
 });

@@ -590,22 +590,27 @@ export async function runWork(
 		useGitProxy = useGitRelay && capabilities.gitPush;
 		let useGithubTools = false;
 		if (useGitProxy) {
-			gitIssued = options.machine
-				? memoryGitToken({
-					url: options.url,
-					machine: options.machine,
-					credential: { run: claim.runToken },
-					scheduled: true,
-					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
-				})
-				: Promise.reject(new GitHubRefused("no-grant", repository));
 			let wantGithubTools = declaresGithubTools && capabilities.githubTools;
+			let startGitExchange = () =>
+				options.machine
+					? memoryGitToken({
+						url: options.url,
+						machine: options.machine,
+						credential: { run: claim.runToken },
+						scheduled: true,
+						...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
+					})
+					: Promise.reject(new GitHubRefused("no-grant", repository));
 			if (wantGithubTools) {
+				// Prepare local token folder BEFORE starting the exchange so a fast refusal is
+				// immediately awaited by this launch rather than escaping as an unhandled rejection.
 				await makeGuestFolder(guest);
 				await mkdir(tokens, { recursive: true, mode: 0o700 });
+				gitIssued = startGitExchange();
 				gitToken = await gitIssued;
 			} else {
 				let narrowedPromise = token();
+				gitIssued = startGitExchange();
 				let [narrowedResult, gitResult] = await Promise.allSettled([narrowedPromise, gitIssued]);
 				if (narrowedResult.status === "rejected" || gitResult.status === "rejected") {
 					if (narrowedResult.status === "fulfilled") {
@@ -633,15 +638,18 @@ export async function runWork(
 				onUnauthorized: () => activeGit.refreshOnUnauthorized(),
 			});
 			gitToken.expired.addEventListener("abort", fullLapsed, { once: true });
-			useGithubTools = useGitProxyPush(relayedGit) && wantGithubTools;
-			if (useGithubTools) {
+			if (wantGithubTools) {
+				if (!useGitProxyPush(relayedGit)) {
+					throw new Error(
+						"Chopin negotiated github-tools, but the launch git relay did not enable proxy-backed pushes.",
+					);
+				}
 				if (!gitToken.identity) {
 					throw new Error(
 						"Chopin advertised githubTools without returning a commit identity for the git proxy token.",
 					);
 				}
-			} else if (!github) {
-				github = await token();
+				useGithubTools = true;
 			}
 		} else if (useGitRelay) {
 			let narrowedPromise = token();

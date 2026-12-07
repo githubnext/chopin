@@ -713,6 +713,9 @@ const VOUCHED_MS = 30_000;
  * request tools; `/api/connector/github-token` refuses protocol 9+ requests for `github-tools`
  * launches.
  */
+/** Cached App bot commit identity per GitHubApp, so `/oauth/token` git renewals need no GitHub lookup. */
+const botIdentities = new WeakMap<GitHubApp, GitHubIdentity>();
+
 export const CONNECTOR_PROTOCOLS: { min: number; max: number } = { min: 2, max: 9 };
 const GITHUB_TOOLS_PROTOCOL = 9;
 
@@ -6391,31 +6394,58 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				asked.audience === "git" ? "git" : "mcp",
 			);
 			let gitIdentities: { identity?: GitHubIdentity; starter?: GitHubIdentity } = {};
-			if (asked.audience === "git" && options.app) {
+			if (
+				asked.audience === "git" && options.app && auth.config.githubTools && auth.config.gitProxy
+				&& protocolOf(asked.request) >= GITHUB_TOOLS_PROTOCOL
+			) {
 				let app = options.app;
-				let channel = await auth.storage.channels.get(minted.documentId);
-				let starterUser = await auth.storage.users.get(minted.userId);
-				if (channel) {
-					let resolved = await withRepositoryReader(
-						app,
-						channel.repositoryOwner,
-						channel.repositoryName,
-						async readerToken => {
-							let actor = await botAccount(app, readerToken, auth.config.appSlug);
-							let account = starterUser
-								? await app.account(readerToken, starterUser.login)
-								: undefined;
-							let credited = account && starterUser && account.nodeId === starterUser.id
-								? toGitHubIdentity(account)
-								: undefined;
-							if (credited && starterUser) identities.set(starterUser.id, credited);
-							return {
-								...(actor ? { identity: toGitHubIdentity(actor) } : {}),
-								...(credited ? { starter: credited } : {}),
-							};
-						},
-					).catch(() => undefined);
-					if (resolved) gitIdentities = resolved;
+				let cachedBot = botIdentities.get(app);
+				let cachedStarter = identities.get(minted.userId);
+				if (cachedBot && cachedStarter) {
+					gitIdentities = { identity: cachedBot, starter: cachedStarter };
+				} else {
+					let channel = await auth.storage.channels.get(minted.documentId);
+					let starterUser = cachedStarter
+						? undefined
+						: await auth.storage.users.get(minted.userId);
+					if (channel) {
+						let lookup = withRepositoryReader(
+							app,
+							channel.repositoryOwner,
+							channel.repositoryName,
+							async readerToken => {
+								let botId = cachedBot ?? await (async () => {
+									let actor = await botAccount(app, readerToken, auth.config.appSlug);
+									if (!actor) return undefined;
+									let resolvedBot = toGitHubIdentity(actor);
+									botIdentities.set(app, resolvedBot);
+									return resolvedBot;
+								})();
+								let starterId = cachedStarter ?? await (async () => {
+									if (!starterUser) return undefined;
+									let account = await app.account(readerToken, starterUser.login);
+									if (!account || account.nodeId !== starterUser.id) return undefined;
+									let credited = toGitHubIdentity(account);
+									identities.set(starterUser.id, credited);
+									return credited;
+								})();
+								return {
+									...(botId ? { identity: botId } : {}),
+									...(starterId ? { starter: starterId } : {}),
+								};
+							},
+						).catch(() => undefined);
+						let timer: ReturnType<typeof setTimeout> | undefined;
+						let resolved = await Promise.race([
+							lookup,
+							new Promise<undefined>(resolve => {
+								timer = setTimeout(() => resolve(undefined), 3_000);
+							}),
+						]).finally(() => {
+							if (timer) clearTimeout(timer);
+						});
+						if (resolved) gitIdentities = resolved;
+					}
 				}
 			}
 			await auth.machines.seen(machine);

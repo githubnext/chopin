@@ -12438,7 +12438,7 @@ test("a launch's credential is exchanged at /oauth/token for a git token that it
 		let secret = "g".repeat(40);
 		let { app } = fakeApp(new Set(["bob"]));
 		let { exchange, connection, runToken, request } = await buildOnRunner(
-			served ? { app, gitProxy: { secret } } : { app },
+			served ? { app, gitProxy: { secret }, githubTools: true } : { app },
 		);
 		let answer = await exchange({
 			resource: "https://chopin.test/git",
@@ -12472,6 +12472,22 @@ test("a launch's credential is exchanged at /oauth/token for a git token that it
 		});
 		let access = await request("/api/internal/git/access", { token }, undefined, secret);
 		expect(access.status).toBe(200);
+
+		// When GITHUB_TOOLS is off, /oauth/token /git omits optional identity/starter without calling GitHub.
+		let { app: offApp, minted: offMinted } = fakeApp(new Set(["bob"]));
+		let offWorld = await buildOnRunner({ app: offApp, gitProxy: { secret } });
+		let offAnswer = await offWorld.exchange({
+			resource: "https://chopin.test/git",
+			subject_token: offWorld.runToken,
+			subject_token_type: RUN_CREDENTIAL_TYPE,
+			actor_token: offWorld.connection.machineToken,
+			actor_token_type: MACHINE_TOKEN_TYPE,
+		});
+		expect(offAnswer.status).toBe(200);
+		let offBody = await offAnswer.json() as Record<string, unknown>;
+		expect(offBody.identity).toBeUndefined();
+		expect(offBody.starter).toBeUndefined();
+		expect(offMinted).toEqual([]);
 	}
 });
 
