@@ -1,13 +1,14 @@
-//! Chopin's standby purge: frees a Windows guest's standby list, its file cache, just before the
-//! host saves the guest's memory, so those pages are free and zeroed and the saved memory leaves them
-//! out. The host runs it through the guest agent as SYSTEM, from the read-only tools disk.
+//! Chopin's standby purge: asks Windows to move a guest's standby list, its file cache, to the free
+//! list, so the memory a host is about to save holds that much less cache. It is meant to run in the
+//! guest as SYSTEM just before the save; nothing in this repository runs it.
 //!
 //! It does nothing while the standby list holds less than 1.5 GiB. Otherwise it purges the list and
-//! waits, at most 5 s, for the freed memory to settle. It prints one JSON line, with "error" set when
-//! something went wrong, and exits 0 when it purged or had nothing to do, 1 when Windows refused the
-//! purge, and 2 when it couldn't run (no SeProfileSingleProcessPrivilege, or the memory lists couldn't
-//! be read). Whatever it exits with, the host logs it and saves the guest's memory all the same: a
-//! purge never stops a save.
+//! reads the lists every 100 ms until free and zeroed memory stops rising, taking no new reading 5 s
+//! after it started; the purge call itself has no time limit. It prints one JSON line, with "error"
+//! set when something went wrong, and exits 0 when it purged or had nothing to do, 1 when Windows
+//! refused the purge, and 2 when it couldn't run (no SeProfileSingleProcessPrivilege, or a reading of
+//! the lists failed). The host should log the line and save the guest's memory whatever the code is,
+//! so a purge never stops a save.
 //!
 //! Usage: chopin-standby-purge
 
