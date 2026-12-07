@@ -13,6 +13,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod gate;
+mod offer;
 #[cfg(windows)]
 mod windows;
 

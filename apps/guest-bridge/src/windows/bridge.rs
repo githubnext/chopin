@@ -34,6 +34,7 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::{log, OwnedHandle, Settings};
 use crate::gate::{device_shut, is_launcher, is_preamble, PREAMBLE, SERVICE_SID};
+use crate::offer::Offer;
 
 /// The pipe the launcher's lanes connect to.
 pub const PIPE: &str = r"\\.\pipe\chopin-guest-launcher";
@@ -166,10 +167,11 @@ pub fn check_device() -> Result<(), String> {
 	}
 }
 
-/// An idle lane the host may take: the bridge hands it a host connection and sets its event, the lane's own, which
-/// the lane made before the bridge reported started and keeps (shared here, so it outlives whichever lets go of it last).
+/// An idle lane the host may take: the bridge hands its offer a host connection and sets its event, the lane's own,
+/// which the lane made before the bridge reported started and keeps (shared here, so it outlives whichever lets go of
+/// it last), unless the lane took the offer back first.
 struct Idle {
-	paired: Mutex<Option<VsockSocket>>,
+	offer: Offer<VsockSocket>,
 	event: Arc<OwnedHandle>,
 }
 
@@ -644,10 +646,12 @@ fn lane(pool: Arc<Pool>, settings: Arc<Settings>, handles: LaneHandles, stop: HA
 			disconnect();
 			continue;
 		}
+		// Every offer before this one was taken back, so nothing sets the event for them any more: this clears what they
+		// set.
 		unsafe {
 			let _ = ResetEvent(paired.0);
 		}
-		let idle = Arc::new(Idle { paired: Mutex::new(None), event: paired.clone() });
+		let idle = Arc::new(Idle { offer: Offer::new(), event: paired.clone() });
 		pool.idle.lock().unwrap_or_else(|e| e.into_inner()).push_back(idle.clone());
 		pool.more.notify_one();
 		// Idle: a one-byte read notices the client leaving (or sending what it mustn't) while it waits to be paired.
@@ -674,17 +678,17 @@ fn lane(pool: Arc<Pool>, settings: Arc<Settings>, handles: LaneHandles, stop: HA
 				got = done;
 			}
 		}
-		let host = idle.paired.lock().unwrap_or_else(|e| e.into_inner()).take();
-		if signaled == 1 && got == 0 {
-			if let Some(host) = host {
+		// The offer taken back, whatever woke the lane, and out of the pool: no host is handed to it from now on.
+		let host = idle.offer.take_back();
+		pool.withdraw(&idle);
+		match host {
+			Some(host) if signaled == 1 && got == 0 => {
 				relay(pipe.0, host, stop, stopping.clone());
 				log("a host connection ended");
 			}
-		} else {
 			// Stop, the client left or sent bytes unasked: the lane goes, and a host that took it in the meantime is
 			// closed (it connects again).
-			pool.withdraw(&idle);
-			drop(host);
+			host => drop(host),
 		}
 		disconnect();
 	}
@@ -759,19 +763,24 @@ pub fn serve(settings: Settings, stop: HANDLE, stopping: Arc<AtomicBool>, ready:
 					}
 					continue;
 				}
-				let host = VsockSocket(accepted);
+				let mut host = VsockSocket(accepted);
 				if peer.cid != HOST_CID {
 					log(&format!("refused a vsock connection from CID {}", peer.cid));
 					continue;
 				}
-				match pool.take(PAIR_WAIT, &stopping) {
-					Some(lane) => {
-						*lane.paired.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
-						unsafe {
-							let _ = SetEvent(lane.event.0);
-						}
+				let deadline = Instant::now() + PAIR_WAIT;
+				loop {
+					let Some(lane) = pool.take(deadline.saturating_duration_since(Instant::now()), &stopping) else {
+						log("no lane for a host connection within 5 s; closed");
+						break;
+					};
+					// A lane that took its offer back since hands the connection back, for the next lane.
+					match lane.offer.pair(host, || unsafe {
+						let _ = SetEvent(lane.event.0);
+					}) {
+						Ok(()) => break,
+						Err(back) => host = back,
 					}
-					None => log("no lane for a host connection within 5 s; closed"),
 				}
 			}
 		})
