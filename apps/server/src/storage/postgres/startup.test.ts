@@ -85,7 +85,7 @@ function spawn(
 
 /** The port a server says it listens on, in what it printed (`started`). */
 function listenedOn(said: string): number {
-	let port = Number(said.match(/^test listening on (\d+)$/m)?.[1]);
+	let port = Number(said.match(/^test listening on (\d+)\n/m)?.[1]);
 	if (!port) throw new Error(`the server printed no port it listens on:\n${said}`);
 	return port;
 }

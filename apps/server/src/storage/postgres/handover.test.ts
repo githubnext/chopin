@@ -22,8 +22,8 @@ afterEach(async () => {
 	running = [];
 });
 
-/** The port resolves once the server listens, and fails if it ends without listening. */
-type Server = { child: Subprocess; port: Promise<number>; output: () => string };
+/** `port()` is the port once the server says it listens, and throws once it ended without saying so. */
+type Server = { child: Subprocess; port: () => number | undefined; output: () => string };
 
 /** Binds each server's listener to a port the kernel picks, and has it print the port. */
 let anyPort = join(import.meta.dir, "../../testing/listen-on-any-port.ts");
@@ -55,27 +55,49 @@ function spawn(extra: Record<string, string> = {}): Server {
 	});
 	running.push(child);
 	let text = "";
-	let listening = Promise.withResolvers<number>();
-	let reading = ([child.stdout, child.stderr] as ReadableStream<Uint8Array>[]).map(async stream => {
-		for await (let chunk of stream) {
-			text += new TextDecoder().decode(chunk);
-			let port = text.match(/^test listening on (\d+)$/m)?.[1];
-			if (port) listening.resolve(Number(port));
-		}
-	});
-	// Once all it printed is read: a process that ended without listening, as one refused the lease does.
-	void Promise.all(reading).then(() =>
-		listening.reject(new Error(`the server ended without listening:\n${text}`))
+	let said = "";
+	let port: number | undefined;
+	let ended: Error | undefined;
+	let reading = ([child.stdout, child.stderr] as ReadableStream<Uint8Array>[]).map(
+		async (stream, index) => {
+			let decoder = new TextDecoder();
+			for await (let chunk of stream) {
+				let decoded = decoder.decode(chunk, { stream: true });
+				text += decoded;
+				if (index > 0) continue;
+				// Its own line of standard output, read whole: a line can arrive in pieces.
+				said += decoded;
+				port ??= Number(said.match(/^test listening on (\d+)\n/m)?.[1]) || undefined;
+			}
+		},
 	);
-	listening.promise.catch(() => {});
-	return { child, port: listening.promise, output: () => text };
+	// Once all it printed is read, or reading failed: a process that ended without listening, as one refused the
+	// lease does, fails whatever waits for its port from then on.
+	void Promise.all(reading).then(
+		() => {
+			if (port === undefined) ended = new Error(`the server ended without listening:\n${text}`);
+		},
+		error => {
+			if (port === undefined) ended = error instanceof Error ? error : new Error(String(error));
+		},
+	);
+	return {
+		child,
+		port: () => {
+			if (ended) throw ended;
+			return port;
+		},
+		output: () => text,
+	};
 }
 
+/** What the server's health check answers, or nothing while it hasn't said its port or can't be reached. */
 async function health(
 	server: Server,
 	path: "live" | "ready",
 ): Promise<[number, string] | undefined> {
-	let port = await server.port;
+	let port = server.port();
+	if (port === undefined) return undefined;
 	try {
 		let response = await fetch(`http://127.0.0.1:${port}/api/health/${path}`);
 		return [response.status, await response.text()];
@@ -137,7 +159,7 @@ if (database) {
 				);
 
 				expect(await health(waiting, "ready")).toEqual([503, "standby"]);
-				let standby = await waiting.port;
+				let standby = waiting.port()!;
 				let asset = await fetch(`http://127.0.0.1:${standby}/assets/app-abcd1234.js`);
 				expect([asset.status, await asset.text()]).toEqual([200, "export {};"]);
 				let missing = await fetch(`http://127.0.0.1:${standby}/assets/gone-abcd1234.js`);
@@ -232,7 +254,7 @@ if (database) {
 					"the holder to be ready",
 					async () => (await health(holder, "ready"))?.[0] === 200,
 				);
-				let port = await holder.port;
+				let port = holder.port()!;
 				let answers: { at: number; status: number; close: string | null }[] = [];
 				let refused: number[] = [];
 				let probe = { stopped: false };
