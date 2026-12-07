@@ -52,6 +52,11 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 	let followupWake = new WeakSet<Plan.Plan>();
 	/** How many times a machine attached the document's Planner (`machineAttached`). */
 	let attaches = new WeakMap<Plan.Plan, number>();
+	/**
+	 * The documents whose jobs wait for a machine: a job's attempt found the machine away, and none has
+	 * attached since that attempt began.
+	 */
+	let machineAway = new WeakSet<Plan.Plan>();
 	let report = deps.onError ?? ((error: unknown) => console.error("[conversation-plan]", error));
 	let decide: Decide = (request, options) =>
 		deps.decide?.(request, options)
@@ -108,6 +113,7 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 	/** A machine attached the document's Planner: jobs that waited for one may run. */
 	function machineAttached(opened: Plan.Plan): void {
 		attaches.set(opened, (attaches.get(opened) ?? 0) + 1);
+		machineAway.delete(opened);
 		wake(opened);
 	}
 
@@ -146,18 +152,7 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 			&& !deps.unavailable(room.id);
 		let announcer: Chat.Announcer = { chat: opened.chat, plan: opened, server, room: room.id };
 		let processor: Processor | undefined;
-		/** The jobs whose machine was away, by the count of attaches when their attempt began. */
-		let awaiting = new Map<string, number>();
-		/** Whether `job` still waits for a machine: none attached since its attempt found its own away. */
-		let waitsForMachine = (job: { id: string }): boolean => {
-			let since = awaiting.get(job.id);
-			if (since === undefined) return false;
-			if ((attaches.get(opened) ?? 0) > since) {
-				awaiting.delete(job.id);
-				return false;
-			}
-			return true;
-		};
+		let waitsForMachine = () => machineAway.has(opened);
 		let coordinator = archived || deps.unavailable(room.id) ? undefined : createPlannerJobs({
 			plan: opened,
 			exclusive: action => Plan.exclusive(opened, action),
@@ -196,9 +191,11 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 					signal,
 					contexts.payer(opened, job),
 				);
-				// Its machine was away: it waits for a machine to attach after this attempt began, which no
-				// wake of its own stands in for.
-				if (Chat.waitsForMachine(outcome)) awaiting.set(job.id, attachedBefore);
+				// Its machine was away: the document's jobs wait for a machine to attach, which no wake of
+				// their own stands in for. One that attached while this attempt was under way already has.
+				if (Chat.waitsForMachine(outcome) && (attaches.get(opened) ?? 0) === attachedBefore) {
+					machineAway.add(opened);
+				}
 				return outcome;
 			},
 			prompt: job => PROMPT_FOR[job.kind]?.(opened, job),
@@ -213,14 +210,14 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 						|| record.followUp?.appliedGeneration === decisionGeneration(record)
 					) return true;
 					if (!active() || !deps.config.agent || Plan.implementationActive(opened)) return false;
-					if (deps.plannerAway?.(opened.id) || waitsForMachine(job)) return false;
+					if (deps.plannerAway?.(opened.id) || waitsForMachine()) return false;
 					let claim = contexts.claim(opened, job);
 					return !!claim && await Chat.jobReady(claim.context, undefined, job);
 				}
 				// A job runs on the document's Planner: while no machine has it, or none has attached since
-				// the job's attempt found its machine away, the job waits. A machine attaching wakes it
+				// a job's attempt found its machine away, the job waits. A machine attaching wakes it
 				// (`machineAttached`), never a wake of the job's own.
-				if (deps.plannerAway?.(opened.id) || waitsForMachine(job)) return false;
+				if (deps.plannerAway?.(opened.id) || waitsForMachine()) return false;
 				if (job.kind !== "heading") return true;
 				if (!active() || !deps.config.agent || Plan.implementationActive(opened)) return false;
 				let claim = contexts.claim(opened, job);
