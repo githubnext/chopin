@@ -941,10 +941,11 @@ async function plan(
 		);
 		let channel: ChannelRecord | undefined;
 		await prepareOpenedPlan(room, opened, async () => {
-			channel = await storage.channels.get(room.id);
-			room.parentChannelId = channel?.parentChannelId;
+			if (deletingChannels.has(room.id)) throw new Error("document is unavailable");
+			channel = Service.channel(opened);
+			room.parentChannelId = channel.parentChannelId;
 			if (room.closing) throw new Error("document is unavailable");
-			if (config.conversationPlan && !channel?.archivedAt && !channel?.parentChannelId) {
+			if (config.conversationPlan && !channel.archivedAt && !channel.parentChannelId) {
 				await backfillPlannerAskThreads(opened);
 			}
 		});
@@ -2423,16 +2424,32 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 		case "plan:open": {
 			// Answered with the document once it is restored, ahead of its Chat, which is still read.
 			let answered: Promise<void> | undefined;
+			let answeredPicturesKey: string | undefined;
 			let here = () =>
 				Rooms.get(room.id) === room && !room.closing && !deletingChannels.has(room.id)
 				&& !ws.data.closed && ws.data.room === room.id && room.members.get(ws.data.client) === ws;
 			try {
 				let opened = await plan(room, server, document => {
+					let earlyWho = { logins: named(document), ids: builders(document) };
+					let earlyKey = `${room.id}\u0000${JSON.stringify(earlyWho)}`;
 					answered = answerOpen(document, ws, frame, here, async () => {
-						let people = await pictures(storage.users, {
-							logins: named(document),
-							ids: builders(document),
-						}).catch(() => []);
+						let people = await sharedRead(
+							greetingPictures,
+							earlyKey,
+							() => pictures(storage.users, earlyWho),
+						).then(
+							found => {
+								answeredPicturesKey = earlyKey;
+								return found;
+							},
+							err => {
+								console.error(
+									"chopin: could not read the pictures of a document's people -",
+									err,
+								);
+								return [];
+							},
+						);
 						if (here()) present(ws, people);
 					});
 				});
@@ -2441,22 +2458,27 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				// greeted at the same time: after a restart, every socket of a document asks at once. The
 				// channel is this socket's own read, its access applied as soon as it comes.
 				let who = { logins: named(opened), ids: builders(opened) };
-				let reading = sharedRead(
-					greetingPictures,
-					`${room.id}\u0000${JSON.stringify(who)}`,
-					() => pictures(storage.users, who),
-				).catch(err => {
-					console.error("chopin: could not read the pictures of a document's people -", err);
-					return [];
-				});
+				let key = `${room.id}\u0000${JSON.stringify(who)}`;
+				let reading = answered && key === answeredPicturesKey
+					? undefined
+					: sharedRead(
+						greetingPictures,
+						key,
+						() => pictures(storage.users, who),
+					).catch(err => {
+						console.error("chopin: could not read the pictures of a document's people -", err);
+						return [];
+					});
 				let currentChannel = await storage.channels.get(room.id);
 				if (currentChannel) applyChannelAccess(ws, currentChannel, ws.data.canManage);
 				announceAlone(room);
 				implementations?.track(room.id);
 				let parent = room.parentChannelId;
 				// Who the document names but the room does not hold, ahead of the frames that name them.
-				let people = await reading;
-				if (!ws.data.closed && room.members.get(ws.data.client) === ws) present(ws, people);
+				let people = reading ? await reading : [];
+				if (people.length && !ws.data.closed && room.members.get(ws.data.client) === ws) {
+					present(ws, people);
+				}
 				let greeted = await greetJoinedPlan(
 					opened,
 					ws,
