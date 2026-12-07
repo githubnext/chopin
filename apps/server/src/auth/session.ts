@@ -1211,19 +1211,13 @@ export class Sessions {
 		}
 	}
 
-	/** With `clampTo`, as `#unseal` takes it: the restore before this one lost a race to store it. */
-	async #restore(
-		id: string,
-		proof: Uint8Array,
-		retry = true,
-		clampTo?: Date,
-	): Promise<MemorySession | undefined> {
+	async #restore(id: string, proof: Uint8Array, retry = true): Promise<MemorySession | undefined> {
 		let read = this.#everywhereCount;
 		let stored = await this.#storage.sessions.get(id, this.#clock());
 		if (!stored?.credentials || !equal(proof, stored.credentials.secretHash)) return undefined;
 		// Its browser signed out of it: only the work resting on it uses it, never a cookie.
 		if (stored.signedOutAt) return undefined;
-		return this.#unseal(stored, proof, retry, undefined, true, undefined, read, clampTo);
+		return this.#unseal(stored, proof, retry, undefined, true, undefined, read);
 	}
 
 	/**
@@ -1621,10 +1615,19 @@ export class Sessions {
 				)
 				: await this.#storage.sessions.reseal(id, current.revision, sealed);
 			if (!resealed) {
-				// A loser takes what the winner stored as made no later than `clampTo` too.
-				return retry && !this.#endedSince(session.userId, read)
-					? this.#restore(id, proof, false, clampTo)
-					: undefined;
+				// Another write landed first: what storage keeps now is opened instead, as this call
+				// opens it, a login signed out of and kept for its work too, made no later than `clampTo`,
+				// and with GitHub's last refusal read again. One signed out of since stays shut, as a
+				// browser's restore would find it.
+				if (!retry || this.#endedSince(session.userId, read)) return undefined;
+				let again = await this.#storage.sessions.get(id, this.#clock());
+				if (
+					!again?.credentials || !equal(proof, again.credentials.secretHash)
+					|| (again.signedOutAt && !stored.signedOutAt)
+				) {
+					return undefined;
+				}
+				return this.#unseal(again, proof, false, known, keep, undefined, read, clampTo);
 			}
 			if (resealed === true && moved && !this.#migrated) {
 				this.#migrated = true;

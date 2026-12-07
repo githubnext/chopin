@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import { GitHubTokenError } from "../github/client";
 import { MemoryStorage } from "../storage/memory/adapter";
-import { Sessions } from "./session";
+import { plannerWork, Sessions } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
 import type { StorageAdapter } from "../storage/port";
@@ -227,5 +227,53 @@ describe("a restore that seals a login again while another process renews it", (
 		expect(stored?.credentials?.revision).toBe(3);
 		expect(stored?.createdAt).toEqual(takeover);
 		expect((await next.resolve(login.id))?.access.token).toBe("ghu_1");
+	});
+
+	it("still holds a login signed out of and kept for the turn resting on it, when its re-seal under the new origin loses to a renewal that stored first", async () => {
+		let login = await signedIn("moved");
+		let planning = plannerWork("D_planning");
+		// A Planner turn rests on the login, and its browser signs out: the login is kept for the turn.
+		expect(await login.first.rest(login.id, planning, { session: "S_planner", turn: "T_1" }))
+			.toBe(true);
+		let browser = new Request(`${PERSISTENCE.origin}/api/session`, {
+			headers: { cookie: login.request.headers.get("cookie")! },
+		});
+		expect(await login.first.revoke(browser)).toBe(login.id);
+		login.due();
+		// This process restores it and seals it again under the new origin; meanwhile the first
+		// process's renewal for that turn stores the next revision.
+		let sealing = holdNext(login.storage.sessions, "reseal");
+		let next = login.process();
+		let restoring = next.restoreSealed();
+		await sealing.entered;
+		expect((await login.first.forWork("U_test", { document: "D_planning" }))?.access.token)
+			.toBe("ghu_1");
+		sealing.open();
+		await restoring;
+		expect(next.held(login.id)).toBe(true);
+		expect((await next.forWork("U_test", { document: "D_planning" }))?.access.token).toBe("ghu_1");
+	});
+
+	it("opens nothing for a browser whose restore under the new origin lost its re-seal to a renewal, where its login was signed out of meanwhile", async () => {
+		let login = await signedIn("moved");
+		let planning = plannerWork("D_planning");
+		expect(await login.first.rest(login.id, planning, { session: "S_planner", turn: "T_1" }))
+			.toBe(true);
+		login.due();
+		// The browser's request restores the login and seals it again under the new origin; meanwhile
+		// it is signed out of, kept for the turn resting on it, and renewed for that turn.
+		let sealing = holdNext(login.storage.sessions, "reseal");
+		let next = login.process();
+		let browsing = next.authenticate(login.request);
+		await sealing.entered;
+		let browser = new Request(`${PERSISTENCE.origin}/api/session`, {
+			headers: { cookie: login.request.headers.get("cookie")! },
+		});
+		expect(await login.first.revoke(browser)).toBe(login.id);
+		expect((await login.first.forWork("U_test", { document: "D_planning" }))?.access.token)
+			.toBe("ghu_1");
+		sealing.open();
+		expect(await browsing).toBeUndefined();
+		expect(next.held(login.id)).toBe(false);
 	});
 });
