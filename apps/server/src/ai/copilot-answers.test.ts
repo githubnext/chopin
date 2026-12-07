@@ -17,6 +17,7 @@ type Answer = "access" | "none" | "refused" | "down" | { retryAt: number };
  */
 async function world() {
 	let now = new Date("2026-10-09T12:00:00.000Z");
+	let steady = 0;
 	let storage = new MemoryStorage();
 	for (let [id, login] of [["U_mona", "mona"], ["U_hubot", "hubot"]] as const) {
 		await storage.users.put({ id, login, avatarUrl: "avatar", now });
@@ -49,6 +50,7 @@ async function world() {
 			key: new Uint8Array(32).fill(5),
 			origin: "https://chopin.test",
 			clock: () => now,
+			monotonic: () => steady,
 			githubToken: async input => state.token(input),
 			copilotToken: check,
 			lease: () => lease,
@@ -59,6 +61,11 @@ async function world() {
 		storage,
 		now: () => now,
 		advance(ms: number) {
+			now = new Date(now.getTime() + ms);
+			steady += ms;
+		},
+		/** The wall clock alone moves by `ms`: set back, or a suspend the monotonic clock doesn't count. */
+		step(ms: number) {
 			now = new Date(now.getTime() + ms);
 		},
 	};
@@ -313,5 +320,34 @@ describe("Copilot's answers about a person's GitHub token", () => {
 			// Nor does storage bring it back after a restart.
 			expect(await given(setting.start(), "U_mona")).toBe("nothing");
 		}
+	});
+
+	it("hold Copilot's answer no longer than its time, a minute short of 30 minutes, when the wall clock is set back an hour", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		let asked = setting.state.asked;
+		setting.state.answer = "none";
+		setting.step(-60 * 60_000);
+		setting.advance(29 * 60_000 - 1_000);
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(setting.state.asked).toBe(asked);
+		setting.advance(1_000);
+		expect(await given(credentials, "U_mona")).toBe("nothing");
+		expect(setting.state.asked).toBe(asked + 1);
+	});
+
+	it("hold Copilot's answer no longer than its time, a minute short of 30 minutes, across a suspend, which only the wall clock counts", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		let asked = setting.state.asked;
+		setting.state.answer = "none";
+		setting.step(29 * 60_000 - 1_000);
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(setting.state.asked).toBe(asked);
+		setting.step(1_000);
+		expect(await given(credentials, "U_mona")).toBe("nothing");
+		expect(setting.state.asked).toBe(asked + 1);
 	});
 });
