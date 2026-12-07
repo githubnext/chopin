@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod agent_locks;
 mod endpoints;
 mod helper;
 mod jobs;

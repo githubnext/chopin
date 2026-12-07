@@ -31,10 +31,10 @@ use windows::Win32::Security::Authorization::{
 	SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-	AdjustTokenPrivileges, GetAce, ImpersonateSelf, LookupAccountSidW, LookupPrivilegeValueW, RevertToSelf,
+	AdjustTokenPrivileges, GetAce, ImpersonateSelf, IsValidAcl, LookupAccountSidW, LookupPrivilegeValueW, RevertToSelf,
 	SecurityImpersonation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-	OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SID_NAME_USE,
-	TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+	OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+	SE_PRIVILEGE_ENABLED, SID_NAME_USE, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
 	CreateDirectoryW, CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -143,8 +143,78 @@ fn same_path(a: &Path, b: &Path) -> bool {
 	a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+const _: () = {
+	assert!(std::mem::size_of::<ACL>() == crate::agent_locks::ACL_HEADER_SIZE);
+	assert!(std::mem::size_of::<ACE_HEADER>() == crate::agent_locks::ACE_HEADER_SIZE);
+	assert!(std::mem::align_of::<ACE_HEADER>() == crate::agent_locks::ACE_HEADER_ALIGN);
+	assert!(std::mem::size_of::<ACCESS_ALLOWED_ACE>() == crate::agent_locks::ACCESS_ALLOWED_ACE_MIN_SIZE);
+	assert!(std::mem::align_of::<ACCESS_ALLOWED_ACE>() == crate::agent_locks::ACCESS_ALLOWED_ACE_ALIGN);
+	assert!(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) == crate::agent_locks::ACCESS_ALLOWED_SID_OFFSET);
+	assert!(SECURITY_MAX_SID_SIZE as usize == crate::agent_locks::MAX_SID_SIZE);
+};
+
 /// Who something is for: its owner, and each trustee its DACL allows something, with the mask.
 type Access = (String, Vec<(String, u32)>);
+
+/// Decodes one ACE pointer returned by `GetAce` against the enclosing `dacl` byte slice, without
+/// dereferencing `ace` directly. Returns `Ok(None)` for `ACCESS_DENIED_ACE` entries and maps any
+/// unrecognized ACE type to Everyone full access so callers fail closed.
+fn decode_ace_entry(dacl: &[u8], dacl_start: usize, ace: *const c_void) -> Result<Option<(String, u32)>, String> {
+	if ace.is_null() {
+		return Err("Windows returned an empty access entry for a lock folder.".into());
+	}
+	match crate::agent_locks::decode_ace_at(dacl, dacl_start, ace.addr())? {
+		crate::agent_locks::DecodedAce::Allowed { mask, sid } => {
+			let mut aligned = [0u32; crate::agent_locks::MAX_SID_SIZE / 4];
+			for (slot, chunk) in aligned.iter_mut().zip(sid.chunks_exact(4)) {
+				*slot = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+			}
+			let trustee = sid_string(PSID(aligned.as_mut_ptr().cast::<c_void>()))
+				.ok_or("Windows named a trustee of a lock folder unreadably.")?;
+			Ok(Some((trustee, mask)))
+		}
+		crate::agent_locks::DecodedAce::Denied => Ok(None),
+		crate::agent_locks::DecodedAce::Other => Ok(Some(("S-1-1-0".into(), u32::MAX))),
+	}
+}
+
+/// Reads each allowing ACE `(trustee SID, mask)` from a non-null Windows DACL.
+///
+/// # Safety
+/// If `dacl` is non-null and aligned to `ACL`, it must point to a readable Windows `ACL` buffer
+/// of at least `(*dacl).AclSize` bytes (or, when `(*dacl).AclSize < size_of::<ACL>()`, at least
+/// `size_of::<ACL>()` readable header bytes).
+unsafe fn dacl_aces(dacl: *const ACL) -> Result<Vec<(String, u32)>, String> {
+	if dacl.is_null() {
+		return Err("Windows returned an empty access list for a lock folder.".into());
+	}
+	if !dacl.is_aligned() {
+		return Err("Windows returned a misaligned access list for a lock folder.".into());
+	}
+	if !IsValidAcl(dacl).as_bool() {
+		return Err("Windows returned an invalid access list for a lock folder.".into());
+	}
+	let header = &*dacl;
+	let acl_size = usize::from(header.AclSize);
+	let ace_count = u32::from(header.AceCount);
+	if acl_size < std::mem::size_of::<ACL>() {
+		return Err("Windows returned a truncated access list for a lock folder.".into());
+	}
+	let dacl_bytes = std::slice::from_raw_parts(dacl.cast::<u8>(), acl_size);
+	let dacl_start = dacl.addr();
+	let mut aces = Vec::new();
+	for index in 0..ace_count {
+		let mut ace: *mut c_void = std::ptr::null_mut();
+		GetAce(dacl, index, &mut ace).map_err(|e| format!("Windows wouldn't read a lock folder's access ({e})."))?;
+		if ace.is_null() {
+			return Err("Windows returned an empty access entry for a lock folder.".into());
+		}
+		if let Some(entry) = decode_ace_entry(dacl_bytes, dacl_start, ace)? {
+			aces.push(entry);
+		}
+	}
+	Ok(aces)
+}
 
 /// The owner and each allowing ACE (trustee, mask) of what `handle` is open on. An ACE of any kind
 /// but the plain allowing and denying ones counts as allowing everyone everything, so a check
@@ -169,31 +239,15 @@ fn security(handle: &Owned) -> Result<Access, String> {
 	if done != ERROR_SUCCESS {
 		return Err(format!("Windows wouldn't say who a lock folder is for ({}).", done.0));
 	}
+	if owner.is_invalid() {
+		return Err("Windows named a lock folder's owner unreadably.".into());
+	}
 	let owner = sid_string(owner).ok_or("Windows named a lock folder's owner unreadably.")?;
 	if dacl.is_null() {
 		// A null DACL lets everyone do everything.
 		return Ok((owner, vec![("S-1-1-0".into(), u32::MAX)]));
 	}
-	let mut aces = Vec::new();
-	for index in 0..unsafe { (*dacl).AceCount } as u32 {
-		let mut ace: *mut c_void = std::ptr::null_mut();
-		unsafe { GetAce(dacl, index, &mut ace) }
-			.map_err(|e| format!("Windows wouldn't read a lock folder's access ({e})."))?;
-		let header = unsafe { &*(ace as *const ACE_HEADER) };
-		match header.AceType {
-			// ACCESS_ALLOWED_ACE_TYPE.
-			0 => {
-				let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
-				let trustee = sid_string(PSID(&allowed.SidStart as *const u32 as *mut c_void))
-					.ok_or("Windows named a trustee of a lock folder unreadably.")?;
-				aces.push((trustee, allowed.Mask));
-			}
-			// ACCESS_DENIED_ACE_TYPE takes nothing away from what the checks need.
-			1 => {}
-			// Any other kind may allow something: it counts as allowing everyone everything.
-			_ => aces.push(("S-1-1-0".into(), u32::MAX)),
-		}
-	}
+	let aces = unsafe { dacl_aces(dacl) }?;
 	Ok((owner, aces))
 }
 
@@ -615,6 +669,128 @@ mod tests {
 		let missing = scratch.0.join("missing");
 		assert_eq!(make_in(&missing, &sid), Ok(()));
 		assert!(std::fs::symlink_metadata(&missing).is_err());
+	}
+
+	#[test]
+	fn dacl_aces_reads_real_windows_dacls_and_handles_empty_deny_and_unknown_aces() {
+		use windows::Win32::Security::GetSecurityDescriptorDacl;
+
+		let from_sddl = |sddl: &str| -> Vec<(String, u32)> {
+			let mut descriptor = PSECURITY_DESCRIPTOR::default();
+			unsafe {
+				ConvertStringSecurityDescriptorToSecurityDescriptorW(
+					&HSTRING::from(sddl),
+					SDDL_REVISION_1,
+					&mut descriptor,
+					None,
+				)
+			}
+			.unwrap();
+			let _descriptor = Local(descriptor.0);
+			let mut present = windows::core::BOOL(0);
+			let mut defaulted = windows::core::BOOL(0);
+			let mut dacl: *mut ACL = std::ptr::null_mut();
+			unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) }.unwrap();
+			assert!(present.as_bool());
+			assert!(!dacl.is_null());
+			unsafe { dacl_aces(dacl) }.unwrap()
+		};
+
+		// Multi-subauthority SID extends well past SidStart; deny ACE is skipped.
+		let aces = from_sddl("D:P(A;;FA;;;SY)(A;;0x1200a9;;;S-1-5-21-1-2-3-1001)(D;;FA;;;WD)");
+		assert_eq!(aces, vec![("S-1-5-18".into(), 0x001f_01ff), ("S-1-5-21-1-2-3-1001".into(), 0x0012_00a9)]);
+
+		// Empty DACL (AceCount == 0) produces no entries.
+		assert_eq!(from_sddl("D:P"), Vec::<(String, u32)>::new());
+
+		// Object allow ACE (AceType == 5) fails closed as Everyone full access.
+		let object_aces = from_sddl("D:P(OA;;FA;bf967a86-0de6-11d0-a285-00aa003049e2;;BA)");
+		assert_eq!(object_aces, vec![("S-1-1-0".into(), u32::MAX)]);
+	}
+
+	#[test]
+	fn decode_ace_entry_and_dacl_aces_reject_null_malformed_and_truncated_entries_and_preserve_full_sids() {
+		fn sid_bytes(authority: u8, subs: &[u32]) -> Vec<u8> {
+			let mut out = vec![1u8, subs.len() as u8, 0, 0, 0, 0, 0, authority];
+			for &sub in subs {
+				out.extend_from_slice(&sub.to_le_bytes());
+			}
+			out
+		}
+
+		fn build_aligned_dacl(ace_count: u16, body: &[u8]) -> Vec<u32> {
+			assert_eq!(body.len() % 4, 0);
+			let acl_size = 8 + body.len();
+			let mut bytes = Vec::with_capacity(acl_size);
+			bytes.push(2); // ACL_REVISION
+			bytes.push(0);
+			bytes.extend_from_slice(&(acl_size as u16).to_le_bytes());
+			bytes.extend_from_slice(&ace_count.to_le_bytes());
+			bytes.extend_from_slice(&0u16.to_le_bytes());
+			bytes.extend_from_slice(body);
+			bytes.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect()
+		}
+
+		// Null and misaligned DACL pointers are rejected.
+		assert!(unsafe { dacl_aces(std::ptr::null()) }.is_err());
+		let empty = build_aligned_dacl(0, &[]);
+		assert_eq!(unsafe { dacl_aces(empty.as_ptr().cast::<ACL>()) }, Ok(Vec::new()));
+		let misaligned_dacl = unsafe { empty.as_ptr().cast::<u8>().add(1) }.cast::<ACL>();
+		assert!(unsafe { dacl_aces(misaligned_dacl) }.is_err());
+
+		// Truncated AclSize (< 8) is rejected.
+		let mut truncated_acl = [0u32; 4];
+		truncated_acl[0] = u32::from_le_bytes([2, 0, 4, 0]);
+		assert!(unsafe { dacl_aces(truncated_acl.as_ptr().cast::<ACL>()) }.is_err());
+
+		// Truncated ACCESS_ALLOWED_ACE (AceSize = 12) with valid S-1-5-18 bytes right behind it
+		// must be rejected by both dacl_aces and decode_ace_entry.
+		let system_sid = sid_bytes(5, &[18]);
+		let mut truncated_ace = vec![0u8, 0, 12, 0];
+		truncated_ace.extend_from_slice(&0x001f_01ffu32.to_le_bytes());
+		truncated_ace.extend_from_slice(&system_sid);
+		let bad_dacl = build_aligned_dacl(1, &truncated_ace);
+		let bad_bytes = unsafe { std::slice::from_raw_parts(bad_dacl.as_ptr().cast::<u8>(), 8 + truncated_ace.len()) };
+		let bad_start = bad_bytes.as_ptr().addr();
+		assert!(unsafe { dacl_aces(bad_dacl.as_ptr().cast::<ACL>()) }.is_err());
+		assert!(decode_ace_entry(bad_bytes, bad_start, std::ptr::null()).is_err());
+		assert!(decode_ace_entry(bad_bytes, bad_start, unsafe { bad_bytes.as_ptr().add(8) }.cast()).is_err());
+		assert!(decode_ace_entry(bad_bytes, bad_start, bad_bytes.as_ptr().cast()).is_err());
+		assert!(decode_ace_entry(bad_bytes, bad_start, unsafe { bad_bytes.as_ptr().add(9) }.cast()).is_err());
+
+		// Truncated SID inside ACCESS_ALLOWED_ACE (AceSize = 16, SubAuthorityCount = 5) is rejected.
+		let local_sid = sid_bytes(5, &[21, 1, 2, 3, 1001]);
+		let mut truncated_sid_ace = vec![0u8, 0, 16, 0];
+		truncated_sid_ace.extend_from_slice(&0x0012_00a9u32.to_le_bytes());
+		truncated_sid_ace.extend_from_slice(&local_sid);
+		let bad_sid_dacl = build_aligned_dacl(1, &truncated_sid_ace);
+		let bad_sid_bytes =
+			unsafe { std::slice::from_raw_parts(bad_sid_dacl.as_ptr().cast::<u8>(), 8 + truncated_sid_ace.len()) };
+		assert!(decode_ace_entry(
+			bad_sid_bytes,
+			bad_sid_bytes.as_ptr().addr(),
+			unsafe { bad_sid_bytes.as_ptr().add(8) }.cast()
+		)
+		.is_err());
+
+		// Valid multi-subauthority SID (28 bytes) and max-length 15-subauthority SID (68 bytes)
+		// decode whole via ConvertSidToStringSidW without truncation at SidStart.
+		for (subs, expected) in [
+			(vec![21u32, 1, 2, 3, 1001], "S-1-5-21-1-2-3-1001"),
+			((1u32..=15).collect(), "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15"),
+		] {
+			let sid = sid_bytes(5, &subs);
+			let ace_size = (8 + sid.len()) as u16;
+			let mut ace = vec![0u8, 0, ace_size as u8, (ace_size >> 8) as u8];
+			ace.extend_from_slice(&0x001f_01ffu32.to_le_bytes());
+			ace.extend_from_slice(&sid);
+			let dacl = build_aligned_dacl(1, &ace);
+			let bytes = unsafe { std::slice::from_raw_parts(dacl.as_ptr().cast::<u8>(), 8 + ace.len()) };
+			assert_eq!(
+				decode_ace_entry(bytes, bytes.as_ptr().addr(), unsafe { bytes.as_ptr().add(8) }.cast()),
+				Ok(Some((expected.into(), 0x001f_01ff)))
+			);
+		}
 	}
 
 	#[test]
