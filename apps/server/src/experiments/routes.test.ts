@@ -175,7 +175,7 @@ async function setup(
 		poolConnectionsMax?: number;
 		/** The secret Chopin's git proxy holds (GIT_PROXY_SECRET); no git proxy unless said. */
 		gitProxy?: { secret: string };
-		/** The key that wraps snapshot keys, with SNAPSHOT_ENCRYPTION=on; off unless said. */
+		/** The key that wraps snapshot keys, which turns snapshot encryption on; off unless said. */
 		snapshotKeyWrapper?: SnapshotKeyWrapper;
 	} = {},
 ) {
@@ -2708,7 +2708,7 @@ function attestation(
 	});
 }
 
-test("a builder is handed its repository's snapshot base key with SNAPSHOT_ENCRYPTION=on, and no other repository's", () =>
+test("a builder is handed its repository's snapshot base key while snapshot encryption is on, and no other repository's", () =>
 	withImds(async fixture => {
 		let wrapper = localWrapper(new Uint8Array(32).fill(4));
 		let unwrapped = 0;
