@@ -205,13 +205,14 @@ import {
 	POOL_BUILDER_LIFE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RECOVERY_MS,
-	POOL_RUNNER_RELEASE_MS,
 	readableBack,
+	releaseMsFor,
 	restore,
 	runnerCloseWhy,
 	runnerDocument,
 	runnerLease,
 	runnerOfKey,
+	runnerReleaseTime,
 	savedBeforeUnsentTurn,
 	spare,
 	spareRunner,
@@ -387,10 +388,11 @@ type Options = {
 	/** POOL_DEFAULT_NEEDS: what a pool launch needs of its OS when its document names none. */
 	poolDefaultNeeds?: string[];
 	/**
-	 * POOL_RUNNER_RELEASE_MINUTES: how long a runner stays with nothing of its document to do before
-	 * it is released (`POOL_RUNNER_RELEASE_MS` unless set).
+	 * POOL_RUNNER_RELEASE_MINUTES: how long a runner of any OS stays with nothing of its document to
+	 * do before it is released; unset, each OS keeps its own when snapshot images are on
+	 * (`releaseMsFor`), or 30 minutes for every OS while snapshot images are off.
 	 */
-	poolRunnerReleaseMs?: number;
+	poolRunnerReleaseMs?: number | undefined;
 	/** POOL_CONNECTIONS_MAX: how many live pool connections this process takes at once (`POOL_CONNECTIONS_MAX` in connections.ts unless set). */
 	poolConnectionsMax?: number;
 };
@@ -610,12 +612,6 @@ export const SPIKE_DEADLINE_MS = 20 * 60_000;
 export const MAX_INVESTIGATION_IMAGES = 3;
 /** How often a running builder's lease is read from storage at the least, on the monotonic clock. */
 const BUILDER_RECHECK_MS = 5 * 60_000;
-/**
- * A document has its Planner run on a machine the line places it on while someone uses it: it is
- * open in Chopin, its Planner waits on a question, or either was so within this long: a runner's
- * default release, so a Planner and its runner sleep after the same idle time.
- */
-export const PLANNER_IDLE_MS = POOL_RUNNER_RELEASE_MS;
 /**
  * How long a Planner the pool placed must have been idle (no turn running, no question it waits
  * on) before it gives its room to work waiting for a pool machine.
@@ -1469,6 +1465,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** A span for the server's log, in whole seconds, none below 0 where the clock stepped back. */
 	let seconds = (ms: number) => `${Math.max(0, Math.round(ms / 1_000))}s`;
 	/**
+	 * How long a pool machine's runner stays with nothing of its document to do before it is released
+	 * (`runnerReleaseTime`), from its connection's labels. Read at once, with no wait, so a runner's
+	 * step decides on the state its caller saw.
+	 */
+	function runnerReleaseMs(machineId: string): number {
+		return runnerReleaseTime(
+			connections.newest(machineId)?.about?.capabilities,
+			options.poolRunnerReleaseMs,
+			!!auth.config.snapshotImages,
+		);
+	}
+	/**
 	 * Commit what a runner becomes on an event, and carry out what it asks at once: its lease written
 	 * first, before anything is offered (false where it can't be, and nothing changes); the launches
 	 * lost with it kept until their copy there ends (`lostWith`); what its document's people are told.
@@ -1478,13 +1486,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		machineId: string,
 		event: RunnerEvent,
 	): Promise<RunnerEffect[] | false> {
+		let releaseMs = runnerReleaseMs(machineId);
 		let from = runnerOf(machineId);
 		let now = auth.clock();
 		let { state, effects } = step(
 			from,
 			event,
 			now.getTime(),
-			options.poolRunnerReleaseMs,
+			releaseMs,
 			monotonic(),
 		);
 		let snapshotLossDocument: string | undefined;
@@ -2568,9 +2577,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Documents someone uses, by id, with when they last were seen in use: open in Chopin, their
 	 * Planner asked for, or their Planner waiting on a question. A machine the line placed it on
-	 * runs their Planner until one goes PLANNER_IDLE_MS unused. On the monotonic clock, so a step of
-	 * the wall clock neither puts a document in use to sleep nor keeps an unused one's Planner past its
-	 * time. Forgotten with a restart.
+	 * runs their Planner until one goes unused for its runner's release time (`plannerIdleMs`). On
+	 * the monotonic clock, so a step of the wall clock neither puts a document in use to sleep nor
+	 * keeps an unused one's Planner past its time. Forgotten with a restart.
 	 */
 	let inUse = new Map<string, number>();
 	/**
@@ -2578,6 +2587,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * working Planner never moves just because another machine came online.
 	 */
 	let defaults = new Map<string, string>();
+	/**
+	 * The documents whose unused Planner is being stopped now (`plannersIdle`): from the moment the
+	 * stop is decided until it is done, no turn starts on that Planner (`runnerTurnStart`) and it
+	 * isn't placed again (`mayQueuePlanner`), so a stop never cuts a turn and never withdraws a
+	 * placement made while it ran.
+	 */
+	let idleStopping = new Set<string>();
+	/**
+	 * Documents whose unused check is already in flight (`plannersIdle`): a second overlapping sweep
+	 * skips them rather than racing the first, while `inUse` stays set until `decide()` commits so a
+	 * concurrent `settlePool` never tears the Planner down before `decide()` runs.
+	 */
+	let idleChecking = new Set<string>();
 	/**
 	 * Why each machine's Planner backend keeps failing to start, as its connector last said, by
 	 * document id and then machine id. A document's people read it from the second launch in a
@@ -2711,7 +2733,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	function mayQueuePlanner(channel: ChannelRecord | undefined): channel is ChannelRecord {
 		return !!channel && plannerRequests.has(channel.id) && wantsPoolPlanner(channel)
-			&& stalledSince(channel.id) === undefined;
+			&& stalledSince(channel.id) === undefined && !idleStopping.has(channel.id);
 	}
 	/**
 	 * Since when each Planner the line placed has been idle (no turn running, no question it waits
@@ -2742,6 +2764,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * for it first, and none runs it yet.
 	 */
 	function poolPlannerMachine(channel: ChannelRecord): string | undefined {
+		// Not while its idle stop withdraws its copy (`idleStopping`), even where the line admitted it:
+		// an offer then would race that copy's end. Whoever asked meanwhile gets it once the stop ends.
+		if (idleStopping.has(channel.id)) return undefined;
 		let id = plannerItem(channel.id);
 		let machineId = poolQueue.machineOf(id);
 		let admitted = machineId && poolQueue.admittedTo(machineId).find(value => value.id === id);
@@ -3065,6 +3090,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			?.userId;
 	}
 	/**
+	 * Whether a document's Planner may be offered to `machineId` now: not while its idle stop withdraws
+	 * its copy (`idleStopping`), nor once its yield or its runner's stop began there (`yielding`,
+	 * `runnerStops`), whose link is closed and whose copy ends next.
+	 */
+	function offerable(machineId: string, documentId: string) {
+		let item = plannerItem(documentId);
+		return !idleStopping.has(documentId) && yielding.get(item)?.machineId !== machineId
+			&& runnerStops.get(item) !== machineId;
+	}
+	/**
 	 * The documents whose Planner a pool connection should run, in the repositories it serves: those
 	 * the line placed on its machine, each for whom it was placed, and those held for the machine,
 	 * each for whom it is held, while its connector runs launches apart (the guests header). Never
@@ -3077,9 +3112,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		/** Ask for a document's Planner, placed here for `requester`. */
 		let add = async (channel: ChannelRecord, requester: string) => {
 			// Never one whose yield began here: its link is closed and its copy ends next.
-			if (seen.has(channel.id)) return;
-			if (yielding.get(plannerItem(channel.id))?.machineId === connection.machineId) return;
-			if (runnerStops.get(plannerItem(channel.id)) === connection.machineId) return;
+			if (seen.has(channel.id) || !offerable(connection.machineId, channel.id)) return;
 			seen.add(channel.id);
 			documents.push({
 				id: channel.id,
@@ -3400,60 +3433,148 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return undefined;
 	}
 	/**
+	 * How long a document's Planner may go unused before it stops: the release time of a runner of the
+	 * OS its document needs, so a Planner and its runner sleep after the same idle time.
+	 */
+	async function plannerIdleMs(documentId: string): Promise<number> {
+		let channel = await auth.storage.channels.get(documentId);
+		return releaseMsFor(
+			osOf(channel?.needs),
+			options.poolRunnerReleaseMs,
+			!!auth.config.snapshotImages,
+		);
+	}
+	/**
 	 * A document stops being used once nobody has had it open, and its Planner has been replying
-	 * to nobody and waiting on no question, for PLANNER_IDLE_MS: the machine the line gave its
+	 * to nobody and waiting on no question, for `plannerIdleMs`: the machine the line gave its
 	 * Planner stops running it. Work under way and a question never time out by this route, however
 	 * long they take. Nor does a Planner on its runner with files it hasn't saved: it stays until it
 	 * saves, or its runner's bound on an unsaved Planner releases it and tells its people what went
 	 * (`POOL_RUNNER_UNSAVED_MS`), so nothing it hadn't saved goes unsaid.
 	 */
 	async function plannersIdle() {
+		// How long each document may go unused is read first: from here to its Planner's stop, a
+		// document is judged on what holds now, with no wait between its checks and its stop.
+		let idleTimes = new Map<string, number>();
+		for (let documentId of Array.from(inUse.keys())) {
+			// One whose idle time storage can't say now is judged at the next sweep; the others are judged now.
+			let idleMs = await plannerIdleMs(documentId).catch((error: unknown) => {
+				console.error("chopin: could not read how long a document may go unused -", error);
+				return undefined;
+			});
+			if (idleMs !== undefined) idleTimes.set(documentId, idleMs);
+		}
 		let now = monotonic();
 		typingWakesExpired(now);
-		for (let [documentId, seen] of inUse) {
-			let attached = options.attachments?.();
-			if (attached?.busy(documentId)) lastWork.set(documentId, now);
+		let attached = () => options.attachments?.();
+		// Someone uses the document again: it is focused within its keepalive cap, its Planner waits on
+		// a question, works, or starts a turn, or someone asked for it since it was judged unused. Or a
+		// turn it ran meanwhile left files it hasn't saved, which keep it as they would have at the first
+		// check.
+		let usedAgain = (documentId: string, seen: number) => {
+			let at = monotonic();
+			return inUse.get(documentId) !== seen
+				|| !!(options.documentFocused?.(documentId) && focusKeepsAwake(documentId, at))
+				|| !!attached()?.waiting(documentId) || !!attached()?.busy(documentId)
+				|| !!attached()?.starting(documentId) || unsavedOnRunner(documentId);
+		};
+		// The documents in use as the sweep starts, each judged on when it was last used as it is
+		// reached: one kept and put back in use meanwhile isn't judged again in this sweep.
+		for (let documentId of Array.from(inUse.keys())) {
+			if (idleChecking.has(documentId)) continue;
+			let seen = inUse.get(documentId);
+			if (seen === undefined) continue;
+			let checkNow = monotonic();
+			if (attached()?.busy(documentId)) lastWork.set(documentId, checkNow);
 			if (
-				options.documentFocused?.(documentId) && focusKeepsAwake(documentId, now)
-				|| attached?.waiting(documentId) || attached?.busy(documentId)
-				|| attached?.starting(documentId)
+				options.documentFocused?.(documentId) && focusKeepsAwake(documentId, checkNow)
+				|| attached()?.waiting(documentId) || attached()?.busy(documentId)
+				|| attached()?.starting(documentId)
 			) {
-				inUse.set(documentId, now);
+				inUse.set(documentId, checkNow);
 				continue;
 			}
-			if (now - seen < PLANNER_IDLE_MS || unsavedOnRunner(documentId)) continue;
+			// One first used while those were read waits for the next sweep.
+			let idleMs = idleTimes.get(documentId);
+			if (idleMs === undefined || checkNow - seen < idleMs || unsavedOnRunner(documentId)) continue;
 			if (plannerRequests.has(documentId)) {
 				if ((await auth.storage.chatQueue.list(documentId)).length > 0) continue;
 				if (inUse.get(documentId) !== seen) continue;
 			}
-			inUse.delete(documentId);
-			forgetPlannerRequest(documentId);
-			// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
-			// the document's deletion lifts it, so the reset still finds it and asks again for what
-			// waits in its line, and opening it while the fault lasts takes no new runner.
-			if (stalledSince(documentId) === undefined) forgetStart(documentId);
-			yielding.delete(plannerItem(documentId));
-			// Its runner is released once nothing of it is left to do there, without waiting out the
-			// release time: nobody uses it.
-			await connections.locked("pool", async () => {
-				for (let [runner, state] of Array.from(runnerStates ?? [])) {
-					if (runnerDocument(state) !== documentId) continue;
-					await runnerEvent(runner, { type: "unused" });
-					await runnerEvent(runner, { type: "tick" });
+			if (idleChecking.has(documentId)) continue;
+			idleChecking.add(documentId);
+			// A document used again before its stop is decided is kept, and judged again only after
+			// another idle time: a turn asked of its attached Planner doesn't put it back in use itself.
+			let keep = () => {
+				if (inUse.get(documentId) === seen || !inUse.has(documentId)) {
+					inUse.set(documentId, monotonic());
 				}
-			});
-			let machineId = defaults.get(documentId);
-			defaults.delete(documentId);
-			if (!machineId) continue;
-			await stopPlanners(
-				machineId,
-				label =>
-					`Nobody has used this document for ${
-						PLANNER_IDLE_MS / 60_000
-					} minutes, so ${label} stopped running its Planner.`,
-				id => id !== documentId,
-				documentId,
-			);
+			};
+			try {
+				// Its runner is released once nothing of it is left to do there, without waiting out the
+				// release time: nobody uses it. A turn begins only under the pool lock, so a document used
+				// again while the lock was awaited is seen here, and keeps its Planner and its runner.
+				let unused = await connections.locked("pool", async () => {
+					if (usedAgain(documentId, seen)) {
+						keep();
+						return false;
+					}
+					forgetPlannerRequest(documentId);
+					// Its start ends unused, but a stall stands: only someone asking, the operator's reset or
+					// the document's deletion lifts it, so the reset still finds it and asks again for what
+					// waits in its line, and opening it while the fault lasts takes no new runner.
+					if (stalledSince(documentId) === undefined) forgetStart(documentId);
+					yielding.delete(plannerItem(documentId));
+					for (let [runner, state] of Array.from(runnerStates ?? [])) {
+						if (runnerDocument(state) !== documentId) continue;
+						await runnerEvent(runner, { type: "unused" });
+						await runnerEvent(runner, { type: "tick" });
+					}
+					return true;
+				});
+				if (!unused) continue;
+				let machineId = defaults.get(documentId);
+				if (!machineId) {
+					if (inUse.get(documentId) === seen) inUse.delete(documentId);
+					defaults.delete(documentId);
+					continue;
+				}
+				// The stop is decided only once nothing waits before its first change, so a turn that began
+				// meanwhile keeps its Planner; from then on no turn starts there until the stop is done.
+				try {
+					await stopPlanners(
+						machineId,
+						label =>
+							`Nobody has used this document for ${
+								idleMs / 60_000
+							} minutes, so ${label} stopped running its Planner.`,
+						id => id !== documentId,
+						documentId,
+						() => {
+							// A document used again after its runner heard it unused keeps its Planner; a quiet
+							// runner may have been released already, and its next turn then waits for another.
+							if (usedAgain(documentId, seen)) {
+								keep();
+								return false;
+							}
+							inUse.delete(documentId);
+							defaults.delete(documentId);
+							idleStopping.add(documentId);
+							return true;
+						},
+					);
+				} finally {
+					idleStopping.delete(documentId);
+				}
+				// Someone who asked for it while it stopped gets it placed again now.
+				if (inUse.has(documentId)) {
+					let channel = await auth.storage.channels.get(documentId);
+					if (channel) connections.wake(channel.repositoryId);
+					options.plannerStatus?.(documentId);
+				}
+			} finally {
+				idleChecking.delete(documentId);
+			}
 		}
 	}
 	/**
@@ -3478,13 +3599,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		message: (label: string) => string,
 		keep: (documentId: string, repositoryId: string) => boolean = () => false,
 		documentId?: string,
+		decide: () => boolean = () => true,
 	) {
 		let told = dispatched.get(machineId);
+		let label = told
+			? (await auth.storage.machines.get(machineId))?.label ?? "The machine"
+			: undefined;
+		// Whether to stop at all is decided here, after the last wait before anything changes, so a
+		// caller that gives up keeps all it had.
+		if (!decide()) return;
 		// Why each stopped is recorded before storage is waited on: a connector that asks while its
 		// credentials are being forgotten must already be told.
 		let stopping: Array<[string, string]> = [];
-		if (told) {
-			let label = (await auth.storage.machines.get(machineId))?.label ?? "The machine";
+		if (told && label !== undefined) {
 			for (let [id, repositoryId] of told) {
 				if (keep(id, repositoryId)) continue;
 				told.delete(id);
@@ -4031,7 +4158,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (item.kind === "planner") {
 				let channel = await reads.channel(item.documentId);
 				let machineId = poolQueue.machineOf(item.id);
-				if ((!channel || !wantsPoolPlanner(channel)) && machineId !== undefined) {
+				if (
+					(!channel || !wantsPoolPlanner(channel)) && machineId !== undefined
+					&& !idleStopping.has(item.documentId)
+				) {
 					// Its copy where it was admitted ends before it may be admitted anywhere again, as
 					// one adopted after a restart may still hold live credentials there (G5).
 					poolIdleSince.delete(machineId);
@@ -9485,6 +9615,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		documentId: string,
 		start: TurnStart,
 	): Promise<"held" | "unrecorded" | TurnReservation | undefined> {
+		// A Planner being stopped as unused takes no new turn: the turn waits for it to be placed again.
+		if (idleStopping.has(documentId)) return "held";
 		// Its OS is fixed before any turn of it starts, wherever it runs, and before its runner's step
 		// reads what the document needs (`turn-begin` observes it): a runner of an OS chosen just
 		// before closes, and the turn waits for one of the OS it keeps. One whose OS can't be fixed
@@ -9496,6 +9628,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!fixed) return "unrecorded";
 		await readPoolRunners();
 		let begun = await connections.locked("pool", async () => {
+			if (idleStopping.has(documentId)) return "held" as const;
 			let machineId = attachedRunner(documentId);
 			if (machineId === undefined) return undefined;
 			let effects = await runnerEvent(machineId, { type: "turn-begin", turn: start.turn });
@@ -9506,6 +9639,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				key: runnerLease(runnerOf(machineId))?.key,
 			};
 		});
+		if (begun === "held") return "held";
 		if (!begun) return undefined;
 		if (!begun.effects) return "unrecorded";
 		if (begun.effects.some(effect => effect.type === "hold-turn")) return "held";
@@ -10548,6 +10682,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// Checked again just before it answers, and before anything is taken as told: a token
 					// replaced meanwhile gets no answer, and what it would have been told waits for the next.
 					({ machine } = await connector(token));
+					// Nor one whose stop began while this answer was read: nothing is awaited from here to the
+					// answer, so none is offered while its old copy ends.
+					planners = planners.filter(value => offerable(connection.machineId, value.id));
 					let told = toldUrls.get(connection.id) ?? new Map<string, string>();
 					toldUrls.set(connection.id, told);
 					// A document renamed since this connection was told about it is a change too.

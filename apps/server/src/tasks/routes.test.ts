@@ -5077,7 +5077,7 @@ test("a drained pool machine takes nothing new, and is retired only once it hold
 			error: "Stopped in Chopin.",
 		});
 		await context.call("/api/pool/demand");
-		context.now.setTime(context.now.getTime() + POOL_RUNNER_RELEASE_MS);
+		context.now.setTime(context.now.getTime() + POOL_RUNNER_RELEASE_MS.windows);
 		expect((await (await context.call("/api/pool/demand")).json()).machines).toEqual([
 			expect.objectContaining({ id: pool.id, leased: true, spent: true }),
 		]);

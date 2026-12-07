@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { configured } from "./config-conversation.test-fixtures";
 
-test("POOL_RUNNER_RELEASE_MINUTES defaults to half an hour", () => {
-	expect(configured().poolRunnerReleaseMs).toBe(1_800_000);
+test("POOL_RUNNER_RELEASE_MINUTES unset leaves each OS its own release time", () => {
+	expect(configured().poolRunnerReleaseMs).toBeUndefined();
 });
 
 test("POOL_RUNNER_RELEASE_MINUTES takes whole minutes from 5 to 120, as Devin's sleep timeout", () => {

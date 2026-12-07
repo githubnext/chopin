@@ -18,10 +18,12 @@ import {
 	POOL_RUNNER_RELEASE_MS,
 	POOL_RUNNER_START_DEADLINE_MS,
 	POOL_RUNNER_UNSAVED_MS,
+	releaseMsFor,
 	restore,
 	RUN_COPY,
 	runnerDocument,
 	runnerLease,
+	runnerReleaseTime,
 	spare,
 	spareRunner,
 	step,
@@ -235,7 +237,7 @@ describe("a pool runner", () => {
 		// own way, `built`, is a builder's test's.
 		let ways: Record<Exclude<CloseWhy, "built">, Array<[number, RunnerEvent]>> = {
 			idle: [...planner, [61_000, { type: "tick" }], [
-				61_000 + POOL_RUNNER_RELEASE_MS,
+				61_000 + POOL_RUNNER_RELEASE_MS.linux,
 				{ type: "tick" },
 			]],
 			"max-life": [...build, [POOL_RUNNER_MAX_LIFE_MS, { type: "tick" }]],
@@ -289,22 +291,24 @@ describe("a pool runner", () => {
 			[1, { type: "tick" }],
 		];
 		// Focus reported each minute keeps it open well past its release time.
-		for (let at = 60_000; at <= 2 * POOL_RUNNER_RELEASE_MS; at += 60_000) {
+		for (let at = 60_000; at <= 2 * POOL_RUNNER_RELEASE_MS.linux; at += 60_000) {
 			events.push([at, { type: "focused" }], [at, { type: "tick" }]);
 		}
-		let last = 2 * POOL_RUNNER_RELEASE_MS;
+		let last = 2 * POOL_RUNNER_RELEASE_MS.linux;
 		let kept = run(events);
 		expect(kept.state.vm).toBe("open");
 		expect(kept.effects).not.toContain("released");
-		expect(run([...events, [last + POOL_RUNNER_RELEASE_MS - 1, { type: "tick" }]]).state.vm).toBe(
-			"open",
-		);
-		expect(run([...events, [last + POOL_RUNNER_RELEASE_MS, { type: "tick" }]]).state).toMatchObject(
-			{
-				vm: "closing",
-				closeWhy: "idle",
-			},
-		);
+		expect(run([...events, [last + POOL_RUNNER_RELEASE_MS.linux - 1, { type: "tick" }]]).state.vm)
+			.toBe(
+				"open",
+			);
+		expect(run([...events, [last + POOL_RUNNER_RELEASE_MS.linux, { type: "tick" }]]).state)
+			.toMatchObject(
+				{
+					vm: "closing",
+					closeWhy: "idle",
+				},
+			);
 		// A focus report also takes back an unused mark not yet acted on.
 		let unused = run([...events.slice(0, 3), [2, { type: "unused" }], [3, { type: "focused" }], [
 			4,
@@ -320,25 +324,36 @@ describe("a pool runner", () => {
 			[0, { ...LEASE, kind: "planner" }],
 			[0, { type: "planner-attached", saved: true }],
 			[1, { type: "tick" }],
-			[POOL_RUNNER_RELEASE_MS + 1, { type: "tick" }],
+			[POOL_RUNNER_RELEASE_MS.linux + 1, { type: "tick" }],
 		]);
 		expect(released.state.vm).toBe("closing");
-		let focused = step(released.state, { type: "focused" }, POOL_RUNNER_RELEASE_MS + 2);
+		let focused = step(released.state, { type: "focused" }, POOL_RUNNER_RELEASE_MS.linux + 2);
 		expect(focused.state.vm).toBe("closing");
 		expect(focused.effects).toEqual([]);
 	});
 
-	test("is released after half an hour with nothing of its document to do: its Planner's copy ends first, and only then is it spent", () => {
-		expect(POOL_RUNNER_RELEASE_MS).toBe(30 * 60_000);
+	test("sleeps as a Devin session when snapshot images are on (5 min Linux, 30 min Windows), stays 30 min without them, or uses an operator's time for every OS", () => {
+		expect(POOL_RUNNER_RELEASE_MS).toEqual({ linux: 5 * 60_000, windows: 30 * 60_000 });
+		expect(releaseMsFor("linux", undefined, true)).toBe(5 * 60_000);
+		expect(releaseMsFor("windows", undefined, true)).toBe(30 * 60_000);
+		expect(releaseMsFor("linux", undefined, false)).toBe(30 * 60_000);
+		expect(releaseMsFor("windows", undefined, false)).toBe(30 * 60_000);
+		expect(releaseMsFor("linux", 120 * 60_000, true)).toBe(120 * 60_000);
+		expect(releaseMsFor("linux", 120 * 60_000, false)).toBe(120 * 60_000);
+		expect(releaseMsFor("windows", 5 * 60_000, true)).toBe(5 * 60_000);
+		expect(releaseMsFor("windows", 5 * 60_000, false)).toBe(5 * 60_000);
+	});
+
+	test("is released after its release time with nothing of its document to do: its Planner's copy ends first, and only then is it spent", () => {
 		let events: Array<[number, RunnerEvent]> = [
 			[0, { ...LEASE, kind: "planner" }],
 			[0, { type: "planner-attached", saved: true }],
 			[1, { type: "tick" }],
 		];
-		let early = run([...events, [POOL_RUNNER_RELEASE_MS - 1, { type: "tick" }]]);
+		let early = run([...events, [POOL_RUNNER_RELEASE_MS.linux - 1, { type: "tick" }]]);
 		expect(early.state.vm).toBe("open");
 		// It closes as it is released, so nothing is admitted while the copy ends.
-		let released = run([...events, [POOL_RUNNER_RELEASE_MS, { type: "tick" }]]);
+		let released = run([...events, [POOL_RUNNER_RELEASE_MS.linux, { type: "tick" }]]);
 		expect(released.state).toMatchObject({ vm: "closing", closeWhy: "idle", stopping: true });
 		expect(released.effects).toContain("end-planner-copy");
 		expect(released.effects).toContain("released");
@@ -625,7 +640,7 @@ describe("a pool runner", () => {
 		let hours13 = 13 * 3_600_000;
 		let late = run(
 			[
-				POOL_RUNNER_RELEASE_MS,
+				POOL_RUNNER_RELEASE_MS.linux,
 				POOL_RUNNER_UNSAVED_MS,
 				POOL_RUNNER_MAX_LIFE_MS,
 				POOL_RUNNER_MAX_LIFE_MS + POOL_RUNNER_CLOSING_SAVE_MS,
@@ -1137,9 +1152,18 @@ describe("a pool runner", () => {
 			1,
 		);
 		expect(owed(ended.state)).toEqual(["revoke-credentials", "persist-spend"]);
-		// One that attaches in time keeps its runner; one read back after a restart has its own deadline.
+		// One that attaches in time keeps its runner past the deadline (on a runner whose release time
+		// is longer); one read back after a restart has its own deadline.
 		let attached = step(leased, { type: "planner-attached", saved: true }, 1).state;
-		expect(step(attached, { type: "tick" }, POOL_RUNNER_START_DEADLINE_MS).state.vm).toBe("open");
+		expect(
+			step(
+				attached,
+				{ type: "tick" },
+				POOL_RUNNER_START_DEADLINE_MS,
+				POOL_RUNNER_RELEASE_MS.windows,
+			)
+				.state.vm,
+		).toBe("open");
 		let restored = restore({
 			lease: { key: "document:d", document: "d", userId: "u", at: 0 },
 			spent: false,
@@ -1405,7 +1429,7 @@ describe("a pool builder", () => {
 		let later = run([
 			[10 + POOL_RUNNER_RECOVERY_MS, { type: "tick" }],
 			[10 + POOL_RUNNER_START_DEADLINE_MS, { type: "tick" }],
-			[10 + POOL_RUNNER_RELEASE_MS, { type: "tick" }],
+			[10 + POOL_RUNNER_RELEASE_MS.linux, { type: "tick" }],
 		], restored);
 		expect(later.state).toMatchObject({ vm: "open", runs: 1, pending: [] });
 		expect(later.effects).toEqual([]);
@@ -1429,7 +1453,7 @@ describe("a pool runner's two clocks", () => {
 	function timed(events: Array<[number, number, RunnerEvent]>, from = spareRunner(true)) {
 		let state = from;
 		for (let [now, mono, event] of events) {
-			state = step(state, event, now, POOL_RUNNER_RELEASE_MS, mono).state;
+			state = step(state, event, now, POOL_RUNNER_RELEASE_MS.linux, mono).state;
 		}
 		return state;
 	}
@@ -1462,13 +1486,56 @@ describe("a pool runner's two clocks", () => {
 			[0, 0, { ...LEASE, kind: "planner" }],
 			[0, 0, { type: "planner-attached", saved: true }],
 		]);
-		expect(timed([[-2 * HOUR, POOL_RUNNER_RELEASE_MS, { type: "tick" }]], quiet)).toMatchObject({
-			closeWhy: "idle",
-		});
+		expect(timed([[-2 * HOUR, POOL_RUNNER_RELEASE_MS.linux, { type: "tick" }]], quiet))
+			.toMatchObject({
+				closeWhy: "idle",
+			});
 		expect(timed([[2 * HOUR, 60_000, { type: "tick" }]], quiet)).toMatchObject({ vm: "open" });
 		// Its lease's start is an instant storage keeps: its life runs on the server's clock.
 		expect(timed([[POOL_RUNNER_MAX_LIFE_MS, 60_000, { type: "tick" }]], quiet)).toMatchObject({
 			closeWhy: "max-life",
 		});
+	});
+
+	test("a runner's release time comes from its connection's OS label and snapshotImages flag, and the longest when labels name no OS", () => {
+		let minute = 60_000;
+		expect(runnerReleaseTime(["os:linux", "arch:x64", "size:8"], undefined, true)).toBe(5 * minute);
+		expect(runnerReleaseTime(["os:linux", "arch:x64", "size:8"], undefined, false)).toBe(
+			30 * minute,
+		);
+		expect(runnerReleaseTime(["os:windows", "arch:x64", "size:8"], undefined, true)).toBe(
+			30 * minute,
+		);
+		// No connection now, or labels that name no OS: Windows's time, the longest.
+		expect(runnerReleaseTime(undefined, undefined, true)).toBe(30 * minute);
+		expect(runnerReleaseTime(["arch:x64", "size:8"], undefined, true)).toBe(30 * minute);
+		// An operator's time applies to every case.
+		expect(runnerReleaseTime(["os:linux", "arch:x64", "size:8"], 7 * minute, true)).toBe(
+			7 * minute,
+		);
+		expect(runnerReleaseTime(["os:linux", "arch:x64", "size:8"], 7 * minute, false)).toBe(
+			7 * minute,
+		);
+		expect(runnerReleaseTime(undefined, 7 * minute, true)).toBe(7 * minute);
+	});
+
+	test("a clock that steps back never releases a quiet runner or ends its Planner sooner", () => {
+		let leased = step(spareRunner(true), {
+			type: "lease",
+			key: "document:d",
+			document: "d",
+			userId: "u",
+			kind: "planner",
+		}, 10 * 60_000);
+		let saved = step(leased.state, { type: "planner-attached", saved: true }, 10 * 60_000);
+		for (let at of [10 * 60_000 - 60 * 60_000, 10 * 60_000 - 1]) {
+			let ticked = step(saved.state, { type: "tick" }, at, 5 * 60_000);
+			expect(ticked.state.vm, String(at)).toBe("open");
+			expect(ticked.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
+		}
+		let running = step(saved.state, { type: "turn-begin" }, 10 * 60_000);
+		let back = step(running.state, { type: "tick" }, 10 * 60_000 - 60 * 60_000, 5 * 60_000);
+		expect(back.state).toMatchObject({ vm: "open", planner: "running-turn" });
+		expect(back.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
 	});
 });
