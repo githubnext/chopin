@@ -581,7 +581,6 @@ function state(
 		...(plan.mcpUpdates.length > 0 ? { mcpUpdates: plan.mcpUpdates } : {}),
 		questions: [...plan.records.values()],
 		openQuestions: Questions.dump(plan.questions),
-		threads: [...plan.threads.values()],
 		conversationPlan: plan.conversationPlan,
 		...(plan.conversationPlanRetries.length
 			? { conversationPlanRetries: plan.conversationPlanRetries }
@@ -599,6 +598,9 @@ function state(
 		...((chat.initiativePaused ?? plan.chat.initiativePaused) ? { initiativePaused: true } : {}),
 		...(plan.plannerTitle !== undefined ? { plannerTitle: plan.plannerTitle } : {}),
 		...(plan.titleChosen ? { titleChosen: true as const } : {}),
+		// Last, where storage keeps an empty list in place of the threads it holds in their rows: so a
+		// sidecar reads back in the order it is written, and compares as written (`keyOf`).
+		threads: [...plan.threads.values()],
 	};
 }
 
