@@ -294,6 +294,7 @@ describe("git proxy LFS batch endpoint", () => {
 				"plaintext-href",
 				"base64-token-href",
 				"base64url-token-href",
+				"base64-token-with-bare-percent",
 			] as const
 		) {
 			let b64 = Buffer.from(github.token).toString("base64");
@@ -302,6 +303,7 @@ describe("git proxy LFS batch endpoint", () => {
 				Response.json(
 					{
 						transfer: "basic",
+						...(mode === "base64-token-with-bare-percent" ? { note: "100% %ZZ unrelated" } : {}),
 						objects: [
 							{
 								oid: OID_1,
@@ -311,6 +313,7 @@ describe("git proxy LFS batch endpoint", () => {
 										href: mode === "plaintext-href"
 											? `https://objects.github.test/a?t=${github.token}`
 											: mode === "base64-token-href"
+													|| mode === "base64-token-with-bare-percent"
 											? `https://objects.github.test/a?t=${encodeURIComponent(b64)}`
 											: mode === "base64url-token-href"
 											? `https://objects.github.test/a?t=${b64url}`
