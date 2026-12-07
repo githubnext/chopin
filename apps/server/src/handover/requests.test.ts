@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 import { RESTARTING } from "../mcp";
-import { Requests } from "./requests";
+import { fullJitterDelayMs, pacingWindowMs, Requests } from "./requests";
 
 function request(path: string, method = "GET", signal?: AbortSignal): Request {
 	return new Request(`http://chopin.test${path}`, { method, signal });
@@ -363,4 +363,207 @@ test("release() or finish() landing during an async exempt check never strands a
 	let res3 = (await req3)!;
 	expect(res3.status).toBe(503);
 	expect(ran3).toBe(false);
+});
+
+test("pacingWindowMs and fullJitterDelayMs bound the release window and clamp RNG samples", () => {
+	expect(pacingWindowMs(0, 240, 500)).toBe(0);
+	expect(pacingWindowMs(1, 240, 500)).toBe(0);
+	expect(pacingWindowMs(84, 240, 500)).toBe(350);
+	expect(pacingWindowMs(500, 240, 500)).toBe(500);
+	expect(pacingWindowMs(84, 0, 500)).toBe(0);
+	expect(pacingWindowMs(84, 240, 0)).toBe(0);
+
+	expect(fullJitterDelayMs(0, 0.5)).toBe(0);
+	expect(fullJitterDelayMs(350, 0)).toBe(0);
+	expect(fullJitterDelayMs(350, 0.5)).toBe(175);
+	expect(fullJitterDelayMs(350, 0.999999)).toBe(349);
+	expect(fullJitterDelayMs(350, 1)).toBe(349);
+	expect(fullJitterDelayMs(350, 5)).toBe(349);
+	expect(fullJitterDelayMs(350, -1)).toBe(0);
+	expect(fullJitterDelayMs(350, Number.NaN)).toBe(0);
+});
+
+test("paced release wakes non-matching requests at once and spreads matching requests with full jitter", async () => {
+	let samples = [0, 0.5, 0.99];
+	let idx = 0;
+	let gate = new Requests({
+		holdMs: 5_000,
+		maxHeld: 16,
+		exempt: () => false,
+		releasePace: {
+			match: (_req, url) => url.pathname === "/ws/handover",
+			ratePerSecond: 15, // 3 requests => 200 ms window
+			maxWindowMs: 200,
+			random: () => samples[idx++] ?? 0,
+		},
+	});
+	gate.hold();
+	let order: string[] = [];
+	let startedAt = new Map<string, number>();
+	let tRelease = 0;
+
+	let api = gate.handle(request("/api/session"), () => {
+		order.push("api");
+		startedAt.set("api", performance.now() - tRelease);
+		return new Response("api-ok");
+	});
+	let ws1 = gate.handle(request("/ws/handover?n=1"), () => {
+		order.push("ws1");
+		startedAt.set("ws1", performance.now() - tRelease);
+		return new Response("ws1-ok");
+	});
+	let ws2 = gate.handle(request("/ws/handover?n=2"), () => {
+		order.push("ws2");
+		startedAt.set("ws2", performance.now() - tRelease);
+		return new Response("ws2-ok");
+	});
+	let ws3 = gate.handle(request("/ws/handover?n=3"), () => {
+		order.push("ws3");
+		startedAt.set("ws3", performance.now() - tRelease);
+		return new Response("ws3-ok");
+	});
+	await Bun.sleep(10);
+	expect(gate.heldCount).toBe(4);
+
+	tRelease = performance.now();
+	gate.release();
+	let responses = await Promise.all([api, ws1, ws2, ws3]);
+	expect(responses.map(r => r!.status)).toEqual([200, 200, 200, 200]);
+	// Non-matching /api/session and sample=0 ws1 wake immediately; ws2 (~100 ms) and ws3 (~198 ms) follow.
+	expect(order.indexOf("api")).toBeLessThan(order.indexOf("ws2"));
+	expect(order.indexOf("ws1")).toBeLessThan(order.indexOf("ws2"));
+	expect(order.indexOf("ws2")).toBeLessThan(order.indexOf("ws3"));
+	expect(startedAt.get("api")!).toBeLessThan(60);
+	expect(startedAt.get("ws2")!).toBeGreaterThanOrEqual(70);
+	expect(startedAt.get("ws3")!).toBeGreaterThanOrEqual(150);
+});
+
+test("aborting a request mid-pacing-window returns 503 immediately and never runs its handler", async () => {
+	let gate = new Requests({
+		holdMs: 5_000,
+		maxHeld: 16,
+		exempt: () => false,
+		releasePace: {
+			match: (_req, url) => url.pathname === "/ws/handover",
+			ratePerSecond: 10, // 2 requests => 200 ms window
+			maxWindowMs: 250,
+			random: () => 0.9, // ~180 ms delay
+		},
+	});
+	gate.hold();
+	let abort1 = new AbortController();
+	let ran: string[] = [];
+	let first = gate.handle(request("/ws/handover?n=1", "GET", abort1.signal), () => {
+		ran.push("1");
+		return new Response("1");
+	});
+	let second = gate.handle(request("/ws/handover?n=2"), () => {
+		ran.push("2");
+		return new Response("2");
+	});
+	await Bun.sleep(10);
+	gate.release();
+	await Bun.sleep(15);
+	let abortedAt = performance.now();
+	abort1.abort();
+	let res1 = (await first)!;
+	expect(res1.status).toBe(503);
+	expect(performance.now() - abortedAt).toBeLessThan(80);
+	let res2 = (await second)!;
+	expect(res2.status).toBe(200);
+	expect(ran).toEqual(["2"]);
+});
+
+test("finish() mid-pacing-window cancels pacing waiters before draining running requests so none start", async () => {
+	let gate = new Requests({
+		holdMs: 5_000,
+		maxHeld: 16,
+		exempt: () => false,
+		releasePace: {
+			match: (_req, url) => url.pathname === "/ws/handover",
+			ratePerSecond: 10, // 3 requests => 300 ms window
+			maxWindowMs: 300,
+			random: () => 0.15, // ~45 ms delay — would fire during finish(200) if not cancelled first!
+		},
+	});
+	gate.hold();
+	let inflight = Promise.withResolvers<Response>();
+	let apiStarted = Promise.withResolvers<void>();
+	let api = gate.handle(request("/api/session"), () => {
+		apiStarted.resolve();
+		return inflight.promise;
+	});
+	let ranPaced: string[] = [];
+	let paced = [1, 2, 3].map(n =>
+		gate.handle(request(`/ws/handover?n=${n}`), () => {
+			ranPaced.push(String(n));
+			return new Response("should-not-run");
+		})
+	);
+	await Bun.sleep(10);
+	gate.release();
+	await apiStarted.promise;
+	// Call finish() while /api/session is still running and the 3 paced requests have ~45 ms timers armed.
+	let finishing = gate.finish(250);
+	// Resolve /api/session after 90 ms — past the 45 ms pacing delay!
+	setTimeout(() => inflight.resolve(new Response("api-done")), 90);
+	expect(await finishing).toEqual([]);
+	expect(await (await api)!.text()).toBe("api-done");
+	let pacedResponses = await Promise.all(paced);
+	expect(pacedResponses.map(r => r!.status)).toEqual([503, 503, 503]);
+	expect(ranPaced).toEqual([]);
+});
+
+test("close() mid-pacing-window flushes pacing waiters immediately so a draining slot rejects without waiting", async () => {
+	let gate = new Requests({
+		holdMs: 5_000,
+		maxHeld: 16,
+		exempt: () => false,
+		releasePace: {
+			match: (_req, url) => url.pathname === "/ws/handover",
+			ratePerSecond: 4, // 2 requests => 500 ms window
+			maxWindowMs: 500,
+			random: () => 0.9, // ~450 ms delay
+		},
+	});
+	gate.hold();
+	let ran = 0;
+	let p1 = gate.handle(request("/ws/handover?n=1"), () => {
+		ran++;
+		return new Response("draining", { status: 503 });
+	});
+	let p2 = gate.handle(request("/ws/handover?n=2"), () => {
+		ran++;
+		return new Response("draining", { status: 503 });
+	});
+	await Bun.sleep(10);
+	gate.release();
+	await Bun.sleep(15);
+	let closedAt = performance.now();
+	gate.close();
+	let [r1, r2] = await Promise.all([p1, p2]);
+	expect([r1!.status, r2!.status]).toEqual([503, 503]);
+	expect(ran).toBe(2);
+	expect(performance.now() - closedAt).toBeLessThan(100);
+});
+
+test("release() clears the standby hold timer so a paced waiter does not spuriously expire while pacing", async () => {
+	let gate = new Requests({
+		holdMs: 35,
+		maxHeld: 16,
+		exempt: () => false,
+		releasePace: {
+			match: (_req, url) => url.pathname === "/ws/handover",
+			ratePerSecond: 20, // 2 requests => 100 ms window
+			maxWindowMs: 100,
+			random: () => 0.7, // ~70 ms delay > holdMs 35 ms
+		},
+	});
+	gate.hold();
+	let p1 = gate.handle(request("/ws/handover?n=1"), () => new Response("ok-1"));
+	let p2 = gate.handle(request("/ws/handover?n=2"), () => new Response("ok-2"));
+	await Bun.sleep(15);
+	gate.release();
+	let [r1, r2] = await Promise.all([p1, p2]);
+	expect([r1!.status, r2!.status]).toEqual([200, 200]);
 });

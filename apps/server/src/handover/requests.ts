@@ -14,6 +14,49 @@ export type Exempt = (request: Request, url: URL) => boolean | Promise<boolean>;
 /** The body of the 503 a held request is answered once its hold runs out. */
 export type RetryLater = { contentType: string; body: string };
 
+/**
+ * Optional pacing for standby-held requests when `release()` runs. Matching requests are spread
+ * across a bounded full-jitter window (`min(maxWindowMs, round(count / ratePerSecond * 1000))`)
+ * while non-matching held requests wake immediately.
+ */
+export type ReleasePace = {
+	/** Which held requests are paced at release; others wake immediately. */
+	match: (request: Request, url: URL) => boolean;
+	/** Target release rate in requests per second used to size the pacing window. */
+	ratePerSecond: number;
+	/** Hard upper bound on the release pacing window in milliseconds. */
+	maxWindowMs: number;
+	/** Optional uniform RNG in [0, 1) for deterministic tests (defaults to `Math.random`). */
+	random?: () => number;
+};
+
+/** Bounded release pacing window in milliseconds for `count` paced waiters at `ratePerSecond`. */
+export function pacingWindowMs(
+	count: number,
+	ratePerSecond: number,
+	maxWindowMs: number,
+): number {
+	if (
+		count <= 1
+		|| !Number.isFinite(ratePerSecond)
+		|| ratePerSecond <= 0
+		|| !Number.isFinite(maxWindowMs)
+		|| maxWindowMs <= 0
+	) {
+		return 0;
+	}
+	return Math.min(Math.floor(maxWindowMs), Math.round((count / ratePerSecond) * 1000));
+}
+
+/** Full-jitter delay in `[0, windowMs)` milliseconds for an RNG sample in `[0, 1)`. */
+export function fullJitterDelayMs(windowMs: number, sample: number): number {
+	if (!Number.isFinite(windowMs) || windowMs <= 0) return 0;
+	let bound = Math.floor(windowMs);
+	if (bound <= 1 || !Number.isFinite(sample) || sample <= 0) return 0;
+	if (sample >= 1) return bound - 1;
+	return Math.min(bound - 1, Math.floor(sample * bound));
+}
+
 export type RequestsOptions = {
 	/** How long a held request waits before it is answered 503. */
 	holdMs: number;
@@ -29,6 +72,19 @@ export type RequestsOptions = {
 	 * than plain text; it is still a 503 with Retry-After.
 	 */
 	retryLater?: (request: Request, url: URL) => RetryLater | undefined;
+	/** Optional full-jitter pacing for matching standby-held requests at `release()`. */
+	releasePace?: ReleasePace;
+};
+
+type StandbyWaiter = {
+	paced: boolean;
+	wake: (delayMs: number) => void;
+	seal: () => void;
+};
+
+type PacingWaiter = {
+	flush: () => void;
+	seal: () => void;
 };
 
 export class Requests {
@@ -36,12 +92,15 @@ export class Requests {
 	readonly #maxHeld: number | undefined;
 	readonly #exempt: Exempt;
 	readonly #retryLater: RequestsOptions["retryLater"];
+	readonly #releasePace: ReleasePace | undefined;
 	readonly #running = new Map<number, string>();
 	readonly #abandons = new Map<number, () => void>();
 	#sealed = false;
+	#drainingPacing = false;
 	#next = 0;
 	#holding = false;
-	readonly #waiters = new Set<() => void>();
+	readonly #waiters = new Set<StandbyWaiter>();
+	readonly #pacing = new Set<PacingWaiter>();
 	#closing = false;
 	#idle: (() => void) | undefined;
 	#held = 0;
@@ -54,6 +113,7 @@ export class Requests {
 		this.#maxHeld = options.maxHeld;
 		this.#exempt = options.exempt;
 		this.#retryLater = options.retryLater;
+		this.#releasePace = options.releasePace;
 	}
 
 	/** Currently parked requests waiting for `release()`. */
@@ -72,7 +132,19 @@ export class Requests {
 		this.#holding = false;
 		let waiters = Array.from(this.#waiters);
 		this.#waiters.clear();
-		for (let wake of waiters) wake();
+		let paced: StandbyWaiter[] = [];
+		for (let waiter of waiters) {
+			if (waiter.paced) paced.push(waiter);
+			else waiter.wake(0);
+		}
+		let pace = this.#releasePace;
+		let windowMs = !pace || this.#closing || this.#sealed || this.#drainingPacing
+			? 0
+			: pacingWindowMs(paced.length, pace.ratePerSecond, pace.maxWindowMs);
+		let random = pace?.random ?? Math.random;
+		for (let waiter of paced) {
+			waiter.wake(windowMs > 0 ? fullJitterDelayMs(windowMs, random()) : 0);
+		}
 		return {
 			held: this.#held,
 			expired: this.#expired,
@@ -84,6 +156,9 @@ export class Requests {
 	/** From now on every answer asks the client to close its connection. */
 	close(): void {
 		this.#closing = true;
+		let pacing = Array.from(this.#pacing);
+		this.#pacing.clear();
+		for (let entry of pacing) entry.flush();
 	}
 
 	/** How many requests are being answered now. */
@@ -99,6 +174,16 @@ export class Requests {
 	 * requests abandoned, as "METHOD /path", so the caller can log each.
 	 */
 	async finish(boundMs: number): Promise<string[]> {
+		this.#drainingPacing = true;
+		let pacing = Array.from(this.#pacing);
+		this.#pacing.clear();
+		for (let entry of pacing) entry.seal();
+		if (this.#holding) {
+			this.#holding = false;
+			let waiters = Array.from(this.#waiters);
+			this.#waiters.clear();
+			for (let waiter of waiters) waiter.seal();
+		}
 		if (this.#running.size > 0) {
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			await Promise.race([
@@ -117,8 +202,11 @@ export class Requests {
 			this.#holding = false;
 			let waiters = Array.from(this.#waiters);
 			this.#waiters.clear();
-			for (let wake of waiters) wake();
+			for (let waiter of waiters) waiter.seal();
 		}
+		let remainingPacing = Array.from(this.#pacing);
+		this.#pacing.clear();
+		for (let entry of remainingPacing) entry.seal();
 		let abandoned = [...this.#running.values()];
 		for (let abandon of this.#abandons.values()) abandon();
 		return abandoned;
@@ -128,18 +216,19 @@ export class Requests {
 		request: Request,
 		run: (abandoned: AbortSignal) => Promise<Response | undefined> | Response | undefined,
 	): Promise<Response | undefined> {
-		if (this.#sealed) return closedWithoutAnswer();
+		if (this.#sealed || this.#drainingPacing) return closedWithoutAnswer();
 		if (this.#holding) {
 			let url = new URL(request.url);
 			let isExempt = await this.#exempt(request, url);
-			if (this.#sealed) return closedWithoutAnswer();
+			if (this.#sealed || this.#drainingPacing) return closedWithoutAnswer();
 			if (!isExempt) {
 				// Recheck `#holding` after the async exemption check so a `release()` that landed
 				// while `#exempt` awaited never strands this request in `#waiters` until `holdMs`.
 				if (this.#holding) {
-					let refusal = await this.#hold(request);
+					let paced = this.#releasePace ? this.#releasePace.match(request, url) : false;
+					let refusal = await this.#hold(request, url, paced);
 					if (refusal) return this.#marked(refusal);
-					if (this.#sealed) return closedWithoutAnswer();
+					if (this.#sealed || this.#drainingPacing) return closedWithoutAnswer();
 				} else if (request.signal.aborted) {
 					let answer = this.#retryLater?.(request, url)
 						?? { contentType: "text/plain; charset=utf-8", body: "standby" };
@@ -187,10 +276,9 @@ export class Requests {
 	}
 
 	/** Waits for release; the answer if capacity was full, the hold ran out, or the client went away. */
-	async #hold(request: Request): Promise<Response | undefined> {
-		if (this.#maxHeld !== undefined && this.#waiters.size >= this.#maxHeld) {
-			this.#rejectedAtCap++;
-			let answer = this.#retryLater?.(request, new URL(request.url))
+	async #hold(request: Request, url: URL, paced: boolean): Promise<Response | undefined> {
+		let refuse = () => {
+			let answer = this.#retryLater?.(request, url)
 				?? { contentType: "text/plain; charset=utf-8", body: "standby" };
 			return new Response(answer.body, {
 				status: 503,
@@ -200,52 +288,76 @@ export class Requests {
 					"retry-after": "1",
 				},
 			});
+		};
+		if (this.#maxHeld !== undefined && this.#waiters.size >= this.#maxHeld) {
+			this.#rejectedAtCap++;
+			return refuse();
 		}
 		let started = performance.now();
 		this.#held++;
-		if (request.signal.aborted) {
-			let answer = this.#retryLater?.(request, new URL(request.url))
-				?? { contentType: "text/plain; charset=utf-8", body: "standby" };
-			return new Response(answer.body, {
-				status: 503,
-				headers: {
-					"cache-control": "no-store",
-					"content-type": answer.contentType,
-					"retry-after": "1",
-				},
-			});
-		}
+		if (request.signal.aborted) return refuse();
 		// Register a removable wake callback instead of attaching permanent reactions to a shared
 		// Promise so cancelled or expired standby holds retain zero memory over long standbys.
-		let outcome = await new Promise<"released" | "expired" | "gone">(resolve => {
+		let outcome = await new Promise<"released" | "expired" | "gone" | "sealed">(resolve => {
 			let settled = false;
-			let finish = (result: "released" | "expired" | "gone") => {
+			let paceTimer: ReturnType<typeof setTimeout> | undefined;
+			let pacingEntry: PacingWaiter | undefined;
+			let finish = (result: "released" | "expired" | "gone" | "sealed") => {
 				if (settled) return;
 				settled = true;
-				this.#waiters.delete(onRelease);
-				clearTimeout(timer);
+				this.#waiters.delete(waiter);
+				if (pacingEntry) {
+					this.#pacing.delete(pacingEntry);
+					pacingEntry = undefined;
+				}
+				clearTimeout(holdTimer);
+				if (paceTimer !== undefined) clearTimeout(paceTimer);
 				request.signal.removeEventListener("abort", onAbort);
 				resolve(result);
 			};
-			let onRelease = () => finish("released");
+			let waiter: StandbyWaiter = {
+				paced,
+				wake: delayMs => {
+					if (settled) return;
+					this.#waiters.delete(waiter);
+					clearTimeout(holdTimer);
+					if (this.#sealed || this.#drainingPacing) {
+						finish("sealed");
+						return;
+					}
+					if (request.signal.aborted) {
+						finish("gone");
+						return;
+					}
+					if (delayMs <= 0 || this.#closing) {
+						finish("released");
+						return;
+					}
+					pacingEntry = {
+						flush: () => finish("released"),
+						seal: () => finish("sealed"),
+					};
+					this.#pacing.add(pacingEntry);
+					paceTimer = setTimeout(() => finish("released"), delayMs);
+				},
+				seal: () => finish("sealed"),
+			};
 			let onAbort = () => finish("gone");
-			this.#waiters.add(onRelease);
-			let timer = setTimeout(() => finish("expired"), this.#holdMs);
+			this.#waiters.add(waiter);
+			let holdTimer = setTimeout(() => finish("expired"), this.#holdMs);
 			request.signal.addEventListener("abort", onAbort, { once: true });
 		});
 		this.#longest = Math.max(this.#longest, performance.now() - started);
-		if (outcome === "released" && !request.signal.aborted && !this.#sealed) return undefined;
+		if (
+			outcome === "released"
+			&& !request.signal.aborted
+			&& !this.#sealed
+			&& !this.#drainingPacing
+		) {
+			return undefined;
+		}
 		if (outcome === "expired") this.#expired++;
-		let answer = this.#retryLater?.(request, new URL(request.url))
-			?? { contentType: "text/plain; charset=utf-8", body: "standby" };
-		return new Response(answer.body, {
-			status: 503,
-			headers: {
-				"cache-control": "no-store",
-				"content-type": answer.contentType,
-				"retry-after": "1",
-			},
-		});
+		return refuse();
 	}
 
 	#marked(response: Response | undefined): Response | undefined {

@@ -158,6 +158,7 @@ import {
 	outlastStoppedHolder,
 	writerRefusal,
 } from "./handover/lease-wait";
+import { DeferredWarm } from "./handover/deferred-warm";
 import { abandonable, Requests } from "./handover/requests";
 import { restoreHeldChannels } from "./handover/startup-holds";
 import { type Stopper, stopper } from "./handover/stop";
@@ -405,6 +406,14 @@ const readiness = new Readiness(() => writerLease.holds(), {
 });
 /** Maximum concurrently parked requests in standby (`Requests.hold`) before answering 503. */
 const HANDOVER_MAX_HELD = 512;
+/**
+ * Target release rate and hard window ceiling for spreading parked `/ws/handover` upgrades with
+ * full jitter on readiness so simultaneous reconnects do not saturate the PostgreSQL pool.
+ */
+const HANDOVER_RELEASE_RATE_PER_SECOND = 240;
+const HANDOVER_RELEASE_MAX_WINDOW_MS = 500;
+/** Interval between deferred speculative account-model warms once the handover burst window passes. */
+const HANDOVER_ACCOUNT_WARM_STEP_MS = 100;
 /** The paths that need no lease, so a process waiting for it answers them at once. */
 const HEALTH_PATHS = new Set([
 	"/api/health/live",
@@ -429,6 +438,11 @@ const requests = new Requests({
 	// An MCP client shows the body of a refused call, so it says what happened in its own terms.
 	retryLater: (_request, url) =>
 		url.pathname === "/mcp" ? { contentType: "application/json", body: RESTARTING } : undefined,
+	releasePace: {
+		match: (_request, url) => url.pathname === "/ws/handover",
+		ratePerSecond: HANDOVER_RELEASE_RATE_PER_SECOND,
+		maxWindowMs: HANDOVER_RELEASE_MAX_WINDOW_MS,
+	},
 });
 let experiments: ExperimentRuntime | undefined;
 /**
@@ -464,6 +478,9 @@ let modelCatalogs = modelCatalog();
  * remote Planner has yet to say what it offers.
  */
 let accountLists: AccountModels | undefined;
+const accountWarm = new DeferredWarm(userId => {
+	if (!draining && writerLease.holds()) accountLists?.warm(userId);
+});
 /**
  * When each person's AI accounts last changed in this process: a list a Planner reported for them
  * before then was listed through accounts they may no longer have, so it is not their last list.
@@ -2493,7 +2510,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					// Start reading pictures in parallel without delaying `plan:open`, which carries the
 					// document only; `present` runs below once access is applied, ahead of history frames.
 					let earlyWho = { logins: named(document), ids: builders(document) };
-					earlyPicturesKey = `${room.id}\u0000${JSON.stringify(earlyWho)}`;
+					earlyPicturesKey = JSON.stringify(earlyWho);
 					earlyPictures = sharedRead(
 						greetingPictures,
 						earlyPicturesKey,
@@ -2508,11 +2525,11 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					answered = answerOpen(document, ws, frame, here);
 				});
 				await answered;
-				// The pictures are read beside the channel, and shared with the sockets of this document
-				// greeted at the same time: after a restart, every socket of a document asks at once. The
+				// The pictures are read beside the channel, and shared with sockets greeted at the same
+				// time with the same set of people: after a restart, many rooms open at once. The
 				// channel is this socket's own read, its access applied as soon as it comes.
 				let who = { logins: named(opened), ids: builders(opened) };
-				let key = `${room.id}\u0000${JSON.stringify(who)}`;
+				let key = JSON.stringify(who);
 				let reading = earlyPictures && key === earlyPicturesKey
 					? earlyPictures
 					: sharedRead(
@@ -3462,8 +3479,9 @@ function openRoomSocket(ws: Socket): void {
 		&& !deletingChannels.has(ws.data.room);
 	ws.subscribe(topic(ws.data.room));
 	let room = Rooms.join(ws);
-	// The person's list from their accounts is computed now, so it is ready when the composer is.
-	accountLists?.warm(ws.data.principalId);
+	// The person's list from their accounts is computed now (or after the handover burst), so it
+	// is ready when the composer is without competing with reconnect opens for database connections.
+	accountWarm.request(ws.data.principalId);
 	tell(ws, {
 		kind: "session:hello",
 		ts: 0,
@@ -3534,7 +3552,7 @@ function openRoomSocket(ws: Socket): void {
 	}).catch(err => console.error("chopin: could not tell a document's runner -", err));
 }
 
-/** A document's people's pictures, read once for the sockets greeted together. */
+/** People's pictures, read once for sockets greeted together with the same set of people. */
 const greetingPictures = new Map<string, ReturnType<typeof pictures>>();
 
 function closeRoomSocket(ws: Socket): void {
@@ -3857,6 +3875,7 @@ function drain(graceful: boolean): Promise<void> {
 		Chat.holdStarts();
 		if (researchRecoveryTimer) clearTimeout(researchRecoveryTimer);
 		if (maintenanceTimer) clearTimeout(maintenanceTimer);
+		accountWarm.cancel();
 		let expiring = experiments?.connections.stopExpiring();
 		let sweeping = stopExperimentSweeps?.(expiring) ?? expiring;
 		if (restSweep) clearInterval(restSweep);
@@ -6361,6 +6380,11 @@ try {
 		void connectedAi.retire().catch(err =>
 			console.error("chopin: could not end the AI launches nothing owns -", err)
 		);
+		// Defer speculative account-model warming off the immediate handover reconnect burst so
+		// reconnect opens and edits get the database pool first; explicit composer reads still run.
+		if (waitedForLease) {
+			accountWarm.defer(HANDOVER_MAINTENANCE_DELAY_MS, HANDOVER_ACCOUNT_WARM_STEP_MS);
+		}
 		let held = requests.release();
 		console.log(
 			`chopin: ready ${

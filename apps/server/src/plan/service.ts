@@ -2321,7 +2321,7 @@ async function buildStandbyFromLoaded(
 	id: string,
 	loaded: StoredChannel,
 	storage: Pick<StorageAdapter, "collaboration">,
-): Promise<StandbyPreRead | undefined> {
+): Promise<StandbyPreRead | "stale" | undefined> {
 	if (!loaded.snapshot || loaded.channel.archivedAt) return undefined;
 	let readingEntries = loaded.transcriptRows
 		? storage.collaboration.transcriptEntries?.(id, loaded.channel.revision)
@@ -2335,7 +2335,7 @@ async function buildStandbyFromLoaded(
 			let rows = readingEntries ? await readingEntries : undefined;
 			if (!rows) {
 				document.doc.destroy();
-				return undefined;
+				return readingEntries ? "stale" : undefined;
 			}
 			transcriptMap = new Map(
 				rows.map(row => [row.id, { ...row, entry: structuredClone(row.entry) }]),
@@ -2402,9 +2402,13 @@ export async function prepareStandby(
 	storage: Pick<StorageAdapter, "collaboration">,
 	now: Date = new Date(),
 ): Promise<StandbyPreRead | undefined> {
-	let loaded = await storage.collaboration.load(id, now, true);
-	if (!loaded) return undefined;
-	return buildStandbyFromLoaded(id, loaded, storage);
+	for (let attempt = 0; attempt < 2; attempt++) {
+		let loaded = await storage.collaboration.load(id, now, true);
+		if (!loaded) return undefined;
+		let built = await buildStandbyFromLoaded(id, loaded, storage);
+		if (built !== "stale") return built;
+	}
+	return undefined;
 }
 
 /**
@@ -2435,7 +2439,8 @@ export async function refreshStandby(
 	}
 	if (caught.kind === "full") {
 		destroyStandby(entry);
-		return buildStandbyFromLoaded(entry.channelId, caught.loaded, storage);
+		let rebuilt = await buildStandbyFromLoaded(entry.channelId, caught.loaded, storage);
+		return rebuilt === "stale" ? prepareStandby(entry.channelId, storage, now) : rebuilt;
 	}
 	if (caught.channel.archivedAt) {
 		destroyStandby(entry);
