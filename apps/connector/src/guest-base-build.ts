@@ -46,6 +46,9 @@ const REVOKE_MS = 10_000;
 /** How long a guest step stopped by the lease may take to end before the builder goes on. */
 const STOP_MS = 10_000;
 
+/** A VM disk attachment token returned by `create-disk`: 16 random bytes as 32 lowercase hex digits. */
+const DISK_ATTACHMENT = /^[0-9a-f]{32}$/;
+
 /**
  * Clones `$1` into `$2` without checking it out, and fetches commit `$3` when the clone lacks it.
  * The clone is made beside the repository's path and moved into it whole. GitHub's token is read
@@ -278,6 +281,8 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 	let repository = guestRepositoryPath(job.repository);
 	let launch = (step: string) => `base-${job.leaseId}-${step}`;
 	let created = false;
+	/** The helper's per-attach token for the VM disk `create-disk` kept, sent back on `detach`. */
+	let attachment: string | undefined;
 	let session: VmSession | undefined;
 	/** A start that failed and couldn't confirm its machine down: run before the disk is let go. */
 	let cleanup: ((signal: AbortSignal) => Promise<void>) | undefined;
@@ -295,9 +300,15 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 	return {
 		async mount(signal) {
 			await steps.scratch.make();
-			created = true;
 			let disk = await askHelper({ op: "create-disk", lease: job.lease }, signal);
 			if (disk.imageId !== slot) throw new Error("The image helper returned the wrong base disk.");
+			if (disk.attachment !== undefined) {
+				if (typeof disk.attachment !== "string" || !DISK_ATTACHMENT.test(disk.attachment)) {
+					throw new Error("The image helper returned an invalid disk attachment token.");
+				}
+				attachment = disk.attachment;
+			}
+			created = true;
 			try {
 				session = await guests.startVm(steps.helper, {
 					imageId: slot,
@@ -406,10 +417,17 @@ export function guestBaseRuntime(steps: GuestBaseSteps): BaseBuildRuntime {
 					}
 				}
 				if (created) {
-					await askHelper({ op: "detach", imageId: slot }, AbortSignal.timeout(CLEANUP_MS));
+					let request = attachment === undefined
+						? { op: "detach", imageId: slot }
+						: { op: "detach", imageId: slot, attachment };
+					try {
+						await askHelper(request, AbortSignal.timeout(CLEANUP_MS));
+					} catch (error) {
+						if (errorCode(error) !== "pool-image-not-attached") throw error;
+					}
+					created = false;
+					attachment = undefined;
 				}
-			} catch (error) {
-				if (errorCode(error) !== "pool-image-not-attached") throw error;
 			} finally {
 				await steps.scratch.remove();
 			}

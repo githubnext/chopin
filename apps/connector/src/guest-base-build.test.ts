@@ -38,6 +38,7 @@ const BASE = "66666666-7777-4888-8999-aaaaaaaaaaaa";
 const COMMIT = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
 const TOKEN = "ghs_guestBaseCloneToken0123456789";
 const SHA = "a".repeat(64);
+const ATTACHMENT = "0123456789abcdef0123456789abcdef";
 const id = (step: string) => `base-${LEASE}-${step}`;
 
 type Step = { code: number | null; stdout?: string; forget?: "fails"; exit?: "never" };
@@ -109,6 +110,8 @@ function steps(
 	options: {
 		launches?: GuestLaunches;
 		disk?: string;
+		attachment?: unknown;
+		createDisk?: "refused";
 		startVm?: "refused" | "unconfirmed";
 		cleanupFailures?: number;
 		stopFailures?: number;
@@ -119,6 +122,7 @@ function steps(
 	let launches = options.launches ?? launcher(log).fake;
 	let positions = 0;
 	let secrets: Array<readonly string[]> = [];
+	let helperRequests: Array<Record<string, unknown>> = [];
 	let built: GuestBaseSteps = {
 		job: {
 			leaseId: LEASE,
@@ -158,8 +162,21 @@ function steps(
 			if (options.revoke === "github") await revokeGitHubToken(token, signal);
 		},
 		async askHelper(request) {
+			helperRequests.push(request);
 			log.push(`helper ${request.op}`);
-			return request.op === "create-disk" ? { imageId: options.disk ?? BASE } : {};
+			if (request.op === "create-disk") {
+				if (options.createDisk === "refused") {
+					throw new ConnectorError(
+						"pool-image-helper",
+						"The pool image helper refused create-disk (attached). Check the helper's service logs.",
+					);
+				}
+				let reply: Record<string, unknown> = { imageId: options.disk ?? BASE };
+				let token = "attachment" in options ? options.attachment : ATTACHMENT;
+				if (token !== undefined) reply.attachment = token;
+				return reply;
+			}
+			return {};
 		},
 		async checkpoint(_signal, listed): Promise<BaseCheckpoint> {
 			let position = ++positions as 1 | 2;
@@ -192,7 +209,7 @@ function steps(
 			log.push("kept");
 		},
 	};
-	return { built, secrets };
+	return { built, secrets, helperRequests };
 }
 
 const build = (runtime: GuestBaseSteps) =>
@@ -371,21 +388,49 @@ test("a forgotten clone step that fails ends the build before any later step sta
 	expect(log).not.toContain("checkpoint 1");
 });
 
-test("a disk the helper names otherwise, or a machine that won't start, still has its disk let go", async () => {
-	for (let options of [{ disk: "another-base" }, { startVm: "refused" as const }]) {
-		let log: string[] = [];
-		let { built } = steps(log, options);
-
-		expect(await build(built)).toBe("failed");
-
-		expect(log).not.toContain("stop");
-		expect(log).toContain("helper detach");
-		expect(log.indexOf("helper detach")).toBeLessThan(log.indexOf("scratch removed"));
-	}
+test("a machine that won't start still detaches its created disk with its attachment token, while a refused or invalid create-disk detaches nothing", async () => {
 	let log: string[] = [];
-	let { built } = steps(log, { disk: "another-base" });
-	await build(built);
-	expect(log.some(entry => entry.startsWith("startVm"))).toBe(false);
+	let { built, helperRequests } = steps(log, { startVm: "refused" });
+	expect(await build(built)).toBe("failed");
+	expect(log).not.toContain("stop");
+	expect(log).toContain("helper detach");
+	expect(log.indexOf("helper detach")).toBeLessThan(log.indexOf("scratch removed"));
+	expect(helperRequests).toEqual([
+		{ op: "create-disk", lease: { signed: "lease" } },
+		{ op: "detach", imageId: BASE, attachment: ATTACHMENT },
+	]);
+
+	for (
+		let options of [
+			{ createDisk: "refused" as const },
+			{ disk: "another-base" },
+			{ attachment: null },
+			{ attachment: "" },
+			{ attachment: "0123456789ABCDEF0123456789abcdef" },
+			{ attachment: "0123456789abcdef0123456789abcde" },
+			{ attachment: "0123456789abcdef0123456789abcdef0" },
+			{ attachment: 7 },
+		]
+	) {
+		let failLog: string[] = [];
+		let { built: failing, helperRequests: requests } = steps(failLog, options);
+		expect(await build(failing), JSON.stringify(options)).toBe("failed");
+		expect(failLog.some(entry => entry.startsWith("startVm"))).toBe(false);
+		expect(failLog).not.toContain("stop");
+		expect(failLog).not.toContain("helper detach");
+		expect(failLog).toContain("scratch removed");
+		expect(requests).toEqual([{ op: "create-disk", lease: { signed: "lease" } }]);
+	}
+
+	let malformed = guestBaseRuntime(
+		steps([], { attachment: "SECRET_BAD_ATTACHMENT_1234567890" }).built,
+	);
+	let caught = await malformed.mount(new AbortController().signal).catch((error: unknown) => error);
+	expect(caught).toBeInstanceOf(Error);
+	expect((caught as Error).message).toBe(
+		"The image helper returned an invalid disk attachment token.",
+	);
+	expect((caught as Error).message).not.toContain("SECRET_BAD_ATTACHMENT");
 });
 
 test(
@@ -393,13 +438,21 @@ test(
 	async () => {
 		for (let [failures, released] of [[2, true], [9, false]] as const) {
 			let log: string[] = [];
-			let { built } = steps(log, { startVm: "unconfirmed", cleanupFailures: failures });
+			let { built, helperRequests } = steps(log, {
+				startVm: "unconfirmed",
+				cleanupFailures: failures,
+			});
 			expect(await build(built), String(failures)).toBe("failed");
 			let tried = log.filter(entry => entry === "cleanup").length;
 			if (released) {
 				// Tried again within the build's one teardown, until confirmed, then the disk goes.
 				expect(tried).toBe(3);
 				expect(log.indexOf("helper detach")).toBeGreaterThan(log.lastIndexOf("cleanup"));
+				expect(helperRequests.at(-1)).toEqual({
+					op: "detach",
+					imageId: BASE,
+					attachment: ATTACHMENT,
+				});
 				expect(log).not.toContain("kept");
 			} else {
 				// Never confirmed: a bounded number of tries, and the disk is kept, as the helper would refuse,
@@ -768,28 +821,63 @@ test("a build's end stops the guest and has the helper let go only of a disk thi
 	await guestBaseRuntime(steps(log).built).detach();
 	expect(log).toEqual(["scratch removed"]);
 	for (
-		let [answer, outcome] of [
+		let [answer, outcome, expectedMessage] of [
 			[
 				new ConnectorError("pool-image-not-attached", "The pool image is already detached."),
 				"resolves",
+				"",
 			],
-			[new ConnectorError("pool-image-helper", "The helper isn't running."), "rejects"],
+			[
+				new ConnectorError("pool-image-helper", "The helper isn't running."),
+				"rejects",
+				"The helper isn't running.",
+			],
+			[
+				new ConnectorError(
+					"pool-image-helper",
+					"The pool image helper refused detach (other-owner). Check the helper's service logs.",
+				),
+				"rejects",
+				"other-owner",
+			],
 		] as const
 	) {
 		let log: string[] = [];
+		let seen: Array<Record<string, unknown>> = [];
 		let { built } = steps(log);
 		built.askHelper = async request => {
+			seen.push(request);
 			log.push(`helper ${request.op}`);
 			if (request.op === "detach") throw answer;
-			return { imageId: BASE };
+			return { imageId: BASE, attachment: ATTACHMENT };
 		};
 		let runtime = guestBaseRuntime(built);
 		await runtime.mount(signal);
 		let detached = runtime.detach();
 		if (outcome === "resolves") await detached;
-		else await expect(detached).rejects.toThrow("The helper isn't running.");
+		else await expect(detached).rejects.toThrow(expectedMessage);
 		expect(log.slice(-3), answer.code).toEqual(["stop", "helper detach", "scratch removed"]);
+		expect(seen).toEqual([
+			{ op: "create-disk", lease: { signed: "lease" } },
+			{ op: "detach", imageId: BASE, attachment: ATTACHMENT },
+		]);
+		// Once confirmed detached (including not-attached), a repeat detach never sends a stale token.
+		if (outcome === "resolves") {
+			await runtime.detach();
+			expect(seen).toHaveLength(2);
+		}
 	}
+	// Confirmed detach also clears ownership so a second detach sends nothing to the helper.
+	let repeatLog: string[] = [];
+	let { built: repeatBuilt, helperRequests: repeatRequests } = steps(repeatLog);
+	let repeatRuntime = guestBaseRuntime(repeatBuilt);
+	await repeatRuntime.mount(signal);
+	await repeatRuntime.detach();
+	await repeatRuntime.detach();
+	expect(repeatRequests).toEqual([
+		{ op: "create-disk", lease: { signed: "lease" } },
+		{ op: "detach", imageId: BASE, attachment: ATTACHMENT },
+	]);
 });
 
 test(
@@ -842,7 +930,12 @@ test("a machine the helper refuses to start is refused by name, with its code", 
  * Chopin and GitHub on loopback, and a guest machine whose launcher runs nothing. `publish` is the engine's exit
  * code for its publish, and `result` how Chopin answers the report.
  */
-async function wholeBuild(options: { publish: number; result: "confirm" | "taken" | "refuse" }) {
+async function wholeBuild(options: {
+	publish: number;
+	result: "confirm" | "taken" | "refuse";
+	attachment?: string;
+}) {
+	let attachment = "attachment" in options ? options.attachment : ATTACHMENT;
 	let dir = mkdtempSync(join(tmpdir(), "chopin-guest-base-"));
 	let staging = join(dir, "staging");
 	mkdirSync(staging, { mode: 0o700 });
@@ -874,7 +967,19 @@ async function wholeBuild(options: { publish: number; result: "confirm" | "taken
 		socket.once("data", data => {
 			let request = JSON.parse(data.toString()) as Record<string, unknown>;
 			asked.push(request);
-			let extra = request.op === "create-disk" ? { imageId: BASE } : {};
+			if (request.op === "detach") {
+				if (attachment !== undefined && request.attachment !== attachment) {
+					socket.end(`${JSON.stringify({ ok: false, op: "detach", code: "other-owner" })}\n`);
+					return;
+				}
+				if (attachment === undefined && "attachment" in request) {
+					socket.end(`${JSON.stringify({ ok: false, op: "detach", code: "malformed" })}\n`);
+					return;
+				}
+			}
+			let extra = request.op === "create-disk"
+				? { imageId: BASE, ...(attachment !== undefined ? { attachment } : {}) }
+				: {};
 			socket.end(`${JSON.stringify({ ok: true, op: request.op, ...extra })}\n`);
 		});
 	});
@@ -949,8 +1054,14 @@ test.skipIf(process.platform !== "linux")(
 		expect(built.text).toBe("");
 		expect(built.asked).toEqual([
 			{ op: "create-disk", lease: { signed: "lease" } },
-			{ op: "detach", imageId: BASE },
+			{ op: "detach", imageId: BASE, attachment: ATTACHMENT },
 		]);
+		expect(JSON.stringify({
+			text: built.text,
+			reports: built.reports,
+			engineCalls: built.engineCalls,
+			log: built.log,
+		})).not.toContain(ATTACHMENT);
 		expect(built.engineCalls.map(call => call.split(" ").slice(0, 3).join(" "))).toEqual([
 			"snapshots host checkpoint",
 			"snapshots host release",
@@ -977,8 +1088,16 @@ test.skipIf(process.platform !== "linux")(
 		expect(new Set(built.folders).size).toBe(1);
 		expect(dirname(built.folders[0]!)).toBe(join(built.dir, "staging"));
 		expect(built.log).toContain("stop");
+
+		// Rolling upgrade: an older helper omits attachment on create-disk and rejects extra fields on detach.
+		let legacy = await wholeBuild({ publish: 0, result: "confirm", attachment: undefined });
+		expect(legacy.text).toBe("");
+		expect(legacy.asked).toEqual([
+			{ op: "create-disk", lease: { signed: "lease" } },
+			{ op: "detach", imageId: BASE },
+		]);
 	},
-	20_000,
+	30_000,
 );
 
 test.skipIf(process.platform !== "linux")(
