@@ -12,6 +12,7 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	statfsSync,
@@ -20,7 +21,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { background, later } from "./background";
 import {
 	BadRequest,
@@ -197,15 +198,24 @@ export function serveLauncher(
 	// Without it the host can't tell a reboot from a restore, and a later launcher of this boot that
 	// read it couldn't find the launches this one wrote down.
 	if (!boot) throw new Error("The launcher can't read the guest's boot id, so it doesn't serve.");
-	let accepted = join(options.accepted ?? ACCEPTED_ROOT, boot);
-	mkdirSync(accepted, { recursive: true, mode: 0o700 });
-	let kept = lstatSync(accepted);
-	if (
-		!kept.isDirectory() || kept.uid !== process.getuid?.() || (kept.mode & 0o022) !== 0
-	) {
-		throw new Error(
-			`${accepted} isn't a folder of the launcher's own that no other account can change, so it can't write down the launches it starts.`,
-		);
+	let ledger = options.accepted ?? ACCEPTED_ROOT;
+	let accepted = join(ledger, boot);
+	// Each made here if it isn't there, in a folder that is, and each a real folder of the launcher's
+	// own that no other account can change: no account but its own can swap one for another.
+	for (let folder of [ledger, accepted]) {
+		try {
+			mkdirSync(folder, { mode: 0o700 });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+		let kept = lstatSync(folder);
+		if (
+			!kept.isDirectory() || kept.uid !== process.getuid?.() || (kept.mode & 0o022) !== 0
+		) {
+			throw new Error(
+				`${folder} isn't a folder of the launcher's own that no other account can change, so it can't write down the launches it starts.`,
+			);
+		}
 	}
 	/** Where `launch`, accepted in this boot, is written down. */
 	let record = (launch: string) => join(accepted, launch);
@@ -901,10 +911,10 @@ if (import.meta.main) {
 		console.error(`launcher.mjs won't serve on ${socket}, where something already is.`);
 		process.exit(1);
 	}
-	// The service's /run/chopin goes at each restart, so the launch ids it accepts are written down
-	// beside it on /run; a launcher serving in a folder of its own writes them down there.
-	let accepted = dirname(socket) === CREDENTIALS_ROOT
-		? ACCEPTED_ROOT
-		: join(dirname(socket), "accepted");
+	// The service's /run/chopin, by whatever path, goes at each restart, so the launch ids it accepts
+	// are written down beside it on /run; a launcher serving in a folder of its own writes them down
+	// there, under its socket's name, which no other path of its folder it uses has.
+	let at = realpathSync(dirname(socket));
+	let accepted = at === CREDENTIALS_ROOT ? ACCEPTED_ROOT : join(at, `${basename(socket)}.accepted`);
 	serveLauncher({ socket, accepted, log: line => console.error(line) });
 }

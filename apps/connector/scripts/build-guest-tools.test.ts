@@ -299,34 +299,40 @@ test.skipIf(!Bun.which("node"))(
 				expect(left.exitCode).toBe(1);
 				expect(left.stderr.toString()).toContain("where something already is");
 				expect((await lstat(stale)).isSocket()).toBe(true);
-				// An empty path in its own folder is served on.
-				let fresh = join(cwd, "fresh.sock");
-				let started = Bun.spawn([Bun.which("node")!, join(root, "guest", "launcher.mjs"), fresh], {
-					cwd,
-					stdout: "pipe",
-					stderr: "pipe",
-				});
-				try {
-					let answered = false;
-					for (let deadline = Date.now() + 10_000; !answered && Date.now() < deadline;) {
-						answered = await new Promise<boolean>(resolve => {
-							let probe = connect(fresh);
-							probe.once("connect", () => {
-								probe.destroy();
-								resolve(true);
+				// An empty path in its own folder is served on, whatever its name.
+				let boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
+				for (let name of ["fresh.sock", "accepted"]) {
+					let fresh = join(cwd, name);
+					let started = Bun.spawn(
+						[Bun.which("node")!, join(root, "guest", "launcher.mjs"), fresh],
+						{
+							cwd,
+							stdout: "pipe",
+							stderr: "pipe",
+						},
+					);
+					try {
+						let answered = false;
+						for (let deadline = Date.now() + 10_000; !answered && Date.now() < deadline;) {
+							answered = await new Promise<boolean>(resolve => {
+								let probe = connect(fresh);
+								probe.once("connect", () => {
+									probe.destroy();
+									resolve(true);
+								});
+								probe.once("error", () => resolve(false));
 							});
-							probe.once("error", () => resolve(false));
-						});
-						if (!answered) await Bun.sleep(100);
+							if (!answered) await Bun.sleep(100);
+						}
+						expect(answered, name).toBe(true);
+						expect(started.exitCode).toBeNull();
+						// It writes down the launch ids it accepts beside its socket, under its name, one
+						// folder per boot.
+						expect((await lstat(join(cwd, `${name}.accepted`, boot))).isDirectory()).toBe(true);
+					} finally {
+						started.kill();
+						await started.exited;
 					}
-					expect(answered).toBe(true);
-					expect(started.exitCode).toBeNull();
-					// It writes down the launch ids it accepts in its own folder, one folder per boot.
-					let boot = (await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim();
-					expect((await lstat(join(cwd, "accepted", boot))).isDirectory()).toBe(true);
-				} finally {
-					started.kill();
-					await started.exited;
 				}
 				expect((await lstat(join(cwd, "folder"))).isDirectory()).toBe(true);
 				expect((await lstat(join(cwd, "link"))).isSymbolicLink()).toBe(true);

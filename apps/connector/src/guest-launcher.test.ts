@@ -9,6 +9,7 @@ import {
 	rmSync,
 	statfsSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
@@ -161,6 +162,38 @@ describe.skipIf(!linux)("the guest launcher", () => {
 		let third = await channel(launcher(first.accepted).socket);
 		expect((await third.start("retry", sh("true"))).pid).toBeGreaterThan(0);
 		expect((await third.start("other", sh("true")).catch(error => error)).refusal).toBe("ended");
+	});
+
+	test("a launcher whose folder of accepted launch ids, or the boot's in it, isn't its own and closed to other accounts doesn't serve", () => {
+		let folder = mkdtempSync("/dev/shm/chopin-launcher-");
+		cleanups.push(() => rmSync(folder, { recursive: true, force: true }));
+		let socket = join(folder, "launcher.sock");
+		let real = mkdtempSync(join(tmpdir(), "chopin-accepted-"));
+		cleanups.push(() => rmSync(real, { recursive: true, force: true }));
+		let boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+		// A link to a folder of its own, at the ledger or at its boot's folder.
+		let link = join(folder, "accepted");
+		symlinkSync(real, link);
+		expect(() => serveLauncher({ socket, root: folder, accepted: link })).toThrow("isn't a folder");
+		let ledger = join(folder, "ledger");
+		mkdirSync(ledger, { mode: 0o700 });
+		symlinkSync(real, join(ledger, boot));
+		expect(() => serveLauncher({ socket, root: folder, accepted: ledger })).toThrow(
+			"isn't a folder",
+		);
+		// One another account may change, at either.
+		let open = join(folder, "open");
+		mkdirSync(open);
+		chmodSync(open, 0o777);
+		expect(() => serveLauncher({ socket, root: folder, accepted: open })).toThrow("isn't a folder");
+		let inner = join(folder, "inner");
+		mkdirSync(join(inner, boot), { recursive: true, mode: 0o700 });
+		chmodSync(inner, 0o700);
+		chmodSync(join(inner, boot), 0o770);
+		expect(() => serveLauncher({ socket, root: folder, accepted: inner })).toThrow(
+			"isn't a folder",
+		);
+		expect(existsSync(socket)).toBe(false);
 	});
 
 	test("output the launcher no longer holds is reported lost, then the rest arrives", async () => {
