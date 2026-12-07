@@ -73,10 +73,12 @@ describe("memoryGitToken and machineGitToken", () => {
 
 	it("fails closed on initial exchange refusal and aborts expired signal when a live launch ends", async () => {
 		let fail = true;
+		let hits = 0;
 		let server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
 			fetch() {
+				hits++;
 				if (fail) {
 					return Response.json(
 						{
@@ -112,6 +114,7 @@ describe("memoryGitToken and machineGitToken", () => {
 			machine: "chopin_m_1",
 			credential: { run: "chopin_r_live" },
 			scheduled: false,
+			unauthorizedCooldownMs: 0,
 		});
 		try {
 			expect(held.expired.aborted).toBe(false);
@@ -119,8 +122,59 @@ describe("memoryGitToken and machineGitToken", () => {
 			await held.renew();
 			expect(held.expired.aborted).toBe(true);
 			expect(held.current()).toBeUndefined();
+			// Once Chopin refuses permanently, 401 refreshOnUnauthorized must not trigger another exchange.
+			fail = false;
+			let hitsAfterRefusal = hits;
+			let before = held.secrets().length;
+			held.refreshOnUnauthorized();
+			await Bun.sleep(25);
+			expect(hits).toBe(hitsAfterRefusal);
+			expect(held.secrets().length).toBe(before);
+			expect(held.current()).toBeUndefined();
 		} finally {
 			await held.stop();
 		}
+	});
+
+	it("revokeNow synchronously clears memory, aborts in-flight renewals, and blocks 401 refresh while keeping secrets for redaction", async () => {
+		let asks = 0;
+		let releaseSecond = Promise.withResolvers<void>();
+		let secondAborted = false;
+		let held = await memoryGitToken({
+			url: "http://127.0.0.1:9",
+			machine: "chopin_m_1",
+			credential: { planner: "chopin_p_1" },
+			scheduled: false,
+			unauthorizedCooldownMs: 0,
+			exchange: async (_url, _machine, _cred, signal) => {
+				asks++;
+				if (asks === 1) return { token: "chopin_git_tok_first", expiresAt: Date.now() + 3_600_000 };
+				await new Promise<void>((resolve, reject) => {
+					signal.addEventListener("abort", () => {
+						secondAborted = true;
+						reject(new Error("aborted"));
+					});
+					releaseSecond.promise.then(resolve, reject);
+				});
+				return { token: "chopin_git_tok_second", expiresAt: Date.now() + 3_600_000 };
+			},
+		});
+		expect(held.current()?.token).toBe("chopin_git_tok_first");
+		// Start an in-flight renewal, then call revokeNow() synchronously before it settles.
+		let renewing = held.renew({ planner: "chopin_p_2" });
+		await Bun.sleep(10);
+		expect(asks).toBe(2);
+		held.revokeNow();
+		expect(held.current()).toBeUndefined();
+		expect(secondAborted).toBe(true);
+		expect(held.secrets()).toEqual(["chopin_git_tok_first"]);
+		// Neither refreshOnUnauthorized() nor renew() may exchange after revokeNow().
+		held.refreshOnUnauthorized();
+		await held.renew({ planner: "chopin_p_3" });
+		await renewing;
+		await Bun.sleep(20);
+		expect(asks).toBe(2);
+		expect(held.current()).toBeUndefined();
+		await held.stop();
 	});
 });

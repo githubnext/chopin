@@ -11,6 +11,7 @@ import { UsageError } from "./args";
 import { checkouts } from "./checkouts";
 import { readConfig, updateConfig } from "./config";
 import { githubEnvironment, memoryGitHubToken } from "./github-token";
+import { RELAY_CREDENTIALS } from "./hosted-services";
 import { agentBinaryFingerprint, COMMANDS, createAgentUsesTracker, parsePlannerUses } from "./main";
 import { serverGitRelay, serverHostedCapabilities } from "./machine";
 import { createOutput } from "./output";
@@ -2217,6 +2218,346 @@ app.connect(
 				name === "report_implementation_build" && args.state === "failed"
 			),
 		).toBe(true);
+	},
+	30_000,
+);
+
+test(
+	"phase 3b: a terminal Planner decision closes the git relay and stops git token renewal synchronously before backend exit (both relay-credentials and file-token Planners)",
+	async () => {
+		let gitRoot = await scratch("chopin-p3b-term-git-");
+		await seedBareRepo(gitRoot, "org/repo.git");
+		let localRepo = await scratch("chopin-p3b-term-local-");
+		runGit(localRepo, ["clone", "-q", join(gitRoot, "org/repo.git"), "."]);
+
+		// Case 1: Declaring Planner with BOTH relay-git and relay-credentials on guest-kind flip.
+		let plannerAsks = 0;
+		let oauthExchanges = 0;
+		let proxyCallsBeforeFlip = 0;
+		let proxyCallsAfterFlip = 0;
+		let flipped = false;
+		let releaseFlip = Promise.withResolvers<void>();
+		let chopin1 = Bun.serve<{ auth: string | null }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request, bunServer): Promise<Response | undefined> {
+				let url = new URL(request.url);
+				let path = url.pathname;
+				if (path === "/api/connector/version") {
+					return Response.json({
+						protocol: { min: 2, max: 9 },
+						version: "0.0.77",
+						gitRelay: true,
+						gitPush: true,
+					});
+				}
+				if (path === "/api/connector/planner") {
+					let body = await request.json().catch(() => ({})) as { document?: string };
+					plannerAsks++;
+					if (plannerAsks === 1) {
+						return Response.json({
+							token: `chopin_p_${"A".repeat(36)}`,
+							// Due immediately on first renewal so renewal waits on releaseFlip.
+							expiresAt: Date.now() + 1000,
+							document: { id: body.document ?? "doc-p3b-flip", repository: "org/repo" },
+							ai: "chopin",
+							guest: true,
+						});
+					}
+					await releaseFlip.promise;
+					flipped = true;
+					return Response.json({
+						token: `chopin_p_${"B".repeat(36)}`,
+						expiresAt: Date.now() + 15 * 60_000,
+						document: { id: body.document ?? "doc-p3b-flip", repository: "org/repo" },
+						ai: "chopin",
+					});
+				}
+				if (path === "/api/connector/mcp-token") {
+					return Response.json({
+						token: `chopin_mcp_${"M".repeat(36)}`,
+						expiresAt: Date.now() + 60 * 60_000,
+					});
+				}
+				if (path === "/api/connector/github-token") {
+					return Response.json({
+						token: NARROW_TOKEN,
+						expiresAt: Date.now() + 60 * 60_000,
+						kind: "installation",
+						permissions: { contents: "read", pull_requests: "write", metadata: "read" },
+						identity: BOT,
+						starter: STARTER,
+					});
+				}
+				if (path === "/oauth/token" && request.method === "POST") {
+					oauthExchanges++;
+					return Response.json({
+						access_token: `chopin_git_${"G".repeat(40)}_${oauthExchanges}`,
+						token_type: "Bearer",
+						expires_in: 3600,
+					});
+				}
+				if (path.startsWith("/git/org/repo/")) {
+					if (flipped) proxyCallsAfterFlip++;
+					else proxyCallsBeforeFlip++;
+					return new Response("001e# service=git-upload-pack\n0000", {
+						status: 200,
+						headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+					});
+				}
+				if (path === "/mcp") {
+					return Response.json({ ok: true });
+				}
+				if (path === "/api/v1/agent") {
+					if (
+						bunServer.upgrade(request, { data: { auth: request.headers.get("authorization") } })
+					) {
+						return undefined;
+					}
+					return new Response("upgrade required", { status: 426 });
+				}
+				return new Response(null, { status: 404 });
+			},
+			websocket: {
+				open() {},
+				message() {},
+				close() {},
+			},
+		});
+		stops.push(() => chopin1.stop(true));
+
+		let state1 = await scratch("chopin-p3b-flip-state-");
+		let readyFile1 = join(state1, "ready.json");
+		let resultFile1 = join(state1, "result.json");
+		let script1 = join(state1, "stubborn-flip-planner.ts");
+		await writeFile(
+			script1,
+			`import { readFileSync, writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {});
+let mcp = JSON.parse(readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8"));
+let planner = JSON.parse(readFileSync(process.env.CHOPIN_PLANNER_TOKEN_FILE!, "utf8"));
+let gitMatch = Object.values(process.env).join("\\n").match(/(http:\\/\\/127\\.0\\.0\\.1:\\d+\\/[A-Za-z0-9_-]+\\/git\\/org\\/repo)/);
+let gitRepoUrl = gitMatch?.[1] ?? "";
+let ws = new WebSocket(planner.url.replace(/^http:/, "ws:"), {
+	protocols: ["chopin.agent.v1"],
+	headers: { Authorization: "Bearer " + planner.token },
+});
+ws.addEventListener("close", async () => {
+	// Still running (trapping SIGTERM): verify git route closed synchronously alongside Planner/MCP.
+	let [mcpAfter, plannerAfter, gitAfter] = await Promise.all([
+		fetch(mcp.url, {
+			method: "POST",
+			headers: { authorization: "Bearer " + mcp.token, "content-type": "application/json" },
+			body: "{}",
+		}),
+		fetch(planner.url, { headers: { authorization: "Bearer " + planner.token } }),
+		fetch(gitRepoUrl + "/info/refs?service=git-upload-pack"),
+	]);
+	writeFileSync(${JSON.stringify(resultFile1)}, JSON.stringify({
+		mcpStatusAfterFlip: mcpAfter.status,
+		plannerStatusAfterFlip: plannerAfter.status,
+		gitStatusAfterFlip: gitAfter.status,
+	}));
+	process.exit(0);
+});
+ws.addEventListener("open", async () => {
+	let [mcpBefore, gitBefore] = await Promise.all([
+		fetch(mcp.url, {
+			method: "POST",
+			headers: { authorization: "Bearer " + mcp.token, "content-type": "application/json" },
+			body: "{}",
+		}),
+		fetch(gitRepoUrl + "/info/refs?service=git-upload-pack"),
+	]);
+	writeFileSync(${JSON.stringify(readyFile1)}, JSON.stringify({
+		gitRepoUrl,
+		mcpBefore: mcpBefore.status,
+		gitBefore: gitBefore.status,
+	}));
+});
+setInterval(() => {}, 1000);
+`,
+		);
+		let aiRelay1 = startAiRelay();
+		stops.push(() => aiRelay1.close());
+		let stop1 = new AbortController();
+		let planners1 = dispatchedPlanners({
+			url: `http://127.0.0.1:${chopin1.port}`,
+			machine: MACHINE,
+			command: [process.execPath, script1],
+			plannerUses: [RELAY_GIT, RELAY_CREDENTIALS],
+			revokeGitHub: async () => {},
+			checkouts: localCheckouts({ "org/repo": localRepo }),
+			directory: state1,
+			output: createOutput({ write: () => {} }, { write: () => {} }),
+			signal: stop1.signal,
+			sandbox: hostSandbox({ aiRelay: aiRelay1 }),
+		});
+		planners1.assign([
+			{ id: "doc-p3b-flip", url: `http://127.0.0.1:${chopin1.port}/documents/doc-p3b-flip` },
+		]);
+		for (let i = 0; i < 300; i++) {
+			try {
+				await readFile(readyFile1, "utf8");
+				break;
+			} catch {
+				await Bun.sleep(25);
+			}
+		}
+		let ready1 = JSON.parse(await readFile(readyFile1, "utf8")) as {
+			gitRepoUrl: string;
+			mcpBefore: number;
+			gitBefore: number;
+		};
+		expect(ready1.mcpBefore).toBe(200);
+		expect(ready1.gitBefore).toBe(200);
+		expect(proxyCallsBeforeFlip).toBeGreaterThanOrEqual(1);
+		expect(oauthExchanges).toBe(1);
+
+		releaseFlip.resolve();
+		for (let i = 0; i < 300; i++) {
+			try {
+				await readFile(resultFile1, "utf8");
+				break;
+			} catch {
+				await Bun.sleep(25);
+			}
+		}
+		let result1 = JSON.parse(await readFile(resultFile1, "utf8")) as {
+			mcpStatusAfterFlip: number;
+			plannerStatusAfterFlip: number;
+			gitStatusAfterFlip: number;
+		};
+		expect(result1.mcpStatusAfterFlip).toBe(404);
+		expect(result1.plannerStatusAfterFlip).toBe(404);
+		expect(result1.gitStatusAfterFlip).toBe(404);
+		expect(proxyCallsAfterFlip).toBe(0);
+		expect(oauthExchanges).toBe(1);
+
+		stop1.abort();
+		await planners1.stop();
+
+		// Case 2: Declaring Planner with ONLY relay-git (file-token path) on terminal 403 refusal.
+		let plannerAsks2 = 0;
+		let oauthExchanges2 = 0;
+		let refused2 = false;
+		let proxyCallsAfterRefusal2 = 0;
+		let releaseRefuse2 = Promise.withResolvers<void>();
+		let chopin2 = fakeChopin({
+			gitRelay: true,
+			gitPush: true,
+			onRoute: (path, request) => {
+				if (path === "/api/connector/planner") {
+					return (async () => {
+						let body = await request.json().catch(() => ({})) as { document?: string };
+						plannerAsks2++;
+						if (plannerAsks2 === 1) {
+							return Response.json({
+								token: `chopin_p_${"C".repeat(36)}`,
+								expiresAt: Date.now() + 1000,
+								document: { id: body.document ?? "doc-p3b-refuse", repository: "org/repo" },
+								ai: "chopin",
+								guest: true,
+							});
+						}
+						await releaseRefuse2.promise;
+						refused2 = true;
+						return Response.json({ error: "document-archived", message: "archived" }, {
+							status: 403,
+						});
+					})();
+				}
+				if (path === "/oauth/token" && request.method === "POST") {
+					oauthExchanges2++;
+					return Response.json({
+						access_token: `chopin_git_${"H".repeat(40)}_${oauthExchanges2}`,
+						token_type: "Bearer",
+						expires_in: 3600,
+					});
+				}
+				if (path.startsWith("/git/org/repo/")) {
+					if (refused2) proxyCallsAfterRefusal2++;
+					return new Response("001e# service=git-upload-pack\n0000", {
+						status: 200,
+						headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+					});
+				}
+				return undefined;
+			},
+		});
+		let state2 = await scratch("chopin-p3b-refuse-state-");
+		let readyFile2 = join(state2, "ready.json");
+		let resultFile2 = join(state2, "result.json");
+		let script2 = join(state2, "stubborn-refuse-planner.ts");
+		await writeFile(
+			script2,
+			`import { writeFileSync } from "node:fs";
+let gitMatch = Object.values(process.env).join("\\n").match(/(http:\\/\\/127\\.0\\.0\\.1:\\d+\\/[A-Za-z0-9_-]+\\/git\\/org\\/repo)/);
+let gitRepoUrl = gitMatch?.[1] ?? "";
+process.on("SIGTERM", async () => {
+	// Still alive when SIGTERM arrives after terminal refusal: git relay must already be closed.
+	let gitAfter = await fetch(gitRepoUrl + "/info/refs?service=git-upload-pack");
+	writeFileSync(${JSON.stringify(resultFile2)}, JSON.stringify({
+		sigtermReceived: true,
+		gitStatusBeforeExit: gitAfter.status,
+	}));
+	process.exit(0);
+});
+let gitBefore = await fetch(gitRepoUrl + "/info/refs?service=git-upload-pack");
+writeFileSync(${JSON.stringify(readyFile2)}, JSON.stringify({ gitBefore: gitBefore.status }));
+setInterval(() => {}, 1000);
+`,
+		);
+		let aiRelay2 = startAiRelay();
+		stops.push(() => aiRelay2.close());
+		let stop2 = new AbortController();
+		let planners2 = dispatchedPlanners({
+			url: chopin2.url,
+			machine: MACHINE,
+			command: [process.execPath, script2],
+			plannerUses: [RELAY_GIT],
+			revokeGitHub: async () => {},
+			checkouts: localCheckouts({ "org/repo": localRepo }),
+			directory: state2,
+			output: createOutput({ write: () => {} }, { write: () => {} }),
+			signal: stop2.signal,
+			sandbox: hostSandbox({ aiRelay: aiRelay2 }),
+		});
+		planners2.assign([{ id: "doc-p3b-refuse", url: `${chopin2.url}/documents/doc-p3b-refuse` }]);
+		for (let i = 0; i < 300; i++) {
+			try {
+				await readFile(readyFile2, "utf8");
+				break;
+			} catch {
+				await Bun.sleep(25);
+			}
+		}
+		expect((JSON.parse(await readFile(readyFile2, "utf8")) as { gitBefore: number }).gitBefore)
+			.toBe(
+				200,
+			);
+		expect(oauthExchanges2).toBe(1);
+
+		releaseRefuse2.resolve();
+		for (let i = 0; i < 300; i++) {
+			try {
+				await readFile(resultFile2, "utf8");
+				break;
+			} catch {
+				await Bun.sleep(25);
+			}
+		}
+		let result2 = JSON.parse(await readFile(resultFile2, "utf8")) as {
+			sigtermReceived: boolean;
+			gitStatusBeforeExit: number;
+		};
+		expect(result2.sigtermReceived).toBe(true);
+		expect(result2.gitStatusBeforeExit).toBe(404);
+		expect(proxyCallsAfterRefusal2).toBe(0);
+		expect(oauthExchanges2).toBe(1);
+
+		stop2.abort();
+		await planners2.stop();
 	},
 	30_000,
 );

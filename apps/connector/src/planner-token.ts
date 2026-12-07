@@ -217,6 +217,8 @@ export async function plannerTokenFile(options: {
 	first: { token: string; expiresAt: number; guest?: true };
 	/** Hears each renewed credential once it is in the file, as what is minted from it is renewed. */
 	renewed?: (token: string) => Promise<void>;
+	/** Called synchronously when a guest-kind flip or permanent refusal ends this Planner's renewal. */
+	onEnded?: () => void;
 	/** How long before it expires a credential is replaced, and how soon a failed renewal is retried; for tests. */
 	renewBeforeMs?: number;
 	retryMs?: number;
@@ -269,6 +271,9 @@ export async function plannerTokenFile(options: {
 			if (stopped) return;
 			if ((next.guest === true) !== guest) {
 				stopped = true;
+				clearTimeout(timer);
+				asking.abort();
+				options.onEnded?.();
 				await removeQuietly(file);
 				ending.abort(
 					new Error(
@@ -291,6 +296,9 @@ export async function plannerTokenFile(options: {
 				schedule(expiresAt, options.retryMs ?? RETRY_MS);
 			} else {
 				stopped = true;
+				clearTimeout(timer);
+				asking.abort();
+				options.onEnded?.();
 				await removeQuietly(file);
 				if (guest) {
 					// Said as Chopin refused it: a refusal that isn't the Planner leaving would otherwise
