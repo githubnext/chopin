@@ -265,7 +265,18 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 			holdMs: 60_000,
 		})).status,
 	).toBe(403);
-	// Non-branch ref or non-staging ref is refused with 400.
+	// Non-branch ref, invalid holder (`..`), or invalid staging index is refused with 400.
+	expect(
+		(await ask("/api/internal/git/refs/take", {
+			token: "chopin_git_live",
+			repositoryId,
+			ref,
+			holder: "a..b",
+			documentId: channelId,
+			operation: "create",
+			holdMs: 60_000,
+		})).status,
+	).toBe(400);
 	expect(
 		(await ask("/api/internal/git/refs/owner", {
 			token: "chopin_git_live",
