@@ -491,10 +491,20 @@ test("words wrong on their own are refused before the state folder is made or to
 					"64G",
 				],
 				["connect", "--agent", "atomic", "--snapshot-root", "/srv/snapshots"],
-				// A guest size that isn't CPUS:MEMORY_MIB in whole numbers, or with no helper to start guests.
-				["init", "--agent", "atomic", "--image-helper", "/run/i.sock", "--guest-size", "4"],
-				["init", "--agent", "atomic", "--image-helper", "/run/i.sock", "--guest-size", "0:8192"],
-				["init", "--agent", "atomic", "--image-helper", "/run/i.sock", "--guest-size", "4:8G"],
+				// A guest size that isn't CPUS:MEMORY_MIB in whole numbers, or with no snapshot disk for the
+				// bases its guests would build.
+				...["4", "0:8192", "4:8G"].map(size => [
+					"init",
+					"--agent",
+					"atomic",
+					"--snapshot-root",
+					"/srv/snapshots",
+					"--image-helper",
+					"/run/i.sock",
+					"--guest-size",
+					size,
+				]),
+				["init", "--agent", "atomic", "--image-helper", "/run/i.sock", "--guest-size", "4:8192"],
 				["init", "--agent", "atomic", "--guest-size", "4:8192"],
 				["status", "extra"],
 			]
@@ -872,14 +882,23 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	// Its guest machines' size too: the image says it, and only init changes it.
 	given = await connect(
 		"nothing",
-		["--capability", "size:8", "--image-helper", "/run/other.sock", "--guest-size", "8:16384"],
+		[
+			"--capability",
+			"size:8",
+			"--snapshot-root",
+			"/srv/other",
+			"--image-helper",
+			"/run/other.sock",
+			"--guest-size",
+			"8:16384",
+		],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare(VERSION),
 	);
 	expect(given.code).toBe(2);
 	expect(given.stderr).toContain(
-		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --image-helper or --guest-size.",
+		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --snapshot-root or --image-helper or --guest-size.",
 	);
 	expect(given.requests).toEqual([]);
 	// A helper socket saved in config.json, which the pool user can change, that isn't one root could
@@ -2092,7 +2111,7 @@ test("each command's help is its usage, what it does, the sections it takes and 
 			"  --guest-size CPUS:MEMORY_MIB  Size of each guest virtual machine on a Linux",
 			"                                pool machine, such as 4:8192. With it,",
 			"                                repository bases are built in guest machines.",
-			"                                Requires --image-helper.",
+			"                                Requires --snapshot-root.",
 		];
 		let agent = [
 			"  --agent AGENT_ID              Built-in agent recipe (copilot, atomic). Pass",
