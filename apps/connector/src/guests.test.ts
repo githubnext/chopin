@@ -831,6 +831,30 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"a Planner Chopin withdraws as it yields, after someone asked for it again during its too-large stop, doesn't start again",
+	async () => {
+		let image = await tooLargePlanner({ yieldCloseMs: 30_000 });
+		try {
+			let release = image.hold();
+			image.planners.assign([{ id: "D_1", url: "D_1" }]);
+			await image.until(() => image.stops() === 1 && image.readied() === 1, "It never stopped");
+			// Asked for again, then withdrawn as it yields, both while its stop is still recorded.
+			image.planners.assign([{ id: "D_1", url: "D_1" }], undefined, ["D_1"]);
+			image.planners.assign([], undefined, undefined, ["D_1"]);
+			release();
+			// It leaves without waiting out its yield, and never asks the helper again.
+			await image.until(() => image.planners.leaving().length === 0, "It waited out its yield");
+			await Bun.sleep(1_500);
+			expect(image.adopted()).toBe(1);
+			expect(image.stops()).toBe(1);
+		} finally {
+			await image.close();
+		}
+	},
+	60_000,
+);
+
+test.skipIf(process.platform !== "linux")(
 	"a Planner stopped for a too-large image that Chopin withdraws as it yields leaves at once, with nothing to wait for",
 	async () => {
 		let image = await tooLargePlanner({ yieldCloseMs: 30_000 });
