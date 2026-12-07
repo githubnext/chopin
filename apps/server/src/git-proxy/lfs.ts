@@ -317,7 +317,7 @@ export function createLfsBatchHandler(deps: LfsBatchDeps): AdmittedHandler {
 					message: `GitHub refused Git LFS batch download for ${fullName} (${response.status}).`,
 				});
 			}
-			let bytes = await readCapped(response, MAX_LFS_RESPONSE_BYTES);
+			let bytes = await readCapped(response, MAX_LFS_RESPONSE_BYTES, bounds.signal);
 			let parsedAnswer: unknown;
 			try {
 				parsedAnswer = JSON.parse(new TextDecoder().decode(bytes));
@@ -325,6 +325,15 @@ export function createLfsBatchHandler(deps: LfsBatchDeps): AdmittedHandler {
 				return lfsJson(502, {
 					message: `GitHub answered Git LFS for ${fullName} with invalid JSON.`,
 				});
+			}
+			// Re-check the same live launch and repository immediately before releasing GitHub's
+			// download grants (pre-signed URLs and headers usable after this request ends).
+			let finalCheck = await deps.access.check(token);
+			if (!finalCheck.ok || finalCheck.context.repository.id !== context.repository.id) {
+				let refusal = finalCheck.ok
+					? { status: 403, message: "This launch's repository changed." }
+					: finalCheck.refusal;
+				return lfsJson(refusal.status, { message: refusal.message });
 			}
 			log(
 				`chopin: git lfs download for ${who(context)}: ${checked.payload.objects.length} objects`,
