@@ -6,10 +6,11 @@
 //! waits 100 ms and reads the lists, again and again, until free and zeroed memory stops rising. It
 //! starts no new round once 5 s have passed since it started, so the last reading can end a little
 //! later; the purge call itself has no time limit. It prints one JSON line, with "error"
-//! set when something went wrong, and exits 0 when it purged or had nothing to do, 1 when Windows
-//! refused the purge, and 2 when it couldn't run (no SeProfileSingleProcessPrivilege, or a reading of
-//! the lists failed). The host should log the line and save the guest's memory whatever the code is,
-//! so a purge never stops a save.
+//! set when something went wrong, and exits 0 when it purged or had nothing to do, and 1 when it
+//! failed: Windows refused the purge, didn't grant SeProfileSingleProcessPrivilege, or a reading of
+//! the lists failed. It takes no arguments, and refuses any with exit 2 before doing anything. The
+//! host should log the line and save the guest's memory whatever the code is, so a purge never stops
+//! a save.
 //!
 //! Usage: chopin-standby-purge
 
@@ -97,13 +98,14 @@ fn main() {
 	use settle::{needed, report, Lists, Settle};
 	use std::time::{Duration, Instant};
 
+	refuse_arguments();
 	let started = Instant::now();
 	let none = Lists { standby: 0, free: 0 };
 	let before = match windows::enable_privilege().and_then(|()| windows::lists()) {
 		Ok(lists) => lists,
 		Err(error) => {
 			println!("{}", report(false, none, none, started.elapsed().as_millis(), Some(&error)));
-			std::process::exit(2);
+			std::process::exit(1);
 		}
 	};
 	if !needed(before) {
@@ -123,7 +125,7 @@ fn main() {
 			Ok(lists) => after = lists,
 			Err(error) => {
 				println!("{}", report(true, before, after, started.elapsed().as_millis(), Some(&error)));
-				std::process::exit(2);
+				std::process::exit(1);
 			}
 		}
 		if settle.poll(after.free) {
@@ -135,6 +137,16 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
+	refuse_arguments();
 	eprintln!("chopin-standby-purge runs on Windows only.");
-	std::process::exit(2);
+	std::process::exit(1);
+}
+
+/// Ends the program with exit 2 when it was given any argument: it takes none, so one means it was
+/// called wrongly.
+fn refuse_arguments() {
+	if std::env::args_os().len() > 1 {
+		eprintln!("chopin-standby-purge takes no arguments: run it with none, as SYSTEM.");
+		std::process::exit(2);
+	}
 }
