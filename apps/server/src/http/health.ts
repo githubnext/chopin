@@ -2,6 +2,11 @@ import type { Router } from "./router";
 
 export type ReadinessStatus = "standby" | "starting" | "ready" | "draining";
 
+export type HandoverHealthStatus = "standby" | "starting" | "ready" | "steady" | "draining";
+
+/** How long after `started()` `/api/health/handover` stays `200 ready` so late pre-connects land. */
+export const HANDOVER_GRACE_MS = 2_000;
+
 /**
  * Whether this process may be sent traffic.
  *
@@ -12,14 +17,22 @@ export type ReadinessStatus = "standby" | "starting" | "ready" | "draining";
  */
 export class Readiness {
 	readonly #holdsLease: () => boolean;
+	readonly #now: () => number;
+	readonly #handoverGraceMs: number;
 	#standby: boolean;
 	#started = false;
+	#startedAt: number | undefined;
 	#draining = false;
 	#refused = 0;
 
-	constructor(holdsLease: () => boolean, options: { standby?: boolean } = {}) {
+	constructor(
+		holdsLease: () => boolean,
+		options: { standby?: boolean; handoverGraceMs?: number; now?: () => number } = {},
+	) {
 		this.#holdsLease = holdsLease;
 		this.#standby = options.standby === true;
+		this.#handoverGraceMs = options.handoverGraceMs ?? HANDOVER_GRACE_MS;
+		this.#now = options.now ?? (() => performance.now());
 	}
 
 	/** The process holds the writer lease: it is no longer waiting for it. */
@@ -30,6 +43,7 @@ export class Readiness {
 	/** Startup recovery has finished. */
 	started(): void {
 		this.#started = true;
+		this.#startedAt ??= this.#now();
 	}
 
 	/** A drain has begun. Irreversible, because the process is on its way out. */
@@ -41,6 +55,19 @@ export class Readiness {
 		if (this.#draining) return "draining";
 		if (this.#standby) return "standby";
 		return this.#started && this.#holdsLease() ? "ready" : "starting";
+	}
+
+	/**
+	 * Whether this process accepts pre-connected `/ws/handover` upgrades: `standby` and `starting`
+	 * slots return `200` (holding upgrades until ready), and a freshly ready slot stays `200` for
+	 * `handoverGraceMs` so late pre-connects succeed; steady-state writers (`steady`) and `draining`
+	 * slots return `503` so `/ws/handover` routes only to the incoming slot.
+	 */
+	handoverStatus(): HandoverHealthStatus {
+		let current = this.status();
+		if (current !== "ready") return current;
+		let elapsed = this.#startedAt === undefined ? Infinity : this.#now() - this.#startedAt;
+		return elapsed <= this.#handoverGraceMs ? "ready" : "steady";
 	}
 
 	/**
@@ -86,9 +113,18 @@ export function registerHealthRoutes(
 		let status = readiness.check();
 		return answer(request, status === "ready" ? 200 : 503, status);
 	};
+	let handover = (request: Request) => {
+		let status = readiness.handoverStatus();
+		return answer(
+			request,
+			status === "standby" || status === "starting" || status === "ready" ? 200 : 503,
+			status,
+		);
+	};
 	for (let method of ["GET", "HEAD"]) {
 		router.on(method, "/api/health/live", live);
 		router.on(method, "/api/health/ready", ready);
+		router.on(method, "/api/health/handover", handover);
 	}
 	if (held) {
 		router.on(

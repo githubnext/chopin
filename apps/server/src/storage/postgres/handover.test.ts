@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { $createParagraphNode, $createTextNode, $getRoot } from "lexical";
+import { startHoldingProxy } from "../../../../../e2e/holding-proxy";
 import { acquireWhenFree } from "../../handover/lease-wait";
 import * as room from "../../plan/room";
 import { peer } from "../../testing/peer";
@@ -109,7 +110,7 @@ function spawn(extra: Record<string, string> = {}, preloads: string[] = []): Ser
 /** What the server's health check answers, or nothing while it hasn't said its port or can't be reached. */
 async function health(
 	server: Server,
-	path: "live" | "ready",
+	path: "live" | "ready" | "handover",
 ): Promise<[number, string] | undefined> {
 	let port = server.port();
 	if (port === undefined) return undefined;
@@ -670,6 +671,191 @@ if (database) {
 				}
 			},
 			40_000,
+		);
+
+		it(
+			"make-before-break: /ws/handover routes to standby, holds until ready, refuses draining/revoked/deleted, and promotes across two real main.ts processes",
+			async () => {
+				await migrate();
+				let origin = "http://127.0.0.1:9161";
+				let slotA = spawn(
+					{
+						HANDOVER: "wait",
+						HANDOVER_UNREADY_MS: "500",
+						GITHUB_ALLOWED_ORGANIZATIONS: "githubnext",
+					},
+					[fakeGitHub],
+				);
+				await until(
+					"slot A to be ready",
+					async () => (await health(slotA, "ready"))?.[0] === 200,
+				);
+				// Wait past slot A's 2 s handover grace so slot A reports 503 steady on /api/health/handover.
+				await until(
+					"slot A handover health to become steady",
+					async () => (await health(slotA, "handover"))?.[1] === "steady",
+				);
+
+				let slotB = spawn(
+					{
+						HANDOVER: "wait",
+						HANDOVER_UNREADY_MS: "500",
+						GITHUB_ALLOWED_ORGANIZATIONS: "githubnext",
+					},
+					[fakeGitHub],
+				);
+				await until(
+					"slot B to answer standby on handover health",
+					async () => (await health(slotB, "handover"))?.[1] === "standby",
+				);
+
+				let proxy = await startHoldingProxy(0, { a: slotA.port()!, b: slotB.port()! });
+				try {
+					let base = `http://127.0.0.1:${proxy.port}`;
+					let setCookies = (headers: Headers) =>
+						(headers as Headers & { getSetCookie(): string[] }).getSetCookie().map(v =>
+							v.split(";", 1)[0]!
+						);
+					let signInAs = async (handle: string) => {
+						let started = await fetch(`${base}/auth/github`, { redirect: "manual" });
+						let state = new URL(started.headers.get("location")!).searchParams.get("state")!;
+						let callback = await fetch(
+							`${base}/auth/github/callback?code=e2e-${handle}&state=${encodeURIComponent(state)}`,
+							{ headers: { cookie: setCookies(started.headers)[0]! }, redirect: "manual" },
+						);
+						return setCookies(callback.headers).find(v => v.startsWith("chopin_session="))!;
+					};
+
+					let aliceCookie = await signInAs("alice");
+					let bobCookie = await signInAs("bob");
+
+					let createDoc = async (title: string) => {
+						let res = await fetch(`${base}/api/repositories/octo-org/score/channels`, {
+							method: "POST",
+							headers: { cookie: aliceCookie, origin, "content-type": "application/json" },
+							body: JSON.stringify({ title }),
+						});
+						expect(res.status).toBe(201);
+						return ((await res.json()) as { channel: { id: string } }).channel.id;
+					};
+					let liveDoc = await createDoc("MBB Live");
+					let deletedDoc = await createDoc("MBB Deleted");
+
+					let HeadedWebSocket = WebSocket as unknown as new(
+						url: string,
+						options: { headers: Record<string, string> },
+					) => WebSocket;
+					let s1 = new HeadedWebSocket(`ws://127.0.0.1:${proxy.port}/ws?channel=${liveDoc}`, {
+						headers: { cookie: aliceCookie, origin },
+					});
+					let s1Open = Promise.withResolvers<void>();
+					let earlyNotice = Promise.withResolvers<{ early?: boolean; nextPath?: string }>();
+					let open1 = Promise.withResolvers<{ epoch: string; update: string }>();
+					s1.addEventListener("open", () => s1Open.resolve());
+					s1.addEventListener("message", event => {
+						if (typeof event.data !== "string") return;
+						let frame = JSON.parse(event.data) as {
+							kind: string;
+							rid?: string;
+							epoch?: string;
+							update?: string;
+							early?: boolean;
+							nextPath?: string;
+						};
+						if (frame.kind === "plan:open" && frame.rid === "o1") {
+							open1.resolve({ epoch: frame.epoch!, update: frame.update! });
+						}
+						if (frame.kind === "session:restarting" && frame.early) {
+							earlyNotice.resolve({ early: frame.early, nextPath: frame.nextPath });
+						}
+					});
+					await s1Open.promise;
+					s1.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: "o1" }));
+					await open1.promise;
+
+					// Start SIGTERM on slot A -> slot A enters cut.unready and sends early notice without closing s1.
+					slotA.child.kill("SIGTERM");
+					let notice = await earlyNotice.promise;
+					expect(notice).toEqual({ early: true, nextPath: "/ws/handover" });
+					expect(await health(slotA, "handover")).toEqual([503, "draining"]);
+
+					// Direct /ws/handover to the draining slot A is refused with 503.
+					let directDraining = await fetch(
+						`http://127.0.0.1:${slotA.port()!}/ws/handover?channel=${liveDoc}`,
+						{ headers: { cookie: aliceCookie, origin } },
+					);
+					expect(directDraining.status).toBe(503);
+
+					// Pre-connect 3 handover sockets through the proxy directly to standby slot B:
+					// 1) Alice on liveDoc (should hold until slot B ready, then upgrade & open cleanly),
+					// 2) Bob on liveDoc, who signs out BEFORE slot A finishes draining (must be refused after release),
+					// 3) Alice on deletedDoc, which is deleted BEFORE slot A finishes draining (must be refused after release).
+					let s2 = new HeadedWebSocket(
+						`ws://127.0.0.1:${proxy.port}/ws/handover?channel=${liveDoc}`,
+						{ headers: { cookie: aliceCookie, origin } },
+					);
+					let bobHandover = new HeadedWebSocket(
+						`ws://127.0.0.1:${proxy.port}/ws/handover?channel=${liveDoc}`,
+						{ headers: { cookie: bobCookie, origin } },
+					);
+					let deletedHandover = new HeadedWebSocket(
+						`ws://127.0.0.1:${proxy.port}/ws/handover?channel=${deletedDoc}`,
+						{ headers: { cookie: aliceCookie, origin } },
+					);
+					let s2Opened = false;
+					let bobOpened = false;
+					let deletedOpened = false;
+					let s2OpenPromise = Promise.withResolvers<void>();
+					let bobClosed = Promise.withResolvers<void>();
+					let deletedClosed = Promise.withResolvers<void>();
+					s2.addEventListener("open", () => {
+						s2Opened = true;
+						s2OpenPromise.resolve();
+					});
+					bobHandover.addEventListener("open", () => bobOpened = true);
+					bobHandover.addEventListener("close", () => bobClosed.resolve());
+					bobHandover.addEventListener("error", () => bobClosed.resolve());
+					deletedHandover.addEventListener("open", () => deletedOpened = true);
+					deletedHandover.addEventListener("close", () => deletedClosed.resolve());
+					deletedHandover.addEventListener("error", () => deletedClosed.resolve());
+
+					// While slot B is still in standby, NONE of the held /ws/handover sockets may upgrade.
+					await Bun.sleep(100);
+					expect([s2Opened, bobOpened, deletedOpened]).toEqual([false, false, false]);
+
+					// Sign Bob out and delete deletedDoc on slot A while slot A is still in unready!
+					let bobOut = await fetch(`http://127.0.0.1:${slotA.port()!}/auth/logout`, {
+						method: "POST",
+						headers: { cookie: bobCookie, origin },
+					});
+					expect(bobOut.status).toBe(204);
+					let delRes = await fetch(`http://127.0.0.1:${slotA.port()!}/api/channels/${deletedDoc}`, {
+						method: "DELETE",
+						headers: { cookie: aliceCookie, origin },
+					});
+					expect(delRes.status).toBe(204);
+
+					// Once slot A finishes and slot B takes over & reaches ready, Alice's held s2 upgrades
+					// cleanly on slot B while Bob's logged-out socket and deletedDoc's socket are refused!
+					expect(await slotA.child.exited).toBe(0);
+					await s2OpenPromise.promise;
+					await Promise.all([bobClosed.promise, deletedClosed.promise]);
+					expect(s2Opened).toBe(true);
+					expect(bobOpened).toBe(false);
+					expect(deletedOpened).toBe(false);
+
+					// Confirm proxy routed /ws/handover straight to slot B!
+					let routedHandover = proxy.served.filter(item => item.path.startsWith("/ws/handover?"));
+					expect(routedHandover.length).toBeGreaterThanOrEqual(3);
+					expect(routedHandover.every(item => item.slot === "b")).toBe(true);
+
+					s1.close();
+					s2.close();
+				} finally {
+					await proxy.stop();
+				}
+			},
+			45_000,
 		);
 	});
 }

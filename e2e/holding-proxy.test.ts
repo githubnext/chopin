@@ -148,4 +148,55 @@ describe("the holding proxy a browser test overlaps two servers behind", () => {
 		socket.close();
 		await closed;
 	});
+
+	it("routes /ws/handover to the slot passing /api/health/handover independently of /api/health/ready", async () => {
+		let slot = (name: string, ready: boolean, handover: boolean) => {
+			let server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(request, self) {
+					let path = new URL(request.url).pathname;
+					if (path === "/api/health/ready") {
+						return new Response(ready ? "ready" : "standby", { status: ready ? 200 : 503 });
+					}
+					if (path === "/api/health/handover") {
+						return new Response(handover ? "standby" : "steady", { status: handover ? 200 : 503 });
+					}
+					if (path === "/ws/handover" && self.upgrade(request)) return;
+					return new Response(name);
+				},
+				websocket: {
+					message(socket, message) {
+						socket.send(`${name} ${message}`);
+					},
+				},
+			});
+			cleanup.push(() => void server.stop(true));
+			return server.port!;
+		};
+		let a = slot("a", true, false);
+		let b = slot("b", false, true);
+		let [port, running] = await proxy({ a, b });
+
+		// Ordinary traffic goes to ready slot a.
+		expect(await (await fetch(`http://127.0.0.1:${port}/page`)).text()).toBe("a");
+		// /ws/handover routes directly to standby slot b!
+		let socket = new WebSocket(`ws://127.0.0.1:${port}/ws/handover?channel=doc-1`);
+		let received = Promise.withResolvers<string>();
+		socket.addEventListener("message", event => received.resolve(String(event.data)));
+		await new Promise<void>((resolve, reject) => {
+			socket.addEventListener("open", () => resolve());
+			socket.addEventListener("error", () => reject(new Error("no handover socket")));
+		});
+		socket.send("hi");
+		expect(await received.promise).toBe("b hi");
+		expect(running.served.at(-1)).toMatchObject({
+			path: "/ws/handover?channel=doc-1",
+			slot: "b",
+			status: 101,
+		});
+		let closed = new Promise<void>(resolve => socket.addEventListener("close", () => resolve()));
+		socket.close();
+		await closed;
+	});
 });

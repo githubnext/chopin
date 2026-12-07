@@ -17,6 +17,11 @@ export type RetryLater = { contentType: string; body: string };
 export type RequestsOptions = {
 	/** How long a held request waits before it is answered 503. */
 	holdMs: number;
+	/**
+	 * Optional cap on concurrently held requests while in standby: requests arriving at capacity
+	 * receive 503 immediately without waiting so unauthenticated traffic cannot park unboundedly.
+	 */
+	maxHeld?: number;
 	/** Requests that need no lease: they are answered at once while others are held. */
 	exempt: Exempt;
 	/**
@@ -28,6 +33,7 @@ export type RequestsOptions = {
 
 export class Requests {
 	readonly #holdMs: number;
+	readonly #maxHeld: number | undefined;
 	readonly #exempt: Exempt;
 	readonly #retryLater: RequestsOptions["retryLater"];
 	readonly #running = new Map<number, string>();
@@ -35,18 +41,26 @@ export class Requests {
 	#sealed = false;
 	#next = 0;
 	#holding = false;
+	#holdingCount = 0;
 	#release = () => {};
 	#released: Promise<void> = Promise.resolve();
 	#closing = false;
 	#idle: (() => void) | undefined;
 	#held = 0;
 	#expired = 0;
+	#rejectedAtCap = 0;
 	#longest = 0;
 
 	constructor(options: RequestsOptions) {
 		this.#holdMs = options.holdMs;
+		this.#maxHeld = options.maxHeld;
 		this.#exempt = options.exempt;
 		this.#retryLater = options.retryLater;
+	}
+
+	/** Currently parked requests waiting for `release()`. */
+	get heldCount(): number {
+		return this.#holdingCount;
 	}
 
 	/** Starts holding every request that needs the lease, until `release`. */
@@ -59,10 +73,15 @@ export class Requests {
 	}
 
 	/** The process may serve: every held request goes on, and none is held again. */
-	release(): { held: number; expired: number; longestMs: number } {
+	release(): { held: number; expired: number; longestMs: number; rejectedAtCap: number } {
 		this.#holding = false;
 		this.#release();
-		return { held: this.#held, expired: this.#expired, longestMs: Math.round(this.#longest) };
+		return {
+			held: this.#held,
+			expired: this.#expired,
+			longestMs: Math.round(this.#longest),
+			rejectedAtCap: this.#rejectedAtCap,
+		};
 	}
 
 	/** From now on every answer asks the client to close its connection. */
@@ -97,6 +116,10 @@ export class Requests {
 			this.#idle = undefined;
 		}
 		this.#sealed = true;
+		if (this.#holding) {
+			this.#holding = false;
+			this.#release();
+		}
 		let abandoned = [...this.#running.values()];
 		for (let abandon of this.#abandons.values()) abandon();
 		return abandoned;
@@ -112,6 +135,7 @@ export class Requests {
 			if (!await this.#exempt(request, url)) {
 				let refusal = await this.#hold(request);
 				if (refusal) return this.#marked(refusal);
+				if (this.#sealed) return closedWithoutAnswer();
 			}
 		}
 		let id = this.#next++;
@@ -144,27 +168,58 @@ export class Requests {
 		}
 	}
 
-	/** Waits for release; the answer if it ran out first or the client went away. */
+	/** Waits for release; the answer if capacity was full, the hold ran out, or the client went away. */
 	async #hold(request: Request): Promise<Response | undefined> {
+		if (this.#maxHeld !== undefined && this.#holdingCount >= this.#maxHeld) {
+			this.#rejectedAtCap++;
+			let answer = this.#retryLater?.(request, new URL(request.url))
+				?? { contentType: "text/plain; charset=utf-8", body: "standby" };
+			return new Response(answer.body, {
+				status: 503,
+				headers: {
+					"cache-control": "no-store",
+					"content-type": answer.contentType,
+					"retry-after": "1",
+				},
+			});
+		}
 		let started = performance.now();
 		this.#held++;
+		if (request.signal.aborted) {
+			let answer = this.#retryLater?.(request, new URL(request.url))
+				?? { contentType: "text/plain; charset=utf-8", body: "standby" };
+			return new Response(answer.body, {
+				status: 503,
+				headers: {
+					"cache-control": "no-store",
+					"content-type": answer.contentType,
+					"retry-after": "1",
+				},
+			});
+		}
+		this.#holdingCount++;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let gone: (() => void) | undefined;
-		let outcome = await Promise.race([
-			this.#released.then(() => "released" as const),
-			new Promise<"expired">(resolve => {
-				timer = setTimeout(() => resolve("expired"), this.#holdMs);
-			}),
-			new Promise<"gone">(resolve => {
-				gone = () => resolve("gone");
-				if (request.signal.aborted) gone();
-				else request.signal.addEventListener("abort", gone, { once: true });
-			}),
-		]);
-		clearTimeout(timer);
-		if (gone) request.signal.removeEventListener("abort", gone);
+		let outcome: "released" | "expired" | "gone";
+		try {
+			outcome = await Promise.race([
+				this.#released.then(() => "released" as const),
+				new Promise<"expired">(resolve => {
+					timer = setTimeout(() => resolve("expired"), this.#holdMs);
+				}),
+				new Promise<"gone">(resolve => {
+					gone = () => resolve("gone");
+					if (request.signal.aborted) gone();
+					else request.signal.addEventListener("abort", gone, { once: true });
+				}),
+			]);
+		} finally {
+			this.#holdingCount--;
+			clearTimeout(timer);
+			if (gone) request.signal.removeEventListener("abort", gone);
+		}
 		this.#longest = Math.max(this.#longest, performance.now() - started);
-		if (outcome === "released") return undefined;
+		if (outcome === "released" && !request.signal.aborted && !this.#sealed) return undefined;
 		if (outcome === "expired") this.#expired++;
 		let answer = this.#retryLater?.(request, new URL(request.url))
 			?? { contentType: "text/plain; charset=utf-8", body: "standby" };

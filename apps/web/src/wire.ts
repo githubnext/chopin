@@ -14,6 +14,8 @@ import { BUILD_PARAM, PAGE_PARAM, REFUSAL_HEADER } from "@chopin/protocol/restar
 
 import { activeActor } from "./active-actor";
 import {
+	HANDOVER_PATH,
+	handoverPath,
 	lossOf,
 	quietLeft,
 	refusalOf,
@@ -143,8 +145,8 @@ const RESCUE_AT = 1200;
  */
 const PROBE_TIMEOUT = 4000;
 
-function endpoint(options: WireOptions): string {
-	let url = new URL("sidebar" in options ? "/ws/sidebar" : "/ws", location.href);
+function endpoint(options: WireOptions, path?: typeof HANDOVER_PATH): string {
+	let url = new URL("sidebar" in options ? "/ws/sidebar" : (path ?? "/ws"), location.href);
 	url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
 	if ("channelId" in options) {
 		url.searchParams.set("channel", options.channelId);
@@ -176,6 +178,8 @@ function rid(): string {
 export class Wire {
 	#options: WireOptions;
 	#socket: WebSocket | undefined;
+	/** Speculative make-before-break socket waiting on `/ws/handover` while `#socket` keeps serving. */
+	#handover: WebSocket | undefined;
 	#listeners = new Map<string, Set<Listener>>();
 	#pending = new Map<string, Pending>();
 	#attempts = 0;
@@ -382,6 +386,7 @@ export class Wire {
 		clearTimeout(this.#timer);
 		this.#timer = undefined;
 		this.#attempts = 0;
+		this.#clearHandover();
 		let previous = this.#socket;
 		this.#socket = undefined;
 		this.#ended();
@@ -390,42 +395,37 @@ export class Wire {
 		this.#connect();
 	}
 
+	#clearHandover(): void {
+		let pending = this.#handover;
+		this.#handover = undefined;
+		pending?.close();
+	}
+
 	#set(status: Status, reason?: string): void {
 		if (this.#status === status) return;
 		this.#status = status;
 		this.#options.onStatus?.(status, reason);
 	}
 
-	#connect(): void {
-		if (this.#disposed || this.#terminal) return;
-		this.#connectionGeneration++;
-		// A new attempt supersedes any probe still awaiting its answer.
-		this.#probing = false;
-		this.#attemptedAt = Date.now();
-		this.#set(this.#everConnected ? "reconnecting" : "connecting");
-
-		let socket = new WebSocket(endpoint(this.#options));
-		this.#socket = socket;
-		this.#announced = false;
-		this.#spread = undefined;
-		this.#serverOffset = undefined;
-
-		let opened = false;
-		socket.addEventListener("open", () => {
-			if (this.#socket !== socket) return;
-			opened = true;
-			let recovered = this.#outageTold;
-			this.#outageTold = false;
-			this.#everConnected = true;
-			this.#attempts = 0;
-			this.#failures = 0;
-			this.#lostAt = undefined;
-			this.#restarting = false;
-			clearTimeout(this.#quietTimer);
-			this.#quietTimer = undefined;
-			if (recovered) this.#options.onOutage?.(undefined);
-			this.#set("connected");
-		});
+	#attachSocket(socket: WebSocket, alreadyOpen: boolean): void {
+		let opened = alreadyOpen;
+		if (!alreadyOpen) {
+			socket.addEventListener("open", () => {
+				if (this.#socket !== socket) return;
+				opened = true;
+				let recovered = this.#outageTold;
+				this.#outageTold = false;
+				this.#everConnected = true;
+				this.#attempts = 0;
+				this.#failures = 0;
+				this.#lostAt = undefined;
+				this.#restarting = false;
+				clearTimeout(this.#quietTimer);
+				this.#quietTimer = undefined;
+				if (recovered) this.#options.onOutage?.(undefined);
+				this.#set("connected");
+			});
+		}
 
 		socket.addEventListener("message", event => {
 			if (this.#socket !== socket) return;
@@ -434,7 +434,7 @@ export class Wire {
 		});
 
 		socket.addEventListener("close", event => {
-			// A socket superseded by a reconnect must not drive status or retries.
+			// A socket superseded by a reconnect or handover promotion must not drive status or retries.
 			if (this.#socket !== socket) return;
 			this.#socket = undefined;
 			this.#serverOffset = undefined;
@@ -457,9 +457,84 @@ export class Wire {
 			this.#abandon("connection lost", loss === "restart");
 			// Said now, not once the probe has answered: until then nothing else says it is lost.
 			this.#set("reconnecting");
+			if (loss === "restart" && this.#handover) return;
 			if (loss === "restart") this.#restart(spread);
 			else void this.#retry();
 		});
+	}
+
+	/**
+	 * Opens a background socket to the literal same-origin `/ws/handover` path while the current
+	 * socket continues serving edits. Promotes synchronously upon open (detaching the old socket so
+	 * at most one socket ever carries frames) and falls back silently to `/ws` if it closes early.
+	 */
+	#preConnect(path: typeof HANDOVER_PATH): void {
+		if (this.#disposed || this.#terminal || this.#handover || !("channelId" in this.#options)) {
+			return;
+		}
+		let next = new WebSocket(endpoint(this.#options, path));
+		this.#handover = next;
+		next.addEventListener("open", () => {
+			if (this.#disposed || this.#terminal || this.#handover !== next) {
+				next.close();
+				return;
+			}
+			this.#handover = undefined;
+			clearTimeout(this.#timer);
+			this.#timer = undefined;
+			let previous = this.#socket;
+			this.#socket = next;
+			this.#connectionGeneration++;
+			this.#probing = false;
+			this.#announced = false;
+			this.#spread = undefined;
+			this.#serverOffset = undefined;
+			let recovered = this.#outageTold;
+			this.#outageTold = false;
+			this.#everConnected = true;
+			this.#attempts = 0;
+			this.#failures = 0;
+			this.#lostAt = undefined;
+			this.#restarting = false;
+			clearTimeout(this.#quietTimer);
+			this.#quietTimer = undefined;
+			this.#attachSocket(next, true);
+			if (previous) {
+				this.#ended();
+				this.#abandon("connection restarted", true);
+				previous.close();
+				// Transition through reconnecting -> connected without raising an outage so providers
+				// re-open the document on the new socket and replay their outbox.
+				this.#set("reconnecting");
+			} else if (recovered) {
+				this.#options.onOutage?.(undefined);
+			}
+			this.#set("connected");
+		});
+		next.addEventListener("close", () => {
+			if (this.#handover !== next) return;
+			this.#handover = undefined;
+			if (!this.#disposed && !this.#terminal && !this.#socket && !this.#timer) {
+				this.#connect();
+			}
+		});
+	}
+
+	#connect(): void {
+		if (this.#disposed || this.#terminal) return;
+		this.#clearHandover();
+		this.#connectionGeneration++;
+		// A new attempt supersedes any probe still awaiting its answer.
+		this.#probing = false;
+		this.#attemptedAt = Date.now();
+		this.#set(this.#everConnected ? "reconnecting" : "connecting");
+
+		let socket = new WebSocket(endpoint(this.#options));
+		this.#socket = socket;
+		this.#announced = false;
+		this.#spread = undefined;
+		this.#serverOffset = undefined;
+		this.#attachSocket(socket, false);
 	}
 
 	#quietLeft(): number {
@@ -544,6 +619,7 @@ export class Wire {
 		if (refusal) {
 			// A refusal says the server is not about to return for this connection: the restart's
 			// quiet ends here, with no outage raised for it.
+			this.#clearHandover();
 			this.#restarting = false;
 			clearTimeout(this.#quietTimer);
 			this.#quietTimer = undefined;
@@ -583,6 +659,10 @@ export class Wire {
 		if (frame.kind === "session:restarting") {
 			this.#announced = true;
 			this.#spread = (frame as { reconnectSpreadMs?: unknown }).reconnectSpreadMs;
+			let next = handoverPath((frame as { nextPath?: unknown }).nextPath);
+			if ((frame as { early?: unknown }).early === true && next) {
+				this.#preConnect(next);
+			}
 		}
 		let early = this.#early;
 		if (early && frame.rid === early.rid) {
@@ -676,6 +756,7 @@ export class Wire {
 		this.#timer = undefined;
 		clearTimeout(this.#quietTimer);
 		this.#quietTimer = undefined;
+		this.#clearHandover();
 		let socket = this.#socket;
 		this.#socket = undefined;
 		this.#serverOffset = undefined;
@@ -741,6 +822,7 @@ export class Wire {
 		this.#early = undefined;
 		this.#queue.length = 0;
 		this.#abandon("disposed");
+		this.#clearHandover();
 		this.#socket?.close();
 		this.#socket = undefined;
 		this.#serverOffset = undefined;

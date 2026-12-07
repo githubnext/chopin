@@ -38,6 +38,31 @@ export class OpenSockets {
 	}
 
 	/**
+	 * Tell open room sockets ahead of close that a graceful hand-over has begun so clients can
+	 * pre-connect to `nextPath` on the incoming standby slot while keeping this socket open for edits.
+	 * Only sockets where `eligible(ws)` returns true receive the early notice; nothing is closed.
+	 */
+	announceHandover(
+		reconnectWithinMs: number,
+		nextPath: "/ws/handover",
+		eligible: (ws: ServerWebSocket<unknown>) => boolean = () => true,
+	): void {
+		for (let ws of this.#open) {
+			if (!eligible(ws)) continue;
+			tell(ws, {
+				kind: "session:restarting",
+				ts: 0,
+				reconnectWithinMs,
+				early: true,
+				nextPath,
+				...(this.#reconnectSpreadMs === undefined
+					? {}
+					: { reconnectSpreadMs: this.#reconnectSpreadMs }),
+			});
+		}
+	}
+
+	/**
 	 * Tell every open socket that it is about to close because the server is restarting, and that a
 	 * new process is expected within `reconnectWithinMs`. A client that hears it treats whatever
 	 * close follows as a restart; an older one ignores the frame.

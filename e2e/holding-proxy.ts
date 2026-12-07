@@ -86,21 +86,30 @@ export async function startHoldingProxy(
 ): Promise<HoldingProxy> {
 	let { healthMs = 100, tryMs = 5_000, retryMs = 25, healthTimeoutMs = 1_000 } = options;
 	let state: Record<Slot, boolean> = { a: false, b: false };
+	let handoverState: Record<Slot, boolean> = { a: false, b: false };
 	let served: Served[] = [];
 	let sockets = new Set<Socket>();
 	let alive = { running: true };
 
-	let check = async (slot: Slot) => {
+	let probe = async (slot: Slot, uri: string) => {
 		try {
-			let response = await fetch(`http://127.0.0.1:${upstreams[slot]}/api/health/ready`, {
+			let response = await fetch(`http://127.0.0.1:${upstreams[slot]}${uri}`, {
 				headers: { connection: "close" },
 				signal: AbortSignal.timeout(healthTimeoutMs),
 			});
 			await response.arrayBuffer();
-			state[slot] = response.status === 200;
+			return response.status === 200;
 		} catch {
-			state[slot] = false;
+			return false;
 		}
+	};
+	let check = async (slot: Slot) => {
+		let [readyOk, handoverOk] = await Promise.all([
+			probe(slot, "/api/health/ready"),
+			probe(slot, "/api/health/handover"),
+		]);
+		state[slot] = readyOk;
+		handoverState[slot] = handoverOk;
 	};
 	await Promise.all((["a", "b"] as const).map(check));
 	let checking = Promise.all((["a", "b"] as const).map(async slot => {
@@ -110,12 +119,13 @@ export async function startHoldingProxy(
 		}
 	}));
 
-	/** The first upstream that is ready, held for up to `tryMs`, and a connection to it. */
+	/** The first upstream passing the pool's health check, held for up to `tryMs`, and a connection to it. */
 	async function upstream(
 		gone: () => boolean,
+		pool: Record<Slot, boolean>,
 	): Promise<{ slot: Slot; socket: Socket } | undefined> {
 		for (let deadline = performance.now() + tryMs; performance.now() < deadline && !gone();) {
-			let slot = (["a", "b"] as const).find(candidate => state[candidate]);
+			let slot = (["a", "b"] as const).find(candidate => pool[candidate]);
 			if (slot) {
 				let socket = await new Promise<Socket | undefined>(resolve => {
 					let attempt = connect({ host: "127.0.0.1", port: upstreams[slot!] });
@@ -166,7 +176,8 @@ export async function startHoldingProxy(
 				connectedAt: 0,
 			};
 			served.push(record);
-			let found = await upstream(() => closed);
+			let isHandover = path === "/ws/handover" || path.startsWith("/ws/handover?");
+			let found = await upstream(() => closed, isHandover ? handoverState : state);
 			record.connectedAt = performance.now();
 			if (!found) {
 				if (!closed) {

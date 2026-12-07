@@ -8,8 +8,8 @@ To achieve zero downtime, run two container slots (`chopin-a` and `chopin-b`) be
 
 Starting the new slot with `HANDOVER=wait` while the active slot holds `chopin:writer` puts the new slot in **standby**:
 
-- `GET /api/health/live` returns `200 standby`, and `GET /api/health/ready` returns `503`.
-- Static assets serve immediately; other requests wait up to `HANDOVER_HOLD_MS` before returning `503` with `Retry-After: 1`. For a call to `/mcp`, that response's body is a JSON-RPC error saying that Chopin is restarting, that nothing in the request ran, and to send it again.
+- `GET /api/health/live` returns `200 standby`, `GET /api/health/ready` returns `503`, and `GET /api/health/handover` returns `200 standby` (and stays `200` through startup and for 2 seconds after readiness, then returns `503 steady` so the next standby owns handover pre-connects).
+- Static assets serve immediately; other requests (including pre-connected `/ws/handover` upgrades, capped at 512 concurrently held requests) wait up to `HANDOVER_HOLD_MS` before returning `503` with `Retry-After: 1` and run authentication and admission only after the slot holds `chopin:writer` and reaches readiness. For a call to `/mcp`, that response's body is a JSON-RPC error saying that Chopin is restarting, that nothing in the request ran, and to send it again.
 - Standby listens on PostgreSQL `NOTIFY` (`chopin_writer_lease`) so it wakes immediately when the active slot releases the lease, while continuing to check lock-free (`leases.peek`) every 100 ms as a backstop for lease expiry after a crash or a dropped listener.
 - With stored credentials sealed under Key Vault, standby has Key Vault unwrap the keys of the stored sign-ins and their people's AI credentials while it waits, so taking over asks Key Vault less. This is best effort, within limits ([Seal stored credentials under a Key Vault key](self-hosting.md#seal-stored-credentials-under-a-key-vault-key)).
 
@@ -19,7 +19,7 @@ Sending `SIGTERM` to the active slot drains it in four phases:
 2. **Waits for active Planner turns:** Waits up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. At the deadline, `turn-handover` remote turns hand off to the new server (see [A Planner turn across a deploy](#a-planner-turn-across-a-deploy)); other running turns stop cleanly and re-queue once where appropriate.
 3. **Checkpoints documents:** Saves and checkpoints open documents while continuing to serve traffic.
 4. **Runs the cut in strict order:**
-   1. Returns `503 draining` from `/api/health/ready` for `HANDOVER_UNREADY_MS` while finishing in-flight requests (logs readiness-check count; zero indicates proxy misconfiguration).
+   1. Returns `503 draining` from `/api/health/ready` and `/api/health/handover` for `HANDOVER_UNREADY_MS` while finishing in-flight requests and continuing to acknowledge edits on open WebSockets (logs readiness-check count; zero indicates proxy misconfiguration). When `HANDOVER=wait` is enabled, sends an early `session:restarting` notice (`early: true`, `nextPath: "/ws/handover"`) to open document sockets without closing them so browsers pre-connect to the standby slot during `unready`.
    2. Stops accepting new TCP connections while keeping open sockets alive.
    3. Waits up to `HANDOVER_REQUEST_WAIT_MS` for in-flight HTTP calls and cancels any leftovers. A machine connector's call that waits for work is answered at once with no work, so it asks the new slot.
    4. Stops document edits, commits final state, and saves remote Planner holds to `planner_link_holds`.
@@ -35,14 +35,28 @@ Your reverse proxy must actively poll `/api/health/ready` at an interval shorter
 The following snippet from [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyfile) shows a verified Caddy 2.11 configuration:
 
 ```caddyfile
-reverse_proxy chopin-a:8787 chopin-b:8787 {
-	lb_policy first
-	lb_try_duration 5s
-	lb_try_interval 25ms
-	health_uri /api/health/ready
-	health_interval 100ms
-	health_timeout 1s
-	health_status 200
+@handover path /ws/handover
+handle @handover {
+	reverse_proxy chopin-a:8787 chopin-b:8787 {
+		lb_policy first
+		lb_try_duration 5s
+		lb_try_interval 25ms
+		health_uri /api/health/handover
+		health_interval 100ms
+		health_timeout 1s
+		health_status 200
+	}
+}
+handle {
+	reverse_proxy chopin-a:8787 chopin-b:8787 {
+		lb_policy first
+		lb_try_duration 5s
+		lb_try_interval 25ms
+		health_uri /api/health/ready
+		health_interval 100ms
+		health_timeout 1s
+		health_status 200
+	}
 }
 handle_errors 503 {
 	header Retry-After 5
