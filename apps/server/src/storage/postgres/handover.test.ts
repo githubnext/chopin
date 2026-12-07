@@ -472,7 +472,7 @@ if (database) {
 					expect(peeked?.free).toBe(false);
 					expect(peeked?.lease.owner).toBe("holder-1");
 
-					// Actual release fires pg_notify in the same statement and wakes standby-2 immediately.
+					// Actual release commits and sends a best-effort pg_notify wakeup immediately.
 					let releasedAt = performance.now();
 					expect(await holder.leases.release(first)).toBe(true);
 					let second = await acquiring;

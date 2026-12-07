@@ -850,7 +850,7 @@ function leaseConnection(url: string): LeaseConnection {
 
 /** Advisory PostgreSQL NOTIFY channel waking a standby process as soon as a writer lease releases. */
 const LEASE_NOTIFY_CHANNEL = "chopin_writer_lease";
-/** Upper bound on the post-release advisory NOTIFY so a stalled reply never delays closing sockets. */
+/** Upper bound (ms) on waiting for the post-release advisory NOTIFY before continuing to close sockets. */
 const LEASE_NOTIFY_TIMEOUT_MS = 200;
 
 /** The latest time any `PostgresStorage.now` has answered in this process (`latestNow`). */
@@ -3785,8 +3785,9 @@ export class PostgresStorage implements StorageAdapter {
 				RETURNING name
 			`;
 			if (released.length === 0) return false;
-			// Best-effort advisory wakeup strictly AFTER the release commits, bounded so a stalled
-			// notification reply can never roll back release or delay `cut.closeClients`.
+			// Best-effort advisory wakeup strictly AFTER the release commits, bounded to
+			// `LEASE_NOTIFY_TIMEOUT_MS` so a notification failure never rolls back release and a stalled
+			// reply delays `cut.closeClients` by at most 200 ms.
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			let notifying = this.#sql`SELECT pg_notify(${LEASE_NOTIFY_CHANNEL}, ${held.name})`.then(
 				() => {},
