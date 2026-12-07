@@ -8,8 +8,10 @@
 #     file systems around a save;
 #   - the kernel's VM Generation ID driver (from linux-modules-extra), which reseeds the guest's
 #     random number generator each time a checkpoint of its memory is restored;
-#   - no vsock loopback transport, so a process inside the guest that isn't root can't connect to
-#     those two ports (root in the guest could load it, and has nothing to gain: launches run as root);
+#   - no vsock loopback transport (modprobe block plus a prepare- and boot-time kernel check that
+#     also refuses built-in CONFIG_VSOCKETS_LOOPBACK=y), so a process inside the guest that isn't
+#     root can't connect to those two ports (root in the guest could load it, and has nothing to
+#     gain: launches run as root);
 #   - the Chopin launcher on vsock port 1002, run from the read-only tools disk the host attaches
 #     (serial chopin-tools), which starts Planners and writes their credentials to /run/chopin;
 #   - a fixed address for each of the pool VM's two guest slots, chosen by the network card's MAC
@@ -41,7 +43,7 @@ fi
 say "installing the QEMU guest agent and the VM Generation ID driver"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q qemu-guest-agent "linux-modules-extra-$(uname -r)"
+apt-get install -y -q qemu-guest-agent python3 "linux-modules-extra-$(uname -r)"
 modprobe vmgenid
 
 units=/etc/systemd/system
@@ -52,12 +54,204 @@ cat > /etc/modprobe.d/chopin-vsock.conf <<'EOF'
 # port 1001) and the launcher (port 1002), which only the host and root in the guest may reach.
 install vsock_loopback /bin/false
 EOF
-if grep -q '^vsock_loopback ' /proc/modules; then
+if [ -r /proc/modules ] && grep -q '^vsock_loopback ' /proc/modules; then
 	if ! modprobe -r vsock_loopback; then
 		say "vsock_loopback is loaded and in use; stop what uses it, then run this script again." >&2
 		exit 1
 	fi
 fi
+
+say "installing the boot-time vsock loopback guard"
+install -d -m 0755 /usr/local/libexec
+cat > /usr/local/libexec/chopin-check-vsock-loopback.tmp <<'CHOPIN_VSOCK_CHECK_EOF'
+#!/bin/sh
+# Fails closed if the Linux vsock loopback transport (vsock_loopback) is loaded, built into the
+# running kernel (CONFIG_VSOCKETS_LOOPBACK=y), unblocked in modprobe.d, or cannot be ruled out.
+set -eu
+
+fail() {
+	printf 'chopin-check-vsock-loopback: %s\n' "$*" >&2
+	exit 1
+}
+
+root=""
+case "$#" in
+	0) ;;
+	2)
+		if [ "$1" != "--root" ] || [ -z "$2" ]; then
+			printf 'chopin-check-vsock-loopback: usage: chopin-check-vsock-loopback [--root DIR]\n' >&2
+			exit 2
+		fi
+		root="${2%/}"
+		;;
+	*)
+		printf 'chopin-check-vsock-loopback: usage: chopin-check-vsock-loopback [--root DIR]\n' >&2
+		exit 2
+		;;
+esac
+
+check_loaded_and_sysfs() {
+	proc_modules="$root/proc/modules"
+	if [ -e "$proc_modules" ] || [ -L "$proc_modules" ]; then
+		[ -r "$proc_modules" ] || fail "/proc/modules is not readable; cannot confirm vsock_loopback is absent."
+		rc=0
+		grep -q '^vsock_loopback ' "$proc_modules" || rc=$?
+		if [ "$rc" -eq 0 ]; then
+			fail "vsock_loopback is loaded in /proc/modules."
+		elif [ "$rc" -ne 1 ]; then
+			fail "failed to read /proc/modules (exit $rc)."
+		fi
+	fi
+
+	sys_module_dir="$root/sys/module"
+	if [ -d "$sys_module_dir" ] && [ ! -r "$sys_module_dir" ]; then
+		fail "/sys/module is not readable; cannot confirm vsock_loopback is absent."
+	fi
+	if [ -e "$sys_module_dir/vsock_loopback" ] || [ -L "$sys_module_dir/vsock_loopback" ]; then
+		fail "/sys/module/vsock_loopback is present; vsock_loopback is active or built into this kernel."
+	fi
+}
+
+modprobe_conf="$root/etc/modprobe.d/chopin-vsock.conf"
+if [ ! -f "$modprobe_conf" ] || [ ! -r "$modprobe_conf" ]; then
+	fail "/etc/modprobe.d/chopin-vsock.conf is missing or unreadable."
+fi
+rc=0
+grep -qx 'install vsock_loopback /bin/false' "$modprobe_conf" || rc=$?
+if [ "$rc" -ne 0 ]; then
+	fail "/etc/modprobe.d/chopin-vsock.conf does not contain 'install vsock_loopback /bin/false'."
+fi
+
+check_loaded_and_sysfs
+
+release="$(uname -r)" || fail "uname -r failed."
+[ -n "$release" ] || fail "uname -r returned an empty kernel release."
+
+builtin_file="$root/lib/modules/$release/modules.builtin"
+if [ -e "$builtin_file" ] || [ -L "$builtin_file" ]; then
+	[ -r "$builtin_file" ] || fail "$builtin_file is not readable."
+	rc=0
+	grep -Eq '(^|/)vsock_loopback\.ko(\.[^[:space:]]*)?$' "$builtin_file" || rc=$?
+	if [ "$rc" -eq 0 ]; then
+		fail "vsock_loopback is built into kernel $release ($builtin_file)."
+	elif [ "$rc" -ne 1 ]; then
+		fail "failed to read $builtin_file (exit $rc)."
+	fi
+fi
+
+boot_cfg="$root/boot/config-$release"
+if [ -e "$boot_cfg" ] || [ -L "$boot_cfg" ]; then
+	[ -r "$boot_cfg" ] || fail "$boot_cfg is not readable."
+	rc=0
+	grep -qx 'CONFIG_VSOCKETS_LOOPBACK=y' "$boot_cfg" || rc=$?
+	if [ "$rc" -eq 0 ]; then
+		fail "kernel config ($boot_cfg) enables built-in CONFIG_VSOCKETS_LOOPBACK=y."
+	elif [ "$rc" -ne 1 ]; then
+		fail "failed to read $boot_cfg (exit $rc)."
+	fi
+fi
+
+command -v python3 >/dev/null 2>&1 || fail "python3 is unavailable for the live AF_VSOCK loopback probe."
+
+python3 -I - "$root/dev/vsock" "$root/proc/config.gz" <<'PY_EOF'
+import errno
+import fcntl
+import gzip
+import os
+import socket
+import struct
+import sys
+import zlib
+
+dev_vsock = sys.argv[1]
+proc_cfg = sys.argv[2]
+has_dev_vsock = os.path.lexists(dev_vsock)
+AF_VSOCK = getattr(socket, "AF_VSOCK", 40)
+VMADDR_CID_LOCAL = getattr(socket, "VMADDR_CID_LOCAL", 1)
+VMADDR_PORT_ANY = getattr(socket, "VMADDR_PORT_ANY", 0xFFFFFFFF)
+VMADDR_CID_ANY = 0xFFFFFFFF
+IOCTL_VM_SOCKETS_GET_LOCAL_CID = 0x07B9
+
+BIND_ABSENT = {errno.EADDRNOTAVAIL, errno.ENODEV, errno.ENETUNREACH}
+CONNECT_ABSENT = {errno.ENETUNREACH, errno.ENODEV, errno.EADDRNOTAVAIL}
+
+
+def fail(msg):
+	sys.stderr.write(f"chopin-check-vsock-loopback: {msg}\n")
+	sys.exit(1)
+
+
+if os.path.lexists(proc_cfg):
+	try:
+		with gzip.open(proc_cfg, "rt", encoding="utf-8", errors="replace") as f:
+			for line in f:
+				if line.rstrip("\r\n") == "CONFIG_VSOCKETS_LOOPBACK=y":
+					fail("kernel config (/proc/config.gz) enables built-in CONFIG_VSOCKETS_LOOPBACK=y.")
+	except (OSError, EOFError, zlib.error) as exc:
+		fail(f"failed to read /proc/config.gz: {exc}")
+
+
+try:
+	s = socket.socket(AF_VSOCK, socket.SOCK_STREAM)
+except OSError as exc:
+	if exc.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+		if has_dev_vsock:
+			name = errno.errorcode.get(exc.errno, exc.errno)
+			fail(f"/dev/vsock exists but AF_VSOCK socket failed with {name}.")
+		sys.exit(0)
+	fail(f"unexpected error opening AF_VSOCK socket: {exc}")
+
+try:
+	try:
+		s.bind((VMADDR_CID_LOCAL, VMADDR_PORT_ANY))
+	except OSError as exc:
+		if exc.errno not in BIND_ABSENT:
+			name = errno.errorcode.get(exc.errno, exc.errno)
+			fail(f"unexpected error probing AF_VSOCK bind(CID_LOCAL): {name}: {exc.strerror}")
+	else:
+		fail("AF_VSOCK bind(VMADDR_CID_LOCAL) succeeded; vsock_loopback is active (loaded or built in).")
+finally:
+	s.close()
+
+
+def probe_connect(cid, label):
+	c = socket.socket(AF_VSOCK, socket.SOCK_STREAM)
+	try:
+		c.settimeout(0.5)
+		try:
+			c.connect((cid, 1))
+		except OSError as exc:
+			if exc.errno not in CONNECT_ABSENT:
+				name = errno.errorcode.get(exc.errno, exc.errno)
+				fail(
+					f"AF_VSOCK connect({label}={cid}) did not fail as unreachable: {name}: {exc.strerror}"
+				)
+		else:
+			fail(f"AF_VSOCK connect({label}={cid}) succeeded; vsock_loopback is active.")
+	finally:
+		c.close()
+
+
+probe_connect(VMADDR_CID_LOCAL, "VMADDR_CID_LOCAL")
+
+if has_dev_vsock:
+	try:
+		with open(dev_vsock, "rb") as f:
+			buf = bytearray(4)
+			fcntl.ioctl(f.fileno(), IOCTL_VM_SOCKETS_GET_LOCAL_CID, buf, True)
+			local_cid = struct.unpack("=I", buf)[0]
+	except OSError as exc:
+		fail(f"failed to read local vsock CID from {dev_vsock}: {exc}")
+	if 3 <= local_cid < VMADDR_CID_ANY:
+		probe_connect(local_cid, "local_cid")
+PY_EOF
+
+# Re-check after opening AF_VSOCK in case socket creation autoloaded vsock_loopback.
+check_loaded_and_sysfs
+CHOPIN_VSOCK_CHECK_EOF
+chmod 0755 /usr/local/libexec/chopin-check-vsock-loopback.tmp
+mv -f /usr/local/libexec/chopin-check-vsock-loopback.tmp /usr/local/libexec/chopin-check-vsock-loopback
+/usr/local/libexec/chopin-check-vsock-loopback
 
 say "writing the guest agent, tools disk and launcher units"
 cat > "$units/chopin-guest-agent.service" <<'EOF'
@@ -66,6 +260,7 @@ Description=QEMU guest agent on vsock port 1001 for Chopin
 ConditionPathExists=/dev/vsock
 
 [Service]
+ExecStartPre=/usr/local/libexec/chopin-check-vsock-loopback
 ExecStart=/usr/sbin/qemu-ga --method=vsock-listen --path=3:1001 --allow-rpcs=guest-sync,guest-sync-delimited,guest-ping,guest-info,guest-fsfreeze-freeze,guest-fsfreeze-thaw,guest-fsfreeze-status,guest-fstrim,guest-get-time,guest-shutdown
 Restart=always
 RestartSec=1
@@ -116,6 +311,7 @@ cat > "$units/chopin-launcher-vsock.socket" <<'EOF'
 Description=Chopin launcher on vsock port 1002
 
 [Socket]
+ExecStartPre=/usr/local/libexec/chopin-check-vsock-loopback
 ListenStream=vsock:3:1002
 
 [Install]
