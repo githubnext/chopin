@@ -77,8 +77,8 @@ export interface GitProxyRefs {
 		input: { operationToken: string; repositoryId: string; ref: string; holder: string },
 	): Promise<void>;
 	recordStaging(
-		input: { token: string; operationToken: string; repositoryId: string; ref: string },
-	): Promise<{ stagingToken: string }>;
+		input: { token: string; operationToken: string; repositoryId: string; index: number },
+	): Promise<{ ref: string; stagingToken: string }>;
 	deleteStaging(
 		input: { stagingToken: string; repositoryId: string; ref: string },
 	): Promise<void>;
@@ -227,11 +227,15 @@ export class RemoteDocumentRefs implements GitProxyRefs {
 	}
 
 	async recordStaging(
-		input: { token: string; operationToken: string; repositoryId: string; ref: string },
-	): Promise<{ stagingToken: string }> {
+		input: { token: string; operationToken: string; repositoryId: string; index: number },
+	): Promise<{ ref: string; stagingToken: string }> {
 		let path = "/api/internal/git/staging/record";
 		let body = await this.#post(path, input);
-		return { stagingToken: expectTokenField(path, "stagingToken", body) };
+		let ref = expectTokenField(path, "ref", body);
+		if (!ref.startsWith("refs/chopin/staging/")) {
+			throw new Error(`Chopin's server answered ${path} with non-staging ref`);
+		}
+		return { ref, stagingToken: expectTokenField(path, "stagingToken", body) };
 	}
 
 	async deleteStaging(

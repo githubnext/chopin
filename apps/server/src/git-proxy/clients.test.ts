@@ -213,7 +213,7 @@ test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints w
 		}
 		if (path === "/api/internal/git/refs/updated") return Response.json({ updated: true });
 		if (path === "/api/internal/git/staging/record") {
-			return Response.json({ ok: true, stagingToken: "st_1" });
+			return Response.json({ ok: true, ref: "refs/chopin/staging/h1/1-0", stagingToken: "st_1" });
 		}
 		if (path === "/api/internal/git/staging/sweep") {
 			return Response.json({ swept: 2, skipped: 1, failed: 0 });
@@ -300,13 +300,13 @@ test("RemoteDocumentRefs talks to Chopin's internal refs and staging endpoints w
 			token: "git_tok",
 			operationToken: "op_2",
 			repositoryId: "R_1",
-			ref: "refs/chopin/staging/h1/0",
+			index: 0,
 		}),
-	).toEqual({ stagingToken: "st_1" });
+	).toEqual({ ref: "refs/chopin/staging/h1/1-0", stagingToken: "st_1" });
 	await refs.deleteStaging({
 		stagingToken: "st_1",
 		repositoryId: "R_1",
-		ref: "refs/chopin/staging/h1/0",
+		ref: "refs/chopin/staging/h1/1-0",
 	});
 	expect(await refs.sweepStaging({ olderThanMs: 600_000 })).toEqual({
 		swept: 2,

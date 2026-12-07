@@ -278,7 +278,7 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 			token: "chopin_git_live",
 			operationToken: "forged",
 			repositoryId,
-			ref: "refs/heads/main",
+			index: -1,
 		})).status,
 	).toBe(400);
 
@@ -389,7 +389,8 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 		}),
 	).toEqual({ status: 200, body: { updated: true } });
 
-	// Staging record requires live writable launch + matching active hold operationToken; refuses mismatched holder.
+	// Staging record requires live writable launch + matching active hold operationToken; server
+	// assigns a distinct non-reusable remote staging ref name bound to the hold's generation.
 	let takeDelete = await ask("/api/internal/git/refs/take", {
 		token: "chopin_git_live",
 		repositoryId,
@@ -404,19 +405,24 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 	expect(
 		(await ask("/api/internal/git/staging/record", {
 			token: "chopin_git_live",
-			operationToken: deleteOp,
+			operationToken: "forged.token",
 			repositoryId,
-			ref: "refs/chopin/staging/other-holder/0",
+			index: 0,
 		})).status,
 	).toBe(403);
 	let recordedStage = await ask("/api/internal/git/staging/record", {
 		token: "chopin_git_live",
 		operationToken: deleteOp,
 		repositoryId,
-		ref: "refs/chopin/staging/push-live-1/0",
+		index: 0,
 	});
 	expect(recordedStage.status).toBe(200);
-	let stageToken = (recordedStage.body as { ok: boolean; stagingToken: string }).stagingToken;
+	let { ref: stagedRef, stagingToken: stageToken } = recordedStage.body as {
+		ok: boolean;
+		ref: string;
+		stagingToken: string;
+	};
+	expect(stagedRef).toMatch(/^refs\/chopin\/staging\/push-live-1\/[1-9][0-9]*-0$/);
 	expect(typeof stageToken).toBe("string");
 	// Sweep skips active hold.
 	expect(await ask("/api/internal/git/staging/sweep", { olderThanMs: 0 })).toEqual({
@@ -440,14 +446,14 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 		(await ask("/api/internal/git/staging/delete", {
 			stagingToken: createOp,
 			repositoryId,
-			ref: "refs/chopin/staging/push-live-1/0",
+			ref: stagedRef,
 		})).status,
 	).toBe(403);
 	expect(await ask("/api/internal/git/staging/sweep", { olderThanMs: 0 })).toEqual({
 		status: 200,
 		body: { swept: 1, skipped: 0, failed: 0 },
 	});
-	expect(deletedRemote).toEqual(["refs/chopin/staging/push-live-1/0"]);
+	expect(deletedRemote).toEqual([stagedRef]);
 	launchLive = true;
 	expect(
 		await ask("/api/internal/git/refs/owner", {
@@ -462,13 +468,14 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 			token: "chopin_git_live",
 			operationToken: deleteOp,
 			repositoryId,
-			ref: "refs/chopin/staging/push-live-1/1",
+			index: 1,
 		})).status,
 	).toBe(403);
 
 	// Replaying an earlier operationToken cannot settle a replacement hold even when the caller
-	// reuses the exact same holder string on a second document, nor can an earlier stagingToken
-	// delete a replacement staging row for the same staging ref.
+	// reuses the exact same holder string on a second document; each hold generation receives a
+	// distinct remote staging ref name so a delayed remote DELETE for hold 1 can never erase hold 2's
+	// remote ref, and ordinary staging/delete cannot remove a row while a sweep owns it.
 	let secondDoc = "doc-second";
 	await storage.channels.create({
 		id: secondDoc,
@@ -480,6 +487,15 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 		now,
 	});
 	let doc2Context: AccessContext = { ...liveContext, documentId: secondDoc };
+	let remoteRefs = new Set<string>();
+	let releaseDelayedDelete!: () => void;
+	let delayedDeleteStarted!: () => void;
+	let deleteStarted = new Promise<void>(resolve => {
+		delayedDeleteStarted = resolve;
+	});
+	let deleteProceed = new Promise<void>(resolve => {
+		releaseDelayedDelete = resolve;
+	});
 	let { ask: askTwo } = routes({
 		access: async tok =>
 			tok === "tok_doc1"
@@ -492,7 +508,22 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 			lease: () => lease,
 			now: async () => now,
 			operationKey: OP_KEY,
-			sweep: async () => ({ swept: 0, skipped: 0, failed: 0 }),
+			sweep: options =>
+				sweepStaleStagingRefs(
+					{
+						refs: storage.documentRefs,
+						lease: () => lease,
+						now: async () => now,
+						deleteRemote: async (staged, claim) => {
+							expect(await claim.confirmBeforeDelete()).toBe(true);
+							delayedDeleteStarted();
+							await deleteProceed;
+							remoteRefs.delete(staged.ref);
+							return "deleted";
+						},
+					},
+					options,
+				),
 		},
 	});
 	let firstHold = await askTwo("/api/internal/git/refs/take", {
@@ -509,21 +540,33 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 		token: "tok_doc1",
 		operationToken: firstOp,
 		repositoryId,
-		ref: "refs/chopin/staging/reused-holder/0",
+		index: 0,
 	});
-	let firstStageToken = (firstStage.body as { stagingToken: string }).stagingToken;
-	await askTwo("/api/internal/git/staging/delete", {
-		stagingToken: firstStageToken,
-		repositoryId,
-		ref: "refs/chopin/staging/reused-holder/0",
-	});
+	let { ref: firstStageRef, stagingToken: firstStageToken } = firstStage.body as {
+		ref: string;
+		stagingToken: string;
+	};
+	remoteRefs.add(firstStageRef);
 	await askTwo("/api/internal/git/refs/release", {
 		operationToken: firstOp,
 		repositoryId,
 		ref,
 		holder: "reused-holder",
 	});
-	// Doc 2 takes a replacement hold with the EXACT same holder string and stages the same ref!
+	// Start sweeping firstStageRef and pause while its remote DELETE is in flight!
+	let sweepInFlight = askTwo("/api/internal/git/staging/sweep", { olderThanMs: 0 });
+	await deleteStarted;
+	// While sweep owns firstStageRef, ordinary staging/delete does NOT remove the claimed row.
+	await askTwo("/api/internal/git/staging/delete", {
+		stagingToken: firstStageToken,
+		repositoryId,
+		ref: firstStageRef,
+	});
+	expect(
+		(await storage.documentRefs.stagedBefore(new Date(now.getTime() + 1), 10)).map(r => r.ref),
+	).toContain(firstStageRef);
+	// Doc 2 takes a replacement hold with the EXACT same holder string and records index 0 ->
+	// gets a DISTINCT non-reusable remote staging ref name!
 	let secondHold = await askTwo("/api/internal/git/refs/take", {
 		token: "tok_doc2",
 		repositoryId,
@@ -534,12 +577,28 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 		holdMs: 60_000,
 	});
 	let secondOp = (secondHold.body as { operationToken: string }).operationToken;
-	await askTwo("/api/internal/git/staging/record", {
+	let secondStage = await askTwo("/api/internal/git/staging/record", {
 		token: "tok_doc2",
 		operationToken: secondOp,
 		repositoryId,
-		ref: "refs/chopin/staging/reused-holder/0",
+		index: 0,
 	});
+	let { ref: secondStageRef } = secondStage.body as { ref: string; stagingToken: string };
+	expect(secondStageRef).not.toBe(firstStageRef);
+	remoteRefs.add(secondStageRef);
+	// Let the delayed DELETE for hold 1 complete -> erases ONLY firstStageRef; secondStageRef survives
+	// both remotely on GitHub and durably in storage!
+	releaseDelayedDelete();
+	expect(await sweepInFlight).toEqual({
+		status: 200,
+		body: { swept: 1, skipped: 0, failed: 0 },
+	});
+	expect(remoteRefs.has(firstStageRef)).toBe(false);
+	expect(remoteRefs.has(secondStageRef)).toBe(true);
+	expect(
+		(await storage.documentRefs.stagedBefore(new Date(now.getTime() + 1), 10)).map(r => r.ref),
+	).toEqual([secondStageRef]);
+
 	// Replaying Doc 1's still-unexpired operationToken CANNOT settle Doc 2's replacement hold!
 	expect(
 		await askTwo("/api/internal/git/refs/created", {
@@ -551,15 +610,6 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 		}),
 	).toEqual({ status: 200, body: { owner: null } });
 	expect(await storage.documentRefs.owner({ repositoryId, ref })).toBeUndefined();
-	// Replaying Doc 1's still-unexpired stagingToken CANNOT delete Doc 2's replacement staging row!
-	await askTwo("/api/internal/git/staging/delete", {
-		stagingToken: firstStageToken,
-		repositoryId,
-		ref: "refs/chopin/staging/reused-holder/0",
-	});
-	expect(
-		(await storage.documentRefs.stagedBefore(new Date(now.getTime() + 1), 10)).map(r => r.ref),
-	).toContain("refs/chopin/staging/reused-holder/0");
 	// Doc 2's own operationToken still settles cleanly because Doc 1's replay left it untouched.
 	let doc2Created = await askTwo("/api/internal/git/refs/created", {
 		operationToken: secondOp,
@@ -589,9 +639,12 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 		token: "chopin_git_live",
 		operationToken: expiringOp,
 		repositoryId,
-		ref: "refs/chopin/staging/push-exp-1/0",
+		index: 0,
 	});
-	let expiringStageToken = (expiringStage.body as { stagingToken: string }).stagingToken;
+	let { ref: expiringStageRef, stagingToken: expiringStageToken } = expiringStage.body as {
+		ref: string;
+		stagingToken: string;
+	};
 	now = new Date(now.getTime() + 120_000);
 	expect(
 		(await ask("/api/internal/git/refs/created", {
@@ -606,7 +659,7 @@ test("internal ref and staging routes bind reads, holds, mutations, and staging 
 		(await ask("/api/internal/git/staging/delete", {
 			stagingToken: expiringStageToken,
 			repositoryId,
-			ref: "refs/chopin/staging/push-exp-1/0",
+			ref: expiringStageRef,
 		})).status,
 	).toBe(403);
 });

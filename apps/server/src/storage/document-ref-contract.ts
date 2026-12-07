@@ -650,24 +650,30 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 				let { first, second, repositoryId, ref, lease } = await twoDocuments(storage);
 				let refs = storage.documentRefs;
 				let at = { repositoryId, ref };
+				let holder = `shared-${crypto.randomUUID().slice(0, 8)}`;
+				let prefix = `refs/chopin/staging/${holder}/`;
+				let mine = async (before: Date, now?: Date) =>
+					(await refs.stagedBefore(before, 1000, now)).filter(
+						row => row.repositoryId === repositoryId && row.ref.startsWith(prefix),
+					);
 
 				// First hold gets generation g1.
 				let g1 = await refs.takeHold(lease, {
 					...at,
-					holder: "shared-holder",
+					holder,
 					documentId: first,
 					operation: "create",
 					now: NOW,
 					until: SOON,
 				});
 				expect(g1).toBeDefined();
-				expect(await refs.hasActiveHold(repositoryId, "shared-holder", NOW)).toBe(true);
-				expect(await refs.hasActiveHold("R_other", "shared-holder", NOW)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, holder, NOW)).toBe(true);
+				expect(await refs.hasActiveHold("R_other", holder, NOW)).toBe(false);
 				expect(await refs.hasActiveHold(repositoryId, "other-holder", NOW)).toBe(false);
-				expect(await refs.hasActiveHold(repositoryId, "shared-holder", SOON)).toBe(false);
+				expect(await refs.hasActiveHold(repositoryId, holder, SOON)).toBe(false);
 
 				// Staging row recorded under g1 gets generation s1; mismatched hold generation is refused.
-				let stagedRef = "refs/chopin/staging/shared-holder/0";
+				let stagedRef = `${prefix}${g1!.generation}-0`;
 				expect(
 					await refs.recordStagingForHold(lease, {
 						repositoryId,
@@ -676,7 +682,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 						ref: stagedRef,
 						createdAt: NOW,
 						holdRef: ref,
-						holder: "shared-holder",
+						holder,
 						documentId: first,
 						holdGeneration: g1!.generation + 99,
 						now: NOW,
@@ -689,7 +695,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 					ref: stagedRef,
 					createdAt: NOW,
 					holdRef: ref,
-					holder: "shared-holder",
+					holder,
 					documentId: first,
 					holdGeneration: g1!.generation,
 					now: NOW,
@@ -701,7 +707,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 					await refs.claimStagingSweep(lease, {
 						repositoryId,
 						ref: stagedRef,
-						holder: "shared-holder",
+						holder,
 						now: NOW,
 						before: SOON,
 						claim: "c1",
@@ -712,7 +718,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 					await refs.claimStagingSweep(lease, {
 						repositoryId,
 						ref: stagedRef,
-						holder: "shared-holder",
+						holder,
 						now: SOON,
 						before: NOW,
 						claim: "c1",
@@ -725,7 +731,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 					await refs.claimStagingSweep(lease, {
 						repositoryId,
 						ref: stagedRef,
-						holder: "shared-holder",
+						holder,
 						now: SOON,
 						before: LATER,
 						claim: "c1",
@@ -736,7 +742,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 					await refs.claimStagingSweep(lease, {
 						repositoryId,
 						ref: stagedRef,
-						holder: "shared-holder",
+						holder,
 						now: SOON,
 						before: LATER,
 						claim: "c2",
@@ -749,7 +755,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 						ref: stagedRef,
 						generation: s1!.generation,
 						claim: "c1",
-						holder: "shared-holder",
+						holder,
 						now: SOON,
 					}),
 				).toBe(true);
@@ -759,38 +765,67 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 						ref: stagedRef,
 						generation: s1!.generation,
 						claim: "wrong-claim",
-						holder: "shared-holder",
+						holder,
 						now: SOON,
 					}),
 				).toBe(false);
-				// Unstaging with wrong claim leaves row intact; exact generation + claim retires it.
+				// Ordinary staging retirement (no claim) cannot remove a row owned by an active sweep claim.
+				await refs.unstaged(lease, {
+					repositoryId,
+					ref: stagedRef,
+					generation: s1!.generation,
+				});
+				expect(await mine(LATER)).toHaveLength(1);
+				// Backoff release hides the row until next_sweep_at while keeping it stored, then re-enables.
+				await refs.releaseStagingSweepClaim(lease, {
+					repositoryId,
+					ref: stagedRef,
+					generation: s1!.generation,
+					claim: "c1",
+					backoff: { now: SOON, baseMs: 60_000, maxMs: 300_000 },
+				});
+				expect(await mine(LATER, new Date(SOON.getTime() + 30_000))).toEqual([]);
+				expect(await mine(LATER, new Date(SOON.getTime() + 60_000))).toHaveLength(1);
+
+				// Re-claim and retire with exact generation + claim (wrong claim leaves row intact).
+				expect(
+					await refs.claimStagingSweep(lease, {
+						repositoryId,
+						ref: stagedRef,
+						holder,
+						now: new Date(SOON.getTime() + 60_000),
+						before: LATER,
+						claim: "c3",
+						claimTtlMs: 60_000,
+					}),
+				).toEqual({ status: "claim", generation: s1!.generation, claim: "c3" });
 				await refs.unstaged(lease, {
 					repositoryId,
 					ref: stagedRef,
 					generation: s1!.generation,
 					claim: "wrong-claim",
 				});
-				expect(await refs.stagedBefore(LATER, 10)).toHaveLength(1);
+				expect(await mine(LATER)).toHaveLength(1);
 				await refs.unstaged(lease, {
 					repositoryId,
 					ref: stagedRef,
 					generation: s1!.generation,
-					claim: "c1",
+					claim: "c3",
 				});
-				expect(await refs.stagedBefore(LATER, 10)).toEqual([]);
+				expect(await mine(LATER)).toEqual([]);
 
 				// Release g1, then second document takes a replacement hold reusing the exact same holder
 				// string and gets g2 > g1.
 				await refs.release(lease, {
 					...at,
-					holder: "shared-holder",
+					holder,
 					generation: g1!.generation,
 					documentId: first,
 					matchEpoch: true,
 				});
 				let g2 = await refs.takeHold(lease, {
 					...at,
-					holder: "shared-holder",
+					holder,
 					documentId: second,
 					operation: "create",
 					now: SOON,
@@ -798,14 +833,15 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 				});
 				expect(g2).toBeDefined();
 				expect(g2!.generation).toBeGreaterThan(g1!.generation);
+				let stagedRef2 = `${prefix}${g2!.generation}-0`;
 				let s2 = await refs.recordStagingForHold(lease, {
 					repositoryId,
 					owner: "octo-org",
 					name: "score",
-					ref: stagedRef,
+					ref: stagedRef2,
 					createdAt: SOON,
 					holdRef: ref,
-					holder: "shared-holder",
+					holder,
 					documentId: second,
 					holdGeneration: g2!.generation,
 					now: SOON,
@@ -816,7 +852,7 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 				expect(
 					await refs.created(lease, {
 						...at,
-						holder: "shared-holder",
+						holder,
 						sha: A1,
 						generation: g1!.generation,
 						documentId: first,
@@ -825,21 +861,21 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 				).toBeUndefined();
 				await refs.release(lease, {
 					...at,
-					holder: "shared-holder",
+					holder,
 					generation: g1!.generation,
 					documentId: first,
 					matchEpoch: true,
 				});
 				await refs.unstaged(lease, {
 					repositoryId,
-					ref: stagedRef,
+					ref: stagedRef2,
 					generation: s1!.generation,
 				});
-				expect(await refs.stagedBefore(LATER, 10)).toHaveLength(1);
+				expect(await mine(LATER)).toHaveLength(1);
 				// Exact g2 settles cleanly and exact s2 unstages cleanly.
 				let created = await refs.created(lease, {
 					...at,
-					holder: "shared-holder",
+					holder,
 					sha: A2,
 					generation: g2!.generation,
 					documentId: second,
@@ -848,10 +884,10 @@ export function documentRefContract(name: string, factory: StorageFactory) {
 				expect(created).toMatchObject({ documentId: second, sha: A2 });
 				await refs.unstaged(lease, {
 					repositoryId,
-					ref: stagedRef,
+					ref: stagedRef2,
 					generation: s2!.generation,
 				});
-				expect(await refs.stagedBefore(LATER, 10)).toEqual([]);
+				expect(await mine(LATER)).toEqual([]);
 			} finally {
 				await storage.close();
 			}
