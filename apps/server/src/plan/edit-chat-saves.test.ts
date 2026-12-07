@@ -109,7 +109,9 @@ describe("what a document edit saves of Chat", () => {
 			let commits = spyOn(storage.collaboration, "commit");
 			try {
 				await type("second");
-				expect(commits.mock.calls.map(([input]) => input.transcriptKept)).toEqual([true]);
+				// It writes no Chat: typing's threads and counters alone, or a sidecar keeping the Chat stored.
+				expect(commits.mock.calls.map(([input]) => !!input.anchors || input.transcriptKept))
+					.toEqual([true]);
 			} finally {
 				commits.mockRestore();
 			}

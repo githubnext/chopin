@@ -1011,6 +1011,12 @@ export type StoredChannel = {
 	 * transcript, which `collaboration.transcript` reads at the channel's revision.
 	 */
 	transcriptRows?: true;
+	/**
+	 * The threads' rows and the sidecar's `revision` and `documentSeq` storage keeps beside it are
+	 * true at the channel's revision: a commit may write only the threads it changed
+	 * (`CommitChannel.anchors`).
+	 */
+	threadsCurrent?: true;
 };
 
 export type CommitChannel = {
@@ -1025,6 +1031,14 @@ export type CommitChannel = {
 	epoch: string;
 	update?: Uint8Array;
 	sidecar?: JsonValue;
+	/**
+	 * Instead of `sidecar`, for a commit that changes the sidecar only in some threads' passages and
+	 * results and in its `revision` and `documentSeq`, as typing does: storage keeps the rest of the
+	 * sidecar it holds, and writes these threads, by `id`, and these two. Only while the threads'
+	 * rows are true (`StoredChannel.threadsCurrent`, or any commit since); storage refuses it
+	 * otherwise.
+	 */
+	anchors?: { threads: JsonValue[]; revision: number; documentSeq: number };
 	/**
 	 * The sidecar's `transcript` is the one storage holds: storage keeps its own and writes the rest of
 	 * the sidecar. A document edit's commit says so, since only Chat's own saves change Chat.
@@ -1079,6 +1093,11 @@ export type CommitResult = {
 	revision: number;
 	sequence: number;
 	repeated: boolean;
+	/**
+	 * The threads storage keeps beside the sidecar are true at this revision: the next commit may
+	 * write only the threads it changed (`CommitChannel.anchors`).
+	 */
+	threadsCurrent?: true;
 };
 
 export type SaveCheckpoint = Omit<ChannelSnapshot, "channelId"> & {

@@ -131,6 +131,19 @@ import type {
 	UserStore,
 } from "../port";
 
+/**
+ * Whether a sidecar holds threads storage keeps beside it, as the PostgreSQL rows do (`threadRows`):
+ * threads each told apart by an id, and whole-number counters.
+ */
+function holdsThreads(sidecar: JsonValue | undefined): boolean {
+	if (!sidecar || typeof sidecar !== "object" || Array.isArray(sidecar)) return false;
+	let { threads, revision, documentSeq } = sidecar;
+	if (!Array.isArray(threads) || !Number.isSafeInteger(revision)) return false;
+	if (!Number.isSafeInteger(documentSeq)) return false;
+	let ids = threads.map(thread => (thread as { id?: unknown } | null)?.id);
+	return ids.every(id => typeof id === "string") && new Set(ids).size === ids.length;
+}
+
 function bytes(value: Uint8Array): Uint8Array {
 	return new Uint8Array(value);
 }
@@ -1803,6 +1816,8 @@ export class MemoryStorage implements StorageAdapter {
 				createdAt: new Date(value.createdAt),
 			})),
 			...this.#leanSidecar(channelId, lean),
+			// This store keeps the whole sidecar, so its threads are true wherever it holds them.
+			...(holdsThreads(this.#sidecars.get(channelId)) ? { threadsCurrent: true as const } : {}),
 			agent: storedAgent,
 		});
 	}
@@ -1892,6 +1907,7 @@ export class MemoryStorage implements StorageAdapter {
 		let sidecar = input.transcriptKept && input.sidecar !== undefined
 			? this.#keptTranscript(input.channelId, input.sidecar)
 			: input.sidecar;
+		if (input.anchors) sidecar = this.#anchored(input.channelId, input.anchors);
 		if (input.finalizeTitleReceipt && sidecar !== undefined) {
 			sidecar = finalizeTitleReceipt(sidecar, { ...found, title, revision });
 		}
@@ -1939,6 +1955,8 @@ export class MemoryStorage implements StorageAdapter {
 			revision,
 			sequence,
 			repeated: false,
+			// This store keeps the whole sidecar, so its threads are true wherever it holds them.
+			...(sidecar !== undefined && holdsThreads(sidecar) ? { threadsCurrent: true as const } : {}),
 			...(input.finalizeTitleReceipt && sidecar !== undefined ? { sidecar } : {}),
 			...(input.title !== undefined
 				? { channel: channel(this.#channels.get(input.channelId)!) }
@@ -1946,6 +1964,31 @@ export class MemoryStorage implements StorageAdapter {
 		};
 		operations.set(input.operationId, result);
 		return Promise.resolve(result);
+	}
+
+	/**
+	 * The stored sidecar with `anchors`' threads in place of those of the same id, and its revision
+	 * and sequence: refused where it holds no such thread, which a commit of anchors never adds.
+	 */
+	#anchored(channelId: string, anchors: NonNullable<CommitChannel["anchors"]>): JsonValue {
+		let stored = this.#sidecars.get(channelId);
+		let threads = stored && typeof stored === "object" && !Array.isArray(stored)
+			? (stored as Record<string, JsonValue>).threads ?? []
+			: undefined;
+		if (!Array.isArray(threads)) throw conflict(`channel ${channelId} keeps no sidecar to anchor`);
+		let next = [...threads];
+		for (let thread of anchors.threads) {
+			let id = (thread as { id?: unknown }).id;
+			let at = next.findIndex(value => (value as { id?: unknown } | null)?.id === id);
+			if (at === -1) throw conflict(`channel ${channelId} keeps no thread ${String(id)}`);
+			next[at] = json(thread);
+		}
+		return {
+			...(stored as Record<string, JsonValue>),
+			threads: next,
+			revision: anchors.revision,
+			documentSeq: anchors.documentSeq,
+		};
 	}
 
 	/** `sidecar` with the transcript this channel's stored sidecar holds, where it holds one. */
@@ -2035,6 +2078,7 @@ export class MemoryStorage implements StorageAdapter {
 			revision,
 			sequence,
 			repeated: false,
+			...(holdsThreads(input.sidecar) ? { threadsCurrent: true as const } : {}),
 			...(input.title !== undefined
 				? { channel: channel(this.#channels.get(input.channelId)!) }
 				: {}),
