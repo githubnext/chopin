@@ -17,11 +17,11 @@ export type ModelControl = {
 	refusal: string | undefined;
 	choose: (next: Wire.ModelChoice) => void;
 	/**
-	 * Present where `catalog` is not the machine's list now: why (`status`), whether the machine is
-	 * on its way (`loading`), and whether it is what this person's own AI accounts offer
-	 * (`accounts`) rather than the list last reported for their account.
+	 * Present where `catalog` is not the machine's list now: whether the machine is on its way
+	 * (`loading`), an optional note explaining why (`status`), and whether it is what this person's
+	 * own AI accounts offer (`accounts`) rather than the list last reported for their account.
 	 */
-	lastKnown?: { status: string; loading: boolean; accounts?: true };
+	lastKnown?: { status?: string; loading: boolean; accounts?: true };
 };
 
 /**
@@ -190,7 +190,7 @@ export function useModelChoice(
 			refusal,
 			choose,
 			lastKnown: {
-				status: view.status,
+				...(view.status ? { status: view.status } : {}),
 				loading: view.loading,
 				...(view.kind === "accounts" ? { accounts: true as const } : {}),
 			},
