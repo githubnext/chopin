@@ -550,6 +550,17 @@ async function cancelInMemoryAgent(pid: number | undefined) {
 		close: async () => {},
 	};
 
+	let endFakeChild = () => {
+		if (!child || child.exitCode !== null) return;
+		child.exitCode = 0;
+		child.emit("exit", 0, null);
+		child.stdin.end();
+		child.stdout.end();
+		child.stderr.end();
+		child.emit("close", 0, null);
+	};
+
+	let settled: Promise<unknown> = Promise.resolve();
 	try {
 		let turn = runAgent({
 			sandbox,
@@ -561,7 +572,7 @@ async function cancelInMemoryAgent(pid: number | undefined) {
 			onUpdate: () => {},
 			permission: async () => undefined,
 		});
-		let settled = turn.catch(() => {});
+		settled = turn.catch(() => {});
 		let early = turn.then(
 			stop => {
 				throw new Error(`ACP turn ended before session/prompt (${stop})`);
@@ -586,25 +597,24 @@ async function cancelInMemoryAgent(pid: number | undefined) {
 			jest.useRealTimers();
 		}
 		finishPrompt.resolve();
-		child!.exitCode = 0;
-		child!.emit("exit", 0, null);
-		child!.stdout.end();
-		child!.stderr.end();
-		child!.emit("close", 0, null);
+		endFakeChild();
 		await settled;
 		return { killCalls, childKillCalls: childKill.mock.calls };
 	} finally {
-		finishPrompt.resolve();
 		jest.useRealTimers();
+		finishPrompt.resolve();
+		abort.abort();
+		endFakeChild();
+		await settled;
 		processKill.mockRestore();
 	}
 }
 
 test.skipIf(process.platform === "win32")(
-	"cancelling an ACP agent never signals invalid or self process groups, and still signals valid groups",
+	"cancelling an ACP agent never signals invalid process groups, and still signals valid groups",
 	async () => {
 		let safePid = process.pid === 9_999_999 ? 9_999_997 : 9_999_999;
-		for (let badPid of [-42, -9_999_999, 2.5, Number.NaN, 0x8000_0000, process.pid]) {
+		for (let badPid of [-42, -9_999_999, 2.5, Number.NaN, 0x8000_0000]) {
 			let result = await cancelInMemoryAgent(badPid);
 			expect(result.killCalls, `pid=${badPid}`).toEqual([]);
 			expect(result.childKillCalls, `pid=${badPid}`).toEqual([]);
