@@ -384,28 +384,27 @@ test("a call with a host, a stand-in host, and what only shares a name pass", ()
 }, 60_000);
 
 test("dynamic import prefilter matches valid forms and rejects non-dynamic forms", () => {
-	let matches: Array<[string, number]> = [
-		["let cli = await import(path);", 1],
-		["let cli = await import /* later */ (path);", 1],
-		["let cli = await import/**/(path);", 1],
-		["let cli = await import/*/*/(path);", 1],
-		["let cli = await import // later\n(path);", 1],
-		["let cli = await import // later\r\n(path);", 1],
-		["let cli = await import // later\u2028(path);", 1],
-		["let cli = await import // later\u2029(path);", 1],
-		["let cli = await import /* a */ // b\n /* c */ (path);", 1],
-		["let cli = await import\u00a0\ufeff\u3000(path);", 1],
-		['const s = "import /*"; let cli = await import(path);', 1],
-		['const s = "import /*"; let cli = await import(path); const t = "*/";', 1],
-		["if (ok)import(path);", 1],
-		["function f() { return/**/import(path); }", 1],
+	let unknownByName = "main.ts or service.ts loaded by a name only known as it runs:";
+	let loadedUnbound = "unknown module loaded other than into a name:";
+	let matches: Array<[string, string, number]> = [
+		["let cli = await import(path);", unknownByName, 1],
+		["let cli = await import /* later */ (path);", unknownByName, 1],
+		["let cli = await import/**/(path);", unknownByName, 1],
+		["let cli = await import/*/*/(path);", unknownByName, 1],
+		["let cli = await import // later\n(path);", unknownByName, 1],
+		["let cli = await import // later\r\n(path);", unknownByName, 1],
+		["let cli = await import // later\u2028(path);", unknownByName, 1],
+		["let cli = await import // later\u2029(path);", unknownByName, 1],
+		["let cli = await import /* a */ // b\n /* c */ (path);", unknownByName, 1],
+		["let cli = await import\u00a0\ufeff\u3000(path);", unknownByName, 1],
+		['const s = "import /*"; let cli = await import(path);', unknownByName, 1],
+		['const s = "import /*"; let cli = await import(path); const t = "*/";', unknownByName, 1],
+		["if (ok)import(path);", loadedUnbound, 1],
+		["function f() { return/**/import(path); }", loadedUnbound, 1],
 	];
-	for (let [source, line] of matches) {
+	for (let [source, what, line] of matches) {
 		expect([source, hasDynamicImport(source)]).toEqual([source, true]);
-		expect([source, unhosted(source, FILE)]).toEqual([
-			source,
-			[`main.ts or service.ts loaded by a name only known as it runs: ${FILE}:${line}`],
-		]);
+		expect([source, unhosted(source, FILE)]).toEqual([source, [`${what} ${FILE}:${line}`]]);
 	}
 
 	let nonMatches = [
