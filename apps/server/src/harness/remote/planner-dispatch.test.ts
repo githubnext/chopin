@@ -5212,6 +5212,26 @@ describe("the pool", () => {
 		});
 	}
 
+	it("keeps a chain marked sealed across a wake on a new machine, so later wakes still restore it", async () => {
+		let store = fakeSnapshotStore();
+		let world = await pooled(undefined, {
+			snapshotImages: { signing: snapshotTestKey(), openssl: "openssl" },
+			snapshotStore: store,
+			snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(7)),
+		});
+		let { second, storage, channel } = world;
+		let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+		let { grant } = await savePoolImage(world, store.objects);
+		await second.poll([]);
+		// First wake on a different machine (`second`) must keep `sealed: true`, so retries and later wakes succeed.
+		expect((await grant(second)).status).toBe(200);
+		let sealed = await storage.machines.editSnapshots(lease, channel.id, undefined, view => ({
+			result: view.state?.sealed,
+		}));
+		expect(sealed).toBe(true);
+		expect((await grant(second)).status).toBe(200);
+	});
+
 	it("never logs a document's disk key, and answers none where Key Vault fails or a later check refuses the wake", async () => {
 		let store = fakeSnapshotStore();
 		let local = localWrapper(new Uint8Array(32).fill(5));
