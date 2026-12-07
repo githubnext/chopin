@@ -3076,7 +3076,7 @@ export async function endWaitingForMachine(
 	for (let item of gone) {
 		let entry = chat.entries.find(value => value.id === item.entry)!;
 		leave(entry);
-		let { machine: _machine, ...queued } = entry.queued!;
+		let { machine: _machine, retry: _retry, waitingSince: _since, ...queued } = entry.queued!;
 		entry.queued = queued;
 		announce(server, room, entry);
 		item.delivered?.("removed");
@@ -3504,11 +3504,12 @@ export const MACHINE_WAIT_MS = 60 * 60_000;
 
 /**
  * Whether `entry` waits in line for its session's machine (`Queued.machine`) and has waited
- * `MACHINE_WAIT_MS` by `at`, in milliseconds since the epoch, counted from when it was sent.
+ * `MACHINE_WAIT_MS` by `at`, in milliseconds since the epoch, counted from when it began to wait:
+ * when it was sent, or when its sender's Retry of it was (`Queued.waitingSince`).
  */
 export function machineWaitOver(entry: Wire.Entry, at: number): boolean {
 	return !!entry.queued?.machine && entry.queued.position !== undefined
-		&& entry.ts * 1000 + MACHINE_WAIT_MS <= at;
+		&& (entry.queued.waitingSince ?? entry.ts) * 1000 + MACHINE_WAIT_MS <= at;
 }
 
 /**
@@ -4526,13 +4527,17 @@ async function processRetry(
 	 * Why the Retry can't go on after what it awaited, if it can't: its Planner no longer attached,
 	 * its Chat closed, or this process stopping, which starts no turn.
 	 */
-	let stopped = async (): Promise<(() => void) | undefined> => {
+	let stopped = async (): Promise<(() => void | Promise<void>) | undefined> => {
 		let gone: Awaited<ReturnType<NonNullable<Room["plannerNotAttached"]>>>;
 		try {
 			gone = await context.plannerNotAttached?.();
 		} catch (err) {
 			console.error("[chat] could not tell whether the Planner is attached for a Retry:", err);
 			return () => fail(ws, rid, "could not retry the reply", PASSING);
+		}
+		// Its machine is being started again meanwhile: it waits for it, as one selected then does.
+		if (gone && startsMachine(gone)) {
+			return () => holdRetry(context, ws, rid, message, target, focus);
 		}
 		if (gone) return () => refuseRetry(ws, rid, gone);
 		if (chat.closed || startsHeld) return () => refuseClosed(ws, rid);
@@ -4624,7 +4629,6 @@ async function holdRetry(
 		userId: ws.data.principalId,
 		...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
 		...(focus ? { focus } : {}),
-		retry: true,
 	};
 	// What its turn needs is saved first, so an entry that says it waits always has it; nothing starts
 	// ahead of it meanwhile.
@@ -4639,7 +4643,8 @@ async function holdRetry(
 	let queued = entry.queued;
 	takeOut(chat, removed);
 	lineUp(context, entry, item);
-	entry.queued = { ...entry.queued!, machine: true };
+	// A Retry, its hour counted from now, not from when its message was sent.
+	entry.queued = { ...entry.queued!, machine: true, retry: true, waitingSince: now() };
 	try {
 		await context.persist();
 	} catch {
@@ -7161,7 +7166,7 @@ async function startQueued(
 				...(item.focus ? { focus: item.focus } : {}),
 				...(item.orchestrated ? { orchestrated: item.orchestrated.source } : {}),
 				...(item.delivered ? { delivered: item.delivered } : {}),
-				...(picked.retry || item.retry ? { retry: true as const } : {}),
+				...(picked.retry || entry.queued?.retry ? { retry: true as const } : {}),
 				...(picked.continued ? { continued: picked.continued } : {}),
 				...(rowKept ? { rowKept: true as const } : {}),
 				...(sentBack ? { sentBack: true as const } : {}),

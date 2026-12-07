@@ -1051,14 +1051,7 @@ test("a Retry pressed while its machine starts again waits for it, its failed re
 	expect([...h.line.rows.values()].map(row => row.entryId)).toEqual([message]);
 	expect(h.prompts).toEqual([]);
 	// Its turn runs the message again as a Retry does: nothing of the failed attempt is kept.
-	let prepared: Array<[string | undefined, boolean | undefined]> = [];
-	h.context.sessionForks = {
-		prepareTurn: (entry, retry) => {
-			prepared.push([entry, retry]);
-			return {};
-		},
-		finishTurn: () => {},
-	};
+	let prepared = preparing(h);
 	attach(h);
 	await until(() => h.prompts.length === 1);
 	await Bun.sleep(10);
@@ -1083,7 +1076,20 @@ test("a Retry waiting for its machine, whose machine doesn't start again, ends f
 	expect(h.prompts).toEqual([]);
 });
 
-test("a Retry waiting for its machine waits in the next process after a restart, which runs it once when the Planner attaches", async () => {
+/** Records each turn's start as `prepareTurn` hears it: whether it runs its message again as a Retry. */
+function preparing(h: ReturnType<typeof harness>) {
+	let prepared: Array<[string | undefined, boolean | undefined]> = [];
+	h.context.sessionForks = {
+		prepareTurn: (entry, retry) => {
+			prepared.push([entry, retry]);
+			return {};
+		},
+		finishTurn: () => {},
+	};
+	return prepared;
+}
+
+test("a Retry waiting for its machine waits in the next process after a restart, which runs it once, as a Retry, when the Planner attaches", async () => {
 	let h = harness();
 	let message = await failedForMachine(h);
 	starting(h);
@@ -1091,10 +1097,54 @@ test("a Retry waiting for its machine waits in the next process after a restart,
 	let next = await reopened(h);
 	starting(next);
 	expect(next.chat.queue.map(item => item.entry)).toEqual([message]);
+	let prepared = preparing(next);
 	attach(next);
 	await until(() => next.prompts.length === 1);
 	await Bun.sleep(10);
 	expect(next.prompts).toEqual(["@ana: draft it"]);
+	expect(prepared).toEqual([[message, true]]);
+});
+
+test("a Retry of a message sent more than an hour ago, selected while its machine starts, has its own hour to wait", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	// Sent two hours ago: its own wait, then, is long over.
+	entryOf(h, message).ts -= 2 * 60 * 60;
+	starting(h);
+	let frames: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", frames), retrying(message));
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message })]);
+	let entry = entryOf(h, message);
+	let now = Date.now();
+	expect(Chat.machineWaitOver(entry, now)).toBe(false);
+	expect(Chat.machineWaitOver(entry, now + 60 * 60 * 1000 - 5_000)).toBe(false);
+	expect(Chat.machineWaitOver(entry, now + 60 * 60 * 1000 + 5_000)).toBe(true);
+	// The line, reading the start as still under way, keeps it waiting.
+	Chat.resume(h.context);
+	await Bun.sleep(10);
+	expect(h.chat.queue.map(item => item.entry)).toEqual([message]);
+	attach(h);
+	await until(() => h.prompts.length === 1);
+	expect(h.prompts).toEqual(["@ana: draft it"]);
+});
+
+test("a Retry whose machine is being started again just before its turn would start waits for it rather than being refused", async () => {
+	let h = harness();
+	let message = await failedForMachine(h);
+	// Attached as the Retry is checked; being started again as its turn would start.
+	let asked = 0;
+	h.context.plannerNotAttached = async () => ++asked > 2 ? refusal("still-starting") : undefined;
+	h.context.steers = () => false;
+	let frames: Frame[] = [];
+	await Chat.retry(h.context, speaking("ana", frames), retrying(message));
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message })]);
+	expect(entryOf(h, message).queued).toMatchObject({ position: 1, machine: true });
+	await until(() => h.line.rows.size === 1);
+	expect(h.prompts).toEqual([]);
+	attach(h);
+	await until(() => h.prompts.length === 1);
+	await Bun.sleep(10);
+	expect(h.prompts).toEqual(["@ana: draft it"]);
 });
 
 test("a Retry whose machine is away is refused in words for a Retry, and changes nothing", async () => {

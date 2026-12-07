@@ -828,6 +828,16 @@ export declare namespace Chat {
 		 * waited an hour. Absent on earlier servers, which refused such a message.
 		 */
 		machine?: true;
+		/**
+		 * When it began to wait for its machine, in seconds since the epoch, where that isn't when it
+		 * was sent: a Retry's, selected later (`retry`). Its hour counts from then.
+		 */
+		waitingSince?: number;
+		/**
+		 * What waits is its sender's Retry of its failed reply, not the message as sent: its turn runs
+		 * the message again as a Retry does, nothing of the failed attempt kept.
+		 */
+		retry?: true;
 	};
 
 	/**
