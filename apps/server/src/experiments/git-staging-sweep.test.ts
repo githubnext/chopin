@@ -131,7 +131,7 @@ describe("staging ref naming and sweep", () => {
 		}
 	});
 
-	it("fences sweep ownership under the writer lease before invoking remote deletion", async () => {
+	it("fences sweep ownership under the writer lease before lookup and rechecks the same claim right before DELETE", async () => {
 		let storage = new MemoryStorage();
 		try {
 			let { repositoryId, lease: oldLease } = await userAndChannel(storage);
@@ -143,9 +143,9 @@ describe("staging ref naming and sweep", () => {
 				ref: staleRef,
 				createdAt: new Date(NOW.getTime() - 20 * 60_000),
 			});
-			// Old writer loses its lease and a new writer takes over.
+			// Case 1: Old writer already lost its lease before sweep starts -> 0 remote calls.
 			await storage.leases.release(oldLease);
-			let replacement = await storage.leases.acquire(oldLease.name, "new-writer", 60_000);
+			let replacement = (await storage.leases.acquire(oldLease.name, "new-writer", 60_000))!;
 			expect(replacement).toBeDefined();
 
 			let remoteCalls = 0;
@@ -164,6 +164,65 @@ describe("staging ref naming and sweep", () => {
 				),
 			).rejects.toBeInstanceOf(StorageError);
 			expect(remoteCalls).toBe(0);
+
+			// Case 2: Replacement writer starts sweep, claims row, then loses its lease DURING the
+			// GraphQL repository lookup -> must NOT send GitHub DELETE, must revoke its token, and
+			// must leave the row intact.
+			let deleteCalls = 0;
+			let revoked: string[] = [];
+			await expect(
+				sweepStaleStagingRefs(
+					{
+						refs: storage.documentRefs,
+						lease: () => replacement,
+						now: async () => NOW,
+						deleteRemote: (staged, claim) =>
+							deleteGitHubStagingRef(
+								{
+									signer: {
+										async mint() {
+											return {
+												token: "ghs_takeover",
+												expiresAt: NOW.getTime() + 3_600_000,
+												permissions: { contents: "write", metadata: "read" },
+											};
+										},
+									},
+									revoke: async token => {
+										revoked.push(token);
+									},
+									fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+										let url = new URL(
+											typeof input === "string"
+												? input
+												: input instanceof URL
+												? input.href
+												: input.url,
+										);
+										let method = init?.method ?? "GET";
+										if (method === "POST" && url.pathname === "/graphql") {
+											// Lease takeover happens right here during canonical lookup!
+											await storage.leases.release(replacement);
+											await storage.leases.acquire(replacement.name, "third-writer", 60_000);
+											return Response.json({
+												data: { node: { id: repositoryId, nameWithOwner: "octo-org/score" } },
+											});
+										}
+										if (method === "DELETE") deleteCalls++;
+										return new Response(null, { status: 204 });
+									}) as unknown as typeof fetch,
+									apiBase: "https://api.github.test",
+								},
+								staged,
+								claim.confirmBeforeDelete,
+							),
+					},
+					{ olderThanMs: 10 * 60_000, limit: 50 },
+				),
+			).rejects.toBeInstanceOf(StorageError);
+			expect(deleteCalls).toBe(0);
+			expect(revoked).toEqual(["ghs_takeover"]);
+
 			let remaining = await storage.documentRefs.stagedBefore(new Date(NOW.getTime() + 1), 10);
 			expect(remaining.map(r => r.ref)).toEqual([staleRef]);
 		} finally {

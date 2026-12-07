@@ -1,6 +1,13 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { DocumentRefOwner, GitStagingRef, Lease } from "../model";
-import type { DocumentRefStore, RefHold, RefOperation, RepositoryRef } from "../port";
+import type {
+	DocumentRefStore,
+	HoldMatch,
+	RefHold,
+	RefOperation,
+	RepositoryRef,
+	StagingSweepClaimResult,
+} from "../port";
 
 type OwnerRow = { documentId: string; sha: string; epoch: number | string };
 type StagedRow = {
@@ -22,6 +29,15 @@ type HoldRow = {
 	epoch: number | string | null;
 	until: Date | string;
 	resolved: boolean;
+	generation: number | string;
+};
+
+type StagedClaimRow = {
+	createdAt: Date | string;
+	generation: number | string;
+	sweepClaim: string | null;
+	sweepClaimFencing: number | string | null;
+	sweepClaimedAt: Date | string | null;
 };
 
 export class PostgresDocumentRefStore implements DocumentRefStore {
@@ -33,22 +49,29 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 	/** The hold on `ref`, locked until the transaction ends. */
 	async #hold(sql: TransactionSQL, ref: RepositoryRef) {
 		let [row] = await sql<HoldRow[]>`
-			SELECT holder, document_id AS "documentId", operation, epoch, until, resolved
+			SELECT holder, document_id AS "documentId", operation, epoch, until, resolved, generation
 			FROM document_ref_holds
 			WHERE repository_id = ${ref.repositoryId} AND ref = ${ref.ref}
 			FOR UPDATE
 		`;
-		return row && { ...row, epoch: row.epoch === null ? undefined : Number(row.epoch) };
+		return row && {
+			...row,
+			epoch: row.epoch === null ? undefined : Number(row.epoch),
+			generation: Number(row.generation),
+		};
 	}
-	/** The unsettled hold `holder` has on `ref` for one of `operations`, locked; undefined otherwise. */
+	/** The unsettled hold `holder` has on `ref` for one of `operations`, matching optional exact identity fields. */
 	async #held(
 		sql: TransactionSQL,
-		ref: RepositoryRef & { holder: string },
+		ref: RepositoryRef & { holder: string } & HoldMatch,
 		operations?: RefOperation[],
 	) {
 		let held = await this.#hold(sql, ref);
 		if (!held || held.holder !== ref.holder || held.resolved) return undefined;
 		if (operations && !operations.includes(held.operation)) return undefined;
+		if (ref.generation !== undefined && held.generation !== ref.generation) return undefined;
+		if (ref.documentId !== undefined && held.documentId !== ref.documentId) return undefined;
+		if (ref.matchEpoch && held.epoch !== ref.epoch) return undefined;
 		return held;
 	}
 	async #end(sql: TransactionSQL, ref: RepositoryRef) {
@@ -102,7 +125,10 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 			return row && owner(row);
 		});
 	}
-	take(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
+	async take(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
+		return Boolean(await this.takeHold(lease, hold));
+	}
+	takeHold(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
 		return this.run("hold a branch for one push", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
@@ -112,18 +138,18 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 						held.resolved || new Date(held.until) <= hold.now
 						|| held.documentId !== hold.documentId || held.operation !== hold.operation
 						|| held.epoch !== hold.epoch
-					) return false;
+					) return undefined;
 					await sql`
 						UPDATE document_ref_holds
 						SET until = GREATEST(until, ${hold.until}), fencing = ${lease.fencing}
 						WHERE repository_id = ${hold.repositoryId} AND ref = ${hold.ref}
 					`;
-					return true;
+					return { generation: held.generation };
 				}
-				if (held && new Date(held.until) > hold.now) return false;
+				if (held && new Date(held.until) > hold.now) return undefined;
 				if (held && !held.resolved) await this.#settleUnknown(sql, hold, held);
 				if (held) await this.#end(sql, hold);
-				let taken = await sql`
+				let [taken] = await sql<{ generation: number | string }[]>`
 					INSERT INTO document_ref_holds (
 						repository_id, ref, holder, document_id, operation, epoch, until, resolved, fencing
 					)
@@ -132,12 +158,12 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 						${hold.operation}, ${hold.epoch ?? null}, ${hold.until}, false, ${lease.fencing}
 					)
 					ON CONFLICT (repository_id, ref) DO NOTHING
-					RETURNING holder
+					RETURNING generation
 				`;
-				return taken.length > 0;
+				return taken ? { generation: Number(taken.generation) } : undefined;
 			}));
 	}
-	renew(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
+	renew(lease: Lease, hold: RefHold & { now: Date; until: Date; generation?: number }) {
 		return this.run("hold a branch longer for one write", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
@@ -150,6 +176,7 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 					!held || held.holder !== hold.holder || held.resolved
 					|| new Date(held.until).getTime() <= now || held.documentId !== hold.documentId
 					|| held.operation !== hold.operation || held.epoch !== hold.epoch
+					|| (hold.generation !== undefined && held.generation !== hold.generation)
 				) return false;
 				await sql`
 					UPDATE document_ref_holds
@@ -159,14 +186,17 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 				return true;
 			}));
 	}
-	release(lease: Lease, input: RepositoryRef & { holder: string }) {
+	release(lease: Lease, input: RepositoryRef & { holder: string } & HoldMatch) {
 		return this.run("let a branch go after a push", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
 				if (await this.#held(sql, input)) await this.#end(sql, input);
 			}));
 	}
-	created(lease: Lease, input: RepositoryRef & { holder: string; sha: string }) {
+	created(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; sha: string } & HoldMatch,
+	) {
 		return this.run("record a branch a document created", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
@@ -193,7 +223,10 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 				return owner(row);
 			}));
 	}
-	updated(lease: Lease, input: RepositoryRef & { holder: string; old: string; sha: string }) {
+	updated(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; old: string; sha: string } & HoldMatch,
+	) {
 		return this.run("record a branch a document moved", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
@@ -210,7 +243,10 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 				return moved.length > 0;
 			}));
 	}
-	deleted(lease: Lease, input: RepositoryRef & { holder: string; old: string }) {
+	deleted(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; old: string } & HoldMatch,
+	) {
 		return this.run("record a branch a document deleted", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
@@ -227,7 +263,7 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 				await this.#leaveOwn(sql, input, held.documentId);
 			}));
 	}
-	unknown(lease: Lease, input: RepositoryRef & { holder: string }) {
+	unknown(lease: Lease, input: RepositoryRef & { holder: string } & HoldMatch) {
 		return this.run("settle a push whose answer was lost", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
@@ -323,20 +359,73 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 			return !!row?.found;
 		});
 	}
+	recordStagingForHold(
+		lease: Lease,
+		input: GitStagingRef & {
+			holdRef: string;
+			holder: string;
+			documentId: string;
+			holdGeneration: number;
+			now: Date;
+		},
+	) {
+		return this.run("record a staging ref for an active hold", () =>
+			this.sql.begin(async sql => {
+				await this.fence(sql, lease);
+				let held = await this.#hold(sql, {
+					repositoryId: input.repositoryId,
+					ref: input.holdRef,
+				});
+				if (
+					!held || held.resolved || new Date(held.until) <= input.now
+					|| held.holder !== input.holder || held.documentId !== input.documentId
+					|| held.generation !== input.holdGeneration
+				) return undefined;
+				let [row] = await sql<{ generation: number | string }[]>`
+					INSERT INTO git_staging_refs (
+						repository_id, ref, repository_owner, repository_name, created_at, fencing
+					)
+					VALUES (
+						${input.repositoryId}, ${input.ref}, ${input.owner}, ${input.name},
+						${input.createdAt}, ${lease.fencing}
+					)
+					ON CONFLICT (repository_id, ref) DO NOTHING
+					RETURNING generation
+				`;
+				return row ? { generation: Number(row.generation) } : undefined;
+			}));
+	}
 	claimStagingSweep(
 		lease: Lease,
-		input: RepositoryRef & { holder?: string; now: Date; before: Date },
-	) {
+		input: RepositoryRef & {
+			holder?: string;
+			now: Date;
+			before: Date;
+			claim: string;
+			claimTtlMs: number;
+		},
+	): Promise<StagingSweepClaimResult> {
 		return this.run("claim a stale staging ref for sweep", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
-				let [row] = await sql<{ createdAt: Date | string }[]>`
-					SELECT created_at AS "createdAt"
+				let [row] = await sql<StagedClaimRow[]>`
+					SELECT created_at AS "createdAt", generation, sweep_claim AS "sweepClaim",
+						sweep_claim_fencing AS "sweepClaimFencing", sweep_claimed_at AS "sweepClaimedAt"
 					FROM git_staging_refs
 					WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
 					FOR UPDATE
 				`;
-				if (!row || new Date(row.createdAt) >= input.before) return "gone" as const;
+				if (!row || new Date(row.createdAt) >= input.before) {
+					return { status: "gone" } as const;
+				}
+				if (
+					row.sweepClaim !== null && row.sweepClaim !== input.claim
+					&& row.sweepClaimFencing !== null && Number(row.sweepClaimFencing) >= lease.fencing
+					&& row.sweepClaimedAt !== null
+					&& new Date(row.sweepClaimedAt).getTime() + input.claimTtlMs > input.now.getTime()
+				) {
+					return { status: "claimed" } as const;
+				}
 				if (input.holder) {
 					let [held] = await sql<{ found: boolean }[]>`
 						SELECT EXISTS (
@@ -345,14 +434,69 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 								AND NOT resolved AND until > ${input.now}
 						) AS found
 					`;
-					if (held?.found) return "skip" as const;
+					if (held?.found) return { status: "skip" } as const;
 				}
 				await sql`
 					UPDATE git_staging_refs
-					SET fencing = ${lease.fencing}
+					SET fencing = ${lease.fencing}, sweep_claim = ${input.claim},
+						sweep_claim_fencing = ${lease.fencing}, sweep_claimed_at = ${input.now}
 					WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
 				`;
-				return "claim" as const;
+				return {
+					status: "claim",
+					generation: Number(row.generation),
+					claim: input.claim,
+				} as const;
+			}));
+	}
+	confirmStagingSweepClaim(
+		lease: Lease,
+		input: RepositoryRef & { generation: number; claim: string; holder?: string; now: Date },
+	) {
+		return this.run(
+			"confirm a staging sweep claim before remote delete",
+			() =>
+				this.sql.begin(async sql => {
+					await this.fence(sql, lease);
+					let [row] = await sql<StagedClaimRow[]>`
+					SELECT created_at AS "createdAt", generation, sweep_claim AS "sweepClaim",
+						sweep_claim_fencing AS "sweepClaimFencing", sweep_claimed_at AS "sweepClaimedAt"
+					FROM git_staging_refs
+					WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
+					FOR UPDATE
+				`;
+					if (
+						!row || Number(row.generation) !== input.generation || row.sweepClaim !== input.claim
+						|| row.sweepClaimFencing === null || Number(row.sweepClaimFencing) !== lease.fencing
+					) return false;
+					if (input.holder) {
+						let [held] = await sql<{ found: boolean }[]>`
+						SELECT EXISTS (
+							SELECT 1 FROM document_ref_holds
+							WHERE repository_id = ${input.repositoryId} AND holder = ${input.holder}
+								AND NOT resolved AND until > ${input.now}
+						) AS found
+					`;
+						if (held?.found) return false;
+					}
+					return true;
+				}),
+		);
+	}
+	releaseStagingSweepClaim(
+		lease: Lease,
+		input: RepositoryRef & { generation: number; claim: string },
+	) {
+		return this.run("release a staging sweep claim", () =>
+			this.sql.begin(async sql => {
+				await this.fence(sql, lease);
+				await sql`
+					UPDATE git_staging_refs
+					SET sweep_claim = NULL, sweep_claim_fencing = NULL, sweep_claimed_at = NULL
+					WHERE repository_id = ${input.repositoryId} AND ref = ${input.ref}
+						AND generation = ${input.generation} AND sweep_claim = ${input.claim}
+						AND sweep_claim_fencing = ${lease.fencing}
+				`;
 			}));
 	}
 	staging(lease: Lease, staged: GitStagingRef) {
@@ -371,14 +515,29 @@ export class PostgresDocumentRefStore implements DocumentRefStore {
 				`;
 			}));
 	}
-	unstaged(lease: Lease, ref: RepositoryRef) {
+	unstaged(lease: Lease, ref: RepositoryRef & { generation?: number; claim?: string }) {
 		return this.run("forget a staging ref", () =>
 			this.sql.begin(async sql => {
 				await this.fence(sql, lease);
-				await sql`
-					DELETE FROM git_staging_refs
-					WHERE repository_id = ${ref.repositoryId} AND ref = ${ref.ref}
-				`;
+				if (ref.generation !== undefined && ref.claim !== undefined) {
+					await sql`
+						DELETE FROM git_staging_refs
+						WHERE repository_id = ${ref.repositoryId} AND ref = ${ref.ref}
+							AND generation = ${ref.generation} AND sweep_claim = ${ref.claim}
+							AND sweep_claim_fencing = ${lease.fencing}
+					`;
+				} else if (ref.generation !== undefined) {
+					await sql`
+						DELETE FROM git_staging_refs
+						WHERE repository_id = ${ref.repositoryId} AND ref = ${ref.ref}
+							AND generation = ${ref.generation}
+					`;
+				} else {
+					await sql`
+						DELETE FROM git_staging_refs
+						WHERE repository_id = ${ref.repositoryId} AND ref = ${ref.ref}
+					`;
+				}
 			}));
 	}
 	stagedBefore(before: Date, limit: number) {

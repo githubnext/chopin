@@ -6265,12 +6265,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							refs: auth.storage.documentRefs,
 							lease: options.lease,
 							now: storedNow,
-							deleteRemote: staged => {
+							deleteRemote: (staged, claim) => {
 								if (!options.app || !signer) return Promise.resolve("retry");
 								let app = options.app;
 								return deleteGitHubStagingRef(
 									{ signer, revoke: token => app.revoke(token) },
 									staged,
+									claim.confirmBeforeDelete,
 								);
 							},
 						},

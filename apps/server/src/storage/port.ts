@@ -2115,6 +2115,20 @@ export type RefHold = RepositoryRef & {
  * Also the staging refs the proxy uploads packs to before any branch moves, recorded before each
  * upload, so a sweep can delete one a crash left. Writes are fenced by the writer lease.
  */
+/** Optional exact hold identity checks enforced inside storage during settlement. */
+export type HoldMatch = {
+	generation?: number;
+	documentId?: string;
+	epoch?: number;
+	matchEpoch?: boolean;
+};
+
+export type StagingSweepClaimResult =
+	| { status: "claim"; generation: number; claim: string }
+	| { status: "skip" }
+	| { status: "claimed" }
+	| { status: "gone" };
+
 export interface DocumentRefStore {
 	/** The document that owns `ref`, if any. */
 	owner(ref: RepositoryRef): Promise<DocumentRefOwner | undefined>;
@@ -2126,14 +2140,25 @@ export interface DocumentRefStore {
 	 */
 	take(lease: Lease, hold: RefHold & { now: Date; until: Date }): Promise<boolean>;
 	/**
-	 * Moves `until` later for `hold`'s holder while it still holds `ref` unbroken: the same document,
-	 * operation and epoch, unexpired at `now` and by the store's own clock, and unsettled. Otherwise false, and never takes the
-	 * branch anew, as `take` would once the hold was gone, so a hold that lapsed, even for a moment,
-	 * is never renewed as if it hadn't.
+	 * As `take`, returning the server-issued monotonic hold `generation` so later renewal,
+	 * settlement, and staging registration can be bound to this exact hold instance.
 	 */
-	renew(lease: Lease, hold: RefHold & { now: Date; until: Date }): Promise<boolean>;
+	takeHold(
+		lease: Lease,
+		hold: RefHold & { now: Date; until: Date },
+	): Promise<{ generation: number } | undefined>;
+	/**
+	 * Moves `until` later for `hold`'s holder while it still holds `ref` unbroken: the same document,
+	 * operation, epoch, and optional `generation`, unexpired at `now` and by the store's own clock,
+	 * and unsettled. Otherwise false, and never takes the branch anew, as `take` would once the hold
+	 * was gone, so a hold that lapsed, even for a moment, is never renewed as if it hadn't.
+	 */
+	renew(
+		lease: Lease,
+		hold: RefHold & { now: Date; until: Date; generation?: number },
+	): Promise<boolean>;
 	/** Nothing of the operation reached GitHub, or GitHub refused it: lets the branch go. */
-	release(lease: Lease, input: RepositoryRef & { holder: string }): Promise<void>;
+	release(lease: Lease, input: RepositoryRef & { holder: string } & HoldMatch): Promise<void>;
 	/**
 	 * GitHub said ok to the held creation, at `sha`: its document alone owns the branch from now,
 	 * in a new epoch, the branch leaves every other document's pull-request branches, and the hold
@@ -2142,7 +2167,7 @@ export interface DocumentRefStore {
 	 */
 	created(
 		lease: Lease,
-		input: RepositoryRef & { holder: string; sha: string },
+		input: RepositoryRef & { holder: string; sha: string } & HoldMatch,
 	): Promise<DocumentRefOwner | undefined>;
 	/**
 	 * GitHub said ok to the held compare-and-swap from `old` to `sha`: recorded, and true, only
@@ -2150,14 +2175,17 @@ export interface DocumentRefStore {
 	 */
 	updated(
 		lease: Lease,
-		input: RepositoryRef & { holder: string; old: string; sha: string },
+		input: RepositoryRef & { holder: string; old: string; sha: string } & HoldMatch,
 	): Promise<boolean>;
 	/**
 	 * GitHub said ok to the held delete at `old`: the document's record goes if it is still `old` in
 	 * the hold's epoch, the branch leaves the document's own pull-request branches, and the hold
 	 * ends.
 	 */
-	deleted(lease: Lease, input: RepositoryRef & { holder: string; old: string }): Promise<void>;
+	deleted(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; old: string } & HoldMatch,
+	): Promise<void>;
 	/**
 	 * GitHub's answer to the held operation was lost, so nobody knows whose push set the branch now.
 	 * After a creation, no document keeps a claim on the branch: no record and no pull-request
@@ -2165,7 +2193,7 @@ export interface DocumentRefStore {
 	 * record nor its pull-request branches for it. After a pull-request write, claims stay as they
 	 * were. The hold stays until its `until`.
 	 */
-	unknown(lease: Lease, input: RepositoryRef & { holder: string }): Promise<void>;
+	unknown(lease: Lease, input: RepositoryRef & { holder: string } & HoldMatch): Promise<void>;
 	/**
 	 * The held pull-request write opened `pullRequest` from the branch: recorded, and true, only
 	 * while the hold's document owns the branch in the epoch the hold names. The hold ends.
@@ -2188,18 +2216,61 @@ export interface DocumentRefStore {
 	/** Whether `holder` still has any unsettled, unexpired hold in `repositoryId` at `now`. */
 	hasActiveHold(repositoryId: string, holder: string, now: Date): Promise<boolean>;
 	/**
-	 * Under the writer lease, locks a staging ref recorded before `before`, rechecks whether `holder`
-	 * still holds any active unexpired branch hold in `repositoryId` at `now`, and records this
-	 * writer's fencing token on the row before any remote GitHub deletion begins.
+	 * Under the writer lease, verifies that `(holdRef, holder, documentId, holdGeneration)` is an
+	 * unsettled, unexpired hold in `repositoryId` at `now`, records the staging ref atomically, and
+	 * returns its monotonic server-issued staging row `generation` (or undefined if the hold is
+	 * absent/mismatched or the staging ref row already exists).
+	 */
+	recordStagingForHold(
+		lease: Lease,
+		input: GitStagingRef & {
+			holdRef: string;
+			holder: string;
+			documentId: string;
+			holdGeneration: number;
+			now: Date;
+		},
+	): Promise<{ generation: number } | undefined>;
+	/**
+	 * Under the writer lease, reserves a staging ref recorded before `before` for sweep with `claim`
+	 * after rechecking that `holder` holds no active unexpired branch hold in `repositoryId` at
+	 * `now`. Returns the claimed row's `generation` and `claim`, `"skip"` when a live hold exists,
+	 * `"claimed"` when another active sweep holds the row, or `"gone"` when absent/too fresh.
 	 */
 	claimStagingSweep(
 		lease: Lease,
-		input: RepositoryRef & { holder?: string; now: Date; before: Date },
-	): Promise<"claim" | "skip" | "gone">;
+		input: RepositoryRef & {
+			holder?: string;
+			now: Date;
+			before: Date;
+			claim: string;
+			claimTtlMs: number;
+		},
+	): Promise<StagingSweepClaimResult>;
+	/**
+	 * Under the writer lease, reconfirms at the external GitHub DELETE boundary that this writer
+	 * still holds the lease, that the same `(generation, claim)` is still reserved on the staging
+	 * row for this writer's fencing token, and that no active hold exists for `holder` at `now`.
+	 */
+	confirmStagingSweepClaim(
+		lease: Lease,
+		input: RepositoryRef & { generation: number; claim: string; holder?: string; now: Date },
+	): Promise<boolean>;
+	/** Releases a sweep claim on `(generation, claim)` when a transient remote error keeps the row. */
+	releaseStagingSweepClaim(
+		lease: Lease,
+		input: RepositoryRef & { generation: number; claim: string },
+	): Promise<void>;
 	/** Records a staging ref before the proxy uploads a pack to it. */
 	staging(lease: Lease, staged: GitStagingRef): Promise<void>;
-	/** The proxy deleted a staging ref, or GitHub doesn't have it. */
-	unstaged(lease: Lease, ref: RepositoryRef): Promise<void>;
+	/**
+	 * The proxy deleted a staging ref, or GitHub doesn't have it. When `generation` (and optional
+	 * sweep `claim`) are provided, removes only that exact row generation (and claim/fencing).
+	 */
+	unstaged(
+		lease: Lease,
+		ref: RepositoryRef & { generation?: number; claim?: string },
+	): Promise<void>;
 	/** Up to `limit` staging refs recorded before `before`, oldest first. */
 	stagedBefore(before: Date, limit: number): Promise<GitStagingRef[]>;
 }

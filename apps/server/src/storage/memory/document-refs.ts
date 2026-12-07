@@ -1,5 +1,11 @@
 import type { DocumentRefOwner, GitStagingRef, Lease } from "../model";
-import type { DocumentRefStore, RefHold, RepositoryRef } from "../port";
+import type {
+	DocumentRefStore,
+	HoldMatch,
+	RefHold,
+	RepositoryRef,
+	StagingSweepClaimResult,
+} from "../port";
 
 type PullRequestBranch = {
 	documentId: string;
@@ -7,22 +13,36 @@ type PullRequestBranch = {
 	pullRequest: number;
 	ref: string;
 };
-type Held = RefHold & { until: Date; resolved: boolean };
+type Held = RefHold & { until: Date; resolved: boolean; generation: number };
+type StagedEntry = GitStagingRef & {
+	generation: number;
+	sweepClaim?: string;
+	sweepClaimFencing?: number;
+	sweepClaimedAt?: Date;
+};
 
 function key(ref: RepositoryRef) {
 	return JSON.stringify([ref.repositoryId, ref.ref]);
 }
 
 function copyStaged(staged: GitStagingRef): GitStagingRef {
-	return { ...staged, createdAt: new Date(staged.createdAt) };
+	return {
+		repositoryId: staged.repositoryId,
+		owner: staged.owner,
+		name: staged.name,
+		ref: staged.ref,
+		createdAt: new Date(staged.createdAt),
+	};
 }
 
 export class MemoryDocumentRefStore implements DocumentRefStore {
 	#owners = new Map<string, DocumentRefOwner>();
 	#pullRequests: PullRequestBranch[] = [];
-	#staged = new Map<string, GitStagingRef>();
+	#staged = new Map<string, StagedEntry>();
 	#holds = new Map<string, Held>();
 	#epoch = 0;
+	#holdGeneration = 0;
+	#stagingGeneration = 0;
 	constructor(
 		private deps: { channelExists: (id: string) => boolean; assertLease: (lease: Lease) => void },
 	) {}
@@ -31,11 +51,17 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 			branch.repositoryId !== ref.repositoryId || branch.ref !== ref.ref || keep(branch)
 		);
 	}
-	/** The unsettled hold `holder` has on `ref`, if it has one. */
-	#held(ref: RepositoryRef & { holder: string }, operation?: RefHold["operation"][]) {
+	/** The unsettled hold `holder` has on `ref`, matching optional exact identity fields. */
+	#held(
+		ref: RepositoryRef & { holder: string } & HoldMatch,
+		operation?: RefHold["operation"][],
+	) {
 		let held = this.#holds.get(key(ref));
 		if (!held || held.holder !== ref.holder || held.resolved) return undefined;
 		if (operation && !operation.includes(held.operation)) return undefined;
+		if (ref.generation !== undefined && held.generation !== ref.generation) return undefined;
+		if (ref.documentId !== undefined && held.documentId !== ref.documentId) return undefined;
+		if (ref.matchEpoch && held.epoch !== ref.epoch) return undefined;
 		return held;
 	}
 	/** Ends every claim an operation whose outcome nobody knows could have made stale. */
@@ -54,23 +80,32 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		return owner && { ...owner };
 	}
 	async take(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
+		return Boolean(await this.takeHold(lease, hold));
+	}
+	async takeHold(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
 		this.deps.assertLease(lease);
 		let held = this.#holds.get(key(hold));
 		if (held && held.holder === hold.holder) {
 			if (
 				held.resolved || held.until <= hold.now || held.documentId !== hold.documentId
 				|| held.operation !== hold.operation || held.epoch !== hold.epoch
-			) return false;
+			) return undefined;
 			if (hold.until > held.until) held.until = new Date(hold.until);
-			return true;
+			return { generation: held.generation };
 		}
-		if (held && held.until > hold.now) return false;
+		if (held && held.until > hold.now) return undefined;
 		if (held && !held.resolved) this.#settleUnknown(held);
 		let { now: _, ...kept } = hold;
-		this.#holds.set(key(hold), { ...kept, until: new Date(hold.until), resolved: false });
-		return true;
+		let generation = ++this.#holdGeneration;
+		this.#holds.set(key(hold), {
+			...kept,
+			until: new Date(hold.until),
+			resolved: false,
+			generation,
+		});
+		return { generation };
 	}
-	async renew(lease: Lease, hold: RefHold & { now: Date; until: Date }) {
+	async renew(lease: Lease, hold: RefHold & { now: Date; until: Date; generation?: number }) {
 		this.deps.assertLease(lease);
 		let held = this.#holds.get(key(hold));
 		// Judged by this store's own clock too: a caller's time read before a stall says nothing.
@@ -79,15 +114,19 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 			!held || held.holder !== hold.holder || held.resolved || held.until.getTime() <= now
 			|| held.documentId !== hold.documentId || held.operation !== hold.operation
 			|| held.epoch !== hold.epoch
+			|| (hold.generation !== undefined && held.generation !== hold.generation)
 		) return false;
 		if (hold.until > held.until) held.until = new Date(hold.until);
 		return true;
 	}
-	async release(lease: Lease, input: RepositoryRef & { holder: string }) {
+	async release(lease: Lease, input: RepositoryRef & { holder: string } & HoldMatch) {
 		this.deps.assertLease(lease);
 		if (this.#held(input)) this.#holds.delete(key(input));
 	}
-	async created(lease: Lease, input: RepositoryRef & { holder: string; sha: string }) {
+	async created(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; sha: string } & HoldMatch,
+	) {
 		this.deps.assertLease(lease);
 		let held = this.#held(input, ["create"]);
 		if (!held) return undefined;
@@ -103,7 +142,10 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		this.#leave(input, branch => branch.documentId === held.documentId);
 		return { ...owner };
 	}
-	async updated(lease: Lease, input: RepositoryRef & { holder: string; old: string; sha: string }) {
+	async updated(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; old: string; sha: string } & HoldMatch,
+	) {
 		this.deps.assertLease(lease);
 		let held = this.#held(input, ["update"]);
 		if (!held) return false;
@@ -116,7 +158,10 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		this.#owners.set(key(input), { ...owner, sha: input.sha });
 		return true;
 	}
-	async deleted(lease: Lease, input: RepositoryRef & { holder: string; old: string }) {
+	async deleted(
+		lease: Lease,
+		input: RepositoryRef & { holder: string; old: string } & HoldMatch,
+	) {
 		this.deps.assertLease(lease);
 		let held = this.#held(input, ["delete"]);
 		if (!held) return;
@@ -128,7 +173,7 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		) this.#owners.delete(key(input));
 		this.#leave(input, branch => branch.documentId !== held.documentId);
 	}
-	async unknown(lease: Lease, input: RepositoryRef & { holder: string }) {
+	async unknown(lease: Lease, input: RepositoryRef & { holder: string } & HoldMatch) {
 		this.deps.assertLease(lease);
 		let held = this.#held(input);
 		if (!held) return;
@@ -192,24 +237,103 @@ export class MemoryDocumentRefStore implements DocumentRefStore {
 		}
 		return false;
 	}
+	async recordStagingForHold(
+		lease: Lease,
+		input: GitStagingRef & {
+			holdRef: string;
+			holder: string;
+			documentId: string;
+			holdGeneration: number;
+			now: Date;
+		},
+	) {
+		this.deps.assertLease(lease);
+		let held = this.#holds.get(key({ repositoryId: input.repositoryId, ref: input.holdRef }));
+		if (
+			!held || held.resolved || held.until <= input.now || held.holder !== input.holder
+			|| held.documentId !== input.documentId || held.generation !== input.holdGeneration
+		) return undefined;
+		let stagedKey = key(input);
+		if (this.#staged.has(stagedKey)) return undefined;
+		let generation = ++this.#stagingGeneration;
+		this.#staged.set(stagedKey, { ...copyStaged(input), generation });
+		return { generation };
+	}
 	async claimStagingSweep(
 		lease: Lease,
-		input: RepositoryRef & { holder?: string; now: Date; before: Date },
+		input: RepositoryRef & {
+			holder?: string;
+			now: Date;
+			before: Date;
+			claim: string;
+			claimTtlMs: number;
+		},
+	): Promise<StagingSweepClaimResult> {
+		this.deps.assertLease(lease);
+		let row = this.#staged.get(key(input));
+		if (!row || row.createdAt >= input.before) return { status: "gone" };
+		if (
+			row.sweepClaim !== undefined && row.sweepClaim !== input.claim
+			&& row.sweepClaimFencing !== undefined && row.sweepClaimFencing >= lease.fencing
+			&& row.sweepClaimedAt !== undefined
+			&& row.sweepClaimedAt.getTime() + input.claimTtlMs > input.now.getTime()
+		) return { status: "claimed" };
+		if (input.holder && await this.hasActiveHold(input.repositoryId, input.holder, input.now)) {
+			return { status: "skip" };
+		}
+		row.sweepClaim = input.claim;
+		row.sweepClaimFencing = lease.fencing;
+		row.sweepClaimedAt = new Date(input.now);
+		return { status: "claim", generation: row.generation, claim: input.claim };
+	}
+	async confirmStagingSweepClaim(
+		lease: Lease,
+		input: RepositoryRef & { generation: number; claim: string; holder?: string; now: Date },
 	) {
 		this.deps.assertLease(lease);
 		let row = this.#staged.get(key(input));
-		if (!row || row.createdAt >= input.before) return "gone" as const;
+		if (
+			!row || row.generation !== input.generation || row.sweepClaim !== input.claim
+			|| row.sweepClaimFencing !== lease.fencing
+		) return false;
 		if (input.holder && await this.hasActiveHold(input.repositoryId, input.holder, input.now)) {
-			return "skip" as const;
+			return false;
 		}
-		return "claim" as const;
+		return true;
+	}
+	async releaseStagingSweepClaim(
+		lease: Lease,
+		input: RepositoryRef & { generation: number; claim: string },
+	) {
+		this.deps.assertLease(lease);
+		let row = this.#staged.get(key(input));
+		if (
+			row && row.generation === input.generation && row.sweepClaim === input.claim
+			&& row.sweepClaimFencing === lease.fencing
+		) {
+			delete row.sweepClaim;
+			delete row.sweepClaimFencing;
+			delete row.sweepClaimedAt;
+		}
 	}
 	async staging(lease: Lease, staged: GitStagingRef) {
 		this.deps.assertLease(lease);
-		if (!this.#staged.has(key(staged))) this.#staged.set(key(staged), copyStaged(staged));
+		if (!this.#staged.has(key(staged))) {
+			this.#staged.set(key(staged), {
+				...copyStaged(staged),
+				generation: ++this.#stagingGeneration,
+			});
+		}
 	}
-	async unstaged(lease: Lease, ref: RepositoryRef) {
+	async unstaged(lease: Lease, ref: RepositoryRef & { generation?: number; claim?: string }) {
 		this.deps.assertLease(lease);
+		let row = this.#staged.get(key(ref));
+		if (!row) return;
+		if (ref.generation !== undefined && row.generation !== ref.generation) return;
+		if (
+			ref.claim !== undefined
+			&& (row.sweepClaim !== ref.claim || row.sweepClaimFencing !== lease.fencing)
+		) return;
 		this.#staged.delete(key(ref));
 	}
 	async stagedBefore(before: Date, limit: number) {

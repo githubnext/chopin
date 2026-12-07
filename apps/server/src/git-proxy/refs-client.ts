@@ -78,9 +78,9 @@ export interface GitProxyRefs {
 	): Promise<void>;
 	recordStaging(
 		input: { token: string; operationToken: string; repositoryId: string; ref: string },
-	): Promise<void>;
+	): Promise<{ stagingToken: string }>;
 	deleteStaging(
-		input: { operationToken: string; repositoryId: string; ref: string },
+		input: { stagingToken: string; repositoryId: string; ref: string },
 	): Promise<void>;
 	sweepStaging(input: { olderThanMs: number; limit?: number }): Promise<StagingSweepReport>;
 }
@@ -114,10 +114,10 @@ function expectBoolean(path: string, field: string, body: Record<string, unknown
 	return body[field];
 }
 
-function expectOperationToken(path: string, body: Record<string, unknown>): string {
-	let value = body.operationToken;
+function expectTokenField(path: string, field: string, body: Record<string, unknown>): string {
+	let value = body[field];
 	if (typeof value !== "string" || value.length === 0) {
-		throw new Error(`Chopin's server answered ${path} without operationToken`);
+		throw new Error(`Chopin's server answered ${path} without ${field}`);
 	}
 	return value;
 }
@@ -163,7 +163,7 @@ export class RemoteDocumentRefs implements GitProxyRefs {
 		let body = await this.#post(path, hold);
 		let taken = expectBoolean(path, "taken", body);
 		if (!taken) return { taken: false };
-		return { taken: true, operationToken: expectOperationToken(path, body) };
+		return { taken: true, operationToken: expectTokenField(path, "operationToken", body) };
 	}
 
 	async renew(hold: PushRefHold & { operationToken: string }): Promise<RenewHoldResult> {
@@ -171,7 +171,7 @@ export class RemoteDocumentRefs implements GitProxyRefs {
 		let body = await this.#post(path, hold);
 		let renewed = expectBoolean(path, "renewed", body);
 		if (!renewed) return { renewed: false };
-		return { renewed: true, operationToken: expectOperationToken(path, body) };
+		return { renewed: true, operationToken: expectTokenField(path, "operationToken", body) };
 	}
 
 	async release(
@@ -228,12 +228,14 @@ export class RemoteDocumentRefs implements GitProxyRefs {
 
 	async recordStaging(
 		input: { token: string; operationToken: string; repositoryId: string; ref: string },
-	): Promise<void> {
-		await this.#post("/api/internal/git/staging/record", input);
+	): Promise<{ stagingToken: string }> {
+		let path = "/api/internal/git/staging/record";
+		let body = await this.#post(path, input);
+		return { stagingToken: expectTokenField(path, "stagingToken", body) };
 	}
 
 	async deleteStaging(
-		input: { operationToken: string; repositoryId: string; ref: string },
+		input: { stagingToken: string; repositoryId: string; ref: string },
 	): Promise<void> {
 		await this.#post("/api/internal/git/staging/delete", input);
 	}

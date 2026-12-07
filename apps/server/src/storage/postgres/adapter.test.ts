@@ -3444,6 +3444,7 @@ if (shared) {
 				"132_fork_copies",
 				"133_pool_vm_scale_sets",
 				"134_builder_lease_ended",
+				"135_git_ref_generations",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,
