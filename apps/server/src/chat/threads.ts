@@ -119,6 +119,19 @@ function nowSeconds(): number {
 /** What a thread's loading changed in Chat: its copies that went, and the entries it added. */
 type Reconciled = { removed: string[]; added: Wire.Entry[] };
 
+/**
+ * Whether a thread's saved entries say a turn was running when its process stopped, which its
+ * restore ended: a message marked running, a reply still being written or a call still running, or
+ * an entry the restore added (its notice).
+ */
+function leftRunning(saved: readonly Wire.Entry[], restored: readonly Wire.Entry[]): boolean {
+	return saved.length !== restored.length
+		|| saved.some(entry =>
+			"turnRunning" in entry || "turnWrote" in entry || entry.streaming === true
+			|| !!entry.tools?.some(tool => tool.status === "running")
+		);
+}
+
 function buildManagedThread(
 	topChat: Chat.Chat,
 	record: ChatThreadRecord,
@@ -279,6 +292,15 @@ async function ensureLoaded(
 			if (managed.chat.queue.length > 0 || managed.chat.staleRows?.length) {
 				Chat.resume(buildThreadRoom(context, managed, override));
 			}
+		}
+		// What a thread's restore made of a turn a restart left running (the reply cut, said so, its
+		// message's running mark gone) is saved now, as Chat's is: a later restart finds it so, not
+		// running still, to cut again.
+		for (let managed of opened) {
+			if (!leftRunning(managed.record.entries, managed.chat.entries)) continue;
+			void saveThreadRecord(context, managed, override).catch(err =>
+				console.error("[chat] could not save a thread a restart cut a reply in:", err)
+			);
 		}
 	})();
 	try {

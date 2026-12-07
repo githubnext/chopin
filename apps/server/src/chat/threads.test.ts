@@ -2159,6 +2159,64 @@ describe("a thread's messages waiting in line", () => {
 		hold.resolve();
 	});
 
+	test("a thread's reply cut off by a process that died is saved as cut by the next process that loads it: notice in, running mark out", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		let askedId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "asked",
+			requestId: askedId,
+			to: "planner",
+			thread: rootId,
+			text: "@chopin switch the store",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		await thread.beforeWrite!();
+
+		// The next process loads the document's threads: the thread's restore cuts the reply.
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		w.setEmitExtra(undefined);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		expect(fresh.childChats!.get(rootId)!.entries.at(-1)?.text).toBe(Chat.RESTART_INTERRUPTED);
+		// What it says of the reply is saved, so a later restart finds the reply cut once, not again.
+		await settle(async () => {
+			let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+			return saved?.entries.at(-1)?.text === Chat.RESTART_INTERRUPTED;
+		});
+		let saved = await w.storage.chatThreads.getThread(w.channel.id, rootId);
+		expect(saved!.entries.at(-1)?.turnFailure?.request).toBe(askedId);
+		expect(saved!.entries.some(entry => "turnRunning" in entry)).toBe(false);
+		let later = Chat.restore(
+			structuredClone(fresh.entries),
+			false,
+			await w.storage.chatQueue.list(w.channel.id),
+		);
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: later }));
+		expect(
+			later.childChats!.get(rootId)!.entries.filter(entry =>
+				entry.text === Chat.RESTART_INTERRUPTED
+			),
+		).toHaveLength(1);
+		await Chat.close(later);
+		await Chat.close(fresh);
+		hold.resolve();
+	});
+
 	test("a thread's turn that ended leaves nothing in its saved record of running, writing or being sent back", async () => {
 		let w = await buildWorld({}, { steers: () => false });
 		let alice = w.makeSocket("alice", "U_alice");
