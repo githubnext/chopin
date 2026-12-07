@@ -14,6 +14,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { ConnectorError } from "./mcp";
 import { PlannerImage } from "./planner-image";
 import type { SnapshotGrant } from "./snapshot-grant";
 
@@ -125,6 +126,11 @@ for arg; do
   if [ "$prev" = "--scan-secrets-file" ]; then cp "$arg" scanned.json; fi
   prev=$arg
 done
+# The engine's refusal of an image over the pool image helper's limit, in the helper's words.
+if [ -e ../over-limit ] && [ "$2" != fetch ]; then
+  printf '{"type":"result","saved":false,"error":{"code":"image-over-limit","message":"%s","retryable":false}}\n' "$(cat ../over-limit)"
+  exit 1
+fi
 case "$2" in
 fetch) printf '{"base":{}}\n' ;;
 init)
@@ -492,6 +498,54 @@ test.skipIf(process.platform !== "linux")(
 			let image = new PlannerImage(f.paths, DOCUMENT);
 			await image.wake(grant, signal, alias);
 			await writeFile(join(image.cwd, "too-large"), "");
+			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
+			expect(await image.save(grant, input, () => {}, [], signal)).toEqual({
+				saved: false,
+				reason: "image-too-large",
+			});
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an image over the pool image helper's limit fails its wake as final, in the helper's words, and its save as too large",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let said =
+				"The digest would read 30.0 GiB of data, more than the 24.0 GiB the helper can check.";
+			await writeFile(join(f.paths.staging, "over-limit"), said);
+			// A new chain's first wake, and a wake of a saved generation.
+			for (let granted of [grant, { ...grant, generation: 2 }]) {
+				let refused = await new PlannerImage(f.paths, DOCUMENT).wake(granted, signal, alias).catch((
+					error: unknown,
+				) => error);
+				expect(refused).toBeInstanceOf(ConnectorError);
+				expect([(refused as ConnectorError).code, (refused as ConnectorError).message]).toEqual([
+					"pool-image-too-large",
+					said,
+				]);
+			}
+			// Words that aren't one plain line without a path aren't shown: the code is.
+			await writeFile(
+				join(f.paths.staging, "over-limit"),
+				"Checking /srv/private/image would read 30.0 GiB.",
+			);
+			let generic = (await new PlannerImage(f.paths, DOCUMENT).wake(grant, signal, alias).catch((
+				error: unknown,
+			) => error)) as ConnectorError;
+			expect(generic).toBeInstanceOf(ConnectorError);
+			expect(generic.code).toBe("pool-image-too-large");
+			expect(generic.message).toContain("(image-over-limit)");
+			expect(generic.message).not.toContain("/srv/private");
+			// A save the helper's limit refuses is one too large to save, as a full disk's is.
+			await rm(join(f.paths.staging, "over-limit"));
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await image.wake(grant, signal, alias);
+			await writeFile(join(f.paths.staging, "over-limit"), said);
 			let input = { session: "session", turn: "first-turn", kind: "turn" } as const;
 			expect(await image.save(grant, input, () => {}, [], signal)).toEqual({
 				saved: false,

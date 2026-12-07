@@ -561,9 +561,11 @@ test.skipIf(process.platform === "win32")(
 
 /**
  * A Planner whose image the pool image helper refuses as too large to check, run by
- * `dispatchedPlanners` against a Chopin, a snapshot engine and a helper standing in for theirs.
+ * `dispatchedPlanners` against a Chopin, a snapshot engine and a helper standing in for theirs: the
+ * helper refuses it to the connector itself, or, `byEngine`, to the snapshot engine, which says so
+ * as `image-over-limit`.
  */
-async function tooLargePlanner(options: { yieldCloseMs?: number } = {}) {
+async function tooLargePlanner(options: { yieldCloseMs?: number; byEngine?: boolean } = {}) {
 	let state = await mkdtemp(join(scratch, "state-"));
 	let root = await mkdtemp(join(scratch, "image-"));
 	let paths = {
@@ -578,11 +580,31 @@ async function tooLargePlanner(options: { yieldCloseMs?: number } = {}) {
 	for (let folder of [paths.images, paths.baseCache, paths.staging, paths.slotsDirectory]) {
 		await mkdir(folder);
 	}
-	// The snapshot engine fetches the base; the helper then can't check it.
-	await writeFile(paths.engine, "#!/bin/sh\nprintf '{\"base\":{}}\\n'\n", { mode: 0o700 });
 	// Words that would read as an exit or a kind of failure, were they passed on.
 	let said =
 		"The digest of the base pool-base would read 30.0 GiB of data, more than the 24.0 GiB the helper can check before the connector stops waiting, so it isn't checked (permission denied, exit 127).";
+	// The snapshot engine fetches the base; the helper then can't check it.
+	let started = join(root, "started");
+	await writeFile(
+		paths.engine,
+		options.byEngine
+			? `#!/bin/sh
+case " $* " in
+*" init "*|*" restore "*)
+  echo x >> '${started}'
+  printf '%s\\n' '${
+				JSON.stringify({
+					type: "result",
+					error: { code: "image-over-limit", message: said, retryable: false },
+				}).replaceAll("'", "'\\''")
+			}'
+  exit 1 ;;
+esac
+printf '{"base":{}}\\n'
+`
+			: "#!/bin/sh\nprintf '{\"base\":{}}\\n'\n",
+		{ mode: 0o700 },
+	);
 	let adopted = 0;
 	let helper = Bun.listen({
 		unix: paths.helper,
@@ -595,7 +617,7 @@ async function tooLargePlanner(options: { yieldCloseMs?: number } = {}) {
 						JSON.stringify(
 							request.op === "status"
 								? { ok: true, op: "status", attached: false }
-								: request.op === "adopt-base"
+								: request.op === "adopt-base" && !options.byEngine
 								? { ok: false, op: "adopt-base", code: "image-too-large", message: said }
 								: { ok: true, op: request.op },
 						)
@@ -700,6 +722,9 @@ async function tooLargePlanner(options: { yieldCloseMs?: number } = {}) {
 		state,
 		failures,
 		adopted: () => adopted,
+		/** How often the snapshot engine was asked to set the image up. */
+		started: async () =>
+			(await readFile(started, "utf8").catch(() => "")).split("\n").filter(Boolean).length,
 		readied: () => readied,
 		shown: () => shown,
 		stops,
@@ -804,6 +829,35 @@ test.skipIf(process.platform !== "linux")(
 					stopped: true,
 				}),
 			]);
+		} finally {
+			await image.close();
+		}
+	},
+	60_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a Planner whose image the snapshot engine finds over the pool image helper's limit stops the same way, and isn't started again",
+	async () => {
+		let image = await tooLargePlanner({ byEngine: true });
+		try {
+			image.planners.assign([{ id: "D_1", url: "D_1" }]);
+			await image.until(() => image.stops() === 1, "It never stopped");
+			// Asked once: a backoff's retry would come within the next few seconds.
+			await Bun.sleep(3_000);
+			expect(await image.started()).toBe(1);
+			expect(image.shown()).not.toContain("Can't start the Planner");
+			expect(image.planners.running()).toEqual(["D_1"]);
+			// Chopin naming it again, unchanged, doesn't start it again.
+			image.planners.assign([{ id: "D_1", url: "D_1" }]);
+			image.planners.unchanged(["D_1"]);
+			await Bun.sleep(1_500);
+			expect(await image.started()).toBe(1);
+			// Chopin is told once, and nothing of the helper's words.
+			expect(image.failures).toEqual([{
+				document: "D_1",
+				failure: { attempts: 1, how: "", reason: "other", at: expect.any(Number) },
+			}]);
 		} finally {
 			await image.close();
 		}
