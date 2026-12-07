@@ -4,7 +4,7 @@ const decoder = new TextDecoder("utf-8", { fatal: true });
 
 /**
  * How `value` is sealed, read from its own bytes as the database reads it (`credential_form` in
- * migration 111): `local`, `kv:<key ID with its version>`, or `unknown`.
+ * migration 115): `local`, `kv:<key ID with its version>`, or `unknown`.
  */
 export function credentialForm(value: Uint8Array): CredentialForm {
 	if (value.length >= 1 && value[0] === 1) return "local";

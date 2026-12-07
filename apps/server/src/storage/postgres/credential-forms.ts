@@ -13,7 +13,7 @@ import type {
 	UntaggedConnection,
 } from "../port";
 
-/** The keys of the advisory locks migration 111's triggers take: each form's, and admission's. */
+/** The keys of the advisory locks migration 115's triggers take: each form's, and admission's. */
 const FORM_LOCK = 2_043_237_440;
 const ADMISSION_LOCK = 2_043_237_441;
 /** Taken by each step an operator makes (`retire`, `fence`, `unretire`), so no two interleave. */

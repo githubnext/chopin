@@ -95,7 +95,7 @@ async function attempts(storage: StorageAdapter): Promise<string[]> {
 }
 
 /**
- * Retiring a credential form (migration 111): writes of values sealed under a fenced form are
+ * Retiring a credential form (migration 115): writes of values sealed under a fenced form are
  * refused by storage, whatever store makes them; values already stored never are; and custody
  * records stand until their own attempt settles them. Each test fences forms of its own and gives
  * them up after, as a retirement is the database's, and the PostgreSQL run is given a database
