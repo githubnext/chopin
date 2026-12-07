@@ -4705,6 +4705,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...(auth.config.snapshotImages ? { snapshotImages: true, snapshotImagesOs: ["linux"] } : {}),
 			// Pool machines build repositories' bases (`/api/connector/base-build`).
 			...(baseBuilds ? { baseBuilds: true } : {}),
+			// A launch whose connector's relay pushes for it asks for a token that writes no code
+			// (`/api/connector/github-token`'s `uses`), which a connector asks only where this says so.
+			...(auth.machines.durable ? { gitRelay: true } : {}),
 		}));
 	let imageAdmission = new PoolImageAdmission();
 	if (auth.config.snapshotImages) {
@@ -5825,7 +5828,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				await auth.machines.seen(machine);
 				return exchanged(await stillLive(asked.request, minted, userId));
 			}
-			let minted = await mintMcpToken(mcpSources, machine, asked.subject);
+			let minted = await mintMcpToken(
+				mcpSources,
+				machine,
+				asked.subject,
+				asked.audience === "git" ? "git" : "mcp",
+			);
 			await auth.machines.seen(machine);
 			return exchanged(
 				await stillLive(asked.request, minted, undefined, "planner" in asked.subject),
@@ -5874,7 +5882,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return { minted, left: minted.expiresAt - now };
 	}
 	if (auth.machines.durable) {
-		auth.oauth?.serveExchange(exchangeLaunchToken, options.ai ? ["mcp", "ai"] : ["mcp"]);
+		// A git token where the git proxy is served, which checks it there (`gitAccess`).
+		auth.oauth?.serveExchange(exchangeLaunchToken, [
+			"mcp",
+			...options.ai ? ["ai" as const] : [],
+			...auth.config.gitProxy ? ["git" as const] : [],
+		]);
 	}
 	/**
 	 * What a run on this machine is handed for the models its agent calls, in place of any key of
@@ -6305,6 +6318,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				purpose: z.enum(["run", "planner", "check"]),
 				run: id.optional(),
 				document: id.optional(),
+				// The launch's relay pushes for it: its own token writes no code (`gitRelay`).
+				uses: z.array(z.literal("relay-git")).max(1).optional(),
 			}).strict(),
 			await body(request),
 		);
@@ -6360,6 +6375,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					purpose,
 					...(asked.run ? { run: asked.run } : {}),
 					...(asked.document ? { document: asked.document } : {}),
+					...(asked.uses?.length ? { uses: asked.uses } : {}),
 				},
 			)
 		);

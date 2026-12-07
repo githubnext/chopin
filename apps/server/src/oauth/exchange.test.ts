@@ -191,6 +191,52 @@ describe("a token exchange's form", () => {
 		}
 	});
 
+	it("exchanges a Planner's or a run's credential for a git token where this Chopin serves its git proxy", () => {
+		let resources = new Map<string, ExchangeAudience>([
+			...RESOURCES,
+			["https://chopin.test/git", "git"],
+		]);
+		let git = { resource: "https://chopin.test/git" };
+		expect(exchangeAsked(form(git), resources, REQUEST)).toMatchObject({
+			audience: "git",
+			subject: { run: "run-credential" },
+		});
+		expect(
+			exchangeAsked(
+				form({ ...git, subject_token: "chopin_p_1", subject_token_type: PLANNER_CREDENTIAL_TYPE }),
+				resources,
+				REQUEST,
+			),
+		).toMatchObject({ audience: "git", subject: { planner: "chopin_p_1" } });
+		// A model launch's credential reaches the model relay alone.
+		expect(
+			exchangeAsked(
+				form({
+					...git,
+					subject_token: "chopin_launch_1",
+					subject_token_type: AI_LAUNCH_CREDENTIAL_TYPE,
+				}),
+				resources,
+				REQUEST,
+			),
+		).toEqual({
+			refused: {
+				error: "invalid_target",
+				description:
+					`A ${AI_LAUNCH_CREDENTIAL_TYPE} is exchanged only for the resource at /api/v1/ai`,
+			},
+		});
+		// Nor does a launch's credential reach the model relay.
+		expect(
+			exchangeAsked(form({ resource: "https://chopin.test/api/v1/ai" }), resources, REQUEST),
+		).toEqual({
+			refused: {
+				error: "invalid_target",
+				description: `A ${RUN_CREDENTIAL_TYPE} is exchanged only for the resource at /mcp or /git`,
+			},
+		});
+	});
+
 	it("takes a token of up to 1,024 characters, as its actor or its subject", () => {
 		expect(refusal({ actor_token: "x".repeat(1_024), subject_token: "y".repeat(1_024) }))
 			.toBe("asked");

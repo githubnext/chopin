@@ -23,6 +23,11 @@ export type LaunchRequest = {
 	purpose: "run" | "planner" | "check";
 	run?: string;
 	document?: string;
+	/**
+	 * Chopin's services the launch uses: `relay-git`, where its connector's relay pushes and fetches
+	 * its repository for it, so the token for the launch itself writes no code.
+	 */
+	uses?: readonly "relay-git"[];
 };
 
 /** A run Chopin gave a machine, as the token for it needs it. */
@@ -182,14 +187,16 @@ function launchPermissions(
 	wanted: AppPermissions,
 	granted: Record<string, string>,
 	workflowEdits: boolean,
+	/** Its connector's relay pushes for it (`relay-git`): it reads contents only, and no workflows. */
+	relayed = false,
 ): AppPermissions {
 	if (wanted.contents !== "write") return wanted;
 	let extra: AppPermissions = {};
-	if (workflowEdits && granted.workflows === "write") extra.workflows = "write";
+	if (workflowEdits && granted.workflows === "write" && !relayed) extra.workflows = "write";
 	for (let name of CI_READS) {
 		if (granted[name] === "read" || granted[name] === "write") extra[name] = "read";
 	}
-	return { ...extra, ...wanted };
+	return { ...extra, ...wanted, ...relayed ? { contents: "read" } : {} };
 }
 
 function covers(granted: Record<string, string>, wanted: AppPermissions) {
@@ -371,7 +378,12 @@ async function launchToken(
 	}
 	let minted = await signer.mint(
 		{ kind: "machine", repository: recorded },
-		launchPermissions(wanted, installation.permissions, !!deps.workflowEdits?.(repository)),
+		launchPermissions(
+			wanted,
+			installation.permissions,
+			!!deps.workflowEdits?.(repository),
+			!!request.uses?.includes("relay-git"),
+		),
 	).catch((error: unknown) => {
 		if (error instanceof SignerRefusal) fail("app-cannot-push", error.message);
 		// GitHub may have minted a token whose answer was lost.

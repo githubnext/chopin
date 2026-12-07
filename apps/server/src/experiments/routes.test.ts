@@ -7662,7 +7662,11 @@ test("the connector versions this server wants are public", async () => {
 	let { request } = await setup();
 	let response = await request("/api/connector/version");
 	expect(response.status).toBe(200);
-	expect(await response.json()).toEqual({ protocol: CONNECTOR_PROTOCOLS, version: "0.1.3" });
+	expect(await response.json()).toEqual({
+		protocol: CONNECTOR_PROTOCOLS,
+		version: "0.1.3",
+		gitRelay: true,
+	});
 });
 
 test("a poll woken because the server is stopping answers at once with no work, and asks the pool nothing more", async () => {
@@ -11798,4 +11802,78 @@ test("a runner woken from saved memory gets the network only once each earlier r
 	// Only the runner leased for the document asks; a pool machine leased for nothing gets nothing.
 	let idle = await after.pairPool("pool-linux-3");
 	expect((await fence(after, idle.machineToken)).status).toBe(404);
+});
+
+test("a launch's credential is exchanged at /oauth/token for a git token that its git proxy takes, only where this Chopin serves one", async () => {
+	for (let served of [false, true]) {
+		let secret = "g".repeat(40);
+		let { app } = fakeApp(new Set(["bob"]));
+		let { exchange, connection, runToken, request } = await buildOnRunner(
+			served ? { app, gitProxy: { secret } } : { app },
+		);
+		let answer = await exchange({
+			resource: "https://chopin.test/git",
+			subject_token: runToken,
+			subject_token_type: RUN_CREDENTIAL_TYPE,
+			actor_token: connection.machineToken,
+			actor_token_type: MACHINE_TOKEN_TYPE,
+		});
+		if (!served) {
+			expect(answer.status).toBe(400);
+			expect((await answer.json()).error).toBe("invalid_target");
+			continue;
+		}
+		expect(answer.status).toBe(200);
+		let token = (await answer.json()).access_token as string;
+		expect(token.startsWith("chopin_git_")).toBe(true);
+		let access = await request("/api/internal/git/access", { token }, undefined, secret);
+		expect(access.status).toBe(200);
+	}
+});
+
+test("a launch whose relay pushes for it is given a token that writes no code, and only a server that says so is asked for one", async () => {
+	let { app } = fakeApp(new Set(["bob"]));
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { documentId, request, pairRunner } = await setup(undefined, {
+		app,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	expect(await (await request("/api/connector/version")).json()).toMatchObject({ gitRelay: true });
+	let connection = await pairRunner(documentId, "bob");
+	let id = crypto.randomUUID();
+	builds.set(`${documentId} ${id}`, {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let asked = (uses?: unknown) =>
+		request(
+			"/api/connector/github-token",
+			{
+				repository: "org/repo",
+				purpose: "run",
+				run: id,
+				document: documentId,
+				...uses === undefined ? {} : { uses },
+			},
+			undefined,
+			connection.machineToken,
+		);
+	let narrowed = await asked(["relay-git"]);
+	expect(narrowed.status).toBe(200);
+	expect((await narrowed.json()).permissions).toMatchObject({
+		contents: "read",
+		pull_requests: "write",
+	});
+	// Its relay's own token, as any launch that declares nothing gets, is today's.
+	let full = await asked();
+	expect(full.status).toBe(200);
+	expect((await full.json()).permissions).toMatchObject({ contents: "write" });
+	expect((await asked(["github-tools"])).status).toBe(400);
 });

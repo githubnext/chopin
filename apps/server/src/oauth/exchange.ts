@@ -24,25 +24,31 @@ export {
 /** The longest subject or actor token read, as `/api/connector/mcp-token` reads a credential. */
 const MAX_TOKEN_LENGTH = 1_024;
 
-/** The resources an exchange issues tokens for: `<origin>/mcp` and `<origin>/api/v1/ai`. */
-export type ExchangeAudience = "mcp" | "ai";
+/**
+ * The resources an exchange issues tokens for: `<origin>/mcp`, `<origin>/api/v1/ai`, and
+ * `<origin>/git` where the server serves its git proxy.
+ */
+export type ExchangeAudience = "mcp" | "ai" | "git";
 
 /** Where each audience's resource is, after the origin. */
 export const EXCHANGE_PATHS: Readonly<Record<ExchangeAudience, string>> = {
 	mcp: "/mcp",
 	ai: "/api/v1/ai",
+	git: "/git",
 };
 
 /** The launch credential an exchange presents as its subject. */
 export type ExchangeSubject = { planner: string } | { run: string } | { aiLaunch: string };
 
-/** Which subject types each audience takes. */
-const SUBJECTS: ReadonlyMap<string, { audience: ExchangeAudience; subject: keyof Subjects }> =
-	new Map([
-		[PLANNER_CREDENTIAL_TYPE, { audience: "mcp", subject: "planner" }],
-		[RUN_CREDENTIAL_TYPE, { audience: "mcp", subject: "run" }],
-		[AI_LAUNCH_CREDENTIAL_TYPE, { audience: "ai", subject: "aiLaunch" }],
-	]);
+/** Which audiences each subject type is exchanged for. */
+const SUBJECTS: ReadonlyMap<
+	string,
+	{ audiences: readonly ExchangeAudience[]; subject: keyof Subjects }
+> = new Map([
+	[PLANNER_CREDENTIAL_TYPE, { audiences: ["mcp", "git"], subject: "planner" }],
+	[RUN_CREDENTIAL_TYPE, { audiences: ["mcp", "git"], subject: "run" }],
+	[AI_LAUNCH_CREDENTIAL_TYPE, { audiences: ["ai"], subject: "aiLaunch" }],
+]);
 type Subjects = { planner: string; run: string; aiLaunch: string };
 
 /** A token exchange as asked: one resource, the launch's credential and the machine's token. */
@@ -132,11 +138,11 @@ export function exchangeAsked(
 			`subject_token_type must be one of ${[...SUBJECTS.keys()].join(", ")}`,
 		);
 	}
-	if (subject.audience !== audience) {
-		let path = EXCHANGE_PATHS[subject.audience];
+	if (!subject.audiences.includes(audience)) {
+		let paths = subject.audiences.map(one => EXCHANGE_PATHS[one]).join(" or ");
 		return refused(
 			"invalid_target",
-			`A ${subjectType} is exchanged only for the resource at ${path}`,
+			`A ${subjectType} is exchanged only for the resource at ${paths}`,
 		);
 	}
 	let actorToken = value("actor_token");
