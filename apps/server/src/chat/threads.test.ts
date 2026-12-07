@@ -2287,8 +2287,8 @@ describe("a thread's messages waiting in line", () => {
 	});
 
 	/** A thread whose reply alice also sent to Chat is mid-answer, its first words in both. */
-	async function midAnswerAlsoInChat() {
-		let w = await buildWorld({}, { steers: () => false });
+	async function midAnswerAlsoInChat(config: Record<string, string> = {}) {
+		let w = await buildWorld(config, { steers: () => false });
 		let alice = w.makeSocket("alice", "U_alice");
 		let rootId = crypto.randomUUID();
 		await Threads.sendMessage(w.context, alice.ws, {
@@ -2487,6 +2487,112 @@ describe("a thread's messages waiting in line", () => {
 			expect(fresh.entries.map(entry => entry.id)).not.toContain(notice.id);
 			await settle(() => !thread.busy);
 			await Chat.close(fresh);
+		} finally {
+			release();
+		}
+	});
+
+	/** The documents of processes `killed` has killed. */
+	let dead = new WeakSet<object>();
+
+	/**
+	 * Killed: nothing of this process reaches storage any more, and nothing of its close runs. Its
+	 * Chat is still closed when the test ends, so no turn of it is left running.
+	 */
+	function killed(plan: Awaited<ReturnType<typeof Plan.open>>): void {
+		let durable = plan.persistence;
+		durable.closing = true;
+		durable.fatal = () => {};
+		clearTimeout(durable.checkpointTimer);
+		durable.checkpointTimer = undefined;
+		if (plan.timer) clearTimeout(plan.timer);
+		clearInterval(plan.attention);
+		dead.add(plan);
+		let collaboration = durable.storage.collaboration;
+		durable.storage = {
+			...durable.storage,
+			collaboration: new Proxy(collaboration, {
+				get: (target, key) => {
+					if (key === "commit") return () => Promise.reject(new Error("the process was killed"));
+					let value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			}),
+		};
+	}
+
+	/** The next process: the document opened from storage, its threads loaded. */
+	async function nextProcess(w: Awaited<ReturnType<typeof buildWorld>>, rootId: string) {
+		let opened = await Plan.open(
+			w.channel.id,
+			{
+				storage: w.storage,
+				lease: () => w.lease,
+				fatal: error => {
+					throw error;
+				},
+			},
+			{ publish() {} } as unknown as Server<SocketData>,
+		);
+		cleanups.push(async () => {
+			await Chat.close(opened.chat);
+			if (!dead.has(opened)) await Plan.close(opened);
+		});
+		let room = Threads.bindTopLevel({
+			...w.context,
+			chat: opened.chat,
+			plan: opened,
+			persist: () => Plan.persist(opened),
+		});
+		await Threads.loadLines(room);
+		return { opened, room, thread: opened.chat.childChats!.get(rootId)! };
+	}
+
+	test("a thread's message also sent to Chat, cut off by a kill and answered by its Retry in the thread, gets no notice or Retry in Chat when the server is killed again", async () => {
+		// On a machine's Planner, a turn counts as one that may change something from its start: the
+		// thread saves nothing more of it once Chat has its copy.
+		let { w, alice, rootId, askedId, release } = await midAnswerAlsoInChat({ HARNESS: "remote" });
+		// This process is killed: its close never runs.
+		cleanups.pop();
+		cleanups.push(async () => {
+			w.owners.revokeAll();
+			await Chat.close(w.plan.chat);
+		});
+		try {
+			await Plan.persist(w.plan);
+			killed(w.plan);
+			w.setMidAnswer(undefined);
+			let first = await nextProcess(w, rootId);
+			expect(first.thread.entries.at(-1)?.turnFailure?.request).toBe(askedId);
+			// Chat's copy is still the thread's, though the thread saved the message before it was copied.
+			expect(first.opened.chat.entries.find(entry => entry.id === askedId)?.fromThread).toBe(
+				rootId,
+			);
+			// Its Retry, in the thread: Chat is saved while that turn runs, and not after it ends.
+			let answering = Promise.withResolvers<void>();
+			w.setMidAnswer(answering.promise);
+			await Threads.retryMessage(first.room, alice.ws, {
+				kind: "chat:retry",
+				rid: "retry",
+				message: askedId,
+				ts: 0,
+			});
+			await settle(() =>
+				first.opened.chat.entries.some(entry =>
+					entry.fromThread === rootId && entry.author.kind === "agent" && entry.streaming
+				)
+			);
+			await Plan.persist(first.opened);
+			answering.resolve();
+			await settle(() => !first.thread.busy);
+			w.setMidAnswer(undefined);
+			killed(first.opened);
+			let second = await nextProcess(w, rootId);
+			await Bun.sleep(20);
+			let saying = (entries: Wire.Entry[]) =>
+				entries.filter(entry => entry.turnFailure?.request === askedId).map(entry => entry.text);
+			expect(saying(second.opened.chat.entries)).toEqual([]);
+			expect(saying(second.thread.entries)).toEqual([]);
 		} finally {
 			release();
 		}
