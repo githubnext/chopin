@@ -587,6 +587,7 @@ test.skipIf(process.platform !== "linux")(
 			expect(JSON.parse(await readFile(join(image.cwd, "mounted.json"), "utf8"))).toMatchObject({
 				attached: 1,
 				generation: 4,
+				rollbackHead: 3,
 			});
 			let told: number[] = [];
 			let again = new PlannerImage(f.paths, DOCUMENT);
@@ -597,9 +598,125 @@ test.skipIf(process.platform !== "linux")(
 				}),
 			).toEqual({ restored: "generation", generation: 4, turn: "turn-1" });
 			expect(told).toEqual([4, 1]);
+			// Once Chopin confirmed the restore, the pending rollback marker is cleared.
+			expect(JSON.parse(await readFile(join(again.cwd, "mounted.json"), "utf8")).rollbackHead)
+				.toBeUndefined();
 			// The engine ran once: the second wake found the image it published.
 			let lines = (await readFile(join(again.cwd, "arguments"), "utf8")).trim().split("\n");
 			expect(lines.filter(line => line.startsWith("snapshots host rollback"))).toHaveLength(1);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an attached image from forward saves refuses a rollback wake instead of skipping the rollback or reporting a save as one",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			// Machine attached at generation 1, then saved forward to generation 3 (no pending rollback).
+			await image.wake({ ...grant, generation: 1, turn: "turn-1" }, signal, alias);
+			let heldPath = join(image.cwd, "mounted.json");
+			let baseLedger = JSON.parse(await readFile(heldPath, "utf8"));
+			await writeFile(heldPath, JSON.stringify({ ...baseLedger, generation: 3 }));
+			let reported = 0;
+			let tracking = {
+				...alias,
+				restored: async () => {
+					reported++;
+				},
+			};
+			// Held generation equals rollback.head: must refuse, never start on generation 3's files.
+			let sameHead = new PlannerImage(f.paths, DOCUMENT);
+			await expect(
+				sameHead.wake(
+					{ ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } },
+					signal,
+					tracking,
+				),
+			).rejects.toThrow("Couldn't reconcile the held image");
+			expect(reported).toBe(0);
+			// Held generation exceeds rollback.head from an unacknowledged forward save (no rollbackHead):
+			// must refuse, never report that forward save as a rollback to generation 1.
+			await writeFile(heldPath, JSON.stringify({ ...baseLedger, generation: 4 }));
+			let unackForward = new PlannerImage(f.paths, DOCUMENT);
+			await expect(
+				unackForward.wake(
+					{ ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } },
+					signal,
+					tracking,
+				),
+			).rejects.toThrow("Couldn't reconcile the held image");
+			expect(reported).toBe(0);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an unconfirmed rollback refuses a non-rollback wake for an older generation, and clears once Chopin asks for the published generation",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let restoring = { ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } };
+			let image = new PlannerImage(f.paths, DOCUMENT);
+			await expect(
+				image.wake(restoring, signal, {
+					...alias,
+					restored: async () => {
+						throw new Error("network dropped");
+					},
+				}),
+			).rejects.toThrow("network dropped");
+			// A normal wake for generation 3 (e.g. cancelled rollback) must refuse: disk holds gen 1.
+			let olderNormal = new PlannerImage(f.paths, DOCUMENT);
+			await expect(
+				olderNormal.wake({ ...grant, generation: 3, turn: "turn-3" }, signal, alias),
+			).rejects.toThrow("holds an unconfirmed restore at 4");
+			// A normal wake for generation 4 (server confirmed before connection drop) succeeds and clears.
+			let confirmedNormal = new PlannerImage(f.paths, DOCUMENT);
+			expect(
+				await confirmedNormal.wake({ ...grant, generation: 4, turn: "turn-1" }, signal, alias),
+			).toEqual({ restored: "generation", generation: 4, turn: "turn-1" });
+			expect(
+				JSON.parse(await readFile(join(confirmedNormal.cwd, "mounted.json"), "utf8")).rollbackHead,
+			).toBeUndefined();
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a refresh that changes or drops a wake's rollback target refuses before running the engine",
+	async () => {
+		let f = await fixture();
+		try {
+			let signal = new AbortController().signal;
+			let restoring = { ...grant, generation: 1, turn: "turn-1", rollback: { head: 3 } };
+			for (
+				let next of [
+					{ ...grant, generation: 1, turn: "turn-1" },
+					{ ...grant, generation: 1, turn: "turn-1", rollback: { head: 4 } },
+				]
+			) {
+				let image = new PlannerImage(f.paths, DOCUMENT);
+				await expect(image.wake(restoring, signal, alias, async () => next)).rejects.toThrow(
+					"Couldn't verify the Planner's image.",
+				);
+			}
+			let lines = (await readFile(
+				join(f.paths.staging, new PlannerImage(f.paths, DOCUMENT).slot, "arguments"),
+				"utf8",
+			))
+				.trim()
+				.split("\n");
+			expect(lines.filter(line => line.startsWith("snapshots host rollback"))).toHaveLength(0);
 		} finally {
 			await f.close();
 		}
@@ -684,6 +801,7 @@ test.skipIf(process.platform !== "linux")(
 			await writeFile(join(f.paths.staging, "advanced"), "");
 			let asked: string[] = [];
 			let agreeing = {
+				...alias,
 				begin: async () => {
 					asked.push("begin");
 					return { fromGeneration: 2, generation: 4 };
@@ -723,6 +841,7 @@ test.skipIf(process.platform !== "linux")(
 			await image.detach();
 			asked = [];
 			let refusing = {
+				...alias,
 				begin: agreeing.begin,
 				finish: async (generation: number) => {
 					asked.push(`finish ${generation}`);
