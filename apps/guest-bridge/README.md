@@ -6,16 +6,17 @@ The host reaches a Linux guest's launcher on vsock port 1002. A Windows guest's 
 
 ## What it does
 
-- **Runs as its own service SID.** The service `ChopinGuestBridge` runs as LocalService with an unrestricted service SID, `NT SERVICE\ChopinGuestBridge` (`S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932`), the one account besides SYSTEM the guest image opens the VirtIO socket device to.
-- **Refuses an open device.** At start it reads the device's DACL through a handle to it and refuses to start unless only SYSTEM and its service SID may use the device, each with full access, and the DACL is protected. It logs the DACL it found.
+- **Runs as its own service SID.** The service `ChopinGuestBridge` runs as LocalService with an unrestricted service SID, `NT SERVICE\ChopinGuestBridge` (`S-1-5-80-2474300742-88980291-1742570303-4175324640-1920377932`), the one account besides SYSTEM the guest image opens the VirtIO socket device to, and only for reading and writing: it can make vsock sockets but can't change who may use the device.
+- **Refuses an open device.** At start it reads the device's owner and DACL through a handle to it, and refuses to start unless the device is owned by SYSTEM or the administrators (an owner can always rewrite the DACL) and its protected DACL allows exactly SYSTEM full access and its service SID read and write, as the guest image's `vsock-lock.ps1` also checks. It logs what it found.
 - **Accepts only the host.** It listens on vsock port 1002 and closes every connection from another address than the host's (CID 2).
-- **Makes the launcher's pipe.** It makes `\\.\pipe\chopin-guest-launcher` itself, its first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so it never serves on a pipe someone else made; with remote clients rejected; and owned by its service SID, with a DACL that gives that SID full control and SYSTEM and the launcher's account read and write only, without the right to make an instance. A launcher checks, before it sends anything, that the service manager runs `ChopinGuestBridge` as LocalService from its installed program, that the pipe's server is that service's process, and that the pipe's owner is its service SID.
+- **Makes the launcher's pipe, and keeps it.** Before it reports itself started, it makes all 4 instances of `\\.\pipe\chopin-guest-launcher`, the first with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so it never serves on a pipe someone else made; and it keeps every instance until it stops, disconnecting each after its client and waiting again on the same one, so the name is never free while it runs, for another account to take; with remote clients rejected; and owned by its service SID, with a DACL that gives that SID full control and SYSTEM and the launcher's account read and write only, without the right to make an instance. A launcher checks, before it sends anything, that the service manager runs `ChopinGuestBridge` as LocalService from its installed program, that the pipe's server is that service's process, and that the pipe's owner is its service SID.
 - **Checks each lane before using it.** The launcher keeps idle connections to the pipe, lanes. A lane's first bytes must be the line `chopin-lane 1`, within 5 seconds. The bridge then reads the client's identity at identification level, which the launcher connects with, and requires:
   - the client's user to be the launcher's account;
   - its session to match the launcher's sign-in (session 0 for `S4U`, another for `Interactive`);
   - its program, as the system's process table names it, to be the installed launcher.
     Any other client's lane is closed.
-- **Pairs one host connection with one lane.** Each host connection takes one idle, checked lane, within 5 seconds, or is closed and the host connects again. The two are relayed byte for byte until either ends; then both end, and the lane is never used again. A lane that ends or sends anything while idle is dropped.
+- **Pairs one host connection with one lane.** Each host connection takes one idle, checked lane, within 5 seconds, or is closed and the host connects again; host connections wait their turn while one waits for a lane. The two are relayed byte for byte until either ends; then both end, and the lane is never used again. A lane that ends or sends anything while idle is dropped.
+- **Ends both directions together.** A pair's end, from either side or the service's stop, wakes every wait of both directions, the ones begun after it too: the host's connection is non-blocking, and each wait on it looks again every 100 ms. So a host that stops reading, or a launcher that stops reading, never keeps a lane, or the service's stop, waiting.
 
 ## Settings
 
@@ -27,7 +28,7 @@ The guest's setup writes these values to `HKLM\SYSTEM\CurrentControlSet\Services
 | `Launcher` | `REG_SZ` | The launcher's program, such as `C:\Program Files\Chopin\guest\chopin-guest-launcher.exe` |
 | `Logon`    | `REG_SZ` | How the launcher's account signs in: `S4U` or `Interactive`                               |
 
-The bridge logs to `C:\ProgramData\chopin-guest\bridge\bridge.log`, kept under 1 MiB: which connections and lanes it refused and why, and when it served. Grant its service SID modify on that folder.
+The bridge logs to `C:\ProgramData\chopin-guest\bridge\bridge.log`, kept under 1 MiB: which connections and lanes it refused and why, and when it served. A refused lane is logged the first time, then at most once a minute with how many more were refused, so a client that keeps trying can't fill the log. Grant its service SID modify on that folder.
 
 ## Exit and failure
 
@@ -44,4 +45,4 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-The tests cover the device's DACL, the launcher's program by its device path, and the lane's first line, so they also run on Linux and macOS. The service itself runs on Windows only.
+The tests cover the device's owner and DACL, the launcher's program by its device path, and the lane's first line, so they also run on Linux and macOS. The service itself runs on Windows only.
