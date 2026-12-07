@@ -90,7 +90,7 @@ assert analyse.is_formal_document({"repo": "python/peps", "sources": [{"url": "h
 
 gh_accept = [
 	("https://github.com/org/repo/issues/42", "org__repo__issue__42"),
-	("https://github.com/org/repo/pull/7/", "org__repo__pr__7"),
+	("https://github.com/vercel/next.js/pull/7/", "vercel__next.js__pr__7"),
 	("https://github.com/org/repo/discussions/9#discussioncomment-1", "org__repo__discussion__9"),
 	("https://GITHUB.COM/org/repo/issues/1?tab=1", "org__repo__issue__1"),
 ]
@@ -113,6 +113,11 @@ gh_reject = [
 	"https://github.com/org*/repo/issues/42",
 	"https://github.com/org/repo./issues/42",
 	"https://github.com/org./repo/issues/42",
+	"https://github.com/CON.foo/repo/issues/42",
+	"https://github.com/aux.x/repo/issues/42",
+	"https://github.com/com1.a/repo/issues/42",
+	"https://github.com/lpt9.b/repo/issues/42",
+	"https://github.com/org.name/repo/issues/42",
 	"https://github.com/org/repo/issues/٤٢",
 	"https://github.com/org/repo/issues/42extra",
 	"https://github.com/org/repo/issues/42/files",
@@ -124,6 +129,10 @@ for url, expected in gh_accept:
 	assert validate.cache_key(url) == expected, f"wrong key for {url}: {validate.cache_key(url)}"
 for url in gh_reject:
 	assert validate.cache_key(url) is None, f"expected None cache_key for {url}"
+assert validate.is_windows_reserved_name("CON.foo__repo__issue__42.json")
+assert validate.is_windows_reserved_name("lpt9.b__repo__issue__42.json")
+assert not validate.is_windows_reserved_name("con__repo__issue__42.json")
+assert not validate.is_windows_reserved_name("vercel__next.js__pr__7.json")
 
 case = {"source": {"url": "https://github.com/org/repo/issues/1", "related": []}}
 records = [{"sources": [
