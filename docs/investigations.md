@@ -1,6 +1,6 @@
 # Codebase investigations
 
-This guide shows Chopin writers and contributors how to run codebase investigations on the hosted runner pool, inspect structured reports, and record evidence-backed decisions. For authoring investigation reports as an agent, see the [local-investigations skill](../skills/local-investigations/SKILL.md); for build runs, see [Building from a plan](implementation-lifecycle.md).
+This guide shows Chopin writers and agent authors how to run codebase investigations on the hosted runner pool, inspect structured reports, and record evidence-backed decisions. For authoring investigation reports as an agent, see the [local-investigations skill](../skills/local-investigations/SKILL.md); for build runs, see [Build from a plan](implementation-lifecycle.md).
 
 Chopin delegates codebase investigations to a coding agent running on the hosted runner pool. The agent inspects one exact Git commit in an isolated sandbox and submits a structured report with tables, charts, and evidence. Collaborators filter results live and record decisions anchored to that evidence.
 
@@ -27,11 +27,11 @@ You need the following:
 
 Investigations enforce these isolation, permission, and retry rules:
 
-- **Exact Git commit:** On the host, the pool runner fetches from GitHub using a 1-hour, single-repository GitHub App token bound to the run's recorded machine (ignoring the machine's own Git configuration)—from the plan's recorded commit, or else the default branch head—and then clones the working copy inside an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md). Retrying reuses the exact commit so findings stay comparable.
+- **Exact Git commit:** On the host, the pool runner fetches from GitHub using a 1-hour, single-repository GitHub App token bound to the run's recorded machine (ignoring the machine's own Git configuration) — from the plan's recorded commit, or else the default branch head — then clones the working copy inside an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md). Retrying reuses the exact commit so findings stay comparable.
 - **Permissions and locks:** Any repository writer can cancel a **Ready to run** card; only the starter can cancel a running investigation. Chopin rechecks server admission, push access, and archive state before running. Investigations can't run while a build locks the document, and stop cleanly if the document is archived or locked mid-run.
 - **Card lifecycle:** Deleting a **Ready to run** card cancels it. You can remove failed, stopped, or interrupted cards directly. Running and completed cards stay in the document, and the Planner can't move or delete them.
 - **Screenshots and tools:** Investigations can attach up to three screenshots (`PNG`, `JPEG`, or `WebP`, at most 1 MiB each) by saving files inside the repository and calling `upload_image_file({ path })`, which rejects files larger than 1 MiB as well as paths or symlinks leaving the repository (direct server `upload_investigation_image` calls resize images up to 16 MiB to fit 1 MiB). The agent reads its brief with `read_investigation` and submits its report with `submit_investigation_result`.
-- **Server restarts:** A running investigation continues if its pool machine reconnects and reports the same run before the recovery window closes. Chopin waits up to two minutes after it starts again. The investigation stays on that machine, and you don't need to click **Run** again. If Chopin loses the machine or the time runs out, it marks the run **Interrupted**. A prototype's report can show only screenshots uploaded since the restart: Chopin answers `missing-image` for an earlier one, and the agent uploads it again. The limit of three screenshots per run counts again from the restart.
+- **Server restarts:** A running investigation continues if its pool machine reconnects and reports the same run within two minutes after the server restarts. If the machine is lost or misses that window, Chopin marks the run **Interrupted**. After a restart, a report can cite only screenshots uploaded since the restart (`missing-image` is returned for earlier ones so the agent can re-upload them), and the three-screenshot cap resets from the restart.
 - **Retries:** Interrupted investigations don't restart automatically. To run one again, click **Retry** to return the card to **Ready to run**, then click **Run**.
 
 ## Results, required investigations, and decisions
@@ -43,16 +43,7 @@ Completed investigations integrate with builds, native report views, and Decisio
 - **Shared selections and decisions:** Filters and row selections in the published child document sync across collaborators. Click **Record decision** beneath any view to save an evidence-backed decision, then click **Insert decision evidence in document** to embed the snapshot in the parent document.
 - **Retention:** Published child documents can't be deleted while linked from an investigation, though both parent and child can be archived. Child documents can't start their own investigations or builds.
 
-## Verify changes locally
-
-To run the investigation unit tests and end-to-end browser specs locally, run:
-
-```bash
-bun test packages/experiment apps/connector apps/server/src/experiments
-bun run e2e experiments.e2e.ts connector.e2e.ts --project=chromium
-```
-
 ## What's next
 
 - Read report authoring rules in the [local-investigations skill](../skills/local-investigations/SKILL.md).
-- Learn how builds consume plan sources in [Building from a plan](implementation-lifecycle.md).
+- Learn how builds consume plan sources in [Build from a plan](implementation-lifecycle.md).

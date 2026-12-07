@@ -1,6 +1,6 @@
 # Decisions
 
-This guide explains how Decisions work in Chopin—how teams and the Planner open, draft, explore, and settle decisions, how the global Decisions inbox behaves, how external agents answer decisions over Model Context Protocol (MCP), and how `CONVERSATION_PLAN` raises decision cards from Chat. It is for Chopin writers, external agent authors, and contributors. For Decisions inbox HTTP endpoints, see [Decisions inbox](channels.md#decisions-inbox); for Chat research offers, see [Chat](chat.md).
+This guide explains how Decisions work in Chopin — how teams and the Planner open, draft, explore, and settle decisions, how the global Decisions inbox behaves, how external agents answer decisions over Model Context Protocol (MCP), and how operators enable Chat-derived decision cards (`CONVERSATION_PLAN`). It is for Chopin writers, external agent authors, and operators. For Decisions inbox HTTP routes, see [Decisions inbox](channels.md#decisions-inbox); for Chat research offers, see [Chat](chat.md); for internal implementation files, see [Architecture](architecture.md).
 
 Decisions store a team's answers to open questions and accepted comments as attributed records separate from document prose. Use a **Decision** for a choice people must make (such as "How should onboarding work?"). Use repository reading or `/research` for factual questions.
 
@@ -36,7 +36,7 @@ When the Planner rewrites a section directly, `anchor_plan` re-links existing de
 
 Choice cards support visual previews and structured comparison matrices:
 
-- **Option previews:** Choice options can include a framed `preview` Markdown block beneath the label and description—uploaded images, Mermaid diagrams, compact tables, or short code snippets (up to 16,000 characters). The Planner uploads images through `upload_plan_image` (up to 1 MiB, alt text required); only document readers can view them. Clicking an image zooms it without selecting the option.
+- **Option previews:** Choice options can include a framed `preview` Markdown block beneath the label and description — uploaded images, Mermaid diagrams, compact tables, or short code snippets (up to 16,000 characters). The Planner uploads images through `upload_plan_image` (up to 1 MiB, alt text required); only document readers can view them. Clicking an image zooms it without selecting the option.
 - **Criteria matrix:** Choice decisions can include up to five named **criteria** (up to 40 characters each) as columns against options as rows. Any writer can add criteria while the decision is open (no duplicates; existing criteria can't be edited or removed) and mark cells **Yes**, **Partly**, or **No**. Cell marks sync live, stay optional for saving, and are never filled in by the Planner. Settling saves the matrix with the answer; reopening archives it in history.
 
 ## Explore a decision
@@ -80,43 +80,17 @@ External agents on `/mcp` (and `orchestrate` `decisions` and `answer`) follow th
 
 ## Decisions raised from Chat (`CONVERSATION_PLAN`)
 
-When `CONVERSATION_PLAN=on` is set on the server (default `off`), Chopin analyzes Chat messages to raise sourced decision cards and attach options, reasons, constraints, support, or objections—without settling anything automatically. Startup requires a helper model (`DECISIONS_MODEL`, or `JEV_API_KEY` for `typesafe/jev-latest`, or `OPENAI_API_KEY` for `openai-decisions/gpt-6-luna`; `DECISIONS_TIMEOUT_MS` defaults to `30000` ms, range `100`–`60000` ms). `CONVERSATION_PLAN` runs independently of `AGENT=off` and separately from [research offers](chat.md#research-offers-from-chat).
-
-The following flow shows how Chat messages and saves move through `CONVERSATION_PLAN`:
-
-```text
-Saved Chat message
-  → durable analysis queue (outside the document lock)
-  → bounded exact source-span classification
-  → policy validates attribution, target, and transitions
-  → events and pending effects commit to the channel sidecar
-  → effects create or update cards and enqueue scoped Planner work
-
-Human Save
-  → decision record, projection, and pending work commit
-  → card action mirrors into conversation history
-  → scoped Planner updates prose for that decision generation
-```
+When an operator sets `CONVERSATION_PLAN=on` (default `off`), Chopin analyzes Chat messages in the background to raise sourced decision cards and attach options, reasons, constraints, support, or objections — without settling anything automatically. Startup requires a helper model (`DECISIONS_MODEL`, or `JEV_API_KEY` / `TYPESAFE_API_KEY` for `typesafe/jev-latest`, or `OPENAI_API_KEY` for `openai-decisions/gpt-6-luna`; `DECISIONS_TIMEOUT_MS` defaults to `30000` ms, range `100`–`60000` ms). `CONVERSATION_PLAN` runs independently of `AGENT=off` and separately from [research offers](chat.md#research-offers-from-chat).
 
 `CONVERSATION_PLAN` enforces these boundaries and limits:
 
 - **Records own decisions:** Classifier suggestions never settle a decision; saving always requires an authorized action, preserving stable option IDs and history across reopen, discard, and retry.
-- **Exact source quotes:** Quoted spans reference saved Chat message offsets; generated labels never masquerade as a person's exact words.
-- **Commit before publishing:** Fenced commits precede broadcasts; stale classification results recheck state before committing so they never overwrite intervening human edits.
-- **Known limits:** Interrupted multi-step Planner refinements can leave earlier durable edits behind. Useful discussion can remain unapplied, and mock fixture suites verify mechanics rather than live model semantic quality.
+- **Exact source quotes:** Quoted spans reference exact saved Chat messages; generated labels never masquerade as a person's words.
+- **Safe concurrent updates:** Stale classification results recheck current document state before committing so they never overwrite intervening human edits.
+- **Known limits:** Interrupted multi-step Planner refinements can leave earlier durable edits behind, and useful discussion can remain unapplied until a person acts on it.
 
-### Implementation entry points
+## What's next
 
-The following table lists the primary source files for Decisions and `CONVERSATION_PLAN`:
-
-| Responsibility                       | Entry points                                                                                                                                                                                                                                                                              |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Classifier transport and config      | [jev.ts](../apps/server/src/conversation-plan/jev.ts), [config.ts](../apps/server/src/config.ts)                                                                                                                                                                                          |
-| Source spans, interpretation, policy | [quotes.ts](../apps/server/src/conversation-plan/quotes.ts), [interpret.ts](../apps/server/src/conversation-plan/interpret.ts), [policy.ts](../apps/server/src/conversation-plan/policy.ts)                                                                                               |
-| Events, replay, restoration          | [domain.ts](../apps/server/src/conversation-plan/domain.ts), [events.ts](../apps/server/src/conversation-plan/events.ts), [state-restoration.ts](../apps/server/src/conversation-plan/state-restoration.ts)                                                                               |
-| Processing, effects, mirroring       | [runtime.ts](../apps/server/src/conversation-plan/runtime.ts), [service.ts](../apps/server/src/conversation-plan/service.ts), [effects.ts](../apps/server/src/conversation-plan/effects.ts), [card-mirror-runner.ts](../apps/server/src/conversation-plan/card-mirror-runner.ts)          |
-| Decision records and Save            | [records.ts](../apps/server/src/questions/records.ts), [service-submit.ts](../apps/server/src/questions/service-submit.ts), [card-actions.ts](../apps/server/src/questions/card-actions.ts)                                                                                               |
-| Scoped Planner jobs                  | [planner-jobs.ts](../apps/server/src/conversation-plan/planner-jobs.ts), [job-prompts.ts](../apps/server/src/conversation-plan/job-prompts.ts), [job-scope.ts](../apps/server/src/agent/job-scope.ts)                                                                                     |
-| Persistence and wire contracts       | [plan/service.ts](../apps/server/src/plan/service.ts), [conversation-plan.d.ts](../packages/protocol/conversation-plan.d.ts)                                                                                                                                                              |
-| Chat and evidence UI                 | [room-workspace.tsx](../apps/web/src/room-workspace.tsx), [decision-entry.tsx](../apps/web/src/chat/decision-entry.tsx), [evidence-popover.tsx](../apps/web/src/conversation-plan/evidence-popover.tsx), [analysis-overview.tsx](../apps/web/src/conversation-plan/analysis-overview.tsx) |
-| Research consent and execution       | [processor-research-consent.ts](../apps/server/src/conversation-plan/processor-research-consent.ts), [accepted-research.ts](../apps/server/src/conversation-plan/accepted-research.ts), [research/service.ts](../apps/server/src/research/service.ts)                                     |
+- Answer decisions from an external coding agent with [Answer decisions with `answer_decision`](mcp-tools.md#answer-decisions-with-answer_decision).
+- Learn how open decisions interact with builds in [Open decisions never block a build](implementation-lifecycle.md#open-decisions-never-block-a-build).
+- Inspect Decisions inbox HTTP endpoints in [Decisions inbox](channels.md#decisions-inbox).
