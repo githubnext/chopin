@@ -1,5 +1,6 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { Duplex } from "node:stream";
+import { later } from "./background";
 
 /**
  * A named pipe opened only once its server is known: the pipe's server process, read from the open
@@ -386,7 +387,7 @@ export class PipeStream extends Duplex {
 
 	#look(ms: number) {
 		clearTimeout(this.#timer);
-		this.#timer = setTimeout(() => this.#poll(), ms);
+		this.#timer = later("look for a pipe's bytes", ms, () => this.#poll());
 	}
 
 	#poll() {
@@ -439,7 +440,7 @@ export class PipeStream extends Duplex {
 			if (at >= chunk.length) return done();
 			// The pipe took part, or nothing: the rest goes once the server has read.
 			wait = written[0] ? 1 : Math.min(wait * 2, IDLE_POLL_MS);
-			setTimeout(step, wait);
+			later("write the rest to a pipe", wait, step);
 		};
 		step();
 	}
