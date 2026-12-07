@@ -555,6 +555,21 @@ function unknownWrites(turn: Turn): { pending?: string[] } {
 	return pending.size ? { pending: [...pending] } : {};
 }
 
+/**
+ * The writes a process before made that the turn's client has not asked for again, for the process
+ * it goes to next to answer from `decided` once it does: of a turn run again from its first frame,
+ * each its client has not sent again here; of any other, those it was given as such and has not been
+ * asked for since.
+ */
+function unaskedWrites(turn: Turn): { unasked?: string[] } {
+	let replay = turn.replay;
+	if (!replay) return {};
+	let unasked = replay.rebuild
+		? [...replay.decided.keys()].filter(id => !turn.hostIds.has(id))
+		: [...replay.unasked];
+	return unasked.length ? { unasked } : {};
+}
+
 type LinkPart = ClientMessageOf<"part">["part"];
 type LinkUsage = Extract<LinkPart, { type: "finish-step" }>["usage"];
 
@@ -702,6 +717,12 @@ type Replay = {
 	decided: Map<string, PlannerDecidedCall>;
 	/** Writes begun whose outcome was not kept: each is answered as not known, never run again. */
 	pending: Set<string>;
+	/**
+	 * Writes in `decided` whose calls its client has not sent again since a process before made them
+	 * (`PlannerHeldTurn.unasked`): each is answered from `decided` as its call comes again, never run
+	 * again, and not sent before.
+	 */
+	unasked: Set<string>;
 	/** Chat's part of a turn run again from its first frame, which keeps it again (`#rearm`). */
 	chat?: JsonValue;
 };
@@ -1164,6 +1185,7 @@ class RemoteSession {
 			ownCalls: [...turn.ownCalls],
 			...(turn.inputs.size ? { inputs: [...turn.inputs] } : {}),
 			...unknownWrites(turn),
+			...unaskedWrites(turn),
 		};
 		this.#handedOver = { turn, held };
 		before();
@@ -1217,6 +1239,7 @@ class RemoteSession {
 			// Taken back to be run again from its first frame, it goes on so.
 			...(turn.replay?.rebuild ? { armed: true as const } : {}),
 			...unknownWrites(turn),
+			...unaskedWrites(turn),
 		};
 		this.#handedOver = { turn, held };
 		this.#finish(turn);
@@ -1251,12 +1274,13 @@ class RemoteSession {
 			reads: new Map(),
 			waiting: [],
 			rerun: [...held.rerun],
-			...(held.armed || held.pending?.length
+			...(held.armed || held.pending?.length || held.unasked?.length
 				? {
 					replay: {
 						rebuild: held.armed === true,
 						decided: new Map(held.decided.map(call => [call.toolCallId, call])),
 						pending: new Set(held.pending),
+						unasked: new Set(held.unasked),
 						...(held.armed && held.chat !== undefined ? { chat: held.chat } : {}),
 					},
 				}
@@ -1281,9 +1305,11 @@ class RemoteSession {
 	/** What the writes of the turn it took back came to, sent again after `resumed`. */
 	resendDecided(): void {
 		let turn = this.#current;
-		// One run again from its first frame is answered each write as its call comes again.
+		// One run again from its first frame is answered each write as its call comes again, as is a
+		// write its client hasn't asked for again since a process before made it.
 		if (!turn || turn.replay?.rebuild) return;
 		for (let call of turn.decided) {
+			if (turn.replay?.unasked.has(call.toolCallId)) continue;
 			this.#port.send({
 				type: "host-tool-result",
 				session: this.id,
@@ -1795,8 +1821,13 @@ class RemoteSession {
 		} else {
 			// A write the turn made before it was taken back is answered as it came to, never run again.
 			let replay = turn.replay;
-			let done = replay?.rebuild ? replay.decided.get(message.toolCallId) : undefined;
-			if (done) return this.#answerKept(turn, id, message, done.output, done.isError === true);
+			let done = replay?.rebuild || replay?.unasked.has(message.toolCallId)
+				? replay.decided.get(message.toolCallId)
+				: undefined;
+			if (done) {
+				replay!.unasked.delete(message.toolCallId);
+				return this.#answerKept(turn, id, message, done.output, done.isError === true);
+			}
 			if (replay?.pending.has(message.toolCallId)) {
 				replay.pending.delete(message.toolCallId);
 				let output = hostError(WRITE_UNKNOWN);
