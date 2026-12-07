@@ -192,14 +192,15 @@ function parseAndSanitizeBatch(
 function leaksInstallationToken(parsedAnswer: unknown, installationToken: string): boolean {
 	if (!installationToken) return false;
 	let serialized = JSON.stringify(parsedAnswer);
-	// Decode valid percent-encoded UTF-8 sequences independently so an unrelated bare `%` or
-	// invalid escape elsewhere in the JSON cannot disable decoding of an encoded token.
+	// Decode valid percent-encoded bytes independently (replacing invalid UTF-8 bytes with U+FFFD
+	// rather than discarding the whole contiguous `%XX` run) so an adjacent invalid byte like `%FF`
+	// or an unrelated bare `%` cannot disable decoding of an encoded token.
 	let decodedUri = serialized.replace(/(?:%[0-9a-fA-F]{2})+/g, match => {
-		try {
-			return decodeURIComponent(match);
-		} catch {
-			return match;
+		let bytes = new Uint8Array(match.length / 3);
+		for (let i = 0; i < bytes.length; i++) {
+			bytes[i] = Number.parseInt(match.slice(i * 3 + 1, i * 3 + 3), 16);
 		}
+		return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
 	});
 	let needles = new Set<string>([
 		installationToken,
