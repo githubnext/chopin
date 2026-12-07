@@ -3952,6 +3952,12 @@ export async function invoke(
 			// process to start.
 			if (chat.queue.length >= MAX_QUEUED_MESSAGES) return "queue-full" as const;
 		}
+		// Its caller asked again, and it is delivered now: what said it may not have been read (as one
+		// whose caller heard it wasn't, as its Chat closed) no longer holds.
+		if (posted?.unconfirmed) {
+			delete posted.unconfirmed;
+			announce(server, room, posted);
+		}
 		if (idle) reserve();
 		let source = invoked.orchestrated
 			? { source: invoked.orchestrated.source, from: invoked.orchestrated.from }
