@@ -1,0 +1,7 @@
+{
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"@bastani/atomic": "0.10.31"
+	}
+}

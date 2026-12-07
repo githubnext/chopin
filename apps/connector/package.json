@@ -6,6 +6,7 @@
 	"scripts": {
 		"build": "bun scripts/build-connector.ts",
 		"build:binaries": "bun scripts/build-binaries.ts",
+		"build:guest-tools": "bun scripts/build-guest-tools.ts",
 		"types": "tsgo --noEmit --skipLibCheck",
 		"start": "bun src/main.ts"
 	},

@@ -807,6 +807,12 @@ function writeCredential(
 }
 
 if (import.meta.main) {
+	// The tools disk's check that this launcher runs on the Node beside it: it loads, says so, and
+	// serves nothing.
+	if (process.argv[2] === "--self-check") {
+		console.log(JSON.stringify({ ok: true, node: process.version }));
+		process.exit(0);
+	}
 	let socket = process.argv[2] ?? join(CREDENTIALS_ROOT, "launcher.sock");
 	rmSync(socket, { force: true });
 	serveLauncher({ socket, log: line => console.error(line) });
