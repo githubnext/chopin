@@ -2327,9 +2327,12 @@ export async function open(
 	return plan;
 }
 
-/** Cheap identity of the whole relationship snapshot, for spotting a change. */
-function signature(plan: Plan): string {
-	return JSON.stringify([Questions.anchors(plan), Comments.anchors(plan), Questions.prose(plan)]);
+/**
+ * Cheap identity of the questions' relationship snapshot, for spotting a change. A thread's is told
+ * by `Comments.rebase` and `Comments.settle` replacing it.
+ */
+function questionsSignature(plan: Plan): string {
+	return JSON.stringify([Questions.anchors(plan), Questions.prose(plan)]);
 }
 
 function proseOrphans(plan: Plan): Map<string, boolean> {
@@ -2497,7 +2500,9 @@ async function commit(plan: Plan): Promise<void> {
 	plan.queue = [];
 
 	// The blocks as they were, so a thread whose block the batch rewrites can follow its words.
-	let blocksBefore = new Set(room.digests(plan.document));
+	let digestsBefore = room.digests(plan.document);
+	let blocksBefore = new Set(digestsBefore);
+	let stateBefore = plan.document.editor.getEditorState();
 	let outcome = await room.apply(
 		plan.document,
 		batch.map(item => item.update),
@@ -2533,20 +2538,30 @@ async function commit(plan: Plan): Promise<void> {
 	}
 
 	let relationshipsChanged = false;
-	let before = signature(plan);
+	let before = questionsSignature(plan);
 	let previousRecords = new Map(plan.records);
 	let previousThreads = new Map(plan.threads);
 	let settled: Comments.Settled = { removed: [], returned: [] };
 	try {
 		Questions.rebase(plan);
-		Comments.rebase(plan);
+		// A batch that only changed some blocks leaves the threads on others as they were.
+		let moved = Comments.rebase(
+			plan,
+			outcome.changed && {
+				before: stateBefore,
+				changed: new Set(outcome.changed.map(index => digestsBefore[index]!)),
+			},
+		);
+		let rebased = new Map(plan.threads);
 		settled = Comments.settle(
 			plan,
 			previousThreads,
 			batch.at(-1)?.ws.data.handle ?? "system",
 			blocksBefore,
 		);
-		relationshipsChanged = signature(plan) !== before;
+		relationshipsChanged = moved
+			|| [...plan.threads].some(([id, record]) => rebased.get(id) !== record)
+			|| questionsSignature(plan) !== before;
 	} catch (err) {
 		console.error("[plan] could not carry anchors forward:", err);
 	}
