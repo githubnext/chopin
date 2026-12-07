@@ -1685,29 +1685,109 @@ describe("a document's Planner, placed by the line", () => {
 
 	it("after a restart, waits no longer than its time for a machine that never comes back even when storage's clock runs ahead of this process's", async () => {
 		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
-		(storage as { now?: () => Promise<Date> }).now = async () =>
-			new Date(Date.now() + skew.ms + 10 * 60_000);
+		let storedNow = () => new Date(Date.now() + skew.ms + 10 * 60_000);
+		(storage as { now?: () => Promise<Date> }).now = async () => storedNow();
 		let laptop = await machine("laptop");
 		let desk = await machine("desk");
-		await visit();
-		expect(await laptop.poll([])).toEqual({
-			kind: "planners",
-			planners: [{ id: channel.id, url }],
-		});
-		await laptop.credential();
+		// A restored Planner credential whose machine holds no runner lease in storage for this
+		// document: the runner sweep cannot end it, so only claimPool's own recovery wait applies.
+		let issuedAt = new Date(storedNow().getTime() - 1_000);
+		expect(
+			await storage.plannerCredentials.put({
+				digest: crypto.getRandomValues(new Uint8Array(32)),
+				machineId: laptop.id,
+				channelId: channel.id,
+				requester: "U_member",
+				createdAt: issuedAt,
+				expiresAt: new Date(issuedAt.getTime() + PLANNER_CREDENTIAL_MS),
+			}),
+		).toBe(true);
 		await restart();
 		await desk.reconnect();
 		await visit();
 		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Still within its wait by this process's clock: the desk keeps waiting.
+		skew.ms += POOL_RECOVERY_MS - 10_000;
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
 		// Its time is up by this process's clock: its copy there is ended, and the desk starts it.
-		skew.ms += POOL_RECOVERY_MS + 1_000;
+		skew.ms += 11_000;
 		expect(await desk.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
 		expect(
-			await storage.plannerCredentials.forDocument(
-				laptop.id,
-				channel.id,
-				await (storage as { now?: () => Promise<Date> }).now!(),
-			),
+			await storage.plannerCredentials.forDocument(laptop.id, channel.id, storedNow()),
+		)
+			.toEqual([]);
+	});
+
+	it("after a restart, ends the copy on a machine that came back only after its time even when storage's clock runs ahead of this process's", async () => {
+		let { machine, visit, channel, restart, skew, storage } = await dispatchServer();
+		let storedNow = () => new Date(Date.now() + skew.ms + 10 * 60_000);
+		(storage as { now?: () => Promise<Date> }).now = async () => storedNow();
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		let issuedAt = new Date(storedNow().getTime() - 1_000);
+		expect(
+			await storage.plannerCredentials.put({
+				digest: crypto.getRandomValues(new Uint8Array(32)),
+				machineId: laptop.id,
+				channelId: channel.id,
+				requester: "U_member",
+				createdAt: issuedAt,
+				expiresAt: new Date(issuedAt.getTime() + PLANNER_CREDENTIAL_MS),
+			}),
+		).toBe(true);
+		await restart();
+		await desk.reconnect();
+		await visit();
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		// Past its wait by this process's clock (though still minutes early by storage's), the laptop
+		// comes back: its copy is ended rather than adopted.
+		skew.ms += POOL_RECOVERY_MS + 1_000;
+		await laptop.reconnect();
+		await laptop.poll([channel.id], 300);
+		expect(await copyEnded(storage, laptop.id, channel.id)).toEqual([]);
+	});
+
+	it("after a restart, a recovered Planner whose machine never comes back keeps its place in line even when storage's clock runs ahead of this process's", async () => {
+		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
+		let storedNow = () => new Date(Date.now() + skew.ms + 10 * 60_000);
+		(storage as { now?: () => Promise<Date> }).now = async () => storedNow();
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		let issuedAt = new Date(storedNow().getTime() - 1_000);
+		expect(
+			await storage.plannerCredentials.put({
+				digest: crypto.getRandomValues(new Uint8Array(32)),
+				machineId: laptop.id,
+				channelId: channel.id,
+				requester: "U_member",
+				createdAt: issuedAt,
+				expiresAt: new Date(issuedAt.getTime() + PLANNER_CREDENTIAL_MS),
+			}),
+		).toBe(true);
+		let later = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Later document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await restart();
+		await desk.reconnect();
+		await visit();
+		// Confirm recovery ran at restart time, then disconnect the spare before another document asks.
+		expect(await desk.poll([], 50)).toEqual({ waiting: true });
+		await desk.disconnect();
+		skew.ms += 10_000;
+		await visit(later.id);
+		// Past the recovery wait, one machine comes back: the recovered Planner kept its earlier place
+		// in line (stamped on this process's clock, not storage's future clock) and goes first.
+		skew.ms += POOL_RECOVERY_MS;
+		await desk.reconnect();
+		expect(await desk.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
+		expect(
+			await storage.plannerCredentials.forDocument(laptop.id, channel.id, storedNow()),
 		)
 			.toEqual([]);
 	});
