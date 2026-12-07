@@ -16,7 +16,12 @@ afterEach(async () => {
 
 async function serveVersion(
 	durable: boolean,
-	extra: { githubTools?: true; gitProxy?: { secret: string }; app?: unknown } = {},
+	extra: {
+		githubTools?: true;
+		gitProxy?: { secret: string };
+		gitProxyPush?: true;
+		app?: unknown;
+	} = {},
 ) {
 	let storage = new MemoryStorage();
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
@@ -28,6 +33,7 @@ async function serveVersion(
 		encryptionKey: new Uint8Array(32).fill(3),
 		...(extra.githubTools ? { githubTools: true as const } : {}),
 		...(extra.gitProxy ? { gitProxy: extra.gitProxy } : {}),
+		...(extra.gitProxyPush ? { gitProxyPush: true as const } : {}),
 	};
 	let machines = new Machines(storage, now, {
 		key: durable ? config.encryptionKey : undefined,
@@ -99,9 +105,23 @@ test("serverGitRelay agrees with the real GET /api/connector/version route with 
 		poolVmScaleSet: true,
 	});
 
+	let noProxyPushUrl = await serveVersion(true, {
+		githubTools: true,
+		gitProxy: { secret: "g".repeat(40) },
+		app: {},
+	});
+	expect(await (await fetch(`${noProxyPushUrl}/api/connector/version`)).json()).toEqual({
+		protocol: CONNECTOR_PROTOCOLS,
+		version: "0.1.3",
+		gitRelay: true,
+		poolMachineDeleted: true,
+		poolVmScaleSet: true,
+	});
+
 	let githubToolsUrl = await serveVersion(true, {
 		githubTools: true,
 		gitProxy: { secret: "g".repeat(40) },
+		gitProxyPush: true,
 		app: {},
 	});
 	expect(await (await fetch(`${githubToolsUrl}/api/connector/version`)).json()).toEqual({

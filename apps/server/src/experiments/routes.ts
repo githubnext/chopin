@@ -6396,7 +6396,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let gitIdentities: { identity?: GitHubIdentity; starter?: GitHubIdentity } = {};
 			if (
 				asked.audience === "git" && options.app && auth.config.githubTools && auth.config.gitProxy
-				&& protocolOf(asked.request) >= GITHUB_TOOLS_PROTOCOL
+				&& auth.config.gitProxyPush && protocolOf(asked.request) >= GITHUB_TOOLS_PROTOCOL
 			) {
 				let app = options.app;
 				let cachedBot = botIdentities.get(app);
