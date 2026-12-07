@@ -1,8 +1,9 @@
-import { expect, test } from "bun:test";
+import { beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { forgetExchanges } from "./machine";
 import { mcpTokenFile } from "./mcp-token";
 import { busyRemoving } from "./testing/busy-files";
 import { removals } from "./testing/removals";
@@ -27,6 +28,10 @@ function chopin(answer: (n: number) => Response) {
 		stop: () => server.stop(true),
 	};
 }
+
+// What a Chopin's metadata said of token exchange is kept by its URL, and these Chopins, which take none, can be
+// given the port of one in an earlier test or file that took it: each test starts from nothing learned.
+beforeEach(() => forgetExchanges());
 
 let minted = (n: number, lifeMs = 3_600_000) =>
 	Response.json({ token: `chopin_mcp_${n}`, expiresAt: Date.now() + lifeMs });
