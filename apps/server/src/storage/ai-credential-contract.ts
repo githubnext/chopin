@@ -241,6 +241,8 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 					tokens: bytes(48),
 					account: "account-a",
 					accountMac: bytes(32),
+					// As its caller found the pair bound, or not: here, a binding that didn't verify.
+					tokensBound: false,
 				};
 				expect(await storage.aiCredentials.moved(lease, read, move)).toBe(true);
 				let moved = (await storage.aiCredentials.get(userId, "claude"))!;

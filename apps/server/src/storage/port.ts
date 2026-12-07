@@ -1646,13 +1646,20 @@ export interface AiCredentialStore {
 	/**
 	 * Moves a credential to another form: `next`'s sealed values, the same secret and tokens sealed
 	 * again, with the account the row was read as and its binding over them, in place of `read`'s, only
-	 * while the row is still exactly as read. Under the writer lease. Keeps its lineage, so a renewal of
-	 * it under way still stores, and its time and `tokens_bound`. Returns whether it moved it.
+	 * while the row is still exactly as read, with `tokens_bound` as its caller found it to hold.
+	 * Under the writer lease. Keeps its lineage, so a renewal of it under way still stores, and its
+	 * time. Returns whether it moved it.
 	 */
 	moved(
 		lease: Lease,
 		read: AiCredentialRecord,
-		next: { ciphertext?: Uint8Array; tokens?: Uint8Array; account: string; accountMac: Uint8Array },
+		next: {
+			ciphertext?: Uint8Array;
+			tokens?: Uint8Array;
+			account: string;
+			accountMac: Uint8Array;
+			tokensBound: boolean;
+		},
 	): Promise<boolean>;
 	/**
 	 * How many times this process has connected, replaced or removed one of `userId`'s credentials,
