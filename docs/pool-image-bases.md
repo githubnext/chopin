@@ -1,187 +1,202 @@
 # Build repository bases on pool builders
 
-If you operate an Azure pool with snapshot images, use this guide to set up repository bases and confirm that Chopin builds them. A base is a clone of a repository with its setup done. A Planner's files on a pool machine start from it.
+If you operate an Azure pool with snapshot images, use this guide to set up repository bases and confirm that Chopin builds them. A base is a repository clone with its setup already run, used as the starting filesystem for Planners on pool machines.
 
-This guide covers setting up bases, when Chopin builds one, including after a push that changes the repository's setup, the builders that build it, a setup that fails, and the storage bases take. If you implement a pool connector, see [Connector reference](#connector-reference) for the requests and what Chopin records. This guide doesn't cover how a connector runs a repository's setup, or how a Planner restores its files from a base.
+This guide covers configuring base builds, build triggers (including setup-changing pushes), builder lifecycles, setup failures, and base storage. If you implement a pool connector, see [Connector reference](#connector-reference) for the builder requests and validation rules. This guide doesn't cover how a connector runs repository setup or how a Planner restores files from a base.
 
 ## Before you begin
 
-Make sure that all of these hold:
+Confirm these prerequisites before configuring base builds:
 
-- `SNAPSHOT_IMAGES=on`, with pairing set up as [Pair Azure pool machines for snapshot images](pool-image-pairing.md) describes.
-- `SNAPSHOT_STORE_URL` names the snapshot store. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
-- The GitHub App for Chopin is installed on the repository, so Chopin can read the commit to build and hand the builder a credential to clone it.
-- You have a pool status token (`chopin_ps_…`) to read `GET /api/pool/machines` and `GET /api/pool/demand`. See [Server configuration and pool API](chopin-cli.md#server-configuration-and-pool-api).
-- `curl` and `jq` are installed where you run the checks, and `CHOPIN_URL` is set there to your Chopin server's origin, such as `https://chopin.example`.
+- `SNAPSHOT_IMAGES=on`, with pairing configured as described in [Pair Azure pool machines for snapshot images](pool-image-pairing.md).
+- `SNAPSHOT_STORE_URL` points to your snapshot store. See [Planner snapshot store](self-hosting.md#planner-snapshot-store-snapshot_store_url).
+- The GitHub App for Chopin is installed on the target repository so Chopin can read the commit and mint a read-only clone credential.
+- You have a pool status token (`chopin_ps_…`) to query `GET /api/pool/machines` and `GET /api/pool/demand`. See [Server configuration and pool API](chopin-cli.md#server-configuration-and-pool-api).
+- `curl` and `jq` are installed where you run verification commands, and `CHOPIN_URL` is set to your Chopin server origin (such as `https://chopin.example`).
 
 ## Set up bases
 
-Chopin builds and uses bases per OS and pool image, so each pool VM must report the image it was made from. To label your pool image and confirm that bases build, follow these steps:
+Chopin builds and reuses bases per OS and pool image, so every pool VM must advertise its image version. To label your pool image and verify base builds, follow these steps:
 
-1. In your pool image's build, add the image's version as a capability to the `chopin init` command:
+1. In your pool image build, add `--capability image:IMAGE_VERSION` to `chopin init`:
 
    ```sh
    CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
      --capability image:IMAGE_VERSION
    ```
 
-   Replace `CHOPIN_HOST` with your Chopin server's host, and `IMAGE_VERSION` with a version that's new for each image you build, such as `2026.1205.1345`. Keep your other `chopin init` options. Every VM made from the image reports `image:IMAGE_VERSION` when it connects at boot, beside the size label its boot adds.
+   Replace `CHOPIN_HOST` with your Chopin server's host and `IMAGE_VERSION` with a unique version for each image build, such as `2026.1205.1345`. Keep your other `chopin init` options. Every VM created from the image reports `image:IMAGE_VERSION` at boot alongside its size label.
 
 2. Deploy the image to your pool.
 
-3. Confirm that each pool VM reports one `image:` label. Run this command:
+3. Confirm that each pool VM reports exactly one `image:` label:
 
    ```sh
    curl -sS -H "Authorization: Bearer STATUS_TOKEN" \
      "$CHOPIN_URL/api/pool/machines" | jq '.[] | {label, capabilities}'
    ```
 
-   Replace `STATUS_TOKEN` with your pool status token. Each VM's `capabilities` include `"image:IMAGE_VERSION"` once.
+   Replace `STATUS_TOKEN` with your pool status token. Each VM's `capabilities` list must include `"image:IMAGE_VERSION"` once.
 
-   A VM that reports no `image:` label, or more than one, builds no base, and its Planners start from a plain clone. Chopin logs each such VM once, with the fix. For a VM with no label, the log says:
+   VMs reporting zero or multiple `image:` labels never build bases, and their Planners fall back to plain clones. Chopin logs each misconfigured VM once with the fix:
 
    ```text
    chopin: pool machine MACHINE_NAME (MACHINE_ID) reports no `image:` label, so it builds no repository base and its Planners start from a plain clone. Add `--capability image:VERSION` to the `chopin init` that builds its pool image, where VERSION is the image's version.
    ```
 
-   `MACHINE_NAME` and `MACHINE_ID` are the VM's name and ID, as `GET /api/pool/machines` lists them.
+   `MACHINE_NAME` and `MACHINE_ID` match the VM's name and ID from `GET /api/pool/machines`.
 
-4. Open a document on a repository, and send a message to its Planner. The first Planner of a repository on a new image asks for the repository's base.
+4. Open a document on a repository and send a message to its Planner. The first Planner for a repository on a new image queues a base build.
 
-5. Confirm that Chopin built the base. Run this command until a machine shows `"closeWhy": "built"`:
+5. Confirm that Chopin built the base by polling until a builder shows `"closeWhy": "built"`:
 
    ```sh
    curl -sS -H "Authorization: Bearer STATUS_TOKEN" \
      "$CHOPIN_URL/api/pool/demand" | jq '.machines[] | select(.builder)'
    ```
 
-   While the base builds, one machine shows `"leased": true` and `"builder": true`. After Chopin records the base, the same machine shows `"closeWhy": "built"`. The next Planner of that repository on that image starts from the base.
+   While building, the machine shows `"leased": true` and `"builder": true`. After Chopin records the base, the same machine shows `"closeWhy": "built"`, and subsequent Planners for that repository and image start from the base.
 
-To have a push that changes the repository's setup build its bases again, also subscribe the GitHub App's webhook to **Push**, as [Build bases again after a push](authentication.md#build-bases-again-after-a-push) describes.
+To trigger rebuilds automatically when a push changes repository setup, subscribe the GitHub App webhook to **Push** as described in [Build bases again after a push](authentication.md#build-bases-again-after-a-push).
 
-If no machine becomes a builder, check the conditions in [Builders](#builders). If the builder closes with another `closeWhy`, see [Builders in the pool's demand](#builders-in-the-pools-demand).
+If no machine becomes a builder, check the eligibility rules in [Builders](#builders). If the builder closes with another `closeWhy`, see [Builders in the pool's demand](#builders-in-the-pools-demand).
 
 ## When Chopin builds a base
 
-Chopin keeps one current base per repository, OS, and pool image. It asks for a build in three cases:
+Chopin maintains one current base per repository, OS, and pool image. It queues a build in three cases:
 
-- **A Planner asks for its base.** A Planner on a pool machine asks for its repository's base, and no base is recorded for that repository and the machine's OS and image, or the current base was recorded 24 hours ago or more. A new pool image needs a new base, so the first Planner of a repository on a new image asks for one.
-- **A push changes the repository's setup.** A push to the repository's default branch adds, changes, or removes `.atomic/blueprint.yaml` in any folder, or a lockfile (see the list that follows). Chopin then builds every base of that repository that a Planner asked for in the last 7 days, however recent. Chopin learns of the push from the GitHub App's webhook, so it needs the webhook set up with the **Push** event, as [Build bases again after a push](authentication.md#build-bases-again-after-a-push) describes. When the delivery doesn't list all the push's changes, as for a forced push or one of 2,048 commits or more, Chopin builds the bases too.
-- **The daily pass.** Once an hour, Chopin asks for a build of each base a Planner asked for in the last 7 days whose current base was recorded 24 hours ago or more, so the first Planner of the day doesn't start from yesterday's base. A repository no Planner asks for in 7 days stops being built. Chopin counts these 7 days by the database's clock, whichever server process recorded the ask or took the push, so processes whose clocks differ agree on them.
+- **Planner request:** A Planner on a pool machine asks for its repository's base, and no base exists for that repository, OS, and image (or the current base is at least 24 hours old).
+- **Setup-changing push:** A push to the default branch adds, modifies, or removes `.atomic/blueprint.yaml` (in any folder) or a recognized lockfile. Chopin rebuilds every base of that repository requested by a Planner in the last 7 days, regardless of age. This requires the GitHub App **Push** webhook (see [Build bases again after a push](authentication.md#build-bases-again-after-a-push)). Forced pushes, branch creations, or deliveries with 2,048 or more commits also trigger rebuilds because GitHub might omit changed files.
+- **Hourly refresh:** Every hour, Chopin queues rebuilds for bases requested in the last 7 days whose current base is at least 24 hours old, so the first Planner of the day starts fresh. Inactive repositories stop rebuilding after 7 days. Chopin measures the 7-day window using the database clock across all server slots.
 
-Chopin treats these files as lockfiles, in any folder: `bun.lock`, `bun.lockb`, `Cargo.lock`, `composer.lock`, `flake.lock`, `Gemfile.lock`, `go.sum`, `npm-shrinkwrap.json`, `package-lock.json`, `packages.lock.json`, `Pipfile.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, and `yarn.lock`.
+Chopin recognizes the following lockfiles in any directory: `bun.lock`, `bun.lockb`, `Cargo.lock`, `composer.lock`, `flake.lock`, `Gemfile.lock`, `go.sum`, `npm-shrinkwrap.json`, `package-lock.json`, `packages.lock.json`, `Pipfile.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, and `yarn.lock`.
 
-The current base keeps serving while a new one builds. Chopin builds one base at a time for each repository, OS, and image, from the default branch's head as the builder takes the build. A push while a build waits changes nothing, since the build takes the latest head; a push while a build runs, or while its builder reads the head, asks for one more build after it. A build that a push asks for starts no sooner than 15 minutes after the last build of that repository, OS, and image started, by the database's clock, on any server process, and the pushes in between are built together, so one repository's pushes don't take every spare machine. Chopin keeps each push in its database once, by the commits it moved the branch from and to and GitHub's time of the push, whichever server process GitHub delivered it to: the same push delivered again builds nothing, while a push back to an earlier commit, or the same change pushed again later, builds again. The process holding the writer lease takes each push, and the base stays wanted in the database until a build that read the repository after the push ends, recorded or not. A writer that stops first, or a builder machine that is lost, leaves it to the next. If the repository can't be read, the build is tried again after the hour's wait. Chopin forgets a push it took after 7 days; delivered again after that, it builds once more. A build that leaves no base isn't asked for again for one hour, unless a new push changes the setup, and neither is one whose repository the App can't read. The hour after a build that left no base runs from when it ended, by the database's clock, so a server process that takes over the writer lease meanwhile waits it out too; a build whose builder machine was lost is asked for again at once. The hour after a repository the App couldn't read is kept by the server process that holds the writer lease, so one that takes over may try the repository again sooner. A base that builders on two pool VMs found too large to check isn't built again at that commit on that image at all, as [When a base is too large to check](#when-a-base-is-too-large-to-check) describes.
+### Build scheduling, pacing, and retries
+
+The following rules govern concurrent builds, push coalescing, and cooldowns:
+
+- **One build at a time:** The current base continues serving while a replacement builds from the default branch head at lease time. A push while a build waits makes no extra work; a push while a build is running or reading the head queues one follow-up build.
+- **Push pacing and deduplication:** Push-triggered builds start no sooner than 15 minutes after the previous build of that repository, OS, and image started (measured on the database clock), coalescing intermediate pushes. Chopin records each push once by its before/after commits and GitHub push timestamp across all server slots, forgets pushes after 7 days, and treats a push back to an earlier commit or a later push with the same change as new.
+- **Writer failover:** Only the process holding the writer lease processes pushes, and wanted builds stay durable in PostgreSQL until a post-push build finishes. If a writer stops or a builder machine is lost, the next writer or builder retries immediately.
+- **Failure cooldowns:** After a build ends with no recorded base, Chopin waits one hour (measured from build end on the database clock) before retrying unless a setup-changing push arrives. An unreadable repository also waits one hour in the active writer's memory (a new writer taking over might retry sooner). A base flagged too large by two distinct VMs isn't retried for that commit and image; see [When a base is too large to check](#when-a-base-is-too-large-to-check).
 
 ## Builders
 
-A builder is a spare pool machine leased for one base build. Chopin leases a spare as a builder only when it has a registered helper key, is connected and taking launches, isn't draining, was made at its OS's pool size, and reports the image the build is for.
+A builder is a spare pool machine leased for a single base build. Chopin leases a spare as a builder only when it has a registered helper key, is connected and accepting launches, isn't draining, matches its OS's configured pool size, and advertises the target `image:` label.
 
-A builder works differently from a document's runner:
+Builders differ from document runners in three ways:
 
-- It runs one base build and nothing else. No document's launch or credential ever reaches it. Its only credentials are for its own base's prefix in the store and for cloning its one repository.
-- It's spent as soon as its build ends, or when its machine is lost or revoked. It's never a spare again, and a runner never becomes a builder.
-- Its lease ends one hour after Chopin leases it. Chopin records no base after that, so a builder whose build is still going then is spent too, and the build counts as one that left no base.
+- **Strict isolation:** A builder runs one base build and nothing else. No document launch or user credential reaches it; it receives only credentials for its own base prefix in the snapshot store and for cloning the single target repository.
+- **Single-use lifecycle:** A builder is spent as soon as its build finishes, or if the machine disconnects or is revoked. It never returns to the spare pool, and a document runner never becomes a builder.
+- **One-hour lease limit:** Builder leases expire after one hour. Chopin records no base after expiry, marks the builder spent, and counts the build as leaving no base.
 
-The pool's scaler replaces a spent builder as it replaces any spent VM.
+The pool scaler replaces spent builders the same way it replaces any spent VM.
 
 ## Builders in the pool's demand
 
-`GET /api/pool/demand` shows a builder as `"leased": true` with `"builder": true`. After its build ends, it shows one of these as its `closeWhy`:
+`GET /api/pool/demand` reports an active builder with `"leased": true` and `"builder": true`. After the build ends, `closeWhy` reports one of the following values:
 
-- `built`: the build ended with its base recorded.
-- `start-deadline`: the connector reported a build that made no base.
-- `max-life`: the lease ended before the build did.
-- `gone`: its machine was lost or revoked.
+- `built`: The build ended and Chopin recorded its base.
+- `start-deadline`: The connector reported a build that produced no base.
+- `max-life`: The one-hour lease expired before the build finished.
+- `gone`: The builder machine disconnected or was revoked.
 
-A base build waiting for a builder appears in `unplaceable`, while some pool machine of its image is still in the pool. Its `needs` are its OS label, the pool's default labels, and the pool's size for that OS. When a spare can build it, the spare takes it instead, and the scaler adds no VM for it.
+A waiting base build appears in `unplaceable` while at least one pool machine with its image exists. Its `needs` list its OS label, the pool's default labels, and the pool's configured size for that OS. If an eligible spare is free, it claims the build without the scaler launching another VM.
 
 ## When a repository's setup fails
 
-A builder clones the repository, then runs its setup. When the setup fails or doesn't finish in time, Chopin records the plain clone instead (`"kind": "clone-only"`), and a base with its setup done is `"kind": "blueprint"`. The current base is the last one recorded with its setup (`"kind": "blueprint"`), or the last plain clone if no base has its setup. When a plain clone becomes the current base, Chopin posts one line in the Chat of each document whose Planner waited for that build:
+A builder clones the repository, then runs its blueprint setup. If setup fails or times out, Chopin records the clean pre-setup clone (`"kind": "clone-only"`), whereas a completed setup records `"kind": "blueprint"`. The current base is the newest `"blueprint"` base, or the newest `"clone-only"` base if no `"blueprint"` base exists.
+
+When a plain clone becomes the current base, Chopin posts one notice in Chat for each document whose Planner waited for the build:
 
 > Chopin couldn't prepare this repository: step 2 of its setup failed (exit 1). New sessions start from a plain clone of the repository until its setup is fixed.
 
-When the setup didn't finish in time, the line says so instead:
+When setup times out, Chopin posts this notice instead:
 
 > Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions start from a plain clone of the repository until its setup is fixed.
 
-The setup's fix belongs in the repository. Chopin asks for the base again when a push to the default branch changes `.atomic/blueprint.yaml` or a lockfile, with the webhook set up, or when a Planner or the daily pass asks for it once the plain clone is 24 hours old. The build then starts as [When Chopin builds a base](#when-chopin-builds-a-base) describes: for a push, only for a repository a Planner asked for in the last 7 days, and no sooner than 15 minutes after the last build of that base started.
+Fix the setup in the repository. Chopin queues a rebuild when a default-branch push changes `.atomic/blueprint.yaml` or a lockfile (with the webhook configured), or after the plain clone reaches 24 hours old when a Planner or the hourly refresh requests it. Push rebuilds still follow the 7-day activity window and 15-minute pacing described in [When Chopin builds a base](#when-chopin-builds-a-base).
 
-Whether the setup did its work is still the setup's own report: a setup that reports success without doing its work produces a base without setup, for that repository only, until the next successful build replaces it.
+Chopin trusts the setup command's exit status: a setup script that exits `0` without completing its work produces a `"blueprint"` base for that repository until the next successful build replaces it.
 
 ## When a base is too large to check
 
-A builder's pool image helper checks each base it saves. When the base is too large for the helper to check, the builder reports so to Chopin, and its own log keeps the helper's words, which name the base's size and the helper's limit:
+A builder's pool image helper checks every base it saves. If the base exceeds the helper's size limit, the builder reports the failure to Chopin and logs the helper's message (including the base size and limit) locally:
 
 ```text
-The pool image helper found this repository's base too large to check: <the helper's words>
+The pool image helper found this repository's base too large to check: HELPER_MESSAGE
 ```
 
-No single machine's word stops a build. A first builder's report is retried like any build that left no base, an hour later, on another builder. Once builders on two different pool VMs have reported the base at that commit too large, Chopin doesn't build it again at that commit on that image, since every build would be refused the same way. Each pool VM counts once, however often it pairs again. Chopin keeps each report with its builder's lease, so the refusal holds across server restarts and on every server process. When the refusal becomes final, Chopin posts one line in the Chat of each document whose Planner waited for that build:
+`HELPER_MESSAGE` is the text returned by the helper on the pool VM. Helper wording stays on the pool machine; Chopin receives only the `"too-large"` reason code.
+
+To prevent a single bad machine from blocking a repository, Chopin requires two confirmations:
+
+- **First report:** Retried on another builder after one hour, like any build that left no base.
+- **Second distinct pool VM:** After builders on two different pool VMs report the same commit and image as too large (each VM counts once, regardless of re-pairings), Chopin stops building that commit on that image. Reports persist with builder leases across server restarts and slots.
+- **Chat notice:** When the refusal becomes final, Chopin posts one line in Chat for each waiting document (at most once per document, commit, and image across asks and restarts):
 
 > Chopin couldn't build this repository's base at commit ccccccc: the machine image's helper found it too large to check. New sessions start from a plain clone of the repository until its default branch moves to another commit or the machine image changes. The log of the machine that built it has the size and the limit.
 
-A Planner that asks for the base within the next hour starts no build. After that, its ask starts a build as usual. If the default branch's head is still that commit, no builder is leased, and Chopin posts the same line in the Chat of each waiting document that hasn't been told about that commit and machine image yet. A document is told at most once for a given commit and machine image, even across later asks or server restarts. A push back to that commit builds nothing either, and the base is no longer wanted for it.
+Planners asking within the next hour start no build. Later asks check the default branch head: if it's still the refused commit, no builder is leased and any unnotified waiting document receives the notice. Pushes back to that commit don't trigger builds either.
 
-Chopin builds the base again once the repository's default branch moves to another commit, or on a pool machine of another image. To fix it, make the repository's checkout and setup smaller, or raise the helper's limit in a new pool image. The helper's words stay on the pool machine: Chopin is told only that the base was too large.
+Chopin builds the base again after the default branch moves to a new commit or the pool runs a different image version. To resolve the limit, shrink the repository checkout and setup, or raise the helper limit in a new pool image.
 
 ## Storage that bases take
 
-Chopin never changes a base it records. Each rebuild adds one base, at most one a day for each repository, OS, and pool image that Planners use. Each base adds about the size of its compact image, which the base's descriptor in the store gives as `compactBytes`.
+Recorded bases are immutable. Each rebuild adds one base (at most once per day per active repository, OS, and pool image) taking roughly `compactBytes` from the base descriptor.
 
-The snapshot store's hourly cleanup deletes a base's folder, `REPOSITORY/_bases/BASE_ID/`, once no Planner needs it. A cleanup keeps every base that is one of these:
+The snapshot store's hourly cleanup removes `REPOSITORY/_bases/BASE_ID/` after no Planner needs it. Cleanup retains every base matching any of the following conditions:
 
-- The current base of an OS and a pool image: the newest base with its setup done, else the newest plain clone.
-- The base that a document's Planner chain starts from, even when a newer base replaced it.
-- The base that a recorded save of a current chain names.
+- The current base for an OS and pool image (newest `"blueprint"` base, else newest `"clone-only"` base).
+- The starting base of any document's Planner chain, even after a newer base replaces it.
+- Any base referenced by a recorded save on a current chain.
 
-A cleanup also deletes the folder of a build that recorded no base, once its builder has ended. It cleans a repository's bases only while none of its builds is under way. See the cleanup rules in [Self-hosting](self-hosting.md#how-the-snapshot-store-works).
+Cleanup also deletes folders from failed builds after their builders end, and skips a repository while any of its builds is in progress. See the cleanup rules in [Self-hosting](self-hosting.md#how-the-snapshot-store-works).
 
-Don't delete bases from the store yourself: a Planner's saved files may still start from one that a newer base replaced.
+Don't delete bases from the store manually: a Planner's saved files might still depend on an older base.
 
 ## Trust boundary
 
-A builder's labels (`os:`, `size:`, and `image:`) are what its connector reports, as for every pool machine. If someone takes over a pool machine's connector, they can report other labels and take a waiting build of another pool image or OS. It still builds only a repository that Chopin queued, with that repository's own setup, and Chopin records the base only for exactly what its signed lease names. The repository's sandboxed setup can't change the labels.
+A builder's labels (`os:`, `size:`, and `image:`) come from its connector, as on every pool machine. A compromised connector could advertise different labels and claim a queued build for another image or OS, but it can build only a repository Chopin queued, and Chopin records the base only for the exact fields in its signed lease. Sandboxed repository setup commands can't alter connector labels.
 
 ## Connector reference
 
-This section is for connector implementers. It lists the requests a builder makes and what Chopin checks before it records a base.
+This section is for connector implementers. It documents the builder HTTP requests and Chopin's verification rules.
 
 ### Requests
 
-A server that builds bases answers `"baseBuilds": true` from `GET /api/connector/version`. Without it, don't ask for a build. The connector asks for a build with its machine token, then reports how the build ended. Both requests need the connector's usual protocol headers.
+Poll for base builds only when `GET /api/connector/version` returns `"baseBuilds": true`. Authenticate both requests with the machine bearer token and standard connector protocol headers.
 
-Make these two requests in order:
+The following table lists the two builder requests in order:
 
 | Step               | Request                                                                                                                                         | Result                                                                              |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
 | 1. Ask for a build | `POST /api/connector/base-build` with the body `{}`                                                                                             | `200` and the build's job, or `204` when there's nothing for this machine to build. |
 | 2. Report the end  | `POST /api/connector/base-build/result` with the report, `{ "lease", "failed": true }`, or `{ "lease", "failed": true, "reason": "too-large" }` | `200` and the base Chopin recorded, or `204` for a failed build.                    |
 
-A builder that asks again while it holds its lease gets the same job, with the same commit and new credentials. A store credential lasts 15 minutes at most, so ask again before it expires while the build runs. After the lease ends, or after Chopin records its base, the answer is `204` and holds no credential.
+Calling step 1 again while holding an active lease returns the same job and commit with refreshed credentials. Store credentials expire in at most 15 minutes, so renew before expiry during long builds. After the lease expires or a base is recorded, step 1 returns `204` with no credentials.
 
-A builder's connector keeps its connection to Chopin open while it builds, as every pool machine does, by polling for work: a builder takes none. A builder whose machine's connection ends is lost, and its build with it.
+Keep the connector's standard work-poll connection open while building (builders take no document work). If the machine's connection drops, the builder is marked lost and its build is abandoned.
 
 #### The job
 
-The `200` answer to step 1 holds these fields:
+The following table lists the fields in the `200` response to step 1:
 
-| Field         | Value                                                                                                                                                                                                                                                                                                                                           |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lease`       | The builder lease, a [pool signed object](pool-signed-objects.md) that Chopin signs for the purpose `builder-lease`. Pass it to the helper unchanged.                                                                                                                                                                                           |
-| `leaseId`     | The builder lease's ID, a universally unique identifier (UUID). Report the build under it.                                                                                                                                                                                                                                                      |
-| `baseId`      | The base's ID, a UUID, new for each lease.                                                                                                                                                                                                                                                                                                      |
-| `repository`  | `{ "id", "owner", "name" }`: the repository's GitHub node ID, and its owner and name as Chopin last knew them.                                                                                                                                                                                                                                  |
-| `commit`      | The commit to build: the head of the repository's default branch as Chopin read it when it leased the builder. It's the same on every answer for the lease.                                                                                                                                                                                     |
-| `github`      | `{ "token", "expiresAt" }`: a GitHub App token that reads this repository's contents alone, to clone it. Chopin mints it for GitHub's number of the repository whose node ID the lease names, never by its name alone. Keep it on the host: never write it into the image, the guest, or the base. Chopin revokes it when the builder is spent. |
-| `os`          | `linux` or `windows`.                                                                                                                                                                                                                                                                                                                           |
-| `image`       | The pool image the base is for, as the machine's `image:` label names it.                                                                                                                                                                                                                                                                       |
-| `expiresAt`   | When the builder lease ends, in ISO 8601 UTC.                                                                                                                                                                                                                                                                                                   |
-| `expiresInMs` | How long the builder lease has left as Chopin answers, in milliseconds, by the clock of Chopin's database. Time the build from when the answer arrives plus this, not from `expiresAt` against the machine's own clock, so a machine whose clock differs from Chopin's keeps its whole lease.                                                   |
-| `store`       | `{ "url", "host", "credential" }`: the base's prefix in the store, `REPOSITORY_ID/_bases/BASE_ID/`, where `REPOSITORY_ID` is the repository's node ID and `BASE_ID` the base's, and a credential that reads, creates, and writes there alone.                                                                                                   |
+| Field         | Value                                                                                                                                                                                                                                                |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lease`       | The builder lease, a [pool signed object](pool-signed-objects.md) signed by Chopin for purpose `builder-lease`. Pass it to the helper unchanged.                                                                                                     |
+| `leaseId`     | Universally unique identifier (UUID) for the builder lease. Report results under this ID.                                                                                                                                                            |
+| `baseId`      | UUID for the base, fresh per lease.                                                                                                                                                                                                                  |
+| `repository`  | `{ "id", "owner", "name" }`: GitHub node ID and last known owner and name.                                                                                                                                                                           |
+| `commit`      | Default-branch head commit read when the builder was leased. Identical across lease renewals.                                                                                                                                                        |
+| `github`      | `{ "token", "expiresAt" }`: Read-only GitHub App token scoped to this repository by GitHub numeric ID for the lease's node ID, never by name alone. Keep on the host; never write into the image, guest, or base. Revoked when the builder is spent. |
+| `os`          | `linux` or `windows`.                                                                                                                                                                                                                                |
+| `image`       | Target pool image from the machine's `image:` label.                                                                                                                                                                                                 |
+| `expiresAt`   | Lease expiry timestamp in ISO 8601 UTC.                                                                                                                                                                                                              |
+| `expiresInMs` | Remaining lease lifetime in milliseconds on Chopin's database clock. Time the build from receipt time plus `expiresInMs`, not `expiresAt` against the local clock, so clock skew doesn't cut the lease short.                                        |
+| `store`       | `{ "url", "host", "credential" }`: Base prefix `REPOSITORY_ID/_bases/BASE_ID/` and a credential limited to reading, creating, and writing within that prefix.                                                                                        |
 
-The signed `builder-lease` holds these fields, besides `purpose` and `expiresAt`:
+The following table lists the signed `builder-lease` payload fields in addition to `purpose` and `expiresAt`:
 
 | Field         | Value                                              |
 | ------------- | -------------------------------------------------- |
@@ -194,49 +209,49 @@ The signed `builder-lease` holds these fields, besides `purpose` and `expiresAt`
 
 #### The report
 
-Report a base after its files are in the store under the job's prefix. The report holds these fields:
+Send a build report after uploading base files under the job's prefix. A successful report includes the following fields:
 
-- `lease`: the builder lease's ID.
-- `attestation`: the helper's signed object for the purpose `base`, signed with the machine's registered helper key. It holds exactly `repository`, `os`, `environment`, and `baseId`, as the builder lease names them; `digest`, the image's SHA-256 digest in 64 lowercase hexadecimal characters; and `position`, which of the lease's checkpoints it is: `1` for the clean clone before setup, `2` for the copy after setup. The helper counts the checkpoints itself. When the builder's disk was made from a guest base, it also holds `guestBase`: that guest base's pool image digest, in 64 lowercase hexadecimal characters. A Windows base's attestation always holds it; a Linux base made in place has none.
-- `setup`: `{ "ok": true }` when the repository's setup succeeded, reported with position `2`. Otherwise one of these, reported with position `1`:
-  - `{ "ok": false, "step", "exitCode" }`, where `step` is the number of the setup step that failed, 1 to 100, and `exitCode` is its exit code, 1 to 255.
-  - `{ "ok": false, "timedOut": true }`, when the setup didn't finish in time.
+- `lease`: Builder lease ID.
+- `attestation`: Helper-signed `base` object signed with the machine's registered helper key, containing exact `repository`, `os`, `environment`, and `baseId` from the lease, the 64-character lowercase hex `digest`, and the helper-counted `position` (`1` for clean clone before setup; `2` after setup). Disks built from a guest base also include `guestBase` (64-character lowercase hex guest-base pool image digest: required for Windows bases, omitted for in-place Linux bases).
+- `setup`: `{ "ok": true }` (with `position: 2`), or one of the following failure objects (with `position: 1`):
+  - `{ "ok": false, "step", "exitCode" }`: `step` in `1`–`100`, `exitCode` in `1`–`255`.
+  - `{ "ok": false, "timedOut": true }`: Setup exceeded its time budget.
 
-  Chopin takes no words from the machine for people's Chat.
-- `contentId`: the id the snapshot engine gave the published base, `base-` and 32 lowercase hexadecimal characters.
-- `rawSha256` and `compactSha256`: the SHA-256 of the published base's image and of its compact form, each in 64 lowercase hexadecimal characters.
+  Chopin accepts no free-form text from the machine for Chat notices.
+- `contentId`: Snapshot engine base ID (`base-` followed by 32 lowercase hex characters).
+- `rawSha256` and `compactSha256`: 64-character lowercase hex SHA-256 hashes of the raw and compact base images.
 
-The `200` answer is `{ "base": { "id", "kind", "contentId", "rawSha256", "compactSha256" } }`, as Chopin recorded the base. The same report sent again after Chopin recorded the base gets the same answer, so a connector can retry a report whose answer it didn't receive. A report that differs from the recorded one, including in its attested `guestBase`, gets `409 run-unknown`.
+The `200` response is `{ "base": { "id", "kind", "contentId", "rawSha256", "compactSha256" } }`. Retrying an identical report after recording returns the same `200` response; a differing report (including a different `guestBase`) returns `409 run-unknown`.
 
-Report `{ "lease", "failed": true }` when the build made no base, for example when the helper refused to create its image. When the helper refused the base as too large to check, include `"reason": "too-large"`. Chopin accepts only the literal `"too-large"` for `reason`, never words from the machine. An older server that doesn't recognize `reason` answers `400 invalid-request`; the connector then sends `{ "lease", "failed": true }` once without `reason` so the build ends without waiting for lease expiry, and the server and connector can deploy in either order.
+To report a build that produced no base (for example, when the helper refused to create the image), send `{ "lease", "failed": true }`. When the helper refused the base as too large, add `"reason": "too-large"` (the only accepted reason literal). If an older server rejects `reason` with `400 invalid-request`, resend `{ "lease", "failed": true }` once without `reason` so the build closes promptly during mixed-version deploys.
 
 ### What Chopin records
 
-Chopin records a base only when all of these hold:
+Chopin records a base only when all of the following conditions hold:
 
-- The machine still holds the builder lease: it hasn't expired, and the machine isn't lost, revoked, or spent.
-- The report comes with the machine's current token.
-- The attestation verifies with that machine's own registered helper key, and names exactly what the lease builds.
-- The report's `setup` agrees with the attestation's `position`.
-- A Windows base's attestation names its `guestBase`, and any `guestBase` is 64 lowercase hexadecimal characters.
-- The snapshot engine's descriptor of the base, `bases/CONTENT_ID.json` under the base's prefix, where `CONTENT_ID` is the report's `contentId`, says what the report says. Chopin reads it with its own identity and checks all of these:
-  - `baseId` is `contentId`, which the engine derives from `imageFormat` and `rawSha256`.
-  - `rawSha256` and `compactSha256` are the report's.
-  - `compactKey` is the compact image's content address, `data/sha256/` and the first two characters of `compactSha256`, then all of it.
-  - `os`, `repoUrl`, and `head` name the lease's OS, repository, and commit.
-  - The compact image is in the store at `compactKey`, with exactly `compactBytes` bytes.
+- The builder lease is active, unexpired, and the machine isn't lost, revoked, or spent.
+- The request authenticates with the machine's current token.
+- The attestation verifies with that machine's registered helper key and matches the lease fields.
+- `setup` agrees with `attestation.position`.
+- Any `guestBase` is 64 lowercase hex characters, and Windows bases include `guestBase`.
+- The snapshot engine descriptor at `bases/CONTENT_ID.json` under the base prefix (read by Chopin with its own identity) matches the report and lease:
+  - `baseId` equals `contentId`, derived from `imageFormat` and `rawSha256`.
+  - `rawSha256` and `compactSha256` match the report.
+  - `compactKey` equals `data/sha256/` + first two hex characters of `compactSha256` + `/` + `compactSha256`.
+  - `os`, `repoUrl`, and `head` match the lease's OS, repository, and commit.
+  - The compact image exists at `compactKey` with exact size `compactBytes`.
 
-  When the descriptor or the compact image isn't there yet, Chopin answers `409 base-missing`. When either disagrees with the report or the lease, Chopin answers `403 attestation-invalid` and records nothing.
+If the descriptor or compact image isn't present yet, Chopin returns `409 base-missing`. If either disagrees with the report or lease, Chopin returns `403 attestation-invalid` and records nothing.
 
-Chopin can't compute the helper's `digest` itself: the helper computes it from the image's blocks, and Chopin never holds the image. A machine that uses the base gets a record that Chopin signs from the attested `digest` alone. Its helper checks the downloaded image against that record before it makes any image from it. So an image published in place of the attested one is never used.
+Because Chopin never holds the image, it can't compute the helper's `digest` itself. Machines using the base receive a Chopin-signed `record` containing the attested `digest`, which their helper checks against the downloaded image before using it — preventing an unattested image from being substituted.
 
-Chopin keeps the attested `guestBase` with the base, unchanged. Every record Chopin signs to attach a disk made from the base carries it, for each of its generations; see [Records a helper uses to restore files](pool-signed-objects.md#records-a-helper-uses-to-restore-files).
+Chopin preserves `guestBase` unchanged with the base and copies it into every wake record for chains built from that base; see [Records a helper uses to restore files](pool-signed-objects.md#records-a-helper-uses-to-restore-files).
 
-Chopin records one base per builder lease, even when two server slots receive the same report. A base is never changed or deleted after Chopin records it. After Chopin records the base, or the connector reports a failed build, the builder is spent.
+Chopin records at most one base per builder lease across slots. Recorded bases are immutable. After recording a base or receiving a failure report, the builder is spent.
 
 ### Refusals
 
-Each refusal names its reason in `error`:
+The following table lists error codes returned in `error` by the base-build endpoints:
 
 | Status | `error`                      | Meaning                                                                                                                                       |
 | ------ | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
