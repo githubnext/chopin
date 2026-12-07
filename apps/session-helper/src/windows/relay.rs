@@ -862,7 +862,6 @@ mod tests {
 	fn the_connected_peer_is_this_process_user_by_the_tcp_table() {
 		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
 		let client = TcpStream::connect(upstream.local_addr().unwrap()).unwrap();
-		let (accepted, _) = upstream.accept().unwrap();
 		let (SocketAddr::V4(local), SocketAddr::V4(remote)) =
 			(client.local_addr().unwrap(), client.peer_addr().unwrap())
 		else {
@@ -870,9 +869,15 @@ mod tests {
 		};
 		let me = super::super::sid::process_user(std::process::id());
 		assert!(me.is_some());
+		// Not accepted yet, as the relay often finds the proxy's end: the listener's process holds it.
 		assert_eq!(super::super::platform::connection_peer_user(local, remote), me);
-		// The ends swapped name no connection whose far end is a listener's accepted socket here: the client's end.
+		let (accepted, _) = upstream.accept().unwrap();
+		assert_eq!(super::super::platform::connection_peer_user(local, remote), me);
+		// From the other end, the far end is the client's.
 		assert_eq!(super::super::platform::connection_peer_user(remote, local), me);
+		// No connection has these ends.
+		let none = std::net::SocketAddrV4::new(*local.ip(), 1);
+		assert_eq!(super::super::platform::connection_peer_user(none, remote), None);
 		drop(accepted);
 	}
 
