@@ -176,7 +176,7 @@ Checkpoints need no changes, and upgrading again later re-applies migration `062
 
 Migration `117_channel_threads` only adds a table and columns. A document's comment threads are kept in their rows, and its sidecar keeps none of them: the sidecar's `threads` is an empty list, its last field. Typing moves threads in their rows and leaves the sidecar's `revision` and `documentSeq` as of the last whole save. A whole save happens on every Chat save, comment, and Planner change, and a server that stops cleanly saves every open document whole.
 
-Rolling back to a release whose own code includes migration `117` needs nothing: it reads every thread from its row. A release that only carries the migration file, as a fallback built from an older release does, reads threads from the sidecar: run the first transaction below before it starts.
+Rolling back to a release whose own code includes migration `117` needs nothing: it reads every thread from its row. A release that only carries the migration file, as a fallback built from an older release does, reads threads from the sidecar: run the first two transactions below, putting the threads back and then raising revisions, before it starts.
 
 A release without 117's code opens every document from its sidecar. Before such a release starts, stop every Chopin server and run these transactions in order.
 
