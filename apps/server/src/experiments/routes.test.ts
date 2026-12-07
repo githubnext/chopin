@@ -168,6 +168,8 @@ async function setup(
 		attachments?: () => PlannerAttachments | undefined;
 		/** The most live pool connections this server takes at once (POOL_CONNECTIONS_MAX). */
 		poolConnectionsMax?: number;
+		/** The secret Chopin's git proxy holds (GIT_PROXY_SECRET); no git proxy unless said. */
+		gitProxy?: { secret: string };
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -270,6 +272,7 @@ async function setup(
 		oauth,
 		snapshotImages,
 		githubTools,
+		gitProxy,
 		...rest
 	} = extra;
 	let config = {
@@ -285,6 +288,7 @@ async function setup(
 		...(attestation ? { poolAttestation: attestation } : {}),
 		...(snapshotImages ? { snapshotImages } : {}),
 		...(githubTools ? { githubTools } : {}),
+		...(gitProxy ? { gitProxy } : {}),
 	};
 	/** Time moved on (`offset`), and a step of the wall clock alone (`stepped`). */
 	let clock = { offset: 0, stepped: 0 };
@@ -8251,6 +8255,36 @@ test("an MCP call relies on the App's yes for 30 seconds, never on one asked for
 	expect(await world.runtime.mcpCaller(token)).toBeUndefined();
 });
 
+for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minutes on"]] as const) {
+	test(`an MCP call relies on the App's yes for 30 seconds of this process's time when the wall clock steps ${way}`, async () => {
+		let member = true;
+		let asked = 0;
+		let { app } = fakeApp(new Set(["bob"]));
+		app.memberOf = async () => {
+			asked++;
+			return member;
+		};
+		let world = await setup(undefined, {
+			app,
+			allowed: { users: ["alice"], organizations: ["org"] },
+		});
+		let { claim, machine } = await bobsRunOnPool(world);
+		let { token } = await machine("/api/connector/mcp-token", { run: claim.runToken });
+		await world.sessions.end(world.bob.id);
+		expect(await world.runtime.mcpCaller(token)).toBeDefined();
+
+		asked = 0;
+		member = false;
+		world.clock.stepped = step;
+		world.clock.offset += 29_999;
+		expect(await world.runtime.mcpCaller(token)).toBeDefined();
+		expect(asked).toBe(0);
+		world.clock.offset += 1;
+		expect(await world.runtime.mcpCaller(token)).toBeUndefined();
+		expect(asked).toBe(1);
+	});
+}
+
 test("an MCP call made for someone signed in relies on their sign-in's check alone, never on a second 30 seconds", async () => {
 	let refusing = new Set<string>();
 	let { app } = fakeApp(new Set(["bob"]));
@@ -8935,6 +8969,34 @@ test("an ask for a GitHub token that doesn't say what it is for gets none; witho
 		message: "This Chopin has no GitHub App key, so it gives no machine a token for org/repo.",
 	});
 });
+
+for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minutes on"]] as const) {
+	test(`the pool's line relies on the App reading a repository for a person for 10 minutes of this process's time when the wall clock steps ${way}`, async () => {
+		let { app } = fakeApp(new Set(["bob"]));
+		let asked = 0;
+		let repositoryFor = app.repositoryFor;
+		app.repositoryFor = (...args) => {
+			asked++;
+			return repositoryFor(...args);
+		};
+		let { bob, documentId, request, pairPool, runtime, clock } = await setup(undefined, { app });
+		await pairPool();
+		let id = crypto.randomUUID();
+		await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, bob.cookie);
+		let run = await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, bob.cookie);
+		expect(run.status).toBe(200);
+		let before = asked;
+		expect(before).toBeGreaterThan(0);
+
+		clock.stepped = step;
+		clock.offset += 10 * 60_000 - 1;
+		await runtime.pool.admitNow();
+		expect(asked).toBe(before);
+		clock.offset += 1;
+		await runtime.pool.admitNow();
+		expect(asked).toBe(before + 1);
+	});
+}
 
 test("a run or Planner reads its repository as its requester may, never with a machine's grant", async () => {
 	let readers = new Set(["bob"]);
@@ -9798,6 +9860,70 @@ test("a launch's token reaches Chopin's tools until its machine token is replace
 	await request("/api/connector/machine", undefined, undefined, token);
 	expect(await caller(mcp)).toBeUndefined();
 });
+
+for (let [step, way] of [[-60 * 60_000, "an hour back"], [10 * 60_000, "10 minutes on"]] as const) {
+	test(`git relies on GitHub's word that a person may push for 30 seconds of this process's time when the wall clock steps ${way}`, async () => {
+		let pushers = new Set(["bob"]);
+		let { app } = fakeApp(pushers);
+		let asked = 0;
+		let repositoryFor = app.repositoryFor;
+		app.repositoryFor = (...args) => {
+			asked++;
+			return repositoryFor(...args);
+		};
+		let secret = "g".repeat(40);
+		let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+		let { documentId, request, pairRunner, runtime, auth, clock } = await setup(undefined, {
+			app,
+			gitProxy: { secret },
+			implementations: () =>
+				({
+					build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+					going: async () => [],
+					place: async () => {},
+					connected: async () => {},
+				}) as unknown as ImplementationConnector,
+		});
+		let connection = await pairRunner(documentId, "bob");
+		let id = crypto.randomUUID();
+		builds.set(`${documentId} ${id}`, {
+			repository: "org/repo",
+			starter: "bob",
+			machineId: connection.machine,
+		});
+		let runToken = runtime.connections.runToken(
+			connection.connection.id,
+			documentId,
+			id,
+			1,
+			"implementation",
+		);
+		let mcp = (await (await request(
+			"/api/connector/mcp-token",
+			{ run: runToken },
+			undefined,
+			connection.machineToken,
+		)).json()).token as string;
+		let tokens = new McpTokens(auth.config.encryptionKey, auth.config.origin);
+		let launch = tokens.read(mcp, auth.clock().getTime(), "mcp")!;
+		let git = tokens.mint({ ...launch, machineToken: launch.machineToken! }, "git");
+		let access = async () => {
+			let answer = await request("/api/internal/git/access", { token: git }, undefined, secret);
+			return answer.status === 200 ? "push" : (await answer.json()).error;
+		};
+		expect(await access()).toBe("push");
+		expect(asked).toBe(1);
+
+		pushers.delete("bob");
+		clock.stepped = step;
+		clock.offset += 29_999;
+		expect(await access()).toBe("push");
+		expect(asked).toBe(1);
+		clock.offset += 1;
+		expect(await access()).not.toBe("push");
+		expect(asked).toBe(2);
+	});
+}
 
 test("a Planner's pull request write sends nothing once the turn whose person it credits has ended, though the Planner stays live", async () => {
 	let { world: githubWorld } = await import("../github/as-app.test-fixtures");

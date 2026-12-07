@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 
 import { GitHubClient, GitHubError, GitHubTokenError } from "./client";
 
@@ -551,7 +551,7 @@ describe("the GitHub client", () => {
 				return Response.json({ repositories: [] });
 			},
 			endpoints: { api: "https://api.test" },
-			clock: () => now,
+			monotonic: () => now,
 		});
 		expect((await client.repositoryAccess("ghu_user", "octo-org", "score"))?.id)
 			.toBe("R_score");
@@ -571,6 +571,39 @@ describe("the GitHub client", () => {
 		expect(await client.repositoryAccess("ghu_user", "octo-org", "public-but-unaffiliated"))
 			.toBeUndefined();
 	});
+
+	for (let [step, way] of [[-60 * 60_000, "an hour back"], [60 * 60_000, "an hour on"]] as const) {
+		it(`relies on a token's access for 30 seconds of this process's time when the wall clock steps ${way}`, async () => {
+			let asked = 0;
+			let elapsed = 0;
+			let client = new GitHubClient({
+				fetch: async input => {
+					let url = new URL(String(input));
+					if (url.pathname === "/user/installations") {
+						asked++;
+						return Response.json({ installations: [installation()] });
+					}
+					return Response.json({ repositories: [repository("R_score")] });
+				},
+				endpoints: { api: "https://api.test" },
+				monotonic: () => elapsed,
+			});
+			let access = async () => (await client.repositoryAccess("ghu_user", "octo-org", "score"))?.id;
+			try {
+				expect(await access()).toBe("R_score");
+				expect(asked).toBe(1);
+				setSystemTime(new Date(Date.now() + step));
+				elapsed = 29_999;
+				expect(await access()).toBe("R_score");
+				expect(asked).toBe(1);
+				elapsed = 30_000;
+				expect(await access()).toBe("R_score");
+				expect(asked).toBe(2);
+			} finally {
+				setSystemTime();
+			}
+		});
+	}
 
 	it("keeps direct bearer permissions separate from GitHub App installation access", async () => {
 		let requests: Array<{ path: string; authorization: string | null }> = [];
