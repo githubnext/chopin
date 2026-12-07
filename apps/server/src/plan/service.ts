@@ -649,14 +649,14 @@ function sidecarKey(core: string, chat: ChatPart): string {
 	return `${core}\u0000${chat.text}`;
 }
 
-/** `sidecarKey` of a whole sidecar. */
-function keyOf(sidecar: JsonValue): string {
+/** `sidecarKey` of a whole sidecar, or of its core paired with an already-captured `ChatPart`. */
+function keyOf(sidecar: JsonValue, chat?: ChatPart): string {
 	let { transcript: _transcript, transcriptSeq: _seq, ...core } =
 		sidecar && typeof sidecar === "object"
 			&& !Array.isArray(sidecar)
 			? sidecar as Record<string, JsonValue>
 			: {};
-	return sidecarKey(JSON.stringify(core), chatOf(sidecar));
+	return sidecarKey(JSON.stringify(core), chat ?? chatOf(sidecar));
 }
 
 /**
@@ -2826,11 +2826,13 @@ export async function open(
 			)
 			: undefined;
 		// Typing may commit anchors alone from the very first edit only when storage's thread rows are
-		// current AND the stored sidecar + Chat bytes exactly match the in-memory projection.
+		// current AND the stored sidecar core + untouched `storedChat` bytes exactly match the
+		// in-memory projection (avoiding re-reading `persistedSidecar.transcript`, which pointer
+		// restoration mutates in place).
 		let storedMatchesMemory = threadsCurrent
 			&& !interruptedJobs
 			&& !needsInitialCheckpoint
-			&& committed.sidecarText === keyOf(persistedSidecar)
+			&& committed.sidecarText === keyOf(persistedSidecar, storedChat)
 			&& (storedChat === undefined || liveChat === storedChat);
 		plan.persistence = {
 			...stored,

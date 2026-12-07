@@ -285,6 +285,72 @@ describe("anchored typing commits immediately after open", () => {
 			await Service.close(reopened);
 		}
 	});
+
+	it("uses an anchor-only commit on the first edit when a reopened document has saved Chat pointers", async () => {
+		let source = "# Release\n\n"
+			+ Array.from({ length: 4 }, (_, index) => `Para${index} has some words in it.`).join("\n\n")
+			+ "\n";
+		let pointerEntry: Wire.Entry = {
+			id: "m-ptr",
+			author: { kind: "member", handle: "ana" },
+			text: "See @src/index.ts for details",
+			ts: 1_700_000_010,
+			seq: 1,
+			references: [{
+				kind: "file",
+				id: "01HQ0000000000000000000000",
+				start: 4,
+				end: 17,
+				label: "@src/index.ts",
+				path: "src/index.ts",
+			}],
+		};
+		let context = await openPlan(source, { transcript: [pointerEntry] });
+		seedOpenThread(context.plan, 1);
+		await Service.persist(context.plan);
+		await Service.close(context.plan);
+
+		// Reopen cold: mergePointers mutates persistedSidecar's transcript entries in place, yet
+		// stored sidecar core + storedChat still exactly match memory.
+		let cold = await Service.open(context.channel.id, context.backend, context.server);
+		let coldCommits = spyOn(context.storage.collaboration, "commit");
+		try {
+			await typeEdit(cold, 0, "WithPointerCold");
+			expect(coldCommits.mock.calls.map(([input]: [CommitChannel]) => !!input.anchors)).toEqual([
+				true,
+			]);
+			expect(coldCommits.mock.calls[0]?.[0]?.sidecar).toBeUndefined();
+			expect(cold.chat.entries[0]?.references).toEqual(pointerEntry.references);
+			await assertReloadMatchesMemory(context.storage, context.channel.id, cold, context.now);
+		} finally {
+			coldCommits.mockRestore();
+			await Service.close(cold);
+		}
+
+		// Reopen via standby pre-read as well.
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+		let warm = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+			undefined,
+			preRead,
+		);
+		let warmCommits = spyOn(context.storage.collaboration, "commit");
+		try {
+			await typeEdit(warm, 0, "WithPointerWarm");
+			expect(warmCommits.mock.calls.map(([input]: [CommitChannel]) => !!input.anchors)).toEqual([
+				true,
+			]);
+			expect(warmCommits.mock.calls[0]?.[0]?.sidecar).toBeUndefined();
+			expect(warm.chat.entries[0]?.references).toEqual(pointerEntry.references);
+			await assertReloadMatchesMemory(context.storage, context.channel.id, warm, context.now);
+		} finally {
+			warmCommits.mockRestore();
+			await Service.close(warm);
+		}
+	});
 });
 
 describe("graceful cut close without redundant checkpoint", () => {
