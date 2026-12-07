@@ -194,7 +194,10 @@ export function serveLauncher(
 	/** Launches that ended or were forgotten: their ids never come back, and get no credentials. */
 	let finished = new Set<string>();
 	let boot = bootId();
-	let accepted = join(options.accepted ?? ACCEPTED_ROOT, boot || "unknown-boot");
+	// Without it the host can't tell a reboot from a restore, and a later launcher of this boot that
+	// read it couldn't find the launches this one wrote down.
+	if (!boot) throw new Error("The launcher can't read the guest's boot id, so it doesn't serve.");
+	let accepted = join(options.accepted ?? ACCEPTED_ROOT, boot);
 	mkdirSync(accepted, { recursive: true, mode: 0o700 });
 	let kept = lstatSync(accepted);
 	if (
@@ -299,12 +302,24 @@ export function serveLauncher(
 					}`,
 				);
 		}
-		let child = spawn(request.argv[0]!, request.argv.slice(1), {
-			cwd: request.cwd,
-			env: request.env,
-			stdio: [request.stdin, "pipe", "pipe"],
-			detached: true,
-		});
+		let child: ChildProcess;
+		try {
+			child = spawn(request.argv[0]!, request.argv.slice(1), {
+				cwd: request.cwd,
+				env: request.env,
+				stdio: [request.stdin, "pipe", "pipe"],
+				detached: true,
+			});
+		} catch (error) {
+			// Refused before any process existed: the id is free to start again.
+			rmSync(record(request.launch), { force: true });
+			throw new Refused(
+				"spawn-failed",
+				`Couldn't start ${request.argv[0]}: ${
+					(error as NodeJS.ErrnoException).code ?? String(error)
+				}`,
+			);
+		}
 		// A process that exits before reading all of its stdin makes writes fail: they are dropped.
 		child.stdin?.on("error", () => {});
 		let started = new Promise<void>((resolve, reject) => {
