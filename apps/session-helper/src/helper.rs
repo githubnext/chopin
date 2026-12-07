@@ -1547,16 +1547,21 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		Ok((ports, targets))
 	}
 
-	/// Ends `record`'s still-live launch over its secret (`reason`), and notes it in `unrecorded` when
-	/// the store wouldn't keep that end: neither already ended nor gone, it stays live in the store.
+	/// Ends `record`'s still-live launch over its secret (`reason`), and notes it in `unrecorded` unless
+	/// the store shows it ended or no longer live: a record the store doesn't read back is no proof its
+	/// session went.
 	fn end_over_secret(&self, record: &Record, sid: &str, reason: &str, unrecorded: &mut Vec<String>) {
 		if self.mark_ended(&record.agent, &record.namespace, sid, reason) {
 			return;
 		}
 		let _guard = self.lock();
-		if self.store.records().into_iter().any(|r| {
-			r.agent == record.agent && r.namespace == record.namespace && r.attached && !r.deleting && r.ended.is_none()
-		}) {
+		let shown = self
+			.store
+			.records()
+			.into_iter()
+			.find(|r| r.agent == record.agent && r.namespace == record.namespace)
+			.is_some_and(|r| r.ended.is_some() || r.deleting || !r.attached);
+		if !shown {
 			unrecorded.push(record.agent.clone());
 		}
 	}
@@ -2151,12 +2156,16 @@ mod tests {
 	/// The records, the groups, the pools and the leftovers' accounts a store keeps.
 	type Kept = (BTreeMap<String, Record>, BTreeMap<String, Group>, BTreeMap<String, Pool>, BTreeMap<String, String>);
 
-	/// A store, which refuses every change to a record while its second field is set.
+	/// A store, which refuses every change to a record while its second field is set, and reads no
+	/// record, as when their keys can't be read, while its third is.
 	#[derive(Default)]
-	struct Memory(StdMutex<Kept>, std::sync::atomic::AtomicBool);
+	struct Memory(StdMutex<Kept>, std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool);
 
 	impl Store for &Memory {
 		fn records(&self) -> Vec<Record> {
+			if self.2.load(std::sync::atomic::Ordering::SeqCst) {
+				return Vec::new();
+			}
 			self.0.lock().unwrap().0.values().cloned().collect()
 		}
 		fn create(&self, record: &Record) -> Result<(), String> {
@@ -2612,6 +2621,25 @@ mod tests {
 		let failed = helper.recover().unwrap_err();
 		assert!(failed.contains("E3-M6"), "{failed}");
 		assert!(!fake.lock().calls.iter().any(|call| call.starts_with("relay ")), "{:?}", fake.lock().calls);
+	}
+
+	#[test]
+	fn on_start_an_end_over_the_secret_the_store_doesnt_read_back_fails_the_start() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+		let mut record = (&memory).records().remove(0);
+		record.secret = String::new();
+		assert!((&memory).update_if_match("E3-M6", &record.namespace.clone(), &record).unwrap());
+		// Read once, for recovery; then neither written nor read back, as when its keys can't be read.
+		let records = (&memory).records();
+		assert_eq!(records.len(), 1);
+		memory.1.store(true, std::sync::atomic::Ordering::SeqCst);
+		memory.2.store(true, std::sync::atomic::Ordering::SeqCst);
+		let mut unrecorded = Vec::new();
+		helper.end_over_secret(&records[0], records[0].sid.as_deref().unwrap(), SECRET_GONE, &mut unrecorded);
+		assert_eq!(unrecorded, vec!["E3-M6".to_string()], "no record read back is no proof its session went");
 	}
 
 	#[test]
