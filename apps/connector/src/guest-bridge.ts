@@ -8,6 +8,8 @@ import { background } from "./background";
  * sandbox's proxy, and `upload_image_file` for an image in the run's repository, which is in the
  * sandbox. Bundled for Node into `chopin-guest-bridge.mjs` (see `guestBridge`).
  */
+// `run.ts` always routes the bridge through `/<key>/bridge` without `CHOPIN_BRIDGE_TOKEN`;
+// the token branch stays only for direct-origin invocations (such as tests) that still supply it.
 let rawOrigin = process.env.CHOPIN_BRIDGE_ORIGIN!;
 let rawToken = process.env.CHOPIN_BRIDGE_TOKEN;
 let api = rawToken

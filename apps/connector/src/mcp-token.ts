@@ -50,6 +50,8 @@ export type MemoryMcpToken = {
 	refresh(signal?: AbortSignal): Promise<{ token: string; expiresAt: number } | undefined>;
 	/** Every real token handed out so far, for in-memory log redaction only (never host disk scan files). */
 	secrets(): string[];
+	/** Synchronously clears memory and cancels scheduled/in-flight renewals without waiting on disk. */
+	revokeNow(): void;
 	/** Stops renewing, clears memory, and deletes the stand-in file if one was configured. */
 	stop(): Promise<void>;
 };
@@ -203,6 +205,14 @@ export async function memoryMcpToken(options: {
 			return stopped ? undefined : active;
 		},
 		secrets: () => [...seen],
+		revokeNow() {
+			stopped = true;
+			active = undefined;
+			clearTimeout(timer);
+			clearTimeout(expiry);
+			asking.abort();
+			void removeStandIn();
+		},
 		async stop() {
 			stopped = true;
 			active = undefined;

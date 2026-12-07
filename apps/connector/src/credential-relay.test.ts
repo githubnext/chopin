@@ -10,11 +10,13 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { startAiRelay } from "./ai-relay";
 import { guestBridge } from "./bridge";
 import {
+	AGENT_FEATURES_HEADER,
 	formatRelayCredentialFile,
 	MCP_STANDIN_PREFIX,
 	PLANNER_STANDIN_PREFIX,
 } from "./credential-relay";
 import { bridgeEndpointUrl } from "./mcp";
+import { CONNECTOR_PROTOCOL_HEADER, CONNECTOR_VERSION_HEADER } from "@chopin/protocol/connector";
 import { HOST_NAME } from "./sandbox-policy";
 import { startProxy } from "./sandbox-proxy";
 
@@ -28,7 +30,14 @@ function connectWs(
 function rawUpgrade(
 	url: string,
 	headers: Record<string, string>,
-): Promise<{ status: number; body: string; protocol?: string; wwwAuthenticate?: string }> {
+): Promise<{
+	status: number;
+	body: string;
+	protocol?: string;
+	wwwAuthenticate?: string;
+	upgrade?: string;
+	retryAfter?: string;
+}> {
 	return new Promise((resolve, reject) => {
 		let req = httpRequest(url, {
 			headers: {
@@ -56,10 +65,16 @@ function rawUpgrade(
 			});
 			res.once("end", () => {
 				let www = res.headers["www-authenticate"];
+				let proto = res.headers["sec-websocket-protocol"];
+				let upgrade = res.headers["upgrade"];
+				let retryAfter = res.headers["retry-after"];
 				resolve({
 					status: res.statusCode ?? 0,
 					body,
+					...(typeof proto === "string" ? { protocol: proto } : {}),
 					...(typeof www === "string" ? { wwwAuthenticate: www } : {}),
+					...(typeof upgrade === "string" ? { upgrade } : {}),
+					...(typeof retryAfter === "string" ? { retryAfter } : {}),
 				});
 			});
 		});
@@ -313,13 +328,27 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 				let auth = request.headers.get("authorization");
 				seenAuths.push(auth);
 				if (mode === "426") {
-					return new Response("subprotocol-required: chopin.agent.v1", { status: 426 });
+					return new Response("subprotocol-required: chopin.agent.v1", {
+						status: 426,
+						headers: {
+							upgrade: "websocket",
+							"sec-websocket-protocol": "chopin.agent.v1",
+						},
+					});
 				}
 				if (mode === "401-once" && auth === "Bearer chopin_p_expired") {
-					return new Response("This Planner credential has expired.", { status: 401 });
+					return new Response("This Planner credential has expired.", {
+						status: 401,
+						headers: {
+							"www-authenticate": 'Bearer realm="chopin", error="invalid_token"',
+						},
+					});
 				}
 				let proto = request.headers.get("sec-websocket-protocol");
-				let features = request.headers.get("x-chopin-agent-features");
+				let features = request.headers.get(AGENT_FEATURES_HEADER);
+				if (mode === "ok" && !(features ?? "").includes("turn-launches")) {
+					return new Response("guest-requires-turn-launches", { status: 403 });
+				}
 				let ok = server.upgrade(request, {
 					headers: proto ? { "sec-websocket-protocol": proto } : undefined,
 					data: { auth, features, mode },
@@ -367,7 +396,7 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 			expect(badAuth.status).toBe(401);
 			expect(seenAuths).toHaveLength(0);
 
-			// Exact HTTP 426 refusal body preserved before upgrading
+			// Exact HTTP 426 refusal body and required upgrade headers preserved in a SINGLE upstream handshake
 			mode = "426";
 			let refused426 = await rawUpgrade(p1.hostUrl, {
 				Authorization: `Bearer ${p1.standIn}`,
@@ -375,15 +404,18 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 			});
 			expect(refused426.status).toBe(426);
 			expect(refused426.body).toContain("subprotocol-required");
+			expect(refused426.upgrade).toBe("websocket");
+			expect(refused426.protocol).toBe("chopin.agent.v1");
+			expect(seenAuths).toHaveLength(1);
 
-			// Normal bidirectional WebSocket with real token injected
+			// Normal bidirectional WebSocket with real token injected and real Chopin-Agent-Features preserved
 			mode = "ok";
 			await new Promise<void>((resolve, reject) => {
 				let ws = connectWs(p1.hostUrl.replace(/^http:/, "ws:"), {
 					protocols: ["chopin.agent.v1"],
 					headers: {
 						Authorization: `Bearer ${p1.standIn}`,
-						"x-chopin-agent-features": "turn-handover",
+						"Chopin-Agent-Features": "ai-credentials,turn-launches,turn-handover",
 					},
 				});
 				let msgs: string[] = [];
@@ -400,7 +432,7 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 					expect(JSON.parse(msgs[0]!)).toEqual({
 						type: "welcome",
 						auth: "Bearer chopin_p_real_first",
-						features: "turn-handover",
+						features: "ai-credentials,turn-launches,turn-handover",
 					});
 					expect(msgs[1]).toBe("echo:hello-planner");
 					resolve();
@@ -451,7 +483,10 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 			await new Promise<void>((resolve, reject) => {
 				let ws = connectWs(p1.hostUrl.replace(/^http:/, "ws:"), {
 					protocols: ["chopin.agent.v1"],
-					headers: { Authorization: `Bearer ${p1.standIn}` },
+					headers: {
+						Authorization: `Bearer ${p1.standIn}`,
+						"Chopin-Agent-Features": "ai-credentials,turn-launches",
+					},
 				});
 				ws.addEventListener("open", () => {
 					p1.close();
@@ -476,6 +511,8 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 		expect(() => bridgeEndpointUrl("http://127.0.0.1:9999/abc1234567890123/mcp")).toThrow();
 
 		let seenAuth: Array<string | null> = [];
+		let seenProtocols: Array<string | null> = [];
+		let seenVersions: Array<string | null> = [];
 		let upstream = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -484,6 +521,8 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 					return new Response("not found", { status: 404 });
 				}
 				seenAuth.push(request.headers.get("authorization"));
+				seenProtocols.push(request.headers.get(CONNECTOR_PROTOCOL_HEADER));
+				seenVersions.push(request.headers.get(CONNECTOR_VERSION_HEADER));
 				let server = new Server(
 					{ name: "chopin-test", version: "0.0.0" },
 					{ capabilities: { tools: {} } },
@@ -531,6 +570,8 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 				expect(JSON.stringify(res)).toContain("ping_run");
 				expect(seenAuth.length).toBeGreaterThan(0);
 				expect(seenAuth.every(a => a === "Bearer real-run-token-memory-only")).toBe(true);
+				expect(seenProtocols.every(p => p !== null && /^\d+$/.test(p))).toBe(true);
+				expect(seenVersions.every(v => v !== null && v.length > 0)).toBe(true);
 			} finally {
 				await client.close();
 				bridge.close();
@@ -650,6 +691,190 @@ ws.addEventListener("error", () => process.exit(1));
 			planner.close();
 		} finally {
 			await proxy.close();
+			await relay.close();
+			await upstream.stop(true);
+		}
+	});
+
+	test("MCP relay releases concurrency slot on interrupted POST body and aborts slow body reads on launch close", async () => {
+		let upstream = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let body = await request.text();
+				return Response.json({ echoed: body });
+			},
+		});
+		let relay = startAiRelay();
+		try {
+			let mcp = relay.openMcp!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => ({ token: "chopin_mcp2_cap", expiresAt: Date.now() + 60_000 }),
+				refresh: async () => ({ token: "chopin_mcp2_cap", expiresAt: Date.now() + 60_000 }),
+				maxConcurrent: 1,
+			});
+			let target = new URL(mcp.hostUrl);
+			// Send a POST claiming Content-Length: 100 and destroy the socket mid-body
+			await new Promise<void>(resolve => {
+				let req = httpRequest({
+					host: target.hostname,
+					port: Number(target.port),
+					method: "POST",
+					path: target.pathname,
+					headers: {
+						Authorization: `Bearer ${mcp.standIn}`,
+						"Content-Type": "application/json",
+						"Content-Length": "100",
+					},
+				});
+				req.on("error", () => resolve());
+				req.write('{"partial":');
+				setTimeout(() => {
+					req.destroy();
+					resolve();
+				}, 30);
+			});
+			await Bun.sleep(40);
+
+			// Next healthy call MUST succeed (slot was NOT leaked!)
+			let healthy = await fetch(mcp.hostUrl, {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${mcp.standIn}`,
+					"content-type": "application/json",
+				},
+				body: '{"ok":true}',
+			});
+			expect(healthy.status).toBe(200);
+			expect(await healthy.json()).toEqual({ echoed: '{"ok":true}' });
+
+			// Stalled POST body is aborted promptly when launch closes
+			let stalledDone = new Promise<number>(resolve => {
+				let req = httpRequest(
+					{
+						host: target.hostname,
+						port: Number(target.port),
+						method: "POST",
+						path: target.pathname,
+						headers: {
+							Authorization: `Bearer ${mcp.standIn}`,
+							"Content-Type": "application/json",
+							"Content-Length": "100",
+						},
+					},
+					res => {
+						res.resume();
+						res.once("end", () => resolve(res.statusCode ?? 0));
+					},
+				);
+				req.on("error", () => resolve(499));
+				req.write('{"stalled":');
+				setTimeout(() => mcp.close(), 30);
+			});
+			expect(await stalledDone).toBeGreaterThanOrEqual(400);
+		} finally {
+			await relay.close();
+			await upstream.stop(true);
+		}
+	});
+
+	test("Planner socket cap stays reserved through 401 coalesced refresh and retry, and preserves 401 www-authenticate", async () => {
+		let upstreamAttempts = 0;
+		let token = "chopin_p_expired_cap";
+		let refreshStarted = Promise.withResolvers<void>();
+		let releaseRefresh = Promise.withResolvers<void>();
+		let upstream = Bun.serve<{ auth: string | null }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				upstreamAttempts++;
+				let auth = request.headers.get("authorization");
+				if (auth === "Bearer chopin_p_expired_cap" || auth === "Bearer chopin_p_bad_always") {
+					return new Response("expired", {
+						status: 401,
+						headers: { "www-authenticate": 'Bearer realm="chopin", error="invalid_token"' },
+					});
+				}
+				let proto = request.headers.get("sec-websocket-protocol");
+				let ok = server.upgrade(request, {
+					headers: proto ? { "sec-websocket-protocol": proto } : undefined,
+					data: { auth },
+				});
+				return ok ? undefined : new Response("bad", { status: 400 });
+			},
+			websocket: {
+				open(ws) {
+					ws.send(JSON.stringify({ auth: ws.data.auth }));
+				},
+				message() {},
+			},
+		});
+		let relay = startAiRelay();
+		try {
+			let p = relay.openPlanner!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => token,
+				maxSockets: 1,
+				refresh: async () => {
+					refreshStarted.resolve();
+					await releaseRefresh.promise;
+					token = "chopin_p_renewed_cap";
+					return token;
+				},
+			});
+
+			// First upgrade hits 401 and pauses inside refresh, holding the 1 slot
+			let firstDone = new Promise<string>((resolve, reject) => {
+				let ws = connectWs(p.hostUrl.replace(/^http:/, "ws:"), {
+					protocols: ["chopin.agent.v1"],
+					headers: { Authorization: `Bearer ${p.standIn}` },
+				});
+				ws.addEventListener("message", ev => {
+					resolve(String(ev.data));
+					ws.close(1000, "done");
+				});
+				ws.addEventListener("error", reject);
+			});
+			await refreshStarted.promise;
+
+			// Second concurrent upgrade MUST get 429 with zero additional upstream attempts
+			let beforeSecond = upstreamAttempts;
+			let second = await rawUpgrade(p.hostUrl, {
+				Authorization: `Bearer ${p.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(second.status).toBe(429);
+			expect(upstreamAttempts).toBe(beforeSecond);
+
+			// Release refresh -> first succeeds and closes -> slot is freed for a subsequent upgrade
+			releaseRefresh.resolve();
+			expect(JSON.parse(await firstDone)).toEqual({ auth: "Bearer chopin_p_renewed_cap" });
+			await Bun.sleep(40);
+
+			// Verify persistent 401 preserves www-authenticate in one attempt when refresh returns same token
+			let pNoRefresh = relay.openPlanner!({
+				origin: `http://127.0.0.1:${upstream.port}`,
+				token: () => "chopin_p_bad_always",
+				maxSockets: 1,
+			});
+			let before401 = upstreamAttempts;
+			let refused401 = await rawUpgrade(pNoRefresh.hostUrl, {
+				Authorization: `Bearer ${pNoRefresh.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(refused401.status).toBe(401);
+			expect(refused401.wwwAuthenticate).toContain('error="invalid_token"');
+			expect(upstreamAttempts - before401).toBe(1);
+
+			// Slot was released after refusal, so another upgrade is admitted (not 429)
+			let secondRefused = await rawUpgrade(pNoRefresh.hostUrl, {
+				Authorization: `Bearer ${pNoRefresh.standIn}`,
+				"Sec-WebSocket-Protocol": "chopin.agent.v1",
+			});
+			expect(secondRefused.status).toBe(401);
+			p.close();
+			pNoRefresh.close();
+		} finally {
 			await relay.close();
 			await upstream.stop(true);
 		}

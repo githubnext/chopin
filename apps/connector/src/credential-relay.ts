@@ -1,12 +1,16 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { request as httpRequest } from "node:http";
+import { type ClientRequest, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
+import type { Duplex } from "node:stream";
 import type { Server, ServerWebSocket } from "bun";
 import { AI_LAUNCH_HEADER } from "@chopin/protocol/ai-credentials";
+import { CONNECTOR_PROTOCOL_HEADER, CONNECTOR_VERSION_HEADER } from "@chopin/protocol/connector";
 import { later } from "./background";
 
 export const MCP_STANDIN_PREFIX = "chopin_relay_mcp_";
 export const PLANNER_STANDIN_PREFIX = "chopin_relay_planner_";
+/** Matches `AGENT_FEATURES_HEADER` in `@chopin/agent-link` (`packages/agent-link/src/protocol.ts`). */
+export const AGENT_FEATURES_HEADER = "chopin-agent-features";
 
 export const DEFAULT_MAX_CREDENTIAL_CONCURRENT = 16;
 export const DEFAULT_MAX_PLANNER_SOCKETS = 4;
@@ -14,6 +18,8 @@ export const DEFAULT_CREDENTIAL_HEADERS_MS = 60_000;
 export const DEFAULT_WS_CONNECT_MS = 15_000;
 export const DEFAULT_MAX_REPLAY_BODY_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_MAX_WS_PAYLOAD_BYTES = 4 * 1024 * 1024;
+
+const WS_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const DECODED_RESPONSE_HEADERS = new Set([
 	"content-encoding",
@@ -39,8 +45,8 @@ const BRIDGE_ALLOWED_REQUEST_HEADERS = new Set([
 	"mcp-session-id",
 	"mcp-protocol-version",
 	"last-event-id",
-	"x-chopin-connector-version",
-	"x-chopin-connector-protocol",
+	CONNECTOR_VERSION_HEADER,
+	CONNECTOR_PROTOCOL_HEADER,
 ]);
 
 const PRINTABLE_HEADER = /^[\x20-\x7e]{1,512}$/;
@@ -129,8 +135,11 @@ export type HeldMcp = {
 };
 
 export type BridgedUpstreamWs = {
-	ws: WebSocket;
-	queued: Array<string | ArrayBuffer | Uint8Array>;
+	protocol: string;
+	send(data: string | Uint8Array): void;
+	close(code: number, reason: string): void;
+	destroy(): void;
+	queued: Array<string | Uint8Array>;
 	closed?: { code: number; reason: string };
 	client?: ServerWebSocket<PlannerSocketData>;
 	released: boolean;
@@ -145,7 +154,6 @@ export type PlannerSocketData = {
 
 export type HeldPlanner = {
 	origin: string;
-	wsUrl: string;
 	httpUrl: string;
 	standInDigest: Buffer;
 	token: () => string | undefined;
@@ -154,8 +162,9 @@ export type HeldPlanner = {
 	maxSockets: number;
 	connectTimeoutMs: number;
 	closed: boolean;
+	slots: number;
 	active: Set<BridgedUpstreamWs>;
-	connecting: Set<WebSocket>;
+	connecting: Set<ClientRequest>;
 	abort: AbortController;
 };
 
@@ -259,12 +268,8 @@ export function closeHeldMcp(held: HeldMcp) {
 
 export function createHeldPlanner(options: PlannerRelayOptions, standIn: string): HeldPlanner {
 	let origin = normalizeOrigin(options.origin);
-	let wsOrigin = origin.startsWith("https:")
-		? `wss:${origin.slice("https:".length)}`
-		: `ws:${origin.slice("http:".length)}`;
 	return {
 		origin,
-		wsUrl: `${wsOrigin}/api/v1/agent`,
 		httpUrl: `${origin}/api/v1/agent`,
 		standInDigest: sha256(standIn),
 		token: options.token,
@@ -272,6 +277,7 @@ export function createHeldPlanner(options: PlannerRelayOptions, standIn: string)
 		maxSockets: options.maxSockets ?? DEFAULT_MAX_PLANNER_SOCKETS,
 		connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_WS_CONNECT_MS,
 		closed: false,
+		slots: 0,
 		active: new Set(),
 		connecting: new Set(),
 		abort: new AbortController(),
@@ -299,21 +305,23 @@ export function closeHeldPlanner(held: HeldPlanner) {
 	held.token = () => undefined;
 	held.refresh = undefined;
 	held.abort.abort();
-	for (let ws of held.connecting) {
+	for (let req of held.connecting) {
 		try {
-			ws.close(1001, "launch-closed");
+			req.destroy();
 		} catch {}
 	}
 	held.connecting.clear();
-	for (let pair of held.active) {
+	let active = held.active;
+	held.active = new Set();
+	for (let pair of active) {
 		try {
-			pair.ws.close(1001, "launch-closed");
+			pair.close(1001, "launch-closed");
 		} catch {}
 		try {
 			pair.client?.close(1001, "launch-closed");
 		} catch {}
+		pair.release();
 	}
-	held.active.clear();
 }
 
 function filterResponseHeaders(upstream: Headers): Headers {
@@ -330,7 +338,7 @@ function buildBridgeHeaders(request: Request, realToken: string): Headers {
 	for (let [name, value] of request.headers) {
 		let lower = name.toLowerCase();
 		if (
-			(BRIDGE_ALLOWED_REQUEST_HEADERS.has(lower) || lower.startsWith("x-chopin-machine-"))
+			(BRIDGE_ALLOWED_REQUEST_HEADERS.has(lower) || lower.startsWith("chopin-connector-"))
 			&& PRINTABLE_HEADER.test(value)
 		) {
 			headers.set(lower, value);
@@ -403,10 +411,12 @@ function wrapBodyWithRelease(
 async function readBoundedBody(
 	request: Request,
 	maxBytes: number,
+	signal: AbortSignal,
 ): Promise<{ buffered: true; bytes: Uint8Array<ArrayBuffer> } | { buffered: false }> {
 	if (request.method === "GET" || request.method === "DELETE" || request.method === "HEAD") {
 		return { buffered: true, bytes: new Uint8Array(0) };
 	}
+	if (signal.aborted) throw new Error("aborted");
 	let contentLength = request.headers.get("content-length");
 	if (contentLength !== null) {
 		let declared = Number(contentLength);
@@ -416,21 +426,27 @@ async function readBoundedBody(
 	}
 	if (!request.body) return { buffered: true, bytes: new Uint8Array(0) };
 	let reader = request.body.getReader();
+	let onAbort = () => {
+		void reader.cancel().catch(() => {});
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
 	let chunks: Uint8Array[] = [];
 	let total = 0;
 	try {
 		for (;;) {
+			if (signal.aborted) throw new Error("aborted");
 			let next = await reader.read();
+			if (signal.aborted) throw new Error("aborted");
 			if (next.done) break;
 			total += next.value.byteLength;
 			if (total > maxBytes) {
-				// Cannot safely rewind once past cap without re-streaming; callers can resend or raise cap.
 				await reader.cancel().catch(() => {});
 				return { buffered: false };
 			}
 			chunks.push(next.value);
 		}
 	} finally {
+		signal.removeEventListener("abort", onAbort);
 		reader.releaseLock();
 	}
 	let out = new Uint8Array(total);
@@ -559,39 +575,59 @@ export async function handleMcpRelayRequest(
 		held.inFlight = Math.max(0, held.inFlight - 1);
 	};
 	let send = held.fetch ?? fallbackFetch;
-	let bodyState = held.refresh && request.method === "POST"
-		? await readBoundedBody(request, held.maxReplayBodyBytes)
-		: { buffered: false as const };
-	if (request.method === "POST" && held.refresh && !bodyState.buffered) {
-		release();
-		return jsonRefusal(413, "payload-too-large");
-	}
-	let attempt = async (realToken: string): Promise<Response> => {
-		let headerAbort = new AbortController();
-		let headerTimer = later(
-			"mcp relay upstream headers timeout",
-			held.upstreamHeadersMs,
-			() => headerAbort.abort(new Error("timeout")),
-		);
-		headerTimer.unref?.();
-		try {
-			let bodyInit: { body?: BodyInit | null; duplex?: "half" } = request.method === "GET"
-				? {}
-				: bodyState.buffered
-				? { body: bodyState.bytes }
-				: { body: request.body, duplex: "half" };
-			return await send(`${held.origin}/mcp`, {
-				method: request.method,
-				headers: buildMcpHeaders(request, realToken),
-				...bodyInit,
-				redirect: "manual",
-				signal: AbortSignal.any([request.signal, held.abort.signal, headerAbort.signal]),
-			});
-		} finally {
-			clearTimeout(headerTimer);
-		}
-	};
 	try {
+		let bodyAbort = new AbortController();
+		let bodyTimer = later(
+			"mcp relay request body timeout",
+			held.upstreamHeadersMs,
+			() => bodyAbort.abort(new Error("timeout")),
+		);
+		bodyTimer.unref?.();
+		let bodyState: { buffered: true; bytes: Uint8Array<ArrayBuffer> } | { buffered: false };
+		try {
+			bodyState = held.refresh && request.method === "POST"
+				? await readBoundedBody(
+					request,
+					held.maxReplayBodyBytes,
+					AbortSignal.any([request.signal, held.abort.signal, bodyAbort.signal]),
+				)
+				: { buffered: false as const };
+		} finally {
+			clearTimeout(bodyTimer);
+		}
+		if (held.closed) {
+			release();
+			return jsonRefusal(404, "no-launch");
+		}
+		if (request.method === "POST" && held.refresh && !bodyState.buffered) {
+			release();
+			return jsonRefusal(413, "payload-too-large");
+		}
+		let attempt = async (realToken: string): Promise<Response> => {
+			let headerAbort = new AbortController();
+			let headerTimer = later(
+				"mcp relay upstream headers timeout",
+				held.upstreamHeadersMs,
+				() => headerAbort.abort(new Error("timeout")),
+			);
+			headerTimer.unref?.();
+			try {
+				let bodyInit: { body?: BodyInit | null; duplex?: "half" } = request.method === "GET"
+					? {}
+					: bodyState.buffered
+					? { body: bodyState.bytes }
+					: { body: request.body, duplex: "half" };
+				return await send(`${held.origin}/mcp`, {
+					method: request.method,
+					headers: buildMcpHeaders(request, realToken),
+					...bodyInit,
+					redirect: "manual",
+					signal: AbortSignal.any([request.signal, held.abort.signal, headerAbort.signal]),
+				});
+			} finally {
+				clearTimeout(headerTimer);
+			}
+		};
 		let triedToken = current.token;
 		let upstream = await attempt(triedToken);
 		if (
@@ -641,200 +677,363 @@ async function coalescedPlannerRefresh(
 	return await held.refreshing;
 }
 
-type UpstreamWsAttempt =
-	| { ok: true; upstream: BridgedUpstreamWs }
-	| { ok: false; status?: number };
-
-function parseUpgradeStatus(message: string): number | undefined {
-	let match = /Expected 101 status code:\s*(\d{3})/.exec(message);
-	return match?.[1] ? Number(match[1]) : undefined;
+/** Encodes one masked RFC 6455 client-to-server WebSocket frame. */
+function encodeClientFrame(opcode: number, payload: Uint8Array): Buffer {
+	let len = payload.byteLength;
+	let headerLen = len < 126 ? 2 : len <= 0xffff ? 4 : 10;
+	let out = Buffer.allocUnsafe(headerLen + 4 + len);
+	out[0] = 0x80 | (opcode & 0x0f);
+	if (len < 126) {
+		out[1] = 0x80 | len;
+	} else if (len <= 0xffff) {
+		out[1] = 0x80 | 126;
+		out.writeUInt16BE(len, 2);
+	} else {
+		out[1] = 0x80 | 127;
+		out.writeBigUInt64BE(BigInt(len), 2);
+	}
+	let mask = randomBytes(4);
+	mask.copy(out, headerLen);
+	let bodyOffset = headerLen + 4;
+	for (let i = 0; i < len; i++) {
+		out[bodyOffset + i] = payload[i]! ^ mask[i & 3]!;
+	}
+	return out;
 }
 
-function openUpstreamPlannerWs(
+function encodeClosePayload(code: number, reason: string): Buffer {
+	let safe = safeCloseCode(code);
+	let reasonBytes = Buffer.from(reason, "utf8").subarray(0, 123);
+	let out = Buffer.allocUnsafe(2 + reasonBytes.byteLength);
+	out.writeUInt16BE(safe, 0);
+	reasonBytes.copy(out, 2);
+	return out;
+}
+
+function wrapUpstreamWsSocket(
+	held: HeldPlanner,
+	socket: Duplex,
+	head: Buffer,
+	protocol: string,
+	releaseSlot: () => void,
+): BridgedUpstreamWs {
+	let queued: Array<string | Uint8Array> = [];
+	let recv: Buffer = Buffer.alloc(0);
+	let fragOpcode: number | undefined;
+	let fragChunks: Buffer[] = [];
+	let fragBytes = 0;
+	let closeSent = false;
+	let socketDone = false;
+
+	let entry: BridgedUpstreamWs = {
+		protocol,
+		queued,
+		released: false,
+		send(data) {
+			if (socketDone || socket.destroyed) return;
+			let opcode = typeof data === "string" ? 0x1 : 0x2;
+			let payload = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+			if (payload.byteLength > DEFAULT_MAX_WS_PAYLOAD_BYTES) return;
+			try {
+				socket.write(encodeClientFrame(opcode, payload));
+			} catch {}
+		},
+		close(code, reason) {
+			if (socketDone) return;
+			if (!closeSent && !socket.destroyed) {
+				closeSent = true;
+				try {
+					socket.end(encodeClientFrame(0x8, encodeClosePayload(code, reason)));
+				} catch {
+					socket.destroy();
+				}
+			} else {
+				socket.destroy();
+			}
+		},
+		destroy() {
+			socketDone = true;
+			socket.destroy();
+		},
+		release() {
+			if (entry.released) return;
+			entry.released = true;
+			held.active.delete(entry);
+			releaseSlot();
+		},
+	};
+
+	let finishUpstream = (code: number, reason: string) => {
+		if (socketDone) return;
+		socketDone = true;
+		let safe = safeCloseCode(code);
+		entry.closed = { code: safe, reason };
+		if (entry.client) {
+			try {
+				if (entry.client.readyState === 1) entry.client.close(safe, reason);
+			} catch {}
+			entry.release();
+		}
+		if (!socket.destroyed) socket.destroy();
+	};
+
+	let deliver = (frame: string | Uint8Array) => {
+		if (entry.client) {
+			if (entry.client.readyState === 1) entry.client.send(frame);
+		} else {
+			queued.push(frame);
+		}
+	};
+
+	let onData = (chunk: Buffer) => {
+		if (socketDone) return;
+		recv = recv.length ? Buffer.concat([recv, chunk]) : chunk;
+		while (recv.length >= 2) {
+			let b0 = recv[0]!;
+			let b1 = recv[1]!;
+			let fin = (b0 & 0x80) !== 0;
+			let rsv = b0 & 0x70;
+			let opcode = b0 & 0x0f;
+			let masked = (b1 & 0x80) !== 0;
+			if (rsv !== 0 || masked) {
+				finishUpstream(1002, "protocol-error");
+				return;
+			}
+			let len = b1 & 0x7f;
+			let offset = 2;
+			if (len === 126) {
+				if (recv.length < 4) return;
+				len = recv.readUInt16BE(2);
+				offset = 4;
+			} else if (len === 127) {
+				if (recv.length < 10) return;
+				let big = recv.readBigUInt64BE(2);
+				if (big > BigInt(DEFAULT_MAX_WS_PAYLOAD_BYTES)) {
+					finishUpstream(1009, "message-too-big");
+					return;
+				}
+				len = Number(big);
+				offset = 10;
+			}
+			if (len > DEFAULT_MAX_WS_PAYLOAD_BYTES) {
+				finishUpstream(1009, "message-too-big");
+				return;
+			}
+			if (recv.length < offset + len) return;
+			let payload = recv.subarray(offset, offset + len);
+			recv = recv.subarray(offset + len);
+
+			// Control frames (0x8..0xF) must not be fragmented and <= 125 bytes
+			if ((opcode & 0x8) !== 0) {
+				if (!fin || len > 125) {
+					finishUpstream(1002, "protocol-error");
+					return;
+				}
+				if (opcode === 0x8) {
+					let code = payload.length >= 2 ? payload.readUInt16BE(0) : 1000;
+					let reason = payload.length > 2 ? payload.subarray(2).toString("utf8") : "";
+					if (!closeSent && !socket.destroyed) {
+						closeSent = true;
+						try {
+							socket.end(encodeClientFrame(0x8, encodeClosePayload(code, "")));
+						} catch {}
+					}
+					finishUpstream(code, reason);
+					return;
+				}
+				if (opcode === 0x9) {
+					if (!socket.destroyed) {
+						try {
+							socket.write(encodeClientFrame(0xa, payload));
+						} catch {}
+					}
+				}
+				continue;
+			}
+
+			// Data frames (0x0 continuation, 0x1 text, 0x2 binary)
+			if (opcode === 0x0) {
+				if (fragOpcode === undefined) {
+					finishUpstream(1002, "protocol-error");
+					return;
+				}
+				fragBytes += payload.length;
+				if (fragBytes > DEFAULT_MAX_WS_PAYLOAD_BYTES) {
+					finishUpstream(1009, "message-too-big");
+					return;
+				}
+				fragChunks.push(Buffer.from(payload));
+				if (fin) {
+					let full = Buffer.concat(fragChunks);
+					let kind = fragOpcode;
+					fragOpcode = undefined;
+					fragChunks = [];
+					fragBytes = 0;
+					deliver(kind === 0x1 ? full.toString("utf8") : new Uint8Array(full));
+				}
+			} else if (opcode === 0x1 || opcode === 0x2) {
+				if (fragOpcode !== undefined) {
+					finishUpstream(1002, "protocol-error");
+					return;
+				}
+				if (fin) {
+					deliver(opcode === 0x1 ? payload.toString("utf8") : new Uint8Array(Buffer.from(payload)));
+				} else {
+					fragOpcode = opcode;
+					fragChunks = [Buffer.from(payload)];
+					fragBytes = payload.length;
+				}
+			} else {
+				finishUpstream(1002, "protocol-error");
+				return;
+			}
+		}
+	};
+
+	socket.on("data", onData);
+	socket.once("error", () => finishUpstream(1001, "upstream-error"));
+	socket.once("close", () => finishUpstream(1001, "upstream-closed"));
+	if (head.length > 0) onData(head);
+
+	held.active.add(entry);
+	return entry;
+}
+
+type UpstreamWsHandshakeResult =
+	| { ok: true; upstream: BridgedUpstreamWs }
+	| { ok: false; status: number; body: string; headers: Record<string, string> };
+
+/**
+ * Performs a single upstream WebSocket handshake over `node:http(s)`: on HTTP 101, verifies
+ * `Sec-WebSocket-Accept` and wraps the upgraded socket directly (processing `head` immediately);
+ * on any non-101 refusal, captures the exact HTTP status, body, and safe headers from that same
+ * request without ever sending a second probe.
+ */
+function connectUpstreamPlannerWs(
 	held: HeldPlanner,
 	realToken: string,
 	protocols: string[],
 	features: string | null,
 	requestSignal: AbortSignal,
-): Promise<UpstreamWsAttempt> {
+	releaseSlot: () => void,
+): Promise<UpstreamWsHandshakeResult> {
 	return new Promise(resolve => {
 		let settled = false;
-		let opened = false;
-		let headers: Record<string, string> = {
-			Authorization: `Bearer ${realToken}`,
-			...(features ? { "x-chopin-agent-features": features } : {}),
-		};
-		let ws: WebSocket;
-		try {
-			let wsInit: { protocols?: string[]; headers: Record<string, string> } = {
-				...(protocols.length ? { protocols } : {}),
-				headers,
-			};
-			ws = new WebSocket(held.wsUrl, wsInit as unknown as string[]);
-		} catch {
-			resolve({ ok: false });
-			return;
-		}
-		held.connecting.add(ws);
-		let queued: Array<string | ArrayBuffer | Uint8Array> = [];
-		let bridged: BridgedUpstreamWs | undefined;
-		let timeout = later("planner relay upstream websocket connect", held.connectTimeoutMs, () => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			try {
-				ws.close(1001, "connect-timeout");
-			} catch {}
-			resolve({ ok: false });
-		});
-		timeout.unref?.();
-		let onAbort = () => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			try {
-				ws.close(1001, "aborted");
-			} catch {}
-			resolve({ ok: false });
-		};
-		let signal = AbortSignal.any([held.abort.signal, requestSignal]);
-		signal.addEventListener("abort", onAbort, { once: true });
-		let cleanup = () => {
-			clearTimeout(timeout);
-			signal.removeEventListener("abort", onAbort);
-			held.connecting.delete(ws);
-		};
-		ws.addEventListener("open", () => {
-			if (settled || held.closed) {
-				cleanup();
-				try {
-					ws.close(1001, "launch-closed");
-				} catch {}
-				if (!settled) {
-					settled = true;
-					resolve({ ok: false });
-				}
-				return;
-			}
-			opened = true;
-			settled = true;
-			cleanup();
-			let entry: BridgedUpstreamWs = {
-				ws,
-				queued,
-				released: false,
-				release() {
-					if (entry.released) return;
-					entry.released = true;
-					held.active.delete(entry);
-				},
-			};
-			bridged = entry;
-			held.active.add(entry);
-			resolve({ ok: true, upstream: entry });
-		});
-		ws.addEventListener("message", event => {
-			let data = event.data;
-			if (
-				typeof data !== "string" && !(data instanceof ArrayBuffer) && !(data instanceof Uint8Array)
-			) {
-				return;
-			}
-			if (bridged?.client) {
-				if (bridged.client.readyState === 1) bridged.client.send(data);
-			} else {
-				queued.push(data);
-			}
-		});
-		ws.addEventListener("error", event => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			let message = "message" in event && typeof event.message === "string" ? event.message : "";
-			resolve({ ok: false, status: parseUpgradeStatus(message) });
-		});
-		ws.addEventListener("close", event => {
-			if (!opened) {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				resolve({ ok: false });
-				return;
-			}
-			if (bridged) {
-				let code = safeCloseCode(event.code);
-				let reason = typeof event.reason === "string" ? event.reason : "";
-				bridged.closed = { code, reason };
-				if (bridged.client) {
-					try {
-						if (bridged.client.readyState === 1) bridged.client.close(code, reason);
-					} catch {}
-					bridged.release();
-				}
-			}
-		});
-	});
-}
-
-function probePlannerRefusal(
-	held: HeldPlanner,
-	realToken: string,
-	protocols: string[],
-	features: string | null,
-	signal: AbortSignal,
-): Promise<{ status: number; body: string; headers: Record<string, string> }> {
-	return new Promise(resolve => {
 		let target = new URL(held.httpUrl);
 		let transport = target.protocol === "https:" ? httpsRequest : httpRequest;
+		let wsKey = randomBytes(16).toString("base64");
+		let expectedAccept = createHash("sha1").update(`${wsKey}${WS_ACCEPT_GUID}`).digest("base64");
 		let headers: Record<string, string> = {
 			Authorization: `Bearer ${realToken}`,
 			Connection: "Upgrade",
 			Upgrade: "websocket",
 			"Sec-WebSocket-Version": "13",
-			"Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+			"Sec-WebSocket-Key": wsKey,
 			...(protocols.length ? { "Sec-WebSocket-Protocol": protocols.join(", ") } : {}),
-			...(features ? { "x-chopin-agent-features": features } : {}),
+			...(features ? { [AGENT_FEATURES_HEADER]: features } : {}),
 		};
-		let req = transport(target, {
-			headers,
-			signal: AbortSignal.any([signal, held.abort.signal, AbortSignal.timeout(5_000)]),
-		});
-		req.once("upgrade", (_res, socket) => {
-			socket.destroy();
-			resolve({ status: 502, body: "Chopin upgrade state changed; try again.", headers: {} });
-		});
-		req.once("response", res => {
-			let status = res.statusCode ?? 502;
-			let body = "";
-			res.setEncoding("utf8");
-			let done = () => {
-				req.destroy();
-				let safeBody = body.slice(0, 4096).replaceAll(realToken, "[redacted]");
-				let outHeaders: Record<string, string> = { "cache-control": "no-store" };
-				let retryAfter = res.headers["retry-after"];
-				if (typeof retryAfter === "string" && PRINTABLE_HEADER.test(retryAfter)) {
-					outHeaders["retry-after"] = retryAfter;
-				}
-				let contentType = res.headers["content-type"];
-				if (typeof contentType === "string" && PRINTABLE_HEADER.test(contentType)) {
-					outHeaders["content-type"] = contentType;
-				}
-				resolve({ status, body: safeBody, headers: outHeaders });
-			};
-			res.on("data", chunk => {
-				body += chunk;
-				if (body.length >= 4096) done();
-			});
-			res.once("end", done);
-			res.once("error", done);
-		});
-		req.once("error", () => {
+		let req: ClientRequest;
+		try {
+			req = transport(target, { headers });
+		} catch {
 			resolve({
+				ok: false,
 				status: 502,
 				body: "Chopin unreachable.",
 				headers: { "cache-control": "no-store" },
 			});
+			return;
+		}
+		held.connecting.add(req);
+		let cleanup = () => {
+			clearTimeout(timeout);
+			signal.removeEventListener("abort", onAbort);
+			held.connecting.delete(req);
+		};
+		let fail = (status: number, body: string, outHeaders: Record<string, string> = {}) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve({
+				ok: false,
+				status,
+				body,
+				headers: { "cache-control": "no-store", ...outHeaders },
+			});
+		};
+		let timeout = later("planner relay upstream websocket connect", held.connectTimeoutMs, () => {
+			req.destroy();
+			fail(504, "Chopin timed out before answering the WebSocket upgrade.");
 		});
+		timeout.unref?.();
+		let onAbort = () => {
+			req.destroy();
+			fail(held.closed ? 404 : 502, held.closed ? "no-launch" : "Upgrade aborted.");
+		};
+		let signal = AbortSignal.any([held.abort.signal, requestSignal]);
+		if (signal.aborted) {
+			onAbort();
+			return;
+		}
+		signal.addEventListener("abort", onAbort, { once: true });
+
+		req.once("upgrade", (res, socket, head) => {
+			if (settled || held.closed) {
+				socket.destroy();
+				fail(404, "no-launch");
+				return;
+			}
+			let accept = res.headers["sec-websocket-accept"];
+			if (accept !== expectedAccept) {
+				socket.destroy();
+				fail(502, "Chopin returned an invalid WebSocket handshake.");
+				return;
+			}
+			settled = true;
+			cleanup();
+			let protoHeader = res.headers["sec-websocket-protocol"];
+			let negotiated = typeof protoHeader === "string" ? protoHeader : "";
+			let upstream = wrapUpstreamWsSocket(held, socket, head, negotiated, releaseSlot);
+			resolve({ ok: true, upstream });
+		});
+
+		req.once("response", res => {
+			let status = res.statusCode ?? 502;
+			let body = "";
+			res.setEncoding("utf8");
+			let finish = () => {
+				req.destroy();
+				let safeBody = body.slice(0, 4096).replaceAll(realToken, "[redacted]");
+				let outHeaders: Record<string, string> = {};
+				for (
+					let name of [
+						"retry-after",
+						"content-type",
+						"www-authenticate",
+						"upgrade",
+						"sec-websocket-protocol",
+						"sec-websocket-version",
+					]
+				) {
+					let value = res.headers[name];
+					if (typeof value === "string" && PRINTABLE_HEADER.test(value)) {
+						outHeaders[name] = value;
+					}
+				}
+				fail(status, safeBody, outHeaders);
+			};
+			res.on("data", chunk => {
+				body += chunk;
+				if (body.length >= 4096) finish();
+			});
+			res.once("end", finish);
+			res.once("error", finish);
+		});
+
+		req.once("error", () => {
+			fail(held.closed ? 404 : 502, held.closed ? "no-launch" : "Chopin unreachable.");
+		});
+
 		req.end();
 	});
 }
@@ -858,60 +1057,81 @@ export async function handlePlannerRelayUpgrade(
 	if (upgradeHeader !== "websocket") {
 		return jsonRefusal(426, "upgrade-required", { upgrade: "websocket" });
 	}
-	if (held.active.size + held.connecting.size >= held.maxSockets) {
+	if (held.slots >= held.maxSockets) {
 		return jsonRefusal(429, "too-many-connections", { "retry-after": "1" });
 	}
-	let realToken = held.token();
-	if (!realToken) {
-		return unauthorizedChallenge("This Planner credential has expired or isn't valid any more.");
-	}
-	let rawProto = request.headers.get("sec-websocket-protocol");
-	let protocols = rawProto && PRINTABLE_HEADER.test(rawProto)
-		? rawProto.split(",").map(s => s.trim()).filter(Boolean).slice(0, 8)
-		: [];
-	let rawFeatures = request.headers.get("x-chopin-agent-features");
-	let features = rawFeatures && PRINTABLE_HEADER.test(rawFeatures) ? rawFeatures : null;
+	held.slots++;
+	let slotReleased = false;
+	let releaseSlot = () => {
+		if (slotReleased) return;
+		slotReleased = true;
+		held.slots = Math.max(0, held.slots - 1);
+	};
+	let handedOff = false;
+	try {
+		let realToken = held.token();
+		if (!realToken) {
+			return unauthorizedChallenge("This Planner credential has expired or isn't valid any more.");
+		}
+		let rawProto = request.headers.get("sec-websocket-protocol");
+		let protocols = rawProto && PRINTABLE_HEADER.test(rawProto)
+			? rawProto.split(",").map(s => s.trim()).filter(Boolean).slice(0, 8)
+			: [];
+		let rawFeatures = request.headers.get(AGENT_FEATURES_HEADER);
+		let features = rawFeatures && PRINTABLE_HEADER.test(rawFeatures) ? rawFeatures : null;
 
-	let triedToken = realToken;
-	let attempt = await openUpstreamPlannerWs(held, triedToken, protocols, features, request.signal);
-	if (!attempt.ok && attempt.status === 401 && held.refresh && !held.closed) {
-		let fresh = await coalescedPlannerRefresh(held, request.signal);
-		if (fresh && fresh !== triedToken && !held.closed) {
-			triedToken = fresh;
-			attempt = await openUpstreamPlannerWs(held, triedToken, protocols, features, request.signal);
+		let triedToken = realToken;
+		let attempt = await connectUpstreamPlannerWs(
+			held,
+			triedToken,
+			protocols,
+			features,
+			request.signal,
+			releaseSlot,
+		);
+		if (!attempt.ok && attempt.status === 401 && held.refresh && !held.closed) {
+			let fresh = await coalescedPlannerRefresh(held, request.signal);
+			if (fresh && fresh !== triedToken && !held.closed) {
+				triedToken = fresh;
+				attempt = await connectUpstreamPlannerWs(
+					held,
+					triedToken,
+					protocols,
+					features,
+					request.signal,
+					releaseSlot,
+				);
+			}
 		}
-	}
-	if (held.closed) {
-		if (attempt.ok) {
-			try {
-				attempt.upstream.ws.close(1001, "launch-closed");
-			} catch {}
-			attempt.upstream.release();
+		if (held.closed) {
+			if (attempt.ok) {
+				attempt.upstream.close(1001, "launch-closed");
+				attempt.upstream.release();
+			}
+			return jsonRefusal(404, "no-launch");
 		}
-		return jsonRefusal(404, "no-launch");
-	}
-	if (!attempt.ok) {
-		let probed = await probePlannerRefusal(held, triedToken, protocols, features, request.signal);
-		if (held.closed) return jsonRefusal(404, "no-launch");
-		return new Response(probed.body, {
-			status: probed.status,
-			headers: { "cache-control": "no-store", ...probed.headers },
+		if (!attempt.ok) {
+			return new Response(attempt.body, {
+				status: attempt.status,
+				headers: { "cache-control": "no-store", ...attempt.headers },
+			});
+		}
+		let upstream = attempt.upstream;
+		let negotiated = upstream.protocol;
+		let upgraded = server.upgrade(request, {
+			...(negotiated ? { headers: { "sec-websocket-protocol": negotiated } } : {}),
+			data: { kind: "planner-relay", held, upstream },
 		});
+		if (!upgraded) {
+			upstream.close(1000, "client-upgrade-failed");
+			upstream.release();
+			return jsonRefusal(400, "upgrade-failed");
+		}
+		handedOff = true;
+		return undefined;
+	} finally {
+		if (!handedOff) releaseSlot();
 	}
-	let upstream = attempt.upstream;
-	let negotiated = upstream.ws.protocol;
-	let upgraded = server.upgrade(request, {
-		...(negotiated ? { headers: { "sec-websocket-protocol": negotiated } } : {}),
-		data: { kind: "planner-relay", held, upstream },
-	});
-	if (!upgraded) {
-		try {
-			upstream.ws.close(1000, "client-upgrade-failed");
-		} catch {}
-		upstream.release();
-		return jsonRefusal(400, "upgrade-failed");
-	}
-	return undefined;
 }
 
 export const plannerRelayWebSocket = {
@@ -921,9 +1141,7 @@ export const plannerRelayWebSocket = {
 	open(ws: ServerWebSocket<PlannerSocketData>) {
 		let { held, upstream } = ws.data;
 		if (held.closed) {
-			try {
-				upstream.ws.close(1001, "launch-closed");
-			} catch {}
+			upstream.close(1001, "launch-closed");
 			upstream.release();
 			try {
 				ws.close(1001, "launch-closed");
@@ -950,18 +1168,12 @@ export const plannerRelayWebSocket = {
 			} catch {}
 			return;
 		}
-		if (upstream.ws.readyState === 1) {
-			upstream.ws.send(typeof message === "string" ? message : new Uint8Array(message));
-		}
+		upstream.send(typeof message === "string" ? message : new Uint8Array(message));
 	},
 	close(ws: ServerWebSocket<PlannerSocketData>, code: number, reason: string) {
 		let { upstream } = ws.data;
 		upstream.client = undefined;
-		try {
-			if (upstream.ws.readyState === 0 || upstream.ws.readyState === 1) {
-				upstream.ws.close(safeCloseCode(code), reason);
-			}
-		} catch {}
+		upstream.close(safeCloseCode(code), reason);
 		upstream.release();
 	},
 };

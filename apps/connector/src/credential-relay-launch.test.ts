@@ -561,7 +561,10 @@ esac
 			`import { readFileSync, writeFileSync } from "node:fs";
 let mcp = JSON.parse(readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8"));
 let planner = JSON.parse(readFileSync(process.env.CHOPIN_PLANNER_TOKEN_FILE!, "utf8"));
-writeFileSync(${JSON.stringify(standInCapture)}, JSON.stringify({ mcp, planner }));
+let gitKeyMatch = Object.values(process.env).join("\\n").match(/\\/([A-Za-z0-9_-]{16,})\\/git/);
+writeFileSync(${
+				JSON.stringify(standInCapture)
+			}, JSON.stringify({ mcp, planner, gitKey: gitKeyMatch?.[1] }));
 let service = process.env.CHOPIN_SNAPSHOT_SERVICE!;
 let start = await fetch(service + "save", {
 	method: "POST",
@@ -581,7 +584,8 @@ process.exit(0);
 			url: chopin.url,
 			machine: MACHINE,
 			command: [process.execPath, plannerScript],
-			plannerUses: [RELAY_CREDENTIALS],
+			plannerUses: [RELAY_GIT, RELAY_CREDENTIALS],
+			gitRelay: async () => true,
 			snapshot: paths,
 			checkouts: testCheckouts(repo),
 			directory: state,
@@ -608,6 +612,7 @@ process.exit(0);
 		let standIns = JSON.parse(await readFile(standInCapture, "utf8")) as {
 			mcp: { url: string; token: string };
 			planner: { url: string; token: string };
+			gitKey?: string;
 		};
 		let scanned = JSON.parse(
 			await readFile(join(paths.staging, slot, "scanned.json"), "utf8"),
@@ -616,9 +621,11 @@ process.exit(0);
 		// Real memory-only credentials MUST NOT appear in scan.json
 		expect(scannedText).not.toContain(REAL_PLANNER_TOKEN);
 		expect(scannedText).not.toContain(REAL_MCP_TOKEN);
-		// Sandbox-facing stand-ins MUST appear in scan.json
+		// Sandbox-facing stand-ins and git relay path key MUST appear in scan.json
 		expect(scanned.values).toContain(standIns.mcp.token);
 		expect(scanned.values).toContain(standIns.planner.token);
+		expect(standIns.gitKey).toBeTruthy();
+		expect(scanned.values).toContain(standIns.gitKey!);
 	},
 );
 
@@ -825,4 +832,132 @@ test("restarting the launch relay invalidates every stand-in from the previous r
 	} finally {
 		await second.close();
 	}
+});
+
+test("a Planner guest-flag flip closes BOTH /planner WS and /mcp stand-in routes immediately, before backend exit", async () => {
+	let repo = await seedRepo();
+	let plannerAsks = 0;
+	let releaseFlip = Promise.withResolvers<void>();
+	let chopin = fakeChopin({
+		async onRoute(path, request) {
+			if (path === "/api/connector/planner") {
+				let body = await request.json().catch(() => ({})) as { document?: string };
+				plannerAsks++;
+				if (plannerAsks === 1) {
+					return Response.json({
+						token: REAL_PLANNER_TOKEN,
+						// Already due for immediate renewal on first schedule(0), which waits on releaseFlip
+						expiresAt: Date.now() + 1000,
+						document: { id: body.document ?? "doc-p6-flip", repository: "org/repo" },
+						ai: "chopin",
+						guest: true,
+					});
+				}
+				await releaseFlip.promise;
+				// Flips guest from true to omitted (owner launch)
+				return Response.json({
+					token: "chopin_p_flipped_owner_token",
+					expiresAt: Date.now() + 15 * 60_000,
+					document: { id: body.document ?? "doc-p6-flip", repository: "org/repo" },
+					ai: "chopin",
+				});
+			}
+			return undefined;
+		},
+	});
+
+	let state = await scratch("chopin-p6-flip-state-");
+	let readyFile = join(state, "ready.json");
+	let resultFile = join(state, "flip-result.json");
+	let plannerScript = join(state, "stubborn-planner.ts");
+	// Traps SIGTERM so the backend stays alive after guest-flip abort to observe BOTH routes closed immediately!
+	await writeFile(
+		plannerScript,
+		`import { readFileSync, writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {});
+let mcp = JSON.parse(readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8"));
+let planner = JSON.parse(readFileSync(process.env.CHOPIN_PLANNER_TOKEN_FILE!, "utf8"));
+let ws = new WebSocket(planner.url.replace(/^http:/, "ws:"), {
+	protocols: ["chopin.agent.v1"],
+	headers: { Authorization: "Bearer " + planner.token },
+});
+let wsClosed = false;
+ws.addEventListener("close", async () => {
+	wsClosed = true;
+	let mcpAfter = await fetch(mcp.url, {
+		method: "POST",
+		headers: { authorization: "Bearer " + mcp.token, "content-type": "application/json" },
+		body: "{}",
+	});
+	let plannerAfter = await fetch(planner.url, {
+		headers: { authorization: "Bearer " + planner.token },
+	});
+	writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({
+		wsClosed,
+		mcpStatusAfterFlip: mcpAfter.status,
+		plannerStatusAfterFlip: plannerAfter.status,
+	}));
+	process.exit(0);
+});
+ws.addEventListener("open", async () => {
+	let mcpBefore = await fetch(mcp.url, {
+		method: "POST",
+		headers: { authorization: "Bearer " + mcp.token, "content-type": "application/json" },
+		body: "{}",
+	});
+	writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ mcpBefore: mcpBefore.status }));
+});
+setInterval(() => {}, 1000);
+`,
+	);
+
+	let aiRelay = startAiRelay();
+	stops.push(() => aiRelay.close());
+	let stop = new AbortController();
+	let planners = dispatchedPlanners({
+		url: chopin.url,
+		machine: MACHINE,
+		command: [process.execPath, plannerScript],
+		plannerUses: [RELAY_CREDENTIALS],
+		checkouts: testCheckouts(repo),
+		directory: state,
+		output: createOutput({ write: () => {} }, { write: () => {} }),
+		signal: stop.signal,
+		sandbox: hostSandbox({ aiRelay }),
+	});
+	planners.assign([{ id: "doc-p6-flip", url: `${chopin.url}/documents/doc-p6-flip` }]);
+
+	// Wait until active WS and /mcp are both confirmed live
+	for (let i = 0; i < 300; i++) {
+		try {
+			await readFile(readyFile, "utf8");
+			break;
+		} catch {
+			await Bun.sleep(20);
+		}
+	}
+	let ready = JSON.parse(await readFile(readyFile, "utf8")) as { mcpBefore: number };
+	expect(ready.mcpBefore).toBe(200);
+
+	// Trigger the guest-flag flip on renewal while the backend is still alive!
+	releaseFlip.resolve();
+	for (let i = 0; i < 300; i++) {
+		try {
+			await readFile(resultFile, "utf8");
+			break;
+		} catch {
+			await Bun.sleep(20);
+		}
+	}
+	let result = JSON.parse(await readFile(resultFile, "utf8")) as {
+		wsClosed: boolean;
+		mcpStatusAfterFlip: number;
+		plannerStatusAfterFlip: number;
+	};
+	expect(result.wsClosed).toBe(true);
+	expect(result.mcpStatusAfterFlip).toBe(404);
+	expect(result.plannerStatusAfterFlip).toBe(404);
+
+	stop.abort();
+	await planners.stop();
 });

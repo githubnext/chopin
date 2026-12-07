@@ -1092,6 +1092,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 						// excluded here rather than written in plaintext to host disk; stand-ins stay in the scan.
 						let scanSecrets = useCredentialRelay
 							? [
+								...relayedGit ? [relayedGit.key] : [],
 								...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
 								...relayedPlanner ? [relayedPlanner.key, relayedPlanner.standIn] : [],
 								...github?.secrets() ?? [],
@@ -1101,6 +1102,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							: [
 								credential.token,
 								planner,
+								...relayedGit ? [relayedGit.key] : [],
 								...tokens?.secrets() ?? [],
 								...mcp?.secrets() ?? [],
 								...github?.secrets() ?? [],
@@ -1302,7 +1304,11 @@ async function relayedCredentialFiles(
 				file: plannerFile,
 				contents: formatRelayCredentialFile(relayedPlanner.url, relayedPlanner.standIn),
 			},
-			onEnded: () => relayedPlanner.close(),
+			onEnded: () => {
+				relayedPlanner.close();
+				relayedMcp.close();
+				memoryMcp?.revokeNow();
+			},
 			renewed: async token => {
 				await memoryMcp!.renew({ planner: token });
 				let store = await sessions;
