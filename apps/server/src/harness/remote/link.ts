@@ -1984,6 +1984,15 @@ class RemoteSession {
 				? "The turn was aborted."
 				: `${message.toolName} is not available in this turn.`,
 		);
+		let tell = () =>
+			this.#port.send({
+				type: "host-tool-result",
+				session: this.id,
+				turn: turn.id,
+				toolCallId: message.toolCallId,
+				output,
+				isError: true,
+			});
 		// What it came to goes with the turn if it is handed over, as a write's does.
 		if (reason === "unavailable") {
 			turn.decided.push({
@@ -1993,15 +2002,18 @@ class RemoteSession {
 				output,
 				isError: true,
 			});
+			// An armed turn's refusal is told only once its row says so, as a write's outcome is: a
+			// process that takes the turn back, and offers the tool, answers the call as refused then,
+			// rather than run it. One whose row can't say so stops, its client told nothing.
+			let journal = this.#journal(turn);
+			if (journal) {
+				return this.#hold(turn, () => this.#keep(), kept => {
+					if (!kept) return this.#unkept(turn);
+					if (!turn.ended) tell();
+				});
+			}
 		}
-		this.#port.send({
-			type: "host-tool-result",
-			session: this.id,
-			turn: turn.id,
-			toolCallId: message.toolCallId,
-			output,
-			isError: true,
-		});
+		tell();
 	}
 
 	#repeated(turn: Turn, toolCallId: string): void {
