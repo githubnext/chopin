@@ -151,8 +151,8 @@ export const PULL_REQUEST_TOOLS = [
 	{
 		name: "read_pull_request",
 		description: "Read a pull request " + SCOPE + " It answers its title, body, state, whether "
-			+ "GitHub can merge it, and its head commit's check runs, statuses and workflow runs (up to "
-			+ "100 each).",
+			+ "its head branch is in this repository (false for forks), whether GitHub can merge it, "
+			+ "and its head commit's check runs, statuses and workflow runs (up to 100 each).",
 		inputSchema: {
 			type: "object",
 			properties: { ...REPOSITORY, pullNumber: PULL_NUMBER },
@@ -167,6 +167,7 @@ export const PULL_REQUEST_TOOLS = [
 					properties: {
 						...SUMMARY,
 						body: { type: "string" },
+						headInRepository: { type: "boolean" },
 						mergeable: { type: ["boolean", "null"] },
 						mergeableState: { type: "string" },
 						headSha: { type: "string" },
@@ -178,6 +179,7 @@ export const PULL_REQUEST_TOOLS = [
 					required: [
 						...Object.keys(SUMMARY),
 						"body",
+						"headInRepository",
 						"mergeable",
 						"mergeableState",
 						"headSha",

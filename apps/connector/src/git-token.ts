@@ -1,5 +1,5 @@
 import { background, later } from "./background";
-import { classifyConnectorError, errorCode, machineGitToken } from "./machine";
+import { classifyConnectorError, errorCode, type GitHubAccount, machineGitToken } from "./machine";
 import { renewalDelay, retryDelay, transient } from "./reconnect";
 
 /** A launch's git proxy token lasts up to an hour; it is renewed 10 minutes before expiry. */
@@ -26,6 +26,10 @@ export type GitCredential = { planner: string } | { run: string };
 export type MemoryGitToken = {
 	/** The current in-memory git token and its expiry while unexpired; never written to disk. */
 	current(): { token: string; expiresAt: number } | undefined;
+	/** The App bot commit identity returned by `/oauth/token` when available. */
+	identity?: GitHubAccount;
+	/** The verified requester identity returned by `/oauth/token` when available. */
+	starter?: GitHubAccount;
 	/** Aborts when the git token expires without a renewal or Chopin says the launch is over. */
 	expired: AbortSignal;
 	/** Exchanges a fresh git token using `credential` (e.g. on Planner credential renewal). */
@@ -55,7 +59,12 @@ export type MemoryGitTokenOptions = {
 		machine: string,
 		credential: GitCredential,
 		signal: AbortSignal,
-	) => Promise<{ token: string; expiresAt: number }>;
+	) => Promise<{
+		token: string;
+		expiresAt: number;
+		identity?: GitHubAccount;
+		starter?: GitHubAccount;
+	}>;
 };
 
 /**
@@ -184,6 +193,8 @@ export async function memoryGitToken(options: MemoryGitTokenOptions): Promise<Me
 			if (stopped || !active || active.expiresAt <= Date.now()) return undefined;
 			return active;
 		},
+		...(first.identity ? { identity: first.identity } : {}),
+		...(first.starter ? { starter: first.starter } : {}),
 		expired: lapsed.signal,
 		async renew(next) {
 			if (next) credential = next;

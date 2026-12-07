@@ -12453,8 +12453,23 @@ test("a launch's credential is exchanged at /oauth/token for a git token that it
 			continue;
 		}
 		expect(answer.status).toBe(200);
-		let token = (await answer.json()).access_token as string;
+		let exchanged = await answer.json() as {
+			access_token: string;
+			identity?: { login: string; id: number; name: string; email: string };
+			starter?: { login: string; id: number; name: string; email: string };
+		};
+		let token = exchanged.access_token;
 		expect(token.startsWith("chopin_git_")).toBe(true);
+		expect(exchanged.identity).toMatchObject({
+			login: "test[bot]",
+			id: 900,
+			email: "900+test[bot]@users.noreply.github.com",
+		});
+		expect(exchanged.starter).toMatchObject({
+			login: "bob",
+			id: 12,
+			email: "12+bob@users.noreply.github.com",
+		});
 		let access = await request("/api/internal/git/access", { token }, undefined, secret);
 		expect(access.status).toBe(200);
 	}
@@ -12511,9 +12526,11 @@ test("a launch whose relay pushes for it is given a token that writes no code, a
 test("protocol 9 refuses /api/connector/github-token only for launches that declared github-tools, and /api/connector/version advertises githubTools only when enabled", async () => {
 	let { app, minted } = fakeApp(new Set(["bob"]));
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let secret = "g".repeat(40);
 	let on = await setup(undefined, {
 		app,
 		githubTools: true,
+		gitProxy: { secret },
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
@@ -12526,13 +12543,18 @@ test("protocol 9 refuses /api/connector/github-token only for launches that decl
 	expect(await (await on.request("/api/connector/version")).json()).toMatchObject({
 		protocol: CONNECTOR_PROTOCOLS,
 		gitRelay: true,
+		gitPush: true,
 		githubTools: true,
 	});
-	let off = await setup(undefined, { app });
+	let noProxy = await setup(undefined, { app, githubTools: true });
+	expect(await (await noProxy.request("/api/connector/version")).json()).not.toHaveProperty(
+		"githubTools",
+	);
+	let off = await setup(undefined, { app, gitProxy: { secret } });
 	expect(await (await off.request("/api/connector/version")).json()).not.toHaveProperty(
 		"githubTools",
 	);
-	let noApp = await setup(undefined, { githubTools: true });
+	let noApp = await setup(undefined, { githubTools: true, gitProxy: { secret } });
 	expect(await (await noApp.request("/api/connector/version")).json()).not.toHaveProperty(
 		"githubTools",
 	);

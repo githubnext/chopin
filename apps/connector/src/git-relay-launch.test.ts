@@ -6,7 +6,16 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentInfo, agentUses, checkAgent, GITHUB_TOOLS, parseHostedUses, RELAY_GIT } from "./acp";
-import { startAiRelay } from "./ai-relay";
+import { startAiRelay, useGitProxyPush } from "./ai-relay";
+import { handler as mcpHandler } from "../../server/src/mcp";
+import { launchPullRequests } from "../../server/src/mcp/hosted";
+import {
+	DOCUMENT,
+	FORK_ID,
+	MONA,
+	REPOSITORY,
+	world as githubWorld,
+} from "../../server/src/github/as-app.test-fixtures";
 import { UsageError } from "./args";
 import { checkouts } from "./checkouts";
 import { readConfig, updateConfig } from "./config";
@@ -1003,6 +1012,15 @@ test("transient /api/connector/version failures retry and fail closed for declar
 				JSON.stringify({ protocol: { min: 2, max: 9 }, version: null, gitPush: true }),
 				"application/json",
 			],
+			[
+				JSON.stringify({
+					protocol: { min: 2, max: 9 },
+					version: null,
+					gitRelay: true,
+					githubTools: true,
+				}),
+				"application/json",
+			],
 		] as const
 	) {
 		let malformed = Bun.serve({
@@ -1629,18 +1647,102 @@ test("phase 5: github-tools declarations require relay-git, serverHostedCapabili
 });
 
 test(
-	"phase 5 (inert before proxy pushes): declaring github-tools keeps narrowed App token and omits CHOPIN_GITHUB_TOOLS while pushes do not go through the git proxy, and contradictory capabilities fail closed",
+	"phase 5 activation: proxy-backed push records branch ownership and opens/reads/updates a draft PR via /mcp with zero App tokens, while keeping compatibility and fail-closed guards",
 	async () => {
-		// 1. Run declaring [relay-git, github-tools] against a server advertising gitRelay + githubTools
-		//    keeps Phase 4 narrowed App token (uses: ["relay-git"]), omits CHOPIN_GITHUB_TOOLS, pushes
-		//    through the relay, and keeps gh prompts while proxy pushes are not yet active.
-		let gitRoot = await scratch("chopin-p5-run-git-");
+		let gitRoot = await scratch("chopin-p5-e2e-git-");
 		let { bare, commit } = await seedBareRepo(gitRoot, "org/repo.git");
 		let upstream = await startGitHttpServer(gitRoot, FULL_TOKEN);
-		let chopinOn = fakeChopin({ gitRelay: true, githubTools: true });
-		let stateOn = await scratch("chopin-p5-run-on-");
+		let gitTokenValue = `chopin_git_${"G".repeat(43)}`;
+		let mcpTokenValue = `chopin_mcp_${"C".repeat(43)}`;
+		let gh = githubWorld();
+		let forkPr = gh.outside.open("chopin/p5-e2e", FORK_ID, "forksha1");
+		let mcpEndpoint = mcpHandler({
+			documents: { list: async () => [], read: async () => undefined },
+			pullRequests: launchPullRequests(),
+			caller: async request => {
+				if (request.headers.get("authorization") !== `Bearer ${mcpTokenValue}`) return undefined;
+				return {
+					oauthToken: "",
+					user: { id: MONA.id, login: MONA.login, avatarUrl: "" },
+					launch: {
+						repository: async () => ({
+							id: REPOSITORY.id,
+							owner: REPOSITORY.owner,
+							name: REPOSITORY.name,
+							fullName: `${REPOSITORY.owner}/${REPOSITORY.name}`,
+							private: true,
+							url: `https://github.com/${REPOSITORY.owner}/${REPOSITORY.name}`,
+							defaultBranch: "main",
+							permissions: { pull: true, push: true, admin: false },
+						}),
+						hasCommit: async () => false,
+						allows: () => true,
+						github: gh.tools(),
+					},
+				};
+			},
+		});
+
+		let seenProxyAuth: string[] = [];
+		let chopinOn = fakeChopin({
+			gitRelay: true,
+			gitPush: true,
+			githubTools: true,
+			onRoute: (path, request) => {
+				if (path === "/oauth/token" && request.method === "POST") {
+					return (async () => {
+						let params = Object.fromEntries(new URLSearchParams(await request.text()).entries());
+						if (params.resource?.endsWith("/git")) {
+							return Response.json({
+								access_token: gitTokenValue,
+								token_type: "Bearer",
+								expires_in: 3600,
+								identity: BOT,
+								starter: STARTER,
+							});
+						}
+						return Response.json({
+							access_token: mcpTokenValue,
+							token_type: "Bearer",
+							expires_in: 3600,
+						});
+					})();
+				}
+				if (path === "/mcp") return mcpEndpoint(request);
+				if (path.startsWith("/git/org/repo/")) {
+					return (async () => {
+						let url = new URL(request.url);
+						seenProxyAuth.push(request.headers.get("authorization") ?? "");
+						let suffix = url.pathname.slice("/git/org/repo/".length) + url.search;
+						let forwardedHeaders = new Headers();
+						for (let name of ["content-type", "content-encoding", "accept", "git-protocol"]) {
+							let v = request.headers.get(name);
+							if (v) forwardedHeaders.set(name, v);
+						}
+						forwardedHeaders.set(
+							"authorization",
+							`Basic ${Buffer.from(`x-access-token:${FULL_TOKEN}`).toString("base64")}`,
+						);
+						let res = await fetch(`${upstream.origin}/org/repo.git/${suffix}`, {
+							method: request.method,
+							headers: forwardedHeaders,
+							...(request.method === "POST" ? { body: await request.arrayBuffer() } : {}),
+						});
+						// Mirror the git proxy recording pushed branch ownership in document_refs.
+						if (suffix === "git-receive-pack" && res.ok) {
+							let sha = runGit(bare, ["rev-parse", "refs/heads/chopin/p5-e2e"]);
+							if (sha) gh.push(DOCUMENT, "chopin/p5-e2e", sha);
+						}
+						return res;
+					})();
+				}
+				return undefined;
+			},
+		});
+
+		let stateOn = await scratch("chopin-p5-e2e-run-");
 		let captureOn = join(stateOn, "captured.json");
-		let agentScript = join(stateOn, "p5-agent.ts");
+		let agentScript = join(stateOn, "p5-e2e-agent.ts");
 		await writeFile(
 			agentScript,
 			`import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
@@ -1673,41 +1775,70 @@ let app = new AgentApp()
 	})
 	.onRequest("session/prompt", async ({ params }) => {
 		let promptText = params.prompt.map(part => part.type === "text" ? part.text : "").join("\\n");
+		let mcpToken = readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8").trim();
 		let tokenDir = join(process.env.CHOPIN_MCP_TOKEN_FILE!, "..");
 		let files = readTree(tokenDir);
 		let outFile = process.env.P5_CAPTURE!;
-		if (process.env.P5_PUSH === "1") {
-			writeFileSync(join(cwd, "p5-run.txt"), "pushed while github-tools inert\\n");
+		let mcpResults: Record<string, unknown> = {};
+		if (process.env.P5_E2E_URL) {
+			writeFileSync(join(cwd, "p5-e2e.txt"), "pushed via proxy for /mcp PR tool\\n");
 			for (let args of [
-				["add", "p5-run.txt"],
-				["commit", "-m", "commit while github-tools inert"],
-				["push", "-q", "origin", "HEAD:refs/heads/chopin/p5-run"],
+				["add", "p5-e2e.txt"],
+				["commit", "-m", "commit for phase 5 e2e"],
+				["push", "-q", "origin", "HEAD:refs/heads/chopin/p5-e2e"],
 			]) {
 				let res = spawnSync("git", args, { cwd, encoding: "utf8", env: process.env });
 				if (res.status !== 0) throw new Error(\`git \${args.join(" ")} failed: \${res.stderr}\`);
 			}
+			let callMcp = async (name: string, args: Record<string, unknown>) => {
+				let res = await fetch(\`\${process.env.P5_E2E_URL}/mcp\`, {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "application/json",
+						authorization: \`Bearer \${mcpToken}\`,
+					},
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+				});
+				return ((await res.json()) as { result: { isError?: boolean; structuredContent: unknown } }).result;
+			};
+			let opened = await callMcp("open_pull_request", {
+				head: "chopin/p5-e2e",
+				base: "main",
+				title: "Phase 5 E2E",
+				body: "<!-- task:t1 -->\\nv1\\n<!-- /task:t1 -->",
+			});
+			let readOwn = await callMcp("read_pull_request", { pullNumber: (opened.structuredContent as { number: number }).number });
+			let updatedBody = (readOwn.structuredContent as { body: string }).body.replace("v1", "v2");
+			let updated = await callMcp("update_pull_request", {
+				pullNumber: (opened.structuredContent as { number: number }).number,
+				body: updatedBody,
+			});
+			let readAfter = await callMcp("read_pull_request", { pullNumber: (opened.structuredContent as { number: number }).number });
+			let readFork = await callMcp("read_pull_request", { pullNumber: Number(process.env.P5_FORK_PR!) });
+			mcpResults = { opened, readOwn, updated, readAfter, readFork };
 		}
-		writeFileSync(outFile, JSON.stringify({ env: process.env, files, prompt: promptText }));
+		writeFileSync(outFile, JSON.stringify({ env: process.env, files, prompt: promptText, mcpResults }));
 		return { stopReason: "end_turn" as const };
 	});
 app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as unknown as ReadableStream<Uint8Array>));
 `,
 		);
+
 		let aiRelay = startAiRelay();
 		stops.push(() => aiRelay.close());
-		let revoked: string[] = [];
 		let api = { call: async () => ({}) };
 		await runWork(
 			api as never,
 			"implementation",
 			{
-				documentId: "doc-p5",
+				documentId: DOCUMENT,
 				build: {
-					id: "build-p5-on-1234",
-					repositoryId: "R_p5",
+					id: "build-p5-e2e-123",
+					repositoryId: REPOSITORY.id,
 					checkout: { repository: "org/repo", commit },
 				},
-				title: "Phase 5 run inert",
+				title: "Phase 5 E2E run",
 				runToken: `chopin_r_${"R".repeat(36)}`,
 				modelChoice: {},
 			},
@@ -1716,12 +1847,9 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 				machine: MACHINE,
 				command: [process.execPath, agentScript],
 				uses: [RELAY_GIT, GITHUB_TOOLS],
-				env: { P5_CAPTURE: captureOn, P5_PUSH: "1" },
-				gitUpstreamBase: upstream.origin,
+				env: { P5_CAPTURE: captureOn, P5_E2E_URL: chopinOn.url, P5_FORK_PR: String(forkPr) },
 				gitRedirectBase: upstream.origin,
-				revokeGitHub: async token => {
-					revoked.push(token);
-				},
+				revokeGitHub: async () => {},
 				checkouts: checkouts(),
 				directory: stateOn,
 				output: createOutput({ write: () => {} }),
@@ -1735,27 +1863,57 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 			env: Record<string, string>;
 			files: Record<string, string>;
 			prompt: string;
+			mcpResults: {
+				opened: {
+					isError?: boolean;
+					structuredContent: { number: number; draft: boolean; recorded: boolean };
+				};
+				readOwn: { structuredContent: { headInRepository: boolean; body: string } };
+				updated: { isError?: boolean };
+				readAfter: { structuredContent: { body: string } };
+				readFork: { structuredContent: { head: string; headInRepository: boolean } };
+			};
 		};
-		expect(
-			chopinOn.tokenRequests.some(req =>
-				Array.isArray(req.uses) && req.uses.length === 1 && req.uses[0] === RELAY_GIT
-			),
-		).toBe(true);
-		expect(chopinOn.tokenRequests.some(req => !("uses" in req))).toBe(true);
-		expect(runOn.env.CHOPIN_GITHUB_TOOLS).toBeUndefined();
-		expect(runOn.env.CHOPIN_GITHUB_TOKEN_FILE).toBeDefined();
+		// Zero /api/connector/github-token calls — neither sandbox nor relay minted a GitHub App token!
+		expect(chopinOn.tokenRequests).toEqual([]);
+		expect(seenProxyAuth.every(auth => auth === `Bearer ${gitTokenValue}`)).toBe(true);
+		expect(runOn.env.CHOPIN_GITHUB_TOOLS).toBe("1");
+		expect(runOn.env.CHOPIN_GITHUB_TOKEN_FILE).toBeUndefined();
+		expect(runOn.env.CHOPIN_GITHUB_TOKEN).toBeUndefined();
+		expect(runOn.env.GH_CONFIG_DIR).toBeUndefined();
+		expect(runOn.env.GH_TOKEN).toBeUndefined();
+		expect(runOn.env.GITHUB_TOKEN).toBeUndefined();
 		expect(runOn.env.GIT_AUTHOR_NAME).toBe(BOT.name);
 		expect(runOn.env.GIT_AUTHOR_EMAIL).toBe(BOT.email);
 		expect(runOn.env.CHOPIN_STARTER_LOGIN).toBe(STARTER.login);
 		expect(JSON.stringify(runOn.env)).not.toContain(FULL_TOKEN);
-		expect(JSON.stringify(runOn.files)).not.toContain(FULL_TOKEN);
-		expect(JSON.stringify(runOn.files)).toContain(NARROW_TOKEN);
-		expect(runOn.prompt).toContain("gh pr create --draft");
-		expect(runGit(bare, ["show", "refs/heads/chopin/p5-run:p5-run.txt"])).toBe(
-			"pushed while github-tools inert\n",
+		expect(JSON.stringify(runOn.env)).not.toContain(NARROW_TOKEN);
+		expect(JSON.stringify(runOn.env)).not.toContain(gitTokenValue);
+		expect(Object.keys(runOn.files).some(p => p.endsWith("/github") || p.includes("/gh/"))).toBe(
+			false,
 		);
+		expect(runOn.prompt).toContain("open_pull_request");
+		expect(runOn.prompt).toContain("Do not run gh");
+		expect(runOn.prompt).not.toContain("gh pr");
+		// Real end-to-end push -> document_refs -> open_pull_request -> read_pull_request -> update_pull_request succeeded!
+		expect(runOn.mcpResults.opened.isError).toBeUndefined();
+		expect(runOn.mcpResults.opened.structuredContent).toMatchObject({
+			draft: true,
+			recorded: true,
+		});
+		expect(runOn.mcpResults.readOwn.structuredContent.headInRepository).toBe(true);
+		expect(runOn.mcpResults.readOwn.structuredContent.body).toContain("<!-- task:t1 -->");
+		expect(runOn.mcpResults.updated.isError).toBeUndefined();
+		expect(runOn.mcpResults.readAfter.structuredContent.body).toContain("v2");
+		expect(runOn.mcpResults.readAfter.structuredContent.body.match(/Requested by @mona/g))
+			.toHaveLength(1);
+		// Fork PR with the exact same branch name reports headInRepository: false.
+		expect(runOn.mcpResults.readFork.structuredContent).toMatchObject({
+			head: "chopin/p5-e2e",
+			headInRepository: false,
+		});
 
-		// 2. Planner declaring [relay-git, github-tools] against githubTools: true server stays inert too.
+		// 2. Planner declaring [relay-git, github-tools] with gitPush + githubTools withholds App tokens and sets CHOPIN_GITHUB_TOOLS=1.
 		let plannerState = await scratch("chopin-p5-planner-");
 		let plannerCapture = join(plannerState, "planner-captured.json");
 		let plannerScript = join(plannerState, "p5-planner.ts");
@@ -1780,11 +1938,11 @@ let cwd = process.cwd();
 try {
 	let tokenDir = join(process.env.CHOPIN_MCP_TOKEN_FILE!, "..");
 	let files = readTree(tokenDir);
-	writeFileSync(join(cwd, "p5-planner.txt"), "pushed from inert p5 planner\\n");
+	writeFileSync(join(cwd, "p5-planner.txt"), "pushed from active p5 planner\\n");
 	for (let args of [
 		["checkout", "-q", "-B", "chopin/p5-planner"],
 		["add", "p5-planner.txt"],
-		["commit", "-m", "commit from inert p5 planner"],
+		["commit", "-m", "commit from active p5 planner"],
 		["push", "-q", "origin", "HEAD:refs/heads/chopin/p5-planner"],
 	]) {
 		let res = spawnSync("git", args, { cwd, encoding: "utf8", env: process.env });
@@ -1799,20 +1957,15 @@ try {
 process.exit(0);
 `,
 		);
-		let chopinPlanner = fakeChopin({ gitRelay: true, githubTools: true });
 		let stop = new AbortController();
-		let plannerRevoked: string[] = [];
 		let plannerLogs: string[] = [];
 		let planners = dispatchedPlanners({
-			url: chopinPlanner.url,
+			url: chopinOn.url,
 			machine: MACHINE,
 			command: [process.execPath, plannerScript],
 			plannerUses: [RELAY_GIT, GITHUB_TOOLS],
-			gitUpstreamBase: upstream.origin,
 			gitRedirectBase: upstream.origin,
-			revokeGitHub: async token => {
-				plannerRevoked.push(token);
-			},
+			revokeGitHub: async () => {},
 			checkouts: checkouts(),
 			directory: plannerState,
 			output: createOutput(
@@ -1822,10 +1975,7 @@ process.exit(0);
 			signal: stop.signal,
 			sandbox: hostSandbox({ aiRelay }),
 		});
-		planners.assign([{
-			id: "doc-p5-planner",
-			url: `${chopinPlanner.url}/documents/doc-p5-planner`,
-		}]);
+		planners.assign([{ id: "doc-p5-planner", url: `${chopinOn.url}/documents/doc-p5-planner` }]);
 		let deadline = Date.now() + 10_000;
 		while (Date.now() < deadline) {
 			try {
@@ -1837,125 +1987,90 @@ process.exit(0);
 		}
 		stop.abort();
 		await planners.stop();
-		let plannerRaw = await readFile(plannerCapture, "utf8").catch(error => {
-			throw new Error(`planner did not write capture (${error}):\n${plannerLogs.join("")}`);
-		});
-		let plannerOut = JSON.parse(plannerRaw) as {
+		let plannerOut = JSON.parse(await readFile(plannerCapture, "utf8")) as {
 			error?: string;
 			env: Record<string, string>;
 			files: Record<string, string>;
 		};
 		expect(plannerOut.error).toBeUndefined();
-		expect(
-			chopinPlanner.tokenRequests.some(req =>
-				Array.isArray(req.uses) && req.uses.length === 1 && req.uses[0] === RELAY_GIT
-			),
-		).toBe(true);
-		expect(chopinPlanner.tokenRequests.some(req => !("uses" in req))).toBe(true);
-		expect(plannerOut.env.CHOPIN_GITHUB_TOOLS).toBeUndefined();
-		expect(plannerOut.env.CHOPIN_GITHUB_TOKEN).toBe(NARROW_TOKEN);
-		expect(plannerOut.env.CHOPIN_GITHUB_TOKEN_FILE).toBeDefined();
+		expect(chopinOn.tokenRequests).toEqual([]);
+		expect(plannerOut.env.CHOPIN_GITHUB_TOOLS).toBe("1");
+		expect(plannerOut.env.CHOPIN_GITHUB_TOKEN).toBeUndefined();
+		expect(plannerOut.env.CHOPIN_GITHUB_TOKEN_FILE).toBeUndefined();
+		expect(plannerOut.env.CHOPIN_GITHUB_TOKEN_EXPIRES_AT).toBeUndefined();
+		expect(plannerOut.env.GH_CONFIG_DIR).toBeUndefined();
 		expect(plannerOut.env.GIT_AUTHOR_NAME).toBe(BOT.name);
 		expect(plannerOut.env.CHOPIN_STARTER_LOGIN).toBe(STARTER.login);
-		expect(JSON.stringify(plannerOut.env)).not.toContain(FULL_TOKEN);
-		expect(JSON.stringify(plannerOut.files)).not.toContain(FULL_TOKEN);
-		expect(JSON.stringify(plannerOut.files)).toContain(NARROW_TOKEN);
+		expect(Object.keys(plannerOut.files).some(p => p.endsWith("/github") || p.includes("/gh/")))
+			.toBe(false);
 		expect(runGit(bare, ["show", "refs/heads/chopin/p5-planner:p5-planner.txt"])).toBe(
-			"pushed from inert p5 planner\n",
+			"pushed from active p5 planner\n",
 		);
-		let revDeadline = Date.now() + 5_000;
-		while (
-			(!plannerRevoked.includes(FULL_TOKEN) || !plannerRevoked.includes(NARROW_TOKEN))
-			&& Date.now() < revDeadline
-		) {
-			await Bun.sleep(20);
-		}
-		expect(plannerRevoked).toContain(FULL_TOKEN);
-		expect(plannerRevoked).toContain(NARROW_TOKEN);
 
-		// 3. Invalid declaration [github-tools] without relay-git fails closed without minting any token.
-		let chopinBad = fakeChopin({ gitRelay: true, githubTools: true });
-		let stateBad = await scratch("chopin-p5-bad-");
-		let badCalls: Array<[string, Record<string, unknown>]> = [];
-		let badApi = {
-			call: async (name: string, args: Record<string, unknown> = {}) => {
-				badCalls.push([name, args]);
-				return {};
+		// 3. Compatibility: githubTools=false (flag off) keeps narrowed App token + gh prompt.
+		let chopinOff = fakeChopin({
+			gitRelay: true,
+			gitPush: true,
+			githubTools: false,
+			onRoute: (path, request) => {
+				if (path === "/oauth/token" && request.method === "POST") {
+					return Response.json({
+						access_token: gitTokenValue,
+						token_type: "Bearer",
+						expires_in: 3600,
+						identity: BOT,
+						starter: STARTER,
+					});
+				}
+				if (path.startsWith("/git/org/repo/")) {
+					return (async () => {
+						let url = new URL(request.url);
+						let suffix = url.pathname.slice("/git/org/repo/".length) + url.search;
+						let forwardedHeaders = new Headers();
+						for (let name of ["content-type", "content-encoding", "accept", "git-protocol"]) {
+							let v = request.headers.get(name);
+							if (v) forwardedHeaders.set(name, v);
+						}
+						forwardedHeaders.set(
+							"authorization",
+							`Basic ${Buffer.from(`x-access-token:${FULL_TOKEN}`).toString("base64")}`,
+						);
+						return await fetch(`${upstream.origin}/org/repo.git/${suffix}`, {
+							method: request.method,
+							headers: forwardedHeaders,
+							...(request.method === "POST" ? { body: await request.arrayBuffer() } : {}),
+						});
+					})();
+				}
+				return undefined;
 			},
-		};
+		});
+		let stateOff = await scratch("chopin-p5-off-");
+		let captureOff = join(stateOff, "captured.json");
 		await runWork(
-			badApi as never,
+			api as never,
 			"implementation",
 			{
-				documentId: "doc-p5-bad",
+				documentId: "doc-p5-off",
 				build: {
-					id: "build-p5-bad-123",
-					repositoryId: "R_p5",
+					id: "build-p5-off-1",
+					repositoryId: REPOSITORY.id,
 					checkout: { repository: "org/repo", commit },
 				},
-				title: "Phase 5 bad uses",
+				title: "Phase 5 off",
 				runToken: `chopin_r_${"R".repeat(36)}`,
 				modelChoice: {},
 			},
 			{
-				url: chopinBad.url,
-				machine: MACHINE,
-				command: [process.execPath, agentScript],
-				uses: [GITHUB_TOOLS],
-				gitUpstreamBase: upstream.origin,
-				gitRedirectBase: upstream.origin,
-				revokeGitHub: async () => {},
-				checkouts: checkouts(),
-				directory: stateBad,
-				output: createOutput({ write: () => {} }),
-				signal: new AbortController().signal,
-				heartbeatMs: 60_000,
-				sandbox: hostSandbox({ aiRelay }),
-				ai: RUN_AI,
-			},
-		);
-		expect(chopinBad.tokenRequests).toEqual([]);
-		expect(
-			badCalls.some(([name, args]) =>
-				name === "report_implementation_build" && args.state === "failed"
-			),
-		).toBe(true);
-
-		// 4. Contradictory server capability reply (githubTools: true without gitRelay: true) fails closed
-		//    for declaring launches without minting any token.
-		let chopinContradictory = fakeChopin({ gitRelay: false, githubTools: true });
-		let stateContra = await scratch("chopin-p5-contra-");
-		let contraCalls: Array<[string, Record<string, unknown>]> = [];
-		let contraApi = {
-			call: async (name: string, args: Record<string, unknown> = {}) => {
-				contraCalls.push([name, args]);
-				return {};
-			},
-		};
-		await runWork(
-			contraApi as never,
-			"implementation",
-			{
-				documentId: "doc-p5-contra",
-				build: {
-					id: "build-p5-contra-1",
-					repositoryId: "R_p5",
-					checkout: { repository: "org/repo", commit },
-				},
-				title: "Phase 5 contradictory capabilities",
-				runToken: `chopin_r_${"R".repeat(36)}`,
-				modelChoice: {},
-			},
-			{
-				url: chopinContradictory.url,
+				url: chopinOff.url,
 				machine: MACHINE,
 				command: [process.execPath, agentScript],
 				uses: [RELAY_GIT, GITHUB_TOOLS],
-				gitUpstreamBase: upstream.origin,
+				env: { P5_CAPTURE: captureOff },
 				gitRedirectBase: upstream.origin,
 				revokeGitHub: async () => {},
 				checkouts: checkouts(),
-				directory: stateContra,
+				directory: stateOff,
 				output: createOutput({ write: () => {} }),
 				signal: new AbortController().signal,
 				heartbeatMs: 60_000,
@@ -1963,12 +2078,167 @@ process.exit(0);
 				ai: RUN_AI,
 			},
 		);
-		expect(chopinContradictory.tokenRequests).toEqual([]);
-		expect(
-			contraCalls.some(([name, args]) =>
-				name === "report_implementation_build" && args.state === "failed"
-			),
-		).toBe(true);
+		let runOff = JSON.parse(await readFile(captureOff, "utf8")) as {
+			env: Record<string, string>;
+			files: Record<string, string>;
+			prompt: string;
+		};
+		expect(runOff.env.CHOPIN_GITHUB_TOOLS).toBeUndefined();
+		expect(runOff.env.CHOPIN_GITHUB_TOKEN_FILE).toBeDefined();
+		expect(JSON.stringify(runOff.files)).toContain(NARROW_TOKEN);
+		expect(runOff.prompt).toContain("gh pr create --draft");
+
+		// 4. Older client declaring only [relay-git] against githubTools=true server keeps narrowed App token.
+		let stateOld = await scratch("chopin-p5-old-");
+		let captureOld = join(stateOld, "captured.json");
+		let chopinOld = fakeChopin({
+			gitRelay: true,
+			gitPush: true,
+			githubTools: true,
+			onRoute: (path, request) => {
+				if (path === "/oauth/token" && request.method === "POST") {
+					return Response.json({
+						access_token: gitTokenValue,
+						token_type: "Bearer",
+						expires_in: 3600,
+						identity: BOT,
+						starter: STARTER,
+					});
+				}
+				if (path.startsWith("/git/org/repo/")) {
+					return (async () => {
+						let url = new URL(request.url);
+						let suffix = url.pathname.slice("/git/org/repo/".length) + url.search;
+						let forwardedHeaders = new Headers();
+						for (let name of ["content-type", "content-encoding", "accept", "git-protocol"]) {
+							let v = request.headers.get(name);
+							if (v) forwardedHeaders.set(name, v);
+						}
+						forwardedHeaders.set(
+							"authorization",
+							`Basic ${Buffer.from(`x-access-token:${FULL_TOKEN}`).toString("base64")}`,
+						);
+						return await fetch(`${upstream.origin}/org/repo.git/${suffix}`, {
+							method: request.method,
+							headers: forwardedHeaders,
+							...(request.method === "POST" ? { body: await request.arrayBuffer() } : {}),
+						});
+					})();
+				}
+				return undefined;
+			},
+		});
+		await runWork(
+			api as never,
+			"implementation",
+			{
+				documentId: "doc-p5-old",
+				build: {
+					id: "build-p5-old-1",
+					repositoryId: REPOSITORY.id,
+					checkout: { repository: "org/repo", commit },
+				},
+				title: "Phase 5 old client",
+				runToken: `chopin_r_${"R".repeat(36)}`,
+				modelChoice: {},
+			},
+			{
+				url: chopinOld.url,
+				machine: MACHINE,
+				command: [process.execPath, agentScript],
+				uses: [RELAY_GIT],
+				env: { P5_CAPTURE: captureOld },
+				gitRedirectBase: upstream.origin,
+				revokeGitHub: async () => {},
+				checkouts: checkouts(),
+				directory: stateOld,
+				output: createOutput({ write: () => {} }),
+				signal: new AbortController().signal,
+				heartbeatMs: 60_000,
+				sandbox: hostSandbox({ aiRelay }),
+				ai: RUN_AI,
+			},
+		);
+		let runOld = JSON.parse(await readFile(captureOld, "utf8")) as {
+			env: Record<string, string>;
+			files: Record<string, string>;
+			prompt: string;
+		};
+		expect(runOld.env.CHOPIN_GITHUB_TOOLS).toBeUndefined();
+		expect(JSON.stringify(runOld.files)).toContain(NARROW_TOKEN);
+		expect(runOld.prompt).toContain("gh pr create --draft");
+
+		// 5. Fail closed on contradictory server capabilities (githubTools without gitPush) and missing identity on /oauth/token.
+		for (
+			let [label, server] of [
+				[
+					"githubTools without gitPush",
+					fakeChopin({ gitRelay: true, gitPush: false, githubTools: true }),
+				],
+				[
+					"githubTools without commit identity on /oauth/token",
+					fakeChopin({
+						gitRelay: true,
+						gitPush: true,
+						githubTools: true,
+						onRoute: (path, request) =>
+							path === "/oauth/token" && request.method === "POST"
+								? Response.json({
+									access_token: gitTokenValue,
+									token_type: "Bearer",
+									expires_in: 3600,
+								})
+								: undefined,
+					}),
+				],
+			] as const
+		) {
+			let stateFail = await scratch("chopin-p5-fail-");
+			let failCalls: Array<[string, Record<string, unknown>]> = [];
+			await runWork(
+				{
+					call: async (name: string, args: Record<string, unknown> = {}) => {
+						failCalls.push([name, args]);
+						return {};
+					},
+				} as never,
+				"implementation",
+				{
+					documentId: "doc-p5-fail",
+					build: {
+						id: "build-p5-fail-1",
+						repositoryId: REPOSITORY.id,
+						checkout: { repository: "org/repo", commit },
+					},
+					title: label,
+					runToken: `chopin_r_${"R".repeat(36)}`,
+					modelChoice: {},
+				},
+				{
+					url: server.url,
+					machine: MACHINE,
+					command: [process.execPath, agentScript],
+					uses: [RELAY_GIT, GITHUB_TOOLS],
+					gitRedirectBase: upstream.origin,
+					revokeGitHub: async () => {},
+					checkouts: checkouts(),
+					directory: stateFail,
+					output: createOutput({ write: () => {} }),
+					signal: new AbortController().signal,
+					heartbeatMs: 60_000,
+					sandbox: hostSandbox({ aiRelay }),
+					ai: RUN_AI,
+				},
+			);
+			expect(server.tokenRequests, label).toEqual([]);
+			expect(
+				failCalls.some(([name, args]) =>
+					name === "report_implementation_build" && args.state === "failed"
+				),
+				label,
+			).toBe(true);
+		}
+		expect(useGitProxyPush(undefined)).toBe(false);
 	},
 	30_000,
 );

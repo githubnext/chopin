@@ -208,7 +208,7 @@ function covers(granted: Record<string, string>, wanted: AppPermissions) {
 	);
 }
 
-function identity(account: GitHubAccount): GitHubIdentity {
+export function toGitHubIdentity(account: GitHubAccount): GitHubIdentity {
 	return {
 		login: account.login,
 		id: account.id,
@@ -219,7 +219,7 @@ function identity(account: GitHubAccount): GitHubIdentity {
 
 let bots = new WeakMap<GitHubApp, Promise<GitHubAccount | undefined>>();
 /** The App's bot account, read once per App with any token that can read users. */
-function bot(app: GitHubApp, token: string, slug: string) {
+export function botAccount(app: GitHubApp, token: string, slug: string) {
 	let known = bots.get(app);
 	if (!known) {
 		known = app.account(token, `${slug}[bot]`);
@@ -412,7 +412,7 @@ async function launchToken(
 		let account = await app.account(minted.token, starter.login);
 		// A login can change hands; the stored GitHub node ID is who started it.
 		if (!account || account.nodeId !== starter.id) cannotPush();
-		let actor = await bot(app, minted.token, deps.slug);
+		let actor = await botAccount(app, minted.token, deps.slug);
 		if (!actor) {
 			fail("app-cannot-push", `Chopin can't find its GitHub App's bot for ${repository}.`);
 		}
@@ -470,14 +470,14 @@ async function launchToken(
 				+ `${request.run ? `, run ${request.run}` : ""}`
 				+ `${request.document ? `, document ${request.document}` : ""}, for ${account.login}`,
 		);
-		let credited = identity(account);
+		let credited = toGitHubIdentity(account);
 		deps.remember?.(starterId, credited);
 		return {
 			token: minted.token,
 			expiresAt: minted.expiresAt,
 			kind: "installation",
 			permissions: minted.permissions,
-			identity: identity(actor),
+			identity: toGitHubIdentity(actor),
 			starter: credited,
 		};
 	} catch (error) {

@@ -338,7 +338,7 @@ export async function mintMcpToken(
 	from: { planner: string } | { run: string },
 	/** The resource it is for: `/mcp`, or the git proxy's `/git`, with the same checks. */
 	audience: "mcp" | "git" = "mcp",
-): Promise<{ token: string; expiresAt: number }> {
+): Promise<{ token: string; expiresAt: number; documentId: string; userId: string }> {
 	let machineToken = Buffer.from(machine.tokenHash).toString("base64url");
 	let now = sources.now();
 	if ("planner" in from) {
@@ -369,7 +369,7 @@ export async function mintMcpToken(
 			expiresAt,
 			machineToken,
 		}, audience);
-		return { token, expiresAt };
+		return { token, expiresAt, documentId: issued.channelId, userId };
 	}
 	let run = await liveRun(sources, machine, from.run, "mcp-token");
 	await sources.vouch?.(run.userId);
@@ -381,7 +381,7 @@ export async function mintMcpToken(
 		expiresAt,
 		machineToken,
 	}, audience);
-	return { token, expiresAt };
+	return { token, expiresAt, documentId: run.documentId, userId: run.userId };
 }
 
 /**

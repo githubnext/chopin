@@ -42,6 +42,7 @@ import {
 	GitHubRefused,
 	type GitHubToken,
 	githubToken,
+	githubToolsEnvironment,
 	type MemoryGitHubToken,
 	memoryGitHubToken,
 	revokeGitHubToken,
@@ -61,6 +62,7 @@ import {
 	type RelayedLaunch,
 	type RelayedMcp,
 	startAiRelay,
+	useGitProxyPush,
 } from "./ai-relay";
 import { AI_END_MS, keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
@@ -586,8 +588,8 @@ export async function runWork(
 			: { gitRelay: false, githubTools: false, gitPush: false };
 		useGitRelay = declaresRelayGit && capabilities.gitRelay;
 		useGitProxy = useGitRelay && capabilities.gitPush;
+		let useGithubTools = false;
 		if (useGitProxy) {
-			let narrowedPromise = token();
 			gitIssued = options.machine
 				? memoryGitToken({
 					url: options.url,
@@ -597,18 +599,26 @@ export async function runWork(
 					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 				})
 				: Promise.reject(new GitHubRefused("no-grant", repository));
-			let [narrowedResult, gitResult] = await Promise.allSettled([narrowedPromise, gitIssued]);
-			if (narrowedResult.status === "rejected" || gitResult.status === "rejected") {
-				if (narrowedResult.status === "fulfilled") {
-					await narrowedResult.value.stop().catch(() => {});
+			let wantGithubTools = declaresGithubTools && capabilities.githubTools;
+			if (wantGithubTools) {
+				await makeGuestFolder(guest);
+				await mkdir(tokens, { recursive: true, mode: 0o700 });
+				gitToken = await gitIssued;
+			} else {
+				let narrowedPromise = token();
+				let [narrowedResult, gitResult] = await Promise.allSettled([narrowedPromise, gitIssued]);
+				if (narrowedResult.status === "rejected" || gitResult.status === "rejected") {
+					if (narrowedResult.status === "fulfilled") {
+						await narrowedResult.value.stop().catch(() => {});
+					}
+					if (gitResult.status === "fulfilled") await gitResult.value.stop().catch(() => {});
+					throw narrowedResult.status === "rejected"
+						? narrowedResult.reason
+						: (gitResult as PromiseRejectedResult).reason;
 				}
-				if (gitResult.status === "fulfilled") await gitResult.value.stop().catch(() => {});
-				throw narrowedResult.status === "rejected"
-					? narrowedResult.reason
-					: (gitResult as PromiseRejectedResult).reason;
+				github = narrowedResult.value;
+				gitToken = gitResult.value;
 			}
-			github = narrowedResult.value;
-			gitToken = gitResult.value;
 			let relay = options.sandbox.aiRelay?.openGit
 				? options.sandbox.aiRelay
 				: (ownRelay ??= startAiRelay());
@@ -623,6 +633,16 @@ export async function runWork(
 				onUnauthorized: () => activeGit.refreshOnUnauthorized(),
 			});
 			gitToken.expired.addEventListener("abort", fullLapsed, { once: true });
+			useGithubTools = useGitProxyPush(relayedGit) && wantGithubTools;
+			if (useGithubTools) {
+				if (!gitToken.identity) {
+					throw new Error(
+						"Chopin advertised githubTools without returning a commit identity for the git proxy token.",
+					);
+				}
+			} else if (!github) {
+				github = await token();
+			}
 		} else if (useGitRelay) {
 			let narrowedPromise = token();
 			let fullPromise = fullToken();
@@ -651,9 +671,15 @@ export async function runWork(
 			fullGithub.expired.addEventListener("abort", fullLapsed, { once: true });
 		}
 		let checkout = relayedGit
-			? await options.checkouts.guest(repository, token, guest.repo, false, {
-				baseUrl: relayedGit.hostBaseUrl,
-			})
+			? await options.checkouts.guest(
+				repository,
+				useGithubTools
+					? () => Promise.reject(new Error("github-tools launch has no sandbox GitHub token"))
+					: token,
+				guest.repo,
+				false,
+				{ baseUrl: relayedGit.hostBaseUrl },
+			)
 			: await options.checkouts.guest(repository, token, guest.repo);
 		// Its clone is its own: fetching the run's commit into it takes the run's own token, in this
 		// command's environment and no one else's.
@@ -673,8 +699,10 @@ export async function runWork(
 		let branch = implementation && !rebuild
 			? `chopin/implement-${input.id.slice(0, 8)}`
 			: undefined;
-		github = await token();
-		github.expired.addEventListener("abort", lapsed, { once: true });
+		if (!useGithubTools) {
+			github = await token();
+			github.expired.addEventListener("abort", lapsed, { once: true });
+		}
 		if (options.machine) {
 			if (declaresRelayCredentials) {
 				let relay = options.sandbox.aiRelay?.openMcp
@@ -827,7 +855,16 @@ export async function runWork(
 					? managedEnvironment({}, options.env)
 					: withoutGitHub(options.env ?? {})),
 				...agentAi,
-				...(github
+				...(useGithubTools && gitToken?.identity && relayedGit
+					? githubToolsEnvironment(
+						{
+							identity: gitToken.identity,
+							...(gitToken.starter ? { starter: gitToken.starter } : {}),
+						},
+						repository,
+						relayedGit.baseUrl,
+					)
+					: github
 					? githubEnvironment(
 						github,
 						repository,
@@ -862,9 +899,9 @@ export async function runWork(
 				);
 			},
 			prompt: rebuild
-				? rebuildPrompt(worktrees)
+				? rebuildPrompt(worktrees, { githubTools: useGithubTools })
 				: implementation
-				? implementationPrompt(worktrees)
+				? implementationPrompt(worktrees, { githubTools: useGithubTools })
 				: "Use read_investigation from the Chopin MCP server to read the authorized request. "
 					+ "Perform that investigation using your normal project instructions and tools. "
 					+ "Submit a bounded result with submit_investigation_result, then finish. "

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { GitHubError } from "../github/client";
 import { handler, TOOLS } from "../mcp";
-import { DOCUMENT, MONA, REPOSITORY, world } from "../github/as-app.test-fixtures";
+import { DOCUMENT, FORK_ID, MONA, REPOSITORY, world } from "../github/as-app.test-fixtures";
 import { launchPullRequests } from "./hosted";
 import { PULL_REQUEST_TOOLS } from "./pull-requests";
 
@@ -163,6 +163,8 @@ describe("the pull request tools on /mcp", () => {
 		}).oneOf[0]!;
 		expect(okBranch.properties).toHaveProperty("body", { type: "string" });
 		expect(okBranch.required).toContain("body");
+		expect(okBranch.properties).toHaveProperty("headInRepository", { type: "boolean" });
+		expect(okBranch.required).toContain("headInRepository");
 		let github = world();
 		github.push(DOCUMENT, "chopin/fix", "c1");
 		await rpc(endpoint(launchCaller(github.tools())), "tools/call", {
@@ -174,8 +176,18 @@ describe("the pull request tools on /mcp", () => {
 			arguments: { pullNumber: 1 },
 		});
 		expect(read.result.isError).toBeUndefined();
+		expect(read.result.structuredContent.headInRepository).toBe(true);
 		expect(read.result.structuredContent.body).toContain("Section A");
 		expect(read.result.structuredContent.body).toContain("Requested by @mona");
+
+		let forkPr = github.outside.open("chopin/fix", FORK_ID, "fork1");
+		let readFork = await rpc(endpoint(launchCaller(github.tools())), "tools/call", {
+			name: "read_pull_request",
+			arguments: { pullNumber: forkPr },
+		});
+		expect(readFork.result.isError).toBeUndefined();
+		expect(readFork.result.structuredContent.head).toBe("chopin/fix");
+		expect(readFork.result.structuredContent.headInRepository).toBe(false);
 	});
 
 	test("read_pull_request and read_branch_rules refuse when the requester's current repository read access cannot be confirmed", async () => {

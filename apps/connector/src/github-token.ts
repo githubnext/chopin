@@ -571,6 +571,31 @@ export function githubEnvironment(
 }
 
 /**
+ * Environment for a launch that declared `github-tools` with proxy-backed pushes against a server
+ * that advertises `githubTools`: sets `CHOPIN_GITHUB_TOOLS=1`, commit identity, and git relay URL
+ * rewrite rules while withholding every GitHub App token, token file, and `gh` configuration.
+ */
+export function githubToolsEnvironment(
+	identity: Pick<GitHubToken, "identity" | "starter">,
+	repository: string,
+	gitRelayBaseUrl: string,
+): Record<string, string> {
+	let common: Array<[string, string]> = [
+		["user.useConfigOnly", "true"],
+		["commit.gpgsign", "false"],
+		["tag.gpgsign", "false"],
+	];
+	return {
+		CHOPIN_GITHUB_TOOLS: "1",
+		GH_PROMPT_DISABLED: "1",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_SSH_COMMAND: "false",
+		...gitRelayCredentials(gitRelayBaseUrl, repository, common),
+		...githubIdentity(identity),
+	};
+}
+
+/**
  * The part of `githubEnvironment` that doesn't depend on the token or whose it is: where gh's
  * configuration and the token file will be, git's credential helper reading that file (or the launch
  * git relay rules without a github.com helper when `gitRelayBaseUrl` is given), and the
