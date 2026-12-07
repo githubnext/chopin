@@ -818,7 +818,7 @@ Each phase is a small pull request, or a short series, that ships on its own wit
 Phases 4 and 5 depend on which of Chopin's hosted services a launch uses: `relay-git`, and later `github-tools`. The connector has to know this before it spawns the launch, because a token placed in the launch's environment at spawn can't be taken back.
 
 - **A run's agent:** the declaration comes from the connector's cached probe of the agent's ACP `initialize` answer. `checkAgent` in `connector/src/acp.ts` keeps that answer beside the agent's name and version in `config.json`. The answer gains the services the agent declares, under `_meta`.
-- **The Planner command,** which the connector doesn't probe over ACP: the declaration comes from a connect setting beside `--planner-command` (`--planner-uses relay-git,github-tools`). The pool image sets it, because the image pins the plugin's version.
+- **The Planner command,** which the connector doesn't probe over ACP: the declaration comes from a repeatable connect setting beside `--planner-command` (`--planner-uses relay-git --planner-uses github-tools`, one service per flag). The pool image sets it, because the image pins the plugin's version.
 
 A launch that declares nothing is handled as today. The connector probes an agent again when its binary changes. A stale `relay-git` only breaks pushes, and a stale "nothing" just gives today's token.
 

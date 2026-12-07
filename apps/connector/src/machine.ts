@@ -1099,11 +1099,18 @@ function waitGitRelayRetry(ms: number, signal: AbortSignal): Promise<void> {
 	});
 }
 
-export async function serverGitRelay(
+/** Hosted service capabilities advertised by Chopin's `GET /api/connector/version`. */
+export type HostedCapabilities = {
+	gitRelay: boolean;
+	githubTools: boolean;
+	gitPush: boolean;
+};
+
+export async function serverHostedCapabilities(
 	url: string,
 	signal: AbortSignal,
 	retryMs = GIT_RELAY_RETRY_MS,
-): Promise<boolean> {
+): Promise<HostedCapabilities> {
 	let lastError: unknown;
 	for (let attempt = 0; attempt < GIT_RELAY_ATTEMPTS; attempt++) {
 		signal.throwIfAborted();
@@ -1132,26 +1139,40 @@ export async function serverGitRelay(
 				|| (version !== undefined && version !== null && typeof version !== "string")
 			) {
 				throw new Error(
-					`Can't check git relay support at ${url}: invalid server version reply.`,
+					`Can't check hosted capabilities at ${url}: invalid server version reply.`,
 				);
 			}
-			let flag = value.gitRelay;
-			if (flag !== undefined && typeof flag !== "boolean") {
-				throw new Error(
-					`Can't check git relay support at ${url}: invalid gitRelay value in version reply.`,
-				);
+			for (let key of ["gitRelay", "githubTools", "gitPush"] as const) {
+				let flag = value[key];
+				if (flag !== undefined && typeof flag !== "boolean") {
+					throw new Error(
+						`Can't check hosted capabilities at ${url}: invalid ${key} value in version reply.`,
+					);
+				}
 			}
-			return flag === true;
+			return {
+				gitRelay: value.gitRelay === true,
+				githubTools: value.githubTools === true,
+				gitPush: value.gitPush === true,
+			};
 		}
 		let retryable = response.status === 429 || response.status === 502
 			|| response.status === 503 || response.status === 504;
 		lastError = new Error(
-			`Can't check git relay support at ${url} (HTTP ${response.status}).`,
+			`Can't check hosted capabilities at ${url} (HTTP ${response.status}).`,
 		);
 		if (!retryable || attempt === GIT_RELAY_ATTEMPTS - 1) throw lastError;
 		await waitGitRelayRetry(retryMs * 2 ** attempt, signal);
 	}
 	throw lastError;
+}
+
+export async function serverGitRelay(
+	url: string,
+	signal: AbortSignal,
+	retryMs = GIT_RELAY_RETRY_MS,
+): Promise<boolean> {
+	return (await serverHostedCapabilities(url, signal, retryMs)).gitRelay;
 }
 
 export async function baseBuildRequest(
@@ -2111,6 +2132,7 @@ export const GITHUB_REFUSALS = new Set([
 	"starter-cannot-push",
 	"run-unknown",
 	"no-grant",
+	"github-token-forbidden",
 ]);
 
 /**
