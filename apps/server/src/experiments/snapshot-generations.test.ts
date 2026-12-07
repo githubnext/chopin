@@ -207,6 +207,18 @@ test("a wake names every machine whose signature what it restores rests on, to b
 		rollback: { head: 1 },
 		signers: ["builder", "other", "earlier"],
 	});
+	// A fork's first wake, from another document's saved point another machine signed.
+	let { head: _, ...unsaved } = saved;
+	expect(
+		wake({
+			...unsaved,
+			fork: {
+				document: "source-doc",
+				chain: "planner-0",
+				record: { ...saved.head!, generation: 1, signerMachineId: "source" },
+			},
+		}),
+	).toMatchObject({ kind: "ready", generation: 0, signers: ["builder", "source"] });
 });
 
 test("an unreachable store defers the decision, but a settled loss cannot adopt late writes", () => {
