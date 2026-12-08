@@ -729,11 +729,8 @@ export async function runWork(
 					scheduled: true,
 					standIn: {
 						file,
-						contents: formatRelayCredentialFile(
-							relayedMcp.url,
-							relayedMcp.standIn,
-							options.sandbox.relayProxy,
-						),
+						contents: formatRelayCredentialFile(relayedMcp.url, relayedMcp.standIn),
+						...(options.sandbox.relayProxy ? { proxy: options.sandbox.relayProxy } : {}),
 					},
 					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 				});

@@ -9,6 +9,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { startAiRelay } from "./ai-relay";
+import { formatRelayCredentialFile } from "./credential-relay";
 import { parseHostedUses, RELAY_CREDENTIALS, RELAY_GIT } from "./hosted-services";
 import { forgetExchanges } from "./machine";
 import { parsePlannerUses } from "./main";
@@ -284,6 +285,9 @@ process.exit(0);
 	expect(chopin.seenMcpAuth).toContain(`Bearer ${REAL_MCP_TOKEN}`);
 	expect(chopin.seenAgentAuth).toContain(`Bearer ${REAL_PLANNER_TOKEN}`);
 	expect(JSON.parse(report.wsMsg).auth).toBe(`Bearer ${REAL_PLANNER_TOKEN}`);
+	// Non-MXC sandbox (no relayProxy) writes byte-identical 2-key {url, token} and no .proxy sidecar.
+	expect(Object.keys(JSON.parse(report.mcpRaw))).toEqual(["url", "token"]);
+	expect(Object.keys(JSON.parse(report.plannerRaw))).toEqual(["url", "token"]);
 
 	// After the launch closes, the stand-ins no longer work
 	let mcpStandIn = JSON.parse(report.mcpRaw) as { url: string; token: string };
@@ -965,7 +969,7 @@ setInterval(() => {}, 1000);
 	await planners.stop();
 });
 
-test("when a sandbox sets relayProxy, Planner and Run write that exact proxy into their 0600 stand-in files", async () => {
+test("when a sandbox sets relayProxy, Planner and Run keep 0600 stand-in files byte-identical {url,token} and write a 0600 .proxy sidecar beside each", async () => {
 	let repo = await seedRepo();
 	let chopin = fakeChopin();
 	let state = await scratch("chopin-p6-relay-proxy-");
@@ -973,10 +977,18 @@ test("when a sandbox sets relayProxy, Planner and Run write that exact proxy int
 	let plannerScript = join(state, "probe-planner-proxy.ts");
 	await writeFile(
 		plannerScript,
-		`import { readFileSync, writeFileSync } from "node:fs";
+		`import { readFileSync, statSync, writeFileSync } from "node:fs";
+let mcpFile = process.env.CHOPIN_MCP_TOKEN_FILE!;
+let plannerFile = process.env.CHOPIN_PLANNER_TOKEN_FILE!;
 writeFileSync(${JSON.stringify(plannerReport)}, JSON.stringify({
-	mcp: JSON.parse(readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8")),
-	planner: JSON.parse(readFileSync(process.env.CHOPIN_PLANNER_TOKEN_FILE!, "utf8")),
+	mcpFile,
+	plannerFile,
+	mcpRaw: readFileSync(mcpFile, "utf8"),
+	plannerRaw: readFileSync(plannerFile, "utf8"),
+	mcpProxyRaw: readFileSync(mcpFile + ".proxy", "utf8"),
+	plannerProxyRaw: readFileSync(plannerFile + ".proxy", "utf8"),
+	mcpProxyMode: statSync(mcpFile + ".proxy").mode & 0o777,
+	plannerProxyMode: statSync(plannerFile + ".proxy").mode & 0o777,
 }));
 process.exit(0);
 `,
@@ -1008,18 +1020,40 @@ process.exit(0);
 	stop.abort();
 	await planners.stop();
 	let plannerFiles = JSON.parse(await readFile(plannerReport, "utf8")) as {
-		mcp: { url: string; token: string; proxy?: string };
-		planner: { url: string; token: string; proxy?: string };
+		mcpFile: string;
+		plannerFile: string;
+		mcpRaw: string;
+		plannerRaw: string;
+		mcpProxyRaw: string;
+		plannerProxyRaw: string;
+		mcpProxyMode: number;
+		plannerProxyMode: number;
 	};
-	expect(plannerFiles.mcp.proxy).toBe(expectedProxy);
-	expect(plannerFiles.planner.proxy).toBe(expectedProxy);
+	// Existing stand-in JSON files stay strictly byte-identical 2-key {url, token} so older readers (e.g. 0.0.188) never choke.
+	let mcpParsed = JSON.parse(plannerFiles.mcpRaw) as { url: string; token: string };
+	let plannerParsed = JSON.parse(plannerFiles.plannerRaw) as { url: string; token: string };
+	expect(Object.keys(mcpParsed)).toEqual(["url", "token"]);
+	expect(Object.keys(plannerParsed)).toEqual(["url", "token"]);
+	expect(plannerFiles.mcpRaw).toBe(formatRelayCredentialFile(mcpParsed.url, mcpParsed.token));
+	expect(plannerFiles.plannerRaw).toBe(
+		formatRelayCredentialFile(plannerParsed.url, plannerParsed.token),
+	);
+	expect(plannerFiles.mcpProxyRaw).toBe(`${expectedProxy}\n`);
+	expect(plannerFiles.plannerProxyRaw).toBe(`${expectedProxy}\n`);
+	if (process.platform !== "win32") {
+		expect(plannerFiles.mcpProxyMode).toBe(0o600);
+		expect(plannerFiles.plannerProxyMode).toBe(0o600);
+	}
+	// After stop(), both the stand-in files and their .proxy sidecars are removed cleanly.
+	await expect(readFile(`${plannerFiles.mcpFile}.proxy`, "utf8")).rejects.toThrow();
+	await expect(readFile(`${plannerFiles.plannerFile}.proxy`, "utf8")).rejects.toThrow();
 
 	let runDump = join(state, "run-proxy-dump.json");
 	let fakeAgent = join(state, "fake-acp-proxy.ts");
 	await writeFile(
 		fakeAgent,
 		`import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 let app = new AgentApp()
 	.onRequest("initialize", async () => ({
@@ -1028,9 +1062,13 @@ let app = new AgentApp()
 		_meta: { "chopin/uses": ["relay-credentials"] },
 	}))
 	.onRequest("session/new", async () => {
-		writeFileSync(${
-			JSON.stringify(runDump)
-		}, readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8"));
+		let mcpFile = process.env.CHOPIN_MCP_TOKEN_FILE!;
+		writeFileSync(${JSON.stringify(runDump)}, JSON.stringify({
+			mcpFile,
+			mcpRaw: readFileSync(mcpFile, "utf8"),
+			mcpProxyRaw: readFileSync(mcpFile + ".proxy", "utf8"),
+			mcpProxyMode: statSync(mcpFile + ".proxy").mode & 0o777,
+		}));
 		return { sessionId: "s1" };
 	})
 	.onRequest("session/prompt", async () => ({ stopReason: "end_turn" as const }));
@@ -1062,9 +1100,17 @@ app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.
 		ai: RUN_AI,
 	});
 	let runMcp = JSON.parse(await readFile(runDump, "utf8")) as {
-		url: string;
-		token: string;
-		proxy?: string;
+		mcpFile: string;
+		mcpRaw: string;
+		mcpProxyRaw: string;
+		mcpProxyMode: number;
 	};
-	expect(runMcp.proxy).toBe(expectedProxy);
+	let runMcpParsed = JSON.parse(runMcp.mcpRaw) as { url: string; token: string };
+	expect(Object.keys(runMcpParsed)).toEqual(["url", "token"]);
+	expect(runMcp.mcpRaw).toBe(formatRelayCredentialFile(runMcpParsed.url, runMcpParsed.token));
+	expect(runMcp.mcpProxyRaw).toBe(`${expectedProxy}\n`);
+	if (process.platform !== "win32") {
+		expect(runMcp.mcpProxyMode).toBe(0o600);
+	}
+	await expect(readFile(`${runMcp.mcpFile}.proxy`, "utf8")).rejects.toThrow();
 });

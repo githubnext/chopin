@@ -2,6 +2,7 @@ import { rename, rm, writeFile } from "node:fs/promises";
 import { classifyConnectorError, errorCode, machineMcpToken } from "./machine";
 import { renewalDelay, retryDelay, transient } from "./reconnect";
 import { background, later, removeQuietly } from "./background";
+import { formatRelayProxySidecar, relayProxySidecarPath } from "./credential-relay";
 
 /** A run's token for Chopin's tools lasts an hour; it is replaced 10 minutes before that ends. */
 export const RENEW_MCP_BEFORE_MS = 10 * 60_000;
@@ -59,6 +60,7 @@ export type MemoryMcpToken = {
 export type StandInFileSpec = {
 	file: string;
 	contents: string;
+	proxy?: string;
 };
 
 /**
@@ -94,11 +96,26 @@ export async function memoryMcpToken(options: {
 	let writeStandIn = () =>
 		options.standIn
 			? serially(async () => {
-				let { file, contents } = options.standIn!;
+				let { file, contents, proxy } = options.standIn!;
+				let proxyFile = relayProxySidecarPath(file);
+				if (proxy) {
+					let proxyTmp = `${proxyFile}.${process.pid}.tmp`;
+					await rm(proxyTmp, { force: true });
+					await writeFile(proxyTmp, formatRelayProxySidecar(proxy), { mode: 0o600, flag: "wx" });
+					await rename(proxyTmp, proxyFile);
+				} else {
+					await removeQuietly(proxyFile);
+				}
 				let temporary = `${file}.${process.pid}.tmp`;
-				await rm(temporary, { force: true });
-				await writeFile(temporary, contents, { mode: 0o600, flag: "wx" });
-				await rename(temporary, file);
+				try {
+					await rm(temporary, { force: true });
+					await writeFile(temporary, contents, { mode: 0o600, flag: "wx" });
+					await rename(temporary, file);
+				} catch (error) {
+					await removeQuietly(temporary);
+					await removeQuietly(proxyFile);
+					throw error;
+				}
 			})
 			: Promise.resolve();
 	let removeStandIn = (which?: number) =>
@@ -106,6 +123,7 @@ export async function memoryMcpToken(options: {
 			? serially(async () => {
 				if (which === undefined || generation === which) {
 					await removeQuietly(options.standIn!.file);
+					await removeQuietly(relayProxySidecarPath(options.standIn!.file));
 				}
 			})
 			: Promise.resolve();
