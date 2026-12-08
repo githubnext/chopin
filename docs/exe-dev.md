@@ -1,35 +1,40 @@
 # Develop Chopin remotely on exe.dev
 
-This guide shows contributors how to run Chopin's development server on a remote [exe.dev](https://exe.dev) VM using `bun run dev:exe`. It serves the web app, API, GitHub callbacks, and WebSockets on one HTTPS URL while Vite live reload runs on a separate private port. Use this workflow only for remote development; for production deployments, see [Self-hosting](self-hosting.md).
+This guide shows contributors how to run the development server of Chopin on a remote [exe.dev](https://exe.dev) VM with `bun run dev:exe`. The server serves the web app, the API, GitHub callbacks, and WebSockets on one HTTPS URL. Vite live reload runs on a separate private port. Use this workflow only for remote development. For production deployments, see [Self-hosting](self-hosting.md).
 
 ## Before you begin
 
-You need the following:
+Make sure that you have these items:
 
 - An exe.dev VM with SSH access.
-- Bun `1.4.5` and PostgreSQL running on the VM (see [Run locally](../README.md#run-locally)).
-- A local development GitHub App you can edit.
+- Bun `1.4.5` and PostgreSQL that run on the VM (see [Run locally](../README.md#run-locally)).
+- A local development GitHub App that you can edit.
 
 ## Forward the proxy to port 8787
 
-Point your VM's exe.dev proxy at port `8787`:
+Point the exe.dev proxy of your VM at port `8787`:
 
 ```bash
 ssh exe.dev share port VM_NAME 8787
 ```
 
-Replace `VM_NAME` with your exe.dev VM name.
+Replace `VM_NAME` with the name of your exe.dev VM.
 
-Leave the primary proxy private for solo work: GitHub sign-in redirects your browser without server-to-server webhooks, so your browser completes exe.dev authentication on return. Make the proxy public separately if teammates without VM access need to open your development server.
+For work alone, keep the primary proxy private. GitHub sign-in redirects your browser, and uses no server-to-server webhooks. As a result, your browser completes the exe.dev authentication when it returns. If teammates without access to the VM must open your development server, make the proxy public separately.
 
 ## Add a remote GitHub App callback
 
-GitHub Apps support multiple callback URLs, so you can reuse your local development App. Keep `http://127.0.0.1:8787/auth/github/callback` and add one of these callback URLs:
+GitHub Apps support more than one callback URL, so you can use your local development App again. Keep `http://127.0.0.1:8787/auth/github/callback`, and add one of these callback URLs:
 
 - **Fixed VM (recommended, wildcard off):** `https://VM_NAME.exe.xyz/auth/github/callback`
-- **Changing VM names (wildcard on for this entry only):** `https://exe.xyz/auth/github/callback` (use only with a development App on test repositories, because wildcards accept any `*.exe.xyz` host)
+- **VM names that change (wildcard on for this entry only):** `https://exe.xyz/auth/github/callback`. Use it only with a development App on test repositories, because wildcards accept any `*.exe.xyz` host.
 
-Because GitHub Apps allow only one Setup URL without wildcards, leave **Setup URL** blank and reopen Chopin manually after installing the App, or set it to `https://VM_NAME.exe.xyz/auth/github/setup`. Keep **Request user authorization (OAuth) during installation** cleared. For required App permissions, see [Authentication and authorization](authentication.md).
+GitHub Apps allow only one Setup URL without wildcards. As a result, do one of these things:
+
+- Keep **Setup URL** blank, and open Chopin again manually after you install the App.
+- Set **Setup URL** to `https://VM_NAME.exe.xyz/auth/github/setup`.
+
+Keep **Request user authorization (OAuth) during installation** cleared. For the necessary App permissions, see [Authentication and authorization](authentication.md).
 
 ## Start Chopin
 
@@ -44,18 +49,23 @@ Because GitHub Apps allow only one Setup URL without wildcards, leave **Setup UR
    GITHUB_ALLOWED_ORGANIZATIONS=githubnext
    ```
 
-   Replace `APP_SLUG`, `CLIENT_ID`, and `CLIENT_SECRET` with your development GitHub App values.
+   Replace `APP_SLUG`, `CLIENT_ID`, and `CLIENT_SECRET` with the values of your development GitHub App.
 2. Start the remote development supervisor:
 
    ```bash
    bun run dev:exe
    ```
 
-   The supervisor reads the VM hostname from exe.dev metadata, overrides `APP_ORIGIN` in child processes, binds Bun to `0.0.0.0:8787`, and prints `https://VM_NAME.exe.xyz`. Vite live reload connects over `wss://VM_NAME.exe.xyz:5173`.
-3. Confirm that Chopin loads by opening `https://VM_NAME.exe.xyz` in your browser and signing in with GitHub.
+   The supervisor does these things:
+   - It reads the host name of the VM from the exe.dev metadata.
+   - It replaces `APP_ORIGIN` in child processes.
+   - It binds Bun to `0.0.0.0:8787`, and prints `https://VM_NAME.exe.xyz`.
 
-**Caution:** Never run local mode and VM mode against the same database at the same time. Chopin allows one active writer per database and enforces one exact origin.
+   Vite live reload connects over `wss://VM_NAME.exe.xyz:5173`.
+3. Open `https://VM_NAME.exe.xyz` in your browser, and sign in with GitHub. Make sure that Chopin loads.
+
+**Caution:** Never run local mode and VM mode against the same database at the same time. Chopin allows one active writer for each database, and enforces one exact origin.
 
 ## Maintainer note
 
-`CHOPIN_DEV_EXE_HOST` passes the exact VM hostname to Vite (`apps/web/vite.config.ts`). Never widen it to `.exe.xyz` or set `allowedHosts: true`, which exposes Vite to unrelated VMs. Keep port `5173` private.
+`CHOPIN_DEV_EXE_HOST` gives the exact host name of the VM to Vite (`apps/web/vite.config.ts`). Never make it wider, for example `.exe.xyz`, and never set `allowedHosts: true`. Both would let unrelated VMs get to Vite. Keep port `5173` private.

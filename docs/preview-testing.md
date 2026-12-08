@@ -1,38 +1,41 @@
 # Test GitHub Next PR previews with Playwright
 
-This runbook shows maintainers how to let a coding agent verify authenticated GitHub Next pull request (PR) previews in Chrome without storing passwords in the repository or exposing them to the model. It is for maintainers testing Coolify PR previews, not for self-hosting Chopin (see [Self-hosting](self-hosting.md)).
+This runbook shows maintainers how to let a coding agent verify authenticated GitHub Next pull request (PR) previews in Chrome. The repository stores no passwords, and the model never sees them. It is for maintainers who test Coolify PR previews, not for self-hosting Chopin (see [Self-hosting](self-hosting.md)).
 
-GitHub Next uses Coolify to build a preview URL for each trusted pull request and post a bot comment when the deployment is ready.
+GitHub Next uses Coolify to build a preview URL for each trusted pull request. Coolify posts a bot comment when the deployment is ready.
 
 ## Security boundary
 
-Signed-in previews receive a real GitHub App user token. Authenticate only against reviewed, trusted PRs from the main repository—never forks or unreviewed commits.
+Signed-in previews get a real GitHub App user token. Authenticate only against reviewed, trusted PRs from the main repository. Never authenticate against forks or commits that are not reviewed.
 
 ### Disposable test account
 
-The security boundary is the test account's GitHub scope, not the repository selected in Chopin's UI. Use a dedicated low-privilege test account with these limits:
+The security boundary is the GitHub scope of the test account, not the repository that you select in the UI of Chopin. Use a test account only for this purpose, with low privileges and these limits:
 
-- A unique password and zero access to real repositories or organizations.
-- Write access to one disposable sandbox repository only.
+- A unique password, and no access to real repositories or organizations.
+- Write access to only one disposable sandbox repository.
 - No personal access tokens, SSH keys, GitHub Apps, billing access, or organization roles.
-- A preview GitHub App installation scoped strictly to that single sandbox repository.
+- A preview GitHub App installation for only that one sandbox repository.
 
-Never store a time-based one-time password (TOTP) seed, passkey, recovery code, email password, or session cookie in the Playwright secrets file; complete two-factor authentication (2FA) prompts interactively.
+Never store a time-based one-time password (TOTP) seed, a passkey, a recovery code, an email password, or a session cookie in the Playwright secrets file. Complete two-factor authentication (2FA) prompts interactively.
 
 ### Two isolated agent sessions
 
-Keep untrusted preview pages separate from privileged repository tools by splitting work across two sessions:
+Keep preview pages that are not trusted separate from privileged repository tools. Split the work across two sessions:
 
-- **Provenance coordinator:** Has `git`, read-only `gh` on `githubnext/chopin`, `jq`, and repository read access, with no browser tools and no login secrets. Checks the PR metadata, preview URL, and Coolify ready comment, while the operator confirms the deployed commit matches the reviewed head.
-- **Browser worker:** Receives only the validated preview URL, expected commit markers, and test scope. Has only restricted Playwright browser tools backed by the secrets file and zero access to shells, files, `gh`, HTTP fetch, Chopin Model Context Protocol (MCP) tools, or code editing. Returns only pass or fail results, status codes, and screenshot paths.
+- **Provenance coordinator:** Has `git`, read-only `gh` on `githubnext/chopin`, `jq`, and repository read access. It has no browser tools and no login secrets. It checks the PR metadata, the preview URL, and the Coolify ready comment. The operator confirms that the deployed commit matches the reviewed head.
+- **Browser worker:** Gets only the validated preview URL, the expected commit markers, and the test scope. These rules apply:
+  - It has only restricted Playwright browser tools, backed by the secrets file.
+  - It has no access to shells, files, `gh`, HTTP fetch, Chopin Model Context Protocol (MCP) tools, or code editing.
+  - It returns only pass or fail results, status codes, and screenshot paths.
 
-Don't attach the secrets file if your harness can't lock down the browser worker's tools.
+If your harness cannot lock down the tools of the browser worker, do not attach the secrets file.
 
 ## Before you begin
 
 Complete the following prerequisites:
 
-- Confirm `git`, `gh` (authenticated), and `jq` are installed:
+- Make sure that `git`, `gh` (authenticated), and `jq` are installed:
 
   ```bash
   git --version
@@ -40,7 +43,7 @@ Complete the following prerequisites:
   jq --version
   ```
 
-- Configure Coolify's **Preview deployments** environment with a dedicated preview GitHub App (installed only on the sandbox repository) and a preview-only `SESSION_ENCRYPTION_KEY`:
+- Configure the **Preview deployments** environment of Coolify with a preview GitHub App only for this purpose, installed only on the sandbox repository. Also give it a `SESSION_ENCRYPTION_KEY` only for previews:
 
   ```dotenv
   APP_ORIGIN=https://${SERVICE_FQDN_APP}
@@ -52,23 +55,23 @@ Complete the following prerequisites:
   ```
 
   Replace the following:
-  - `PREVIEW_APP_SLUG`, `PREVIEW_APP_CLIENT_ID`, and `PREVIEW_APP_CLIENT_SECRET`: your preview GitHub App credentials.
-  - `TEST_ACCOUNT_LOGIN`: the disposable test account's GitHub login.
-  - `PREVIEW_SESSION_KEY_HEX`: a preview-only 64-character hex key (`openssl rand -hex 32`).
+  - `PREVIEW_APP_SLUG`, `PREVIEW_APP_CLIENT_ID`, and `PREVIEW_APP_CLIENT_SECRET`: the credentials of your preview GitHub App.
+  - `TEST_ACCOUNT_LOGIN`: the GitHub login of the disposable test account.
+  - `PREVIEW_SESSION_KEY_HEX`: a hex key of 64 characters, only for previews (`openssl rand -hex 32`).
 
-Set `GITHUB_ALLOWED_USERS` as a runtime variable (checked before organization and team lists) and confirm the startup log prints `auth: github (restricted: 1 users, ...)`. Because Coolify builds from the PR branch but expands `compose.yaml` from the production branch, keep preview-overridable entries in `compose.yaml` as bare `${NAME}` references (not `${NAME:-default}`).
+Set `GITHUB_ALLOWED_USERS` as a runtime variable. Chopin checks it before the organization and team lists. Make sure that the startup log prints `auth: github (restricted: 1 users, ...)`. Coolify builds from the PR branch, but expands `compose.yaml` from the production branch. As a result, in `compose.yaml`, keep the entries that previews can change as bare `${NAME}` references, not `${NAME:-default}`.
 
 ## Configure Playwright MCP
 
-This repository pins `@playwright/mcp@0.0.78` for consistent secret substitution and tool names.
+This repository pins `@playwright/mcp@0.0.78`, for consistent secret substitution and tool names.
 
-1. Install Chrome once:
+1. Install Chrome one time:
 
    ```bash
    bunx @playwright/mcp@0.0.78 install-browser chrome
    ```
 
-2. Create the external secrets file outside every Git repository (for example, `~/.config/chopin/preview-playwright.env`):
+2. Create the external secrets file outside each Git repository, for example `~/.config/chopin/preview-playwright.env`:
 
    ```dotenv
    CHOPIN_PREVIEW_GITHUB_USERNAME="TEST_ACCOUNT_LOGIN"
@@ -77,15 +80,15 @@ This repository pins `@playwright/mcp@0.0.78` for consistent secret substitution
    CHOPIN_PREVIEW_REPOSITORY="OWNER/SANDBOX_REPO"
    ```
 
-   Replace `TEST_ACCOUNT_LOGIN`, `TEST_ACCOUNT_PASSWORD`, `PREVIEW_APP_NAME`, and `OWNER/SANDBOX_REPO` with your test account and preview App values.
-3. Restrict permissions on the secrets file to mode `0600`:
+   Replace `TEST_ACCOUNT_LOGIN`, `TEST_ACCOUNT_PASSWORD`, `PREVIEW_APP_NAME`, and `OWNER/SANDBOX_REPO` with the values of your test account and preview App.
+3. Restrict the permissions of the secrets file to mode `0600`:
 
    ```bash
    chmod 600 ~/.config/chopin/preview-playwright.env
    ```
 
-4. Complete first-time GitHub sign-in visibly against the persistent browser profile (on headless Linux, run one headed session or Chrome extension mode) to finish any GitHub device check or 2FA prompt.
-5. Register the Playwright MCP server in your client configuration:
+4. Complete the first GitHub sign-in visibly, against the persistent browser profile. On headless Linux, run one headed session, or Chrome extension mode. This lets you complete each GitHub device check or 2FA prompt.
+5. Register the Playwright MCP server in the configuration of your client:
 
    ```json
    {
@@ -103,11 +106,15 @@ This repository pins `@playwright/mcp@0.0.78` for consistent secret substitution
 
    Replace `SECRETS_FILE_PATH` with the absolute path to your `preview-playwright.env` file.
 
-Later runs can reuse the saved GitHub session. Chopin sessions apply to one preview origin; sign in again if a redeploy loses access to its existing sessions. Never pass `--isolated`; give concurrent harnesses separate `--user-data-dir` folders outside the repository.
+These rules apply to later runs:
+
+- Later runs can use the saved GitHub session again.
+- Chopin sessions apply to one preview origin. If a redeploy loses access to its existing sessions, sign in again.
+- Never give `--isolated`. Give harnesses that run at the same time separate `--user-data-dir` folders, outside the repository.
 
 ### Restrict browser worker tools
 
-Start the browser worker from deny-all permissions (no shell, file, `gh`, fetch, code execution, subagent, or Chopin MCP tools) and block these Playwright tools (including harness prefixes such as `playwright_`):
+Start the browser worker from deny-all permissions: no shell, file, `gh`, fetch, code execution, subagent, or Chopin MCP tools. Block these Playwright tools, including harness prefixes such as `playwright_`:
 
 ```text
 browser_drop
@@ -117,47 +124,58 @@ browser_network_request
 browser_run_code_unsafe
 ```
 
-Also block `browser_snapshot`, `browser_console_messages`, and `browser_network_requests` unless your harness blocks their `filename` parameter, which can write inside the workspace in `0.0.78`. Use `browser_find` and action summaries instead.
+Also block `browser_snapshot`, `browser_console_messages`, and `browser_network_requests`, unless your harness blocks their `filename` parameter. In `0.0.78`, this parameter can write in the workspace. Use `browser_find` and action summaries instead.
 
-Allow screenshots only when requested, save them outside the checkout, and never take screenshots on GitHub sign-in pages. Inspect every screenshot before citing it. For local tests checking painted visibility over `opacity: 0`, use `element.checkVisibility({ checkOpacity: true })`.
+These rules apply to screenshots:
+
+- Allow screenshots only when requested, and save them outside the checkout.
+- Never take screenshots on GitHub sign-in pages.
+- Examine each screenshot before you cite it.
+- For local tests that check painted visibility over `opacity: 0`, use `element.checkVisibility({ checkOpacity: true })`.
 
 ### Operating skill and harness notes
 
-Workflow checks live in `.agents/skills/testing-pr-previews/SKILL.md`. For Claude Code, symlink the skill instead of copying it:
+The workflow checks are in `.agents/skills/testing-pr-previews/SKILL.md`. For Claude Code, make a symlink to the skill. Do not copy it:
 
 ```bash
 mkdir -p "$HOME/.claude/skills"
 ln -s "$PWD/.agents/skills/testing-pr-previews" "$HOME/.claude/skills/testing-pr-previews"
 ```
 
-The checked-in `opencode.json` provides a complete OpenCode V2 setup: it sets `codemode: false` on Playwright, defines the deny-all `preview-browser` agent, and reads `CHOPIN_PREVIEW_SECRETS_FILE` from the OpenCode server's launch environment. Run `opencode reload` after editing `opencode.json`.
+The `opencode.json` in the repository supplies a complete OpenCode V2 setup. It does these things:
+
+- It sets `codemode: false` on Playwright.
+- It defines the deny-all `preview-browser` agent.
+- It reads `CHOPIN_PREVIEW_SECRETS_FILE` from the launch environment of the OpenCode server.
+
+After you edit `opencode.json`, run `opencode reload`.
 
 ## Run a smoke test
 
-1. Confirm that the test account and preview App expose only the single sandbox repository and that the PR commit is reviewed.
-2. Run the provenance coordinator to check the preview URL and Coolify ready comment for the reviewed PR.
-3. Confirm that the running deployment matches the reviewed head commit; the comment's timestamp doesn't identify the deployed commit.
-4. Delegate to the restricted `preview-browser` worker with only that validated metadata.
-5. After filling the password field, confirm that the generated Playwright action uses a `process.env` reference for `CHOPIN_PREVIEW_GITHUB_PASSWORD`. Stop without submitting if it uses the key as a quoted literal.
-6. Confirm that the worker report lists the redacted username, the single sandbox repository, every check, and any failures.
+1. Make sure that the test account and the preview App show only the one sandbox repository. Also make sure that the PR commit is reviewed.
+2. Run the provenance coordinator to check the preview URL and the Coolify ready comment for the reviewed PR.
+3. Make sure that the running deployment matches the reviewed head commit. The timestamp of the comment does not identify the deployed commit.
+4. Give the work to the restricted `preview-browser` worker, with only that validated metadata.
+5. After the worker fills the password field, make sure that the generated Playwright action uses a `process.env` reference for `CHOPIN_PREVIEW_GITHUB_PASSWORD`. If it uses the key as a quoted literal, stop without a submission.
+6. Make sure that the report of the worker lists the redacted username and the one sandbox repository. It must also list each check and all failures.
 
 ## Troubleshoot preview runs
 
-The following table lists common preview test failures and fixes:
+The following table lists common failures of preview tests, and their corrections:
 
-| Symptom                                              | Cause                                                                                                | Fix                                                                                                                                                                                                    |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Browser worker sees no Playwright tools              | Playwright MCP runs behind codemode or hasn't reloaded.                                              | Set `codemode: false` on Playwright MCP, reload config, and wait for initialization.                                                                                                                   |
-| Browser worker has non-browser tools                 | Permissions didn't start from deny-all.                                                              | Set default permissions to deny-all and allowlist only `testing-pr-previews` and safe tools.                                                                                                           |
-| Callback reports organization membership unavailable | The login didn't match `GITHUB_ALLOWED_USERS`, and an organization or team membership lookup failed. | If the startup log shows zero allowed users, check the preview environment and the `${GITHUB_ALLOWED_USERS}` reference in production `compose.yaml`. Otherwise, verify the account and preview origin. |
-| Preview asks to sign in again after redeploy         | Database, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, or Client ID changed.                              | Keep all four values identical across redeploys.                                                                                                                                                       |
-| More than one repository appears                     | The test account or preview App gained access to extra repositories.                                 | Stop immediately and restrict the test account and App back to the single sandbox repository.                                                                                                          |
-| Browser profile is locked                            | Another browser process holds the persistent profile directory.                                      | Close the other process or pass a separate `--user-data-dir` outside the repository.                                                                                                                   |
-| Coolify comment is older than the latest push        | The new preview build hasn't finished deploying yet.                                                 | Wait for the updated Coolify bot comment, then confirm the running deployment matches the reviewed head commit before signing in.                                                                      |
+| Symptom                                                                | Cause                                                                                                 | Correction                                                                                                                                                                                                    |
+| ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The browser worker sees no Playwright tools                            | Playwright MCP runs behind codemode, or did not reload.                                               | Set `codemode: false` on Playwright MCP, reload the configuration, and wait for the initialization.                                                                                                           |
+| The browser worker has tools that are not browser tools                | The permissions did not start from deny-all.                                                          | Set the default permissions to deny-all, and allow only `testing-pr-previews` and safe tools.                                                                                                                 |
+| The callback reports that the organization membership is not available | The login did not match `GITHUB_ALLOWED_USERS`, and an organization or team membership lookup failed. | If the startup log shows zero allowed users, examine the preview environment and the `${GITHUB_ALLOWED_USERS}` reference in the production `compose.yaml`. If not, verify the account and the preview origin. |
+| The preview asks you to sign in again after a redeploy                 | The database, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, or the Client ID changed.                       | Keep all four values the same across redeploys.                                                                                                                                                               |
+| More than one repository shows                                         | The test account or the preview App got access to more repositories.                                  | Stop immediately. Restrict the test account and the App again to the one sandbox repository.                                                                                                                  |
+| The browser profile is locked                                          | A different browser process holds the persistent profile directory.                                   | Close the other process, or give a separate `--user-data-dir` outside the repository.                                                                                                                         |
+| The Coolify comment is older than the latest push                      | The new preview build did not finish its deployment yet.                                              | Wait for the updated Coolify bot comment. Before you sign in, make sure that the running deployment matches the reviewed head commit.                                                                         |
 
 ## Related guides
 
-See the following references for related MCP and authentication setup:
+See the following references for the related MCP and authentication setup:
 
 - [Playwright MCP](https://github.com/microsoft/playwright-mcp)
 - [Authentication and authorization](authentication.md)

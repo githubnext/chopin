@@ -1,17 +1,21 @@
 # Design contract
 
-This guide explains Chopin's continuous integration (CI) design contract checks, how to change shared theme values deliberately, how to record scoped exceptions or third-party registry copies, and how contrast and design-record validation work. It is for frontend contributors editing tokens, styles, or web components. For visual intent and interface copy rules, see [DESIGN.md](../apps/web/DESIGN.md); for adding copied components, see [Add an assistant-ui element](assistant-ui.md).
+This guide explains the design contract checks of Chopin in continuous integration (CI). It tells how to change shared theme values on purpose, and how to record scoped exceptions or copies from third-party registries. It also tells how the contrast and design-record validation work. It is for frontend contributors who edit tokens, styles, or web components. For the visual intent and the rules for interface copy, see [DESIGN.md](../apps/web/DESIGN.md). To add copied components, see [Add an assistant-ui element](assistant-ui.md).
 
-Chopin's design contract is a set of CI checks that keep the web UI consistent. Components use shared tokens from [`packages/visuals/theme.css`](../packages/visuals/theme.css) instead of raw hex colors, pixel sizes, or timings, and CI checks that those values match the design specification and Web Content Accessibility Guidelines (WCAG) 2.2 AA contrast rules. Pick tokens by role (petrol for primary actions, status color pairs, text roles, shadows), not because two tokens share a number.
+The design contract of Chopin is a set of CI checks that keep the web UI consistent. These rules apply:
+
+- Components use shared tokens from [`packages/visuals/theme.css`](../packages/visuals/theme.css), not raw hex colors, pixel sizes, or timings.
+- CI checks that those values match the design specification, and the contrast rules of the Web Content Accessibility Guidelines (WCAG) 2.2 AA.
+- Choose tokens by their role (petrol for primary actions, status color pairs, text roles, shadows), not because two tokens have the same number.
 
 ## Change a token value deliberately
 
-Before adding or modifying a visual token, confirm whether an existing semantic role already fits, then follow these steps:
+Before you add or change a visual token, make sure whether an existing semantic role already fits. Then do these steps:
 
-1. **Reuse an existing role first:** Every color token works in light and dark modes; add a dark override under `:root[data-theme="dark"]` whenever the light value would fail in dark mode. Keep layout measurements, chart coordinates, and user content as data; keep shared dimensions, typography, colors, and spacing as tokens.
-2. **Edit the shared theme:** Update [`packages/visuals/theme.css`](../packages/visuals/theme.css) while keeping the fluid type scale, document title style, 3 px quote border, and sidebar slide behavior intact.
-3. **Sync the design record:** Update matching values in [DESIGN.md](../apps/web/DESIGN.md) and `apps/web/.impeccable/design.json`. Add a mapping and drift test when expanding the checked set. Keep design rationale in prose; scripts check value equality, not design quality.
-4. **Verify locally and visually:** Run the design checks and full CI gate, then inspect the UI in a browser:
+1. **Use an existing role first:** Each color token works in light and dark modes. Add a dark override under `:root[data-theme="dark"]` when the light value would fail in dark mode. Keep layout measurements, chart coordinates, and user content as data. Keep shared dimensions, typography, colors, and spacing as tokens.
+2. **Edit the shared theme:** Update [`packages/visuals/theme.css`](../packages/visuals/theme.css). Keep the fluid type scale, the document title style, and the 3 px quote border. Also keep the slide behavior of the sidebar.
+3. **Synchronize the design record:** Update the matching values in [DESIGN.md](../apps/web/DESIGN.md) and `apps/web/.impeccable/design.json`. When you make the checked set larger, add a mapping and a drift test. Keep the design rationale in prose. Scripts check that values are equal, not the quality of the design.
+4. **Verify locally and visually:** Run the design checks and the full CI gate. Then examine the UI in a browser:
 
    ```bash
    bun scripts/check-design-record.ts
@@ -19,65 +23,86 @@ Before adding or modifying a visual token, confirm whether an existing semantic 
    bun run ci
    ```
 
-   All three commands must exit `0` with no new findings.
+   All three commands must exit with `0`, with no new findings.
 
 ### Exceptions
 
-When a component genuinely can't use a shared role, record a scoped exception instead of suppressing checks broadly or adding a one-use token:
+When a component really cannot use a shared role, record a scoped exception. Do not suppress checks broadly, and do not add a token for one use. These rules apply:
 
-- Exceptions live in grouped manifests indexed by `scripts/design-contract/exceptions.json`.
-- Each entry records `[family, property, value, context, count]`; its group names the file and why no shared token fits.
-- Changing an exception count requires re-review. Inline disable comments are rejected (`--no-inline-ignores`).
-- Dynamic style groups pin a SHA-256 hash of the reviewed owner file and any dynamic typography producers. Inspect changes and renew hashes manually—never auto-refresh them in CI.
+- Exceptions are in grouped manifests, indexed by `scripts/design-contract/exceptions.json`.
+- Each entry records `[family, property, value, context, count]`. Its group names the file, and tells why no shared token fits.
+- A change of an exception count needs a new review. Inline disable comments are refused (`--no-inline-ignores`).
+- Dynamic style groups pin a SHA-256 hash of the reviewed owner file, and of each dynamic typography producer. Examine changes, and renew the hashes manually. Never refresh them automatically in CI.
 
 ## Copied registry source
 
-UI components copied with `shadcn add` (assistant-ui elements and shadcn primitives) use upstream Tailwind classes rather than Chopin tokens. [`scripts/design-contract/registry.mjs`](../scripts/design-contract/registry.mjs) verifies them as a recorded third-party set:
+UI components copied with `shadcn add` (assistant-ui elements and shadcn primitives) use upstream Tailwind classes, not Chopin tokens. [`scripts/design-contract/registry.mjs`](../scripts/design-contract/registry.mjs) verifies them as a recorded third-party set. These rules apply:
 
-- Every copied file must appear in `apps/web/src/components/sources.json` with its registry, item name, upstream revision, and SHA-256 hash. Unlisted files under `apps/web/src/components/` fail CI.
-- Editing a copied file directly breaks its hash check. Upgrade by re-running `shadcn add --overwrite` and re-recording.
-- To add an extension point (hook, prop, slot, or `data-` attribute—never classes or sizes), apply a recorded `FILE_PATH.patch` (where `FILE_PATH` is the copied file path) with a reason per hunk. Reversing the patch must reproduce the exact upstream bytes. See [Patch a copy](assistant-ui.md#patch-a-copy).
-- Copied files never receive per-finding exceptions; Chopin's own code keeps every rule intact.
-- The generated Tailwind geometry layer (`tailwindcss/theme.css`) checks against the installed Tailwind version automatically.
+- Each copied file must be in `apps/web/src/components/sources.json`, with its registry, item name, upstream revision, and SHA-256 hash. Files under `apps/web/src/components/` that are not listed fail CI.
+- A direct edit of a copied file breaks its hash check. To upgrade, run `shadcn add --overwrite` again, and record again.
+- An extension point is a hook, prop, slot, or `data-` attribute, never classes or sizes. To add one, apply a recorded `FILE_PATH.patch`, where `FILE_PATH` is the path of the copied file. Give a reason for each hunk. A reverse of the patch must make the exact upstream bytes again. See [Patch a copy](assistant-ui.md#patch-a-copy).
+- Copied files never get exceptions for each finding. The own code of Chopin keeps each rule.
+- The generated Tailwind geometry layer (`tailwindcss/theme.css`) is checked against the installed Tailwind version automatically.
 
 For the full copy and patch workflow, see [Add an assistant-ui element](assistant-ui.md).
 
 ## Contrast
 
-Chopin enforces WCAG 2.2 AA contrast in both light and dark themes: at least 4.5:1 for normal text and 3:1 for large text, controls, borders, status dots, and focus rings (disabled controls exempt). Two automated suites verify these thresholds:
+Chopin enforces the WCAG 2.2 AA contrast in both light and dark themes. These are the minimums:
 
-- **Browser check (required in CI):** `bun run design:behavior` runs `e2e/design/contrast.e2e.ts`, testing every design-audit specimen in light and dark modes with real alpha compositing.
-- **Fast unit check:** `packages/visuals/src/theme.test.ts` checks dark-theme token pairings without a browser.
+- 4.5:1 for normal text.
+- 3:1 for large text, controls, borders, status dots, and focus rings. Disabled controls are exempt.
 
-Optional screenshot diffs and axe scans (`bun run design:browser`) expect zero contrast issues (see [Rendered design checks](../e2e/design/README.md)). Document any unavoidable AA exception in `DESIGN.md` rather than skipping a page.
+Two automatic suites verify these thresholds:
+
+- **Browser check (required in CI):** `bun run design:behavior` runs `e2e/design/contrast.e2e.ts`. It tests each design-audit specimen in light and dark modes, with real alpha compositing.
+- **Fast unit check:** `packages/visuals/src/theme.test.ts` checks the pairs of dark-theme tokens without a browser.
+
+Optional screenshot diffs and axe scans (`bun run design:browser`) expect zero contrast issues (see [Rendered design checks](../e2e/design/README.md)). Document each AA exception that you cannot prevent in `DESIGN.md`. Do not skip a page.
 
 ## What the record check proves
 
-`bun scripts/check-design-record.ts` checks `DESIGN.md` and `apps/web/.impeccable/design.json` against the theme CSS (`@theme static` for light and `:root[data-theme="dark"]` for dark overrides). It resolves CSS `var(--token)` and `{colors.petrol}` aliases and fails on missing fields, unknown aliases, duplicates, cycles, or mismatches. The following table lists every checked category:
+`bun scripts/check-design-record.ts` checks `DESIGN.md` and `apps/web/.impeccable/design.json` against the theme CSS: `@theme static` for light, and `:root[data-theme="dark"]` for dark overrides. These rules apply:
 
-| Checked category                                              | Theme owner                                                                                                                                     |
-| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Fifteen named colors and `-dark` variants, plus JSON metadata | Semantic color tokens (`--color-divider` for Chat divider)                                                                                      |
-| Five border radii (`rounded`)                                 | `--radius-sm`, `--radius-md`, `--radius-lg`, `--radius-xl`, `--radius-full`                                                                     |
-| Seven typography roles (size, font stack, line height)        | `--text-*`, `--font-document-heading` (heading roles) and `--font-sans` (other roles), paired line heights (`--document-line-height` for prose) |
-| Eight spacing steps                                           | Multiples of `--spacing`                                                                                                                        |
-| Five shadow levels                                            | `--shadow-resting`, `--shadow-resting-strong`, `--shadow-raised`, `--shadow-overlay`, `--shadow-stacked`                                        |
-| Seven motion timings and curves                               | Fast, base, and linger durations; smooth-out and move curves; sidebar open and close durations                                                  |
+- It resolves CSS `var(--token)` and `{colors.petrol}` aliases.
+- It fails on missing fields, unknown aliases, duplicates, cycles, or values that do not match.
 
-The check also verifies two single-declaration component bindings:
+The following table lists each checked category:
+
+| Checked category                                             | Theme owner                                                                                                                                     |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fifteen named colors and `-dark` variants, and JSON metadata | Semantic color tokens (`--color-divider` for the Chat divider)                                                                                  |
+| Five border radii (`rounded`)                                | `--radius-sm`, `--radius-md`, `--radius-lg`, `--radius-xl`, `--radius-full`                                                                     |
+| Seven typography roles (size, font stack, line height)       | `--text-*`, `--font-document-heading` (heading roles) and `--font-sans` (other roles), paired line heights (`--document-line-height` for prose) |
+| Eight spacing steps                                          | Multiples of `--spacing`                                                                                                                        |
+| Five shadow levels                                           | `--shadow-resting`, `--shadow-resting-strong`, `--shadow-raised`, `--shadow-overlay`, `--shadow-stacked`                                        |
+| Seven motion timings and curves                              | Fast, base, and linger durations; smooth-out and move curves; open and close durations of the sidebar                                           |
+
+The check also verifies two component bindings, each with one declaration:
 
 - Chat panel divider: `border-color` on `.workspace-frame .workspace-chat-panel` in `apps/web/src/theme.css`.
-- Document prose line height: `line-height` on `.plan .plan-content` in `packages/editor/src/styles.css` (`1.6` compared with `1.5` for general UI).
+- Document prose line height: `line-height` on `.plan .plan-content` in `packages/editor/src/styles.css` (`1.6`, compared with `1.5` for the general UI).
 
-Document heading weights check against `--font-weight-document-heading`. Prose descriptions, color ramps, breakpoints, and timestamps aren't value-checked, though aliases inside recipes are resolved. Write values using canonical token spellings because the check doesn't run browser color-space math.
+These rules also apply:
+
+- Document heading weights are checked against `--font-weight-document-heading`.
+- Prose descriptions, color ramps, breakpoints, and timestamps are not checked for values. Aliases in recipes are still resolved.
+- The check does not do browser color-space math. As a result, write values with the canonical spellings of tokens.
 
 ## Source coverage and dynamic values
 
-The static scanner checks font sizes, shorthands, and families, colors (including borders, outlines, and `color-mix`), border radii, shadows, and motion durations and curves across CSS and JS/TSX style patterns:
+The static scanner checks values across CSS, and across JS/TSX style patterns. It checks these values:
 
-- Literal `0`, `none`, `inherit`, percentages for circles, token-based `calc()`, and `linear` easing for continuous animations are allowed. Spacing is audited without banning layout numbers outright.
-- Keep dynamic styles to explicit branches choosing shared tokens, and verify runtime visual states in a browser.
-- **Understood:** Static locals, conditionals, template strings, object styles and spreads, JSX `style`, direct DOM writes (`setProperty`, `cssText`, `Object.assign`), HTML and SVG attributes, `@apply`, Tailwind arbitrary and variant classes, exported style tables, Lexical themes, and local style helpers.
-- **Flagged for review:** Mutations, unresolved spreads, complex control flow, imported style builders, Web Animations API calls, third-party CSS-in-JS, runtime HTML strings, and JSX style or class pass-through props. Add a parser test fixture before adopting a new pattern.
+- Font sizes, shorthands, and families.
+- Colors, including borders, outlines, and `color-mix`.
+- Border radii and shadows.
+- Motion durations and curves.
 
-CI runs the pinned `impeccable` CLI (`4.1.0`) from `package.json`; no global install is required.
+These rules apply:
+
+- These values are allowed: literal `0`, `none`, and `inherit`, percentages for circles, `calc()` based on tokens, and `linear` easing for continuous animations. The scanner audits spacing, but does not ban layout numbers.
+- Keep dynamic styles to explicit branches that choose shared tokens. Verify runtime visual states in a browser.
+- **Understood:** Static locals, conditionals, template strings, object styles and spreads, and JSX `style`. Also direct DOM writes (`setProperty`, `cssText`, `Object.assign`), HTML and SVG attributes, `@apply`, and Tailwind arbitrary and variant classes. Also exported style tables, Lexical themes, and local style helpers.
+- **Flagged for review:** Mutations, spreads that are not resolved, complex control flow, and imported style builders. Also Web Animations API calls, third-party CSS-in-JS, runtime HTML strings, and JSX style or class props that a component gives to its children. Before you adopt a new pattern, add a parser test fixture.
+
+CI runs the pinned `impeccable` CLI (`4.1.0`) from `package.json`. No global installation is necessary.
