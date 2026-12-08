@@ -1,4 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import * as dialect from "@chopin/dialect";
+import { $getRoot, $isParagraphNode, $isTextNode } from "lexical";
 import * as Y from "yjs";
 
 import * as Service from "./service";
@@ -998,6 +1000,141 @@ describe("standby pre-read and takeover catch-up", () => {
 			verifyLoadSpy.mockRestore();
 			verifyEntriesSpy.mockRestore();
 			void origCatchUp;
+		}
+	});
+
+	it("warms block offsets and digests during prepareStandby and refreshStandby so takeover catch-up and first edits stay on the incremental blockwise path", async () => {
+		let initial =
+			"# Plan\n\nFirst paragraph words\n\nSecond paragraph words\n\nThird paragraph words\n";
+		let context = await openPlan(initial);
+
+		let makeInlineEdit = async (
+			doc: room.Document,
+			paragraphIndex: number,
+			prefix: string,
+		): Promise<Uint8Array> => {
+			let peer = await room.restore(
+				doc.epoch,
+				Y.encodeStateAsUpdate(doc.doc),
+				room.project(doc),
+				[],
+			);
+			try {
+				let before = Y.encodeStateVector(peer.doc);
+				peer.editor.update(() => {
+					let block = $getRoot().getChildren()[paragraphIndex];
+					if (!$isParagraphNode(block)) throw new Error("expected paragraph block");
+					let text = block.getFirstChild();
+					if (!$isTextNode(text)) throw new Error("expected text node");
+					text.setTextContent(`${prefix} ${text.getTextContent()}`);
+				}, { discrete: true });
+				await room.settle();
+				return Y.encodeStateAsUpdate(peer.doc, before);
+			} finally {
+				peer.doc.destroy();
+			}
+		};
+
+		// 1. prepareStandby warms parsed block offsets & digests before takeover.
+		let preRead = await Service.prepareStandby(context.channel.id, context.storage, context.now);
+		expect(preRead).toBeDefined();
+
+		// Pre-build the post-takeover delta from a peer before spying so the spy observes only open + apply.
+		let deltaBeforeCut = await makeInlineEdit(context.plan.document, 2, "beforecut");
+		let epoch = context.plan.document.epoch;
+		await Service.close(context.plan);
+		let beforeEdit = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		await context.storage.collaboration.commit({
+			channelId: context.channel.id,
+			expectedRevision: beforeEdit.channel.revision,
+			operationId: "op-inline-before-cut",
+			epoch,
+			update: deltaBeforeCut,
+			sidecar: beforeEdit.snapshot!.sidecar!,
+			events: [],
+			now: context.now,
+			lease: context.backend.lease(),
+		});
+
+		let openParse = spyOn(dialect, "parse");
+		let openSerialize = spyOn(dialect, "serialize");
+		let reopened: Service.Plan | undefined;
+		try {
+			reopened = await Service.open(
+				context.channel.id,
+				context.backend,
+				context.server,
+				undefined,
+				preRead,
+			);
+			expect(room.project(reopened.document)).toContain("beforecut Second paragraph words");
+			expect(room.digests(reopened.document)).toHaveLength(4);
+			expect(openParse).toHaveBeenCalledTimes(0);
+			expect(openSerialize).toHaveBeenCalledTimes(0);
+		} finally {
+			openParse.mockRestore();
+			openSerialize.mockRestore();
+		}
+
+		// First post-takeover plain-paragraph edit also stays on the incremental `blockwise` path
+		// with zero full-document parse or serialize.
+		try {
+			let postTakeoverDelta = await makeInlineEdit(reopened!.document, 2, "aftertakeover");
+			let applyParse = spyOn(dialect, "parse");
+			let applySerialize = spyOn(dialect, "serialize");
+			try {
+				let appliedAfter = await room.apply(reopened!.document, [postTakeoverDelta]);
+				expect(appliedAfter.ok).toBe(true);
+				if (appliedAfter.ok) {
+					expect(appliedAfter.changed).toEqual([2]);
+				}
+				expect(room.project(reopened!.document)).toContain(
+					"aftertakeover beforecut Second paragraph words",
+				);
+				expect(applyParse).toHaveBeenCalledTimes(0);
+				expect(applySerialize).toHaveBeenCalledTimes(0);
+			} finally {
+				applyParse.mockRestore();
+				applySerialize.mockRestore();
+			}
+
+			// 2. refreshStandby after a structural edit (adding a new paragraph, forcing whole
+			// conversion during standby refresh) also re-warms block offsets & digests before takeover.
+			let structuralEntry = await Service.prepareStandby(
+				context.channel.id,
+				context.storage,
+				context.now,
+			);
+			expect(structuralEntry).toBeDefined();
+			await editAndCommit(
+				reopened!,
+				`${room.project(reopened!.document)}\nFourth paragraph words\n`,
+			);
+			let refreshed = await Service.refreshStandby(
+				structuralEntry!,
+				context.storage,
+				context.now,
+			);
+			expect(refreshed).toBeDefined();
+			let deltaAfterRefresh = await makeInlineEdit(refreshed!.document, 3, "refreshed");
+			let refreshParse = spyOn(dialect, "parse");
+			let refreshSerialize = spyOn(dialect, "serialize");
+			try {
+				let appliedRefreshed = await room.apply(refreshed!.document, [deltaAfterRefresh]);
+				expect(appliedRefreshed.ok).toBe(true);
+				if (appliedRefreshed.ok) {
+					expect(appliedRefreshed.changed).toEqual([3]);
+				}
+				expect(room.digests(refreshed!.document)).toHaveLength(5);
+				expect(refreshParse).toHaveBeenCalledTimes(0);
+				expect(refreshSerialize).toHaveBeenCalledTimes(0);
+			} finally {
+				refreshParse.mockRestore();
+				refreshSerialize.mockRestore();
+				Service.destroyStandby(refreshed!);
+			}
+		} finally {
+			if (reopened) await Service.close(reopened);
 		}
 	});
 });
