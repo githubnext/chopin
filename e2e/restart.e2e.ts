@@ -394,6 +394,8 @@ test("a restart that outlasts its quiet period is then told as any other lost co
 	// once its own ten seconds have passed.
 	let notice = page.locator("[data-connection-banner]");
 	await expect(notice).toBeVisible({ timeout: 30_000 });
+	// The page's probe looks for the banner every 25 ms, so it can see it a tick after the test does.
+	await expect.poll(async () => (await probe(page)).noticeAt).toBeDefined();
 	let seen = await probe(page);
 	expect(seen.closes).toContain(1012);
 	expect(seen.lostAt).toBeDefined();
