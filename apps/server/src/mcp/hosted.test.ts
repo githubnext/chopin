@@ -2762,4 +2762,87 @@ describe("the hosted MCP adapter", () => {
 		context.github.repositoryValue.permissions.push = false;
 		expect(await code(await record(pushed))).toBe("repository-forbidden");
 	});
+
+	it("returns document-archived cleanly when a channel is archived concurrently during update_document, record_plan_source, or set_plan_state", async () => {
+		let context = setup();
+		context.github.repositoryValue.permissions.push = true;
+		let opened = await plan(context);
+		await Service.close(opened.plan);
+		let commit = "d".repeat(40);
+		context.github.commits.add(commit);
+
+		let origCommit = context.storage.collaboration.commit.bind(context.storage.collaboration);
+		let archiveOnNextCommit = false;
+		(context.storage.collaboration as { commit: typeof origCommit }).commit = async input => {
+			if (archiveOnNextCommit) {
+				archiveOnNextCommit = false;
+				await context.storage.channels.archive({
+					id: opened.channel.id,
+					now: context.now,
+					lease: opened.lease,
+				});
+			}
+			return origCommit(input);
+		};
+
+		let mcp = handler(hosted(context.auth, { lease: () => opened.lease }));
+		// Opening under hosted documentTitles normalizes the seed document to revision 1.
+		let rev = 1;
+		// 1. update_document races with archive -> clean document-archived refusal (not fatal or 500).
+		archiveOnNextCommit = true;
+		let updateRes = await call(mcp, {
+			jsonrpc: "2.0",
+			id: 1,
+			method: "tools/call",
+			params: {
+				name: "update_document",
+				arguments: {
+					id: opened.channel.id,
+					revision: rev,
+					plan: "# Archived mid-flight\n",
+					idempotencyKey: "race-update-1",
+				},
+			},
+		});
+		expect(await code(updateRes)).toBe("document-archived");
+
+		// Restore and test record_plan_source racing with archive.
+		await context.storage.channels.restore({ id: opened.channel.id, now: context.now });
+		archiveOnNextCommit = true;
+		let sourceRes = await call(mcp, {
+			jsonrpc: "2.0",
+			id: 2,
+			method: "tools/call",
+			params: {
+				name: "record_plan_source",
+				arguments: {
+					id: opened.channel.id,
+					revision: rev,
+					branch: "plans/race",
+					commit,
+				},
+			},
+		});
+		expect(await code(sourceRes)).toBe("document-archived");
+
+		// Restore and test set_plan_state racing with archive.
+		await context.storage.channels.restore({ id: opened.channel.id, now: context.now });
+		archiveOnNextCommit = true;
+		let stateRes = await call(mcp, {
+			jsonrpc: "2.0",
+			id: 3,
+			method: "tools/call",
+			params: {
+				name: "set_plan_state",
+				arguments: {
+					id: opened.channel.id,
+					state: "draft",
+					reason: "Drafting",
+					revision: rev,
+					idempotencyKey: "race-state-1",
+				},
+			},
+		});
+		expect(await code(stateRes)).toBe("document-archived");
+	});
 });

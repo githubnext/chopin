@@ -6,6 +6,8 @@ import { sidecarOpenCards } from "../../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { childSidecarWithoutConversation } from "../child-conversation";
 import {
+	ChannelArchived,
+	ChannelMissing,
 	conflict,
 	corrupt,
 	CredentialFormFenced,
@@ -3136,7 +3138,7 @@ export class PostgresStorage implements StorageAdapter {
 				WHERE id = ${input.channelId}
 				FOR UPDATE
 			`;
-			if (!locked) throw missing(`channel ${input.channelId} does not exist`);
+			if (!locked) throw new ChannelMissing(input.channelId);
 			if (mode === "shared" && input.title !== undefined && input.title !== locked.title) {
 				throw new RetitlesAlone();
 			}
@@ -3156,7 +3158,7 @@ export class PostgresStorage implements StorageAdapter {
 				};
 			}
 			if (locked.archivedAt !== null && !input.allowArchived) {
-				throw conflict(`channel ${input.channelId} is archived`);
+				throw new ChannelArchived(input.channelId);
 			}
 			if (input.allowArchived && (input.update || input.events.length > 0)) {
 				throw conflict("archived channel maintenance must be sidecar-only");
@@ -3414,7 +3416,7 @@ export class PostgresStorage implements StorageAdapter {
 				WHERE id = ${input.channelId}
 				FOR UPDATE
 			`;
-				if (!locked) throw missing(`channel ${input.channelId} does not exist`);
+				if (!locked) throw new ChannelMissing(input.channelId);
 				let revision = integer(locked.revision, "channel revision");
 				let lastSequence = integer(locked.nextSequence, "channel sequence") - 1;
 				if (revision !== input.expectedRevision || input.revision !== input.expectedRevision) {
@@ -3584,7 +3586,7 @@ export class PostgresStorage implements StorageAdapter {
 					WHERE id = ${input.channelId}
 					FOR UPDATE
 				`;
-				if (!locked) throw missing(`channel ${input.channelId} does not exist`);
+				if (!locked) throw new ChannelMissing(input.channelId);
 				let [previous] = await transaction<OperationRow[]>`
 					SELECT revision, sequence
 					FROM channel_operations
@@ -3601,7 +3603,7 @@ export class PostgresStorage implements StorageAdapter {
 					};
 				}
 				if (locked.archivedAt !== null) {
-					throw conflict(`channel ${input.channelId} is archived`);
+					throw new ChannelArchived(input.channelId);
 				}
 				let current = integer(locked.revision, "channel revision");
 				if (current !== input.expectedRevision) {

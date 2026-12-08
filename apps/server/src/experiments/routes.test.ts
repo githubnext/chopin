@@ -66,6 +66,7 @@ import { runnerKey } from "./runner-key";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import { Connections } from "./connections";
 import { testLease } from "../storage/contract-support";
+import { ChannelArchived, ChannelMissing } from "../storage/errors";
 import type { ImplementationConnector } from "../tasks/connector";
 import type { RepositoryLaunch } from "../machine-store/repositories";
 import { AiCredentialError } from "../ai/credentials";
@@ -164,7 +165,10 @@ async function setup(
 		/** Where pool Planners keep their saved files (SNAPSHOT_STORE_URL). */
 		snapshotStore?: SnapshotStore;
 		/** Posts an operator's line in a document's Chat (`POST /api/pool/notices`). */
-		operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
+		operatorNotice?: (
+			documentId: string,
+			notice: { id: string; text: string },
+		) => Promise<"posted" | "skipped" | void>;
 		/** Whether `/mcp` offers launches the pull request tools (GITHUB_TOOLS=on). */
 		githubTools?: true;
 		/** GIT_RELAY=off: the version answer advertises no relay. */
@@ -12767,4 +12771,91 @@ test("/api/connector/version advertises gitPush only when GIT_PROXY_PUSH=on with
 	expect(await (await noApp.request("/api/connector/version")).json()).not.toHaveProperty(
 		"gitPush",
 	);
+});
+
+test("POST /api/pool/notices reports skipped when operatorNotice drops a concurrently archived document, and /connector/mcp refuses ChannelArchived and ChannelMissing cleanly", async () => {
+	let world = await setup(undefined, {
+		operators: ["alice"],
+		operatorNotice: async () => "skipped",
+		implementations: () =>
+			({
+				document: (_conn: unknown, _grant: unknown, args: Record<string, unknown>) =>
+					String(args.documentId ?? ""),
+				call: async (
+					_conn: unknown,
+					_grant: unknown,
+					name: string,
+					args: Record<string, unknown>,
+				) => {
+					if (name === "claim_implementation_build") {
+						throw new ChannelArchived(String(args.documentId));
+					}
+					if (args.state === "running") {
+						throw new ChannelArchived(String(args.documentId));
+					}
+					throw new ChannelMissing(String(args.documentId));
+				},
+				going: async () => [],
+				connected: async () => {},
+				place: async () => {},
+				revoked: async () => {},
+				disconnected: async () => {},
+				busy: async () => false,
+				build: async () => undefined,
+				refused: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	// Operator notice on an open document whose post callback reports "skipped" (concurrent archive).
+	let noticeRes = await send(world, "POST", "/api/pool/notices", {
+		body: { id: "race-check", text: "Heads up", documents: [world.documentId] },
+		cookie: world.alice.cookie,
+	});
+	expect(noticeRes.status).toBe(200);
+	expect(await noticeRes.json()).toEqual({ documents: { [world.documentId]: "skipped" } });
+
+	// Runner /connector/mcp tool calls hitting ChannelArchived / ChannelMissing get clean refusals.
+	let runner = await world.pairRunner(world.documentId, "bob");
+	let mcpCall = (name: string, args: Record<string, unknown>) =>
+		world.request(
+			"/connector/mcp",
+			{ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+			undefined,
+			runner.token,
+		);
+	let claimRes = await mcpCall("claim_implementation_build", {
+		id: crypto.randomUUID(),
+		documentId: world.documentId,
+	});
+	expect(claimRes.status).toBe(200);
+	expect(await claimRes.json()).toMatchObject({
+		result: {
+			isError: true,
+			content: [{ text: expect.stringContaining("invalid-state:") }],
+		},
+	});
+	let reportArchived = await mcpCall("report_implementation_build", {
+		id: crypto.randomUUID(),
+		documentId: world.documentId,
+		state: "running",
+		session: "sess-1",
+	});
+	expect(reportArchived.status).toBe(200);
+	expect(await reportArchived.json()).toMatchObject({
+		result: {
+			isError: true,
+			content: [{ text: expect.stringContaining("document-archived:") }],
+		},
+	});
+	let reportMissing = await mcpCall("report_implementation_build", {
+		id: crypto.randomUUID(),
+		documentId: world.documentId,
+		state: "stopped",
+	});
+	expect(reportMissing.status).toBe(200);
+	expect(await reportMissing.json()).toMatchObject({
+		result: {
+			isError: true,
+			content: [{ text: expect.stringContaining("not-found:") }],
+		},
+	});
 });

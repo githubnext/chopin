@@ -9,6 +9,7 @@ import * as Room from "./room";
 import * as Service from "./service";
 import { appendEntries, snapshotSeq, takeOut } from "../chat/chronology";
 import * as Chat from "../chat/service";
+import { ChannelArchived, ChannelMissing, StorageError, WriterLeaseLost } from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 
 import type { Server } from "bun";
@@ -589,5 +590,103 @@ describe("hosted plan persistence", () => {
 
 		await expect(Service.open(context.channel.id, context.backend, context.server))
 			.rejects.toThrow("invalid sidecar");
+	});
+
+	it("never invokes backend.fatal on per-document ChannelArchived or ChannelMissing, while still escalating lease loss and revision conflicts", async () => {
+		let context = await hosted();
+		let fatalErrors: unknown[] = [];
+		context.backend.fatal = err => fatalErrors.push(err);
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+
+		// Archiving the channel turns a subsequent non-allowArchived commit into ChannelArchived with zero fatal calls.
+		await context.storage.channels.archive({
+			id: context.channel.id,
+			now: context.now,
+			lease: context.lease,
+		});
+		let archivedErr: unknown;
+		try {
+			await Chat.noticeOnce(
+				{ chat: plan.chat, plan, server: context.server, room: context.channel.id },
+				"archived-notice",
+				"Must not step down",
+			);
+		} catch (err) {
+			archivedErr = err;
+		}
+		expect(archivedErr).toBeInstanceOf(ChannelArchived);
+		expect(fatalErrors).toEqual([]);
+		expect(plan.chat.entries.find(entry => entry.id === "archived-notice")).toBeUndefined();
+
+		// Service.publish against an archived channel also restores seq/revision and skips fatal.
+		let seqBefore = plan.document.seq;
+		let revBefore = plan.revision;
+		let edited = Edit.replace(plan, plan.revision, "# Release\n\nUpdated.\n");
+		expect(edited.ok).toBe(true);
+		if (edited.ok && edited.mutation) {
+			await expect(Service.publish(plan, context.server, context.channel.id, edited.mutation))
+				.rejects.toBeInstanceOf(ChannelArchived);
+		}
+		expect(plan.document.seq).toBe(seqBefore);
+		expect(plan.revision).toBe(revBefore);
+		expect(fatalErrors).toEqual([]);
+
+		// Deleting the channel turns commit + close into ChannelMissing with zero fatal calls and clean resource teardown.
+		await context.storage.channels.delete({ id: context.channel.id, lease: context.lease });
+		await expect(
+			Chat.noticeOnce(
+				{ chat: plan.chat, plan, server: context.server, room: context.channel.id },
+				"deleted-notice",
+				"Must not step down",
+			),
+		).rejects.toBeInstanceOf(ChannelMissing);
+		expect(fatalErrors).toEqual([]);
+		await Service.close(plan);
+		expect(fatalErrors).toEqual([]);
+		await expect(Service.open(context.channel.id, context.backend, context.server))
+			.rejects.toBeInstanceOf(ChannelMissing);
+
+		// A fresh channel hitting a real revision mismatch or WriterLeaseLost MUST still invoke backend.fatal.
+		let other = await context.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Healthy",
+			createdBy: "U_octocat",
+			now: context.now,
+		});
+		let otherPlan = await Service.open(other.id, context.backend, context.server);
+		await context.storage.collaboration.commit({
+			channelId: other.id,
+			lease: context.lease,
+			expectedRevision: otherPlan.persistence.revision,
+			operationId: "external-bump",
+			epoch: otherPlan.document.epoch,
+			sidecar: { external: true },
+			openCards: [],
+			events: [],
+			now: context.now,
+		});
+		await expect(
+			Chat.noticeOnce(
+				{ chat: otherPlan.chat, plan: otherPlan, server: context.server, room: other.id },
+				"diverged-notice",
+				"Must step down",
+			),
+		).rejects.toBeInstanceOf(StorageError);
+		expect(fatalErrors).toHaveLength(1);
+
+		fatalErrors = [];
+		await context.storage.leases.release(context.lease);
+		await context.storage.leases.acquire("writer", "replacement", 60_000);
+		await expect(
+			Chat.noticeOnce(
+				{ chat: otherPlan.chat, plan: otherPlan, server: context.server, room: other.id },
+				"lost-lease-notice",
+				"Must step down",
+			),
+		).rejects.toBeInstanceOf(WriterLeaseLost);
+		expect(fatalErrors).toHaveLength(1);
 	});
 });

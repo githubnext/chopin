@@ -80,7 +80,7 @@ import {
 	ResearchProjectionConflict,
 	StandingEnded,
 } from "../storage/model";
-import { StorageUnreachable } from "../storage/errors";
+import { ChannelArchived, ChannelMissing, StorageUnreachable } from "../storage/errors";
 import { finalizeTitleReceipt } from "../storage/title";
 import type {
 	AgentState,
@@ -1443,6 +1443,17 @@ function anchoredSidecar(
 	};
 }
 
+/**
+ * Refusals scoped to one document's state where storage wrote nothing and the writer lease and
+ * other documents remain healthy: never escalate into a writer-wide fatal step-down.
+ */
+function isPerDocumentRefusal(err: unknown): boolean {
+	return err instanceof ResearchProjectionConflict
+		|| err instanceof StandingEnded
+		|| err instanceof ChannelArchived
+		|| err instanceof ChannelMissing;
+}
+
 async function commitHosted(
 	plan: Plan,
 	update: Uint8Array | undefined,
@@ -1584,8 +1595,8 @@ async function commitHosted(
 		}
 		scheduleCheckpoint(plan);
 	} catch (err) {
-		// Refused as asked, nothing written: the plan carries on.
-		if (!(err instanceof ResearchProjectionConflict) && !(err instanceof StandingEnded)) {
+		// Refused for this document alone, nothing written: the writer stays up and the caller handles it.
+		if (!isPerDocumentRefusal(err)) {
 			durable.fatal(err);
 		}
 		throw err;
@@ -1803,7 +1814,9 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 		if (durable.sequence === written.sequence) durable.uncheckpointedSince = undefined;
 		plan.document.checkpoint = new Uint8Array(committedDocument(durable));
 	} catch (err) {
-		durable.fatal(err);
+		if (!(err instanceof ChannelMissing)) {
+			durable.fatal(err);
+		}
 		throw err;
 	}
 }
@@ -1866,7 +1879,9 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 		if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 		durable.checkpointTimer = undefined;
 	} catch (err) {
-		durable.fatal(err);
+		if (!(err instanceof ChannelArchived) && !(err instanceof ChannelMissing)) {
+			durable.fatal(err);
+		}
 		throw err;
 	}
 }
@@ -2627,7 +2642,7 @@ export async function open(
 	): Promise<ResolvedOpen> => {
 		// The checkpoint's copy of the sidecar is read only where the channel's own is unsaved.
 		let loaded = existing ?? await backend.storage.collaboration.load(id, new Date(), true);
-		if (!loaded) throw new Error(`channel ${id} does not exist`);
+		if (!loaded) throw new ChannelMissing(id);
 		// The transcript's rows and waiting Chat line are read in parallel while the document restores.
 		let reading = loaded.transcriptRows
 			? backend.storage.collaboration.transcript(id, loaded.channel.revision)
@@ -3301,6 +3316,8 @@ export async function publish(
 			mutation = { ...normalized, update: Y.mergeUpdates([mutation.update, normalized.update]) };
 		}
 	}
+	let previousSeq = plan.document.seq;
+	let previousRevision = plan.revision;
 	plan.document.seq++;
 	if (room.project(plan.document) !== plan.persistence.committedSource) plan.revision++;
 	let operationId = `server:${plan.document.epoch}:${
@@ -3309,6 +3326,12 @@ export async function publish(
 	plan.persistence.cause = options?.cause;
 	try {
 		await commitHosted(plan, mutation.update, operationId, capture(plan));
+	} catch (err) {
+		if (isPerDocumentRefusal(err)) {
+			plan.document.seq = previousSeq;
+			plan.revision = previousRevision;
+		}
+		throw err;
 	} finally {
 		plan.persistence.cause = undefined;
 	}
@@ -3816,19 +3839,31 @@ export async function close(
 	persistence.closing = true;
 	if (persistence.checkpointTimer) clearTimeout(persistence.checkpointTimer);
 	persistence.checkpointTimer = undefined;
-	await Chat.close(plan.chat);
-	await plan.flushing;
-	await commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan), true);
-	// Keep the closing checkpoint on every close except a graceful handover cut whose pre-cut
-	// `settle` already checkpointed this process and left fewer than `CHECKPOINT_MAX_UPDATES`
-	// trailing updates, so the next process catches up by tiny journal delta instead of snapshot.
-	let skipCheckpoint = options.checkpoint === false
-		&& persistence.checkpointed !== undefined
-		&& persistence.sequence - persistence.journalFrom < CHECKPOINT_MAX_UPDATES;
-	if (!skipCheckpoint) await checkpointIfStale(plan);
-	Questions.shutdown(plan.questions);
-	presence.destroy(plan.presence);
-	plan.document.doc.destroy();
+	try {
+		await Chat.close(plan.chat);
+		await plan.flushing.catch(err => {
+			if (!isPerDocumentRefusal(err)) throw err;
+		});
+		await commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan), true)
+			.catch(err => {
+				if (!(err instanceof ChannelMissing)) throw err;
+			});
+		// Keep the closing checkpoint on every close except a graceful handover cut whose pre-cut
+		// `settle` already checkpointed this process and left fewer than `CHECKPOINT_MAX_UPDATES`
+		// trailing updates, so the next process catches up by tiny journal delta instead of snapshot.
+		let skipCheckpoint = options.checkpoint === false
+			&& persistence.checkpointed !== undefined
+			&& persistence.sequence - persistence.journalFrom < CHECKPOINT_MAX_UPDATES;
+		if (!skipCheckpoint) {
+			await checkpointIfStale(plan).catch(err => {
+				if (!(err instanceof ChannelMissing)) throw err;
+			});
+		}
+	} finally {
+		Questions.shutdown(plan.questions);
+		presence.destroy(plan.presence);
+		plan.document.doc.destroy();
+	}
 }
 
 /** Current canonical source. */

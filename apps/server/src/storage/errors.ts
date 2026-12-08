@@ -71,6 +71,28 @@ export class PoolImageProofRequired extends StorageError {
 	}
 }
 
+/**
+ * A write targeted an archived channel without `allowArchived`: nothing was written, and only that
+ * document's request is refused (never a writer-wide failure).
+ */
+export class ChannelArchived extends StorageError {
+	constructor(readonly channelId: string) {
+		super("conflict", `channel ${channelId} is archived`);
+		this.name = "ChannelArchived";
+	}
+}
+
+/**
+ * A write targeted a channel that no longer exists (deleted or unknown): nothing was written, and
+ * only that document's request is refused (never a writer-wide failure).
+ */
+export class ChannelMissing extends StorageError {
+	constructor(readonly channelId: string) {
+		super("missing", `channel ${channelId} does not exist`);
+		this.name = "ChannelMissing";
+	}
+}
+
 export function conflict(message: string): StorageError {
 	return new StorageError("conflict", message);
 }

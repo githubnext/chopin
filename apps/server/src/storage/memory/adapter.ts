@@ -1,6 +1,13 @@
 import { digestPrefix, inventoryTime, type PoolWorkRow, sessionsPrefix } from "../pool-work";
 import { finalizeTitleReceipt } from "../title";
-import { conflict, missing, unavailable, WriterLeaseLost } from "../errors";
+import {
+	ChannelArchived,
+	ChannelMissing,
+	conflict,
+	missing,
+	unavailable,
+	WriterLeaseLost,
+} from "../errors";
 import { documentSlug, documentSlugCandidate } from "../../channels/slug";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { childSidecarWithoutConversation } from "../child-conversation";
@@ -2091,13 +2098,13 @@ export class MemoryStorage implements StorageAdapter {
 		}
 		this.#assertLease(input.lease);
 		let found = this.#channels.get(input.channelId);
-		if (!found) throw missing(`channel ${input.channelId} does not exist`);
+		if (!found) throw new ChannelMissing(input.channelId);
 		let operations = this.#operations.get(input.channelId) ?? new Map<string, Operation>();
 		this.#operations.set(input.channelId, operations);
 		let repeated = operations.get(input.operationId);
 		if (repeated) return { ...repeated, repeated: true };
 		if (found.archivedAt && !input.allowArchived) {
-			throw conflict(`channel ${input.channelId} is archived`);
+			throw new ChannelArchived(input.channelId);
 		}
 		if (input.allowArchived && (input.update || input.events.length > 0)) {
 			throw conflict("archived channel maintenance must be sidecar-only");
@@ -2223,7 +2230,7 @@ export class MemoryStorage implements StorageAdapter {
 	#checkpoint(input: SaveCheckpoint): Promise<void> {
 		this.#assertLease(input.lease);
 		let found = this.#channels.get(input.channelId);
-		if (!found) throw missing(`channel ${input.channelId} does not exist`);
+		if (!found) throw new ChannelMissing(input.channelId);
 		if (found.revision !== input.expectedRevision || input.revision !== input.expectedRevision) {
 			throw conflict(`channel ${input.channelId} changed before its checkpoint`);
 		}
@@ -2251,12 +2258,12 @@ export class MemoryStorage implements StorageAdapter {
 	#replace(input: ReplaceChannel): Promise<CommitResult> {
 		this.#assertLease(input.lease);
 		let found = this.#channels.get(input.channelId);
-		if (!found) throw missing(`channel ${input.channelId} does not exist`);
+		if (!found) throw new ChannelMissing(input.channelId);
 		let operations = this.#operations.get(input.channelId) ?? new Map<string, Operation>();
 		this.#operations.set(input.channelId, operations);
 		let repeated = operations.get(input.operationId);
 		if (repeated) return Promise.resolve({ ...repeated, repeated: true });
-		if (found.archivedAt) throw conflict(`channel ${input.channelId} is archived`);
+		if (found.archivedAt) throw new ChannelArchived(input.channelId);
 		if (found.revision !== input.expectedRevision) {
 			throw conflict(
 				`channel ${input.channelId} is at revision ${found.revision}, expected ${input.expectedRevision}`,
