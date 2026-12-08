@@ -1,30 +1,36 @@
 # Release the chopin CLI
 
-This guide shows maintainers how to configure the release environment and publish a `chopin` CLI release. For pool VM image setup and CLI usage, see [Hosted runner pool and `chopin` CLI](chopin-cli.md).
+This guide shows maintainers how to configure the release environment, and how to publish a release of the `chopin` CLI. For the setup of pool VM images and the use of the CLI, see [Hosted runner pool and `chopin` CLI](chopin-cli.md).
 
 ## Release artifacts
 
-Pushing a `cli-vVERSION` tag triggers [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml), which builds all binaries and guest-tools archives, scans every Windows binary with Microsoft Defender, generates Software Bills of Materials (SBOMs), waits for human approval, and publishes the GitHub release.
+A push of a `cli-vVERSION` tag starts [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml). The workflow does these steps:
+
+1. It builds all binaries and guest-tools archives.
+2. It scans each Windows binary with Microsoft Defender.
+3. It makes Software Bills of Materials (SBOMs).
+4. It waits for human approval.
+5. It publishes the GitHub release.
 
 The following table lists the published release assets:
 
-| Asset                                        | Contents and purpose                                                                                                                                |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chopin-linux-x64`, `chopin-linux-arm64`     | Standalone Linux `chopin` CLI binaries (pool VMs run `chopin-linux-x64`).                                                                           |
-| `chopin-darwin-x64`, `chopin-darwin-arm64`   | Standalone macOS `chopin` CLI binaries.                                                                                                             |
-| `chopin-windows-x64.exe`                     | Standalone Windows `chopin` CLI binary with bundled `apps/session-helper` programs (`chopin-session-helper.exe`, `chopin-checkout-projection.exe`). |
-| `chopin-standby-purge-windows-x64.exe`       | Windows guest utility run before host memory snapshots (not a CLI; see [standby-purge README](../apps/standby-purge/README.md)).                    |
-| `chopin-guest-tools-linux-x64.tar.gz`        | Read-only tools disk archive for Linux guest VMs (see [Linux guest tools](#linux-guest-tools)).                                                     |
-| `chopin-guest-tools-windows-x64.zip`         | FAT32 tools disk archive for Windows guest VMs (see [Windows guest tools](#windows-guest-tools)).                                                   |
-| `checksums.txt`, `install.sh`, `install.ps1` | SHA-256 checksums for release assets and installer scripts for Linux/macOS and Windows.                                                             |
+| Asset                                        | Contents and purpose                                                                                                                                         |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `chopin-linux-x64`, `chopin-linux-arm64`     | Standalone Linux `chopin` CLI binaries (pool VMs run `chopin-linux-x64`).                                                                                    |
+| `chopin-darwin-x64`, `chopin-darwin-arm64`   | Standalone macOS `chopin` CLI binaries.                                                                                                                      |
+| `chopin-windows-x64.exe`                     | The standalone Windows `chopin` CLI binary, with the bundled `apps/session-helper` programs (`chopin-session-helper.exe`, `chopin-checkout-projection.exe`). |
+| `chopin-standby-purge-windows-x64.exe`       | A Windows guest utility that runs before host memory snapshots. It is not a CLI. See the [standby-purge README](../apps/standby-purge/README.md).            |
+| `chopin-guest-tools-linux-x64.tar.gz`        | The read-only tools disk archive for Linux guest VMs (see [Linux guest tools](#linux-guest-tools)).                                                          |
+| `chopin-guest-tools-windows-x64.zip`         | The FAT32 tools disk archive for Windows guest VMs (see [Windows guest tools](#windows-guest-tools)).                                                        |
+| `checksums.txt`, `install.sh`, `install.ps1` | SHA-256 checksums for the release assets, and the installer scripts for Linux/macOS and Windows.                                                             |
 
 ### Linux guest tools
 
-`chopin-guest-tools-linux-x64.tar.gz` holds the files a pool image build unpacks onto a Linux guest's read-only tools disk (see [Guest protocol](sessions/guest-protocol.md)):
+`chopin-guest-tools-linux-x64.tar.gz` holds the files that a pool image build unpacks onto the read-only tools disk of a Linux guest (see [Guest protocol](sessions/guest-protocol.md)). These rules apply:
 
-- Pinned Node.js, the guest launcher built from the tagged commit, pinned Atomic, and a `manifest.json` listing each file's SHA-256.
-- **Pre-publish checks:** The workflow runs the launcher's `--self-check` and verifies that Atomic exports `runBlueprintBuild` on the archive's own Node.js binary.
-- **Keeping Atomic's lockfile in sync:** Atomic installs from `apps/connector/guest/tools/package-lock.json` so releases get pinned versions and integrity hashes. Whenever the `atomic` agent's pinned version changes, update `apps/connector/guest/tools/package.json` and refresh the lockfile from that directory (a test fails if the two disagree):
+- The archive holds a pinned Node.js, the guest launcher built from the tagged commit, and a pinned Atomic. It also holds a `manifest.json` that lists the SHA-256 of each file.
+- **Checks before the publish:** The workflow runs the `--self-check` of the launcher. It verifies that Atomic exports `runBlueprintBuild`, on the own Node.js binary of the archive.
+- **Keep the lockfile of Atomic in sync:** Atomic installs from `apps/connector/guest/tools/package-lock.json`, so that releases get pinned versions and integrity hashes. When the pinned version of the `atomic` agent changes, update `apps/connector/guest/tools/package.json`. Then refresh the lockfile from that directory. A test fails if the two do not agree.
 
   ```bash
   npm install --package-lock-only --ignore-scripts \
@@ -33,17 +39,27 @@ The following table lists the published release assets:
 
 ### Windows guest tools
 
-`chopin-guest-tools-windows-x64.zip` holds the files placed at the root of a Windows guest's FAT32 tools disk (with no symlinks and deterministic zip output):
+`chopin-guest-tools-windows-x64.zip` holds the files that go to the root of the FAT32 tools disk of a Windows guest. It has no symlinks, and its zip output is deterministic. It holds these items:
 
-- `chopin.exe` (this release's `chopin-windows-x64.exe`, run inside the guest as `chopin.exe windows setup --for LOCAL_USER`) and `chopin-standby-purge.exe`.
-- `guest\windows\chopin-guest-launcher.exe` (guest launcher compiled for Windows), `guest\windows\chopin-guest-bridge.exe` (vsock bridge from `apps/guest-bridge`), and `guest\windows\guest-setup.ps1` (from `apps/connector/guest/windows`).
-- `node\` (Windows Node.js pinned by nodejs.org's archive SHA-256) and `manifest.json` (each file's SHA-256 plus the tagged `commit`).
-- **No MXC in the public archive:** Pool image builds add MXC to the Windows tools disk separately at the commit's pinned version so the public release carries only Chopin programs and Node.js.
-- **Pre-publish checks and runtime pinning:** The workflow verifies four files (`chopin.exe`, `chopin-standby-purge.exe`, `guest\windows\chopin-guest-bridge.exe`, and `guest\windows\guest-setup.ps1`) against both their release-build inputs and `manifest.json` SHA-256s, confirms `guest\windows\chopin-guest-launcher.exe` matches its `manifest.json` SHA-256 and is a Windows (`MZ`) executable, verifies `node\node.exe` exists and `manifest.json`'s `commit` matches the tagged commit, and scans every `.exe` in the archive with Microsoft Defender. Bun-compiled Windows binaries (`chopin-windows-x64.exe` and `chopin-guest-launcher.exe`) compile against the SHA-256-verified Bun Windows runtime pinned in `apps/connector/scripts/bun-runtimes.ts` (`BUN_VERSION`), never an unverified downloaded runtime.
+- `chopin.exe` (the `chopin-windows-x64.exe` of this release, which runs in the guest as `chopin.exe windows setup --for LOCAL_USER`), and `chopin-standby-purge.exe`.
+- `guest\windows\chopin-guest-launcher.exe` (the guest launcher compiled for Windows), `guest\windows\chopin-guest-bridge.exe` (the vsock bridge from `apps/guest-bridge`), and `guest\windows\guest-setup.ps1` (from `apps/connector/guest/windows`).
+- `node\` (Windows Node.js, pinned by the archive SHA-256 of nodejs.org), and `manifest.json` (the SHA-256 of each file, and the tagged `commit`).
 
-## Set up the release environment
+These rules apply to the archive:
 
-Publishing requires a protected GitHub Actions environment named `chopin-cli-release`. The workflow's `preflight` job blocks the release unless all of these conditions hold:
+- **No MXC in the public archive:** Pool image builds add MXC to the Windows tools disk separately, at the pinned version of the commit. As a result, the public release carries only Chopin programs and Node.js.
+- **Checks before the publish:** The workflow does these checks:
+  - It verifies four files against their release-build inputs and the SHA-256 values in `manifest.json`: `chopin.exe`, `chopin-standby-purge.exe`, `guest\windows\chopin-guest-bridge.exe`, and `guest\windows\guest-setup.ps1`.
+  - It makes sure that `guest\windows\chopin-guest-launcher.exe` matches its SHA-256 in `manifest.json`, and is a Windows (`MZ`) executable.
+  - It verifies that `node\node.exe` exists, and that the `commit` of `manifest.json` matches the tagged commit.
+  - It scans each `.exe` in the archive with Microsoft Defender.
+- **Runtime pinning:** Windows binaries compiled with Bun (`chopin-windows-x64.exe` and `chopin-guest-launcher.exe`) compile against the Bun Windows runtime pinned in `apps/connector/scripts/bun-runtimes.ts` (`BUN_VERSION`), verified by SHA-256. They never use a downloaded runtime that is not verified.
+
+<a id="set-up-the-release-environment"></a>
+
+## Prepare the release environment
+
+A publish needs a protected GitHub Actions environment named `chopin-cli-release`. The `preflight` job of the workflow blocks the release unless all these conditions are true:
 
 - The `chopin-cli-release` environment exists.
 - At least one required reviewer is configured.
@@ -51,25 +67,25 @@ Publishing requires a protected GitHub Actions environment named `chopin-cli-rel
 
 ### Before you begin
 
-You need the following:
+Make sure that you have these items:
 
 - Repository administrator access on `githubnext/chopin`.
-- GitHub CLI (`gh`) signed in with administrator permissions.
+- The GitHub CLI (`gh`), signed in with administrator permissions.
 
 ### Create the environment
 
-Configure `chopin-cli-release` through **Settings > Environments** in GitHub, or run these commands once:
+Configure `chopin-cli-release` through **Settings > Environments** in GitHub, or run these commands one time:
 
-1. Look up the numeric user or team ID of each reviewer:
+1. Find the numeric user ID or team ID of each reviewer:
 
    ```bash
    gh api users/GITHUB_LOGIN --jq .id
    gh api orgs/githubnext/teams/TEAM_SLUG --jq .id
    ```
 
-   Replace `GITHUB_LOGIN` or `TEAM_SLUG` with the reviewer's login or team slug.
+   Replace `GITHUB_LOGIN` or `TEAM_SLUG` with the login or the team slug of the reviewer.
 
-2. Create the protected environment (set `"type"` to `"Team"` for a team reviewer):
+2. Create the protected environment. For a team reviewer, set `"type"` to `"Team"`.
 
    ```bash
    gh api --method PUT \
@@ -97,25 +113,30 @@ Configure `chopin-cli-release` through **Settings > Environments** in GitHub, or
 
 ## Check protocol compatibility
 
-When a connector change breaks compatibility with deployed servers, bump `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` (set to `9`) and update `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts` (`{ min: 2, max: 9 }`, while sandbox enforcement requires protocol `>= 8` for pool work). Servers reject incompatible connectors and report which `chopin` release to bake into the pool VM image.
+When a connector change breaks compatibility with deployed servers, do these steps:
 
-A running server advertises the version in `apps/connector/package.json` on `/api/connector/version` unless `CONNECTOR_VERSION` overrides it. Publish the CLI release before deploying a server whose `package.json` points to that version, or pin `CONNECTOR_VERSION` to an already-published release.
+1. Increase `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` (set to `9`).
+2. Update `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts` (`{ min: 2, max: 9 }`). The sandbox enforcement needs protocol `>= 8` for pool work.
+
+Servers refuse connectors that are not compatible, and report which `chopin` release to put into the pool VM image.
+
+A running server advertises the version in `apps/connector/package.json` on `/api/connector/version`, unless `CONNECTOR_VERSION` replaces it. Publish the CLI release before you deploy a server whose `package.json` points to that version. Or, pin `CONNECTOR_VERSION` to a release that is already published.
 
 ## Cut a release
 
-Tagging a merged commit on `main` builds all five binaries, runs the Defender scan, and waits for reviewer approval before publishing the GitHub release.
+A tag on a merged commit on `main` builds all five binaries and runs the Defender scan. Then it waits for the approval of a reviewer before it publishes the GitHub release.
 
 ### Before you begin
 
-You need the following:
+Make sure that you have these items:
 
-- Write and tag-push access to `githubnext/chopin`.
-- A required reviewer available to approve the `chopin-cli-release` deployment.
+- Write access and tag-push access to `githubnext/chopin`.
+- A required reviewer who can approve the `chopin-cli-release` deployment.
 
 ### Tag and publish
 
-1. Update `version` in `apps/connector/package.json` and merge the change to `main`. Tag mismatches fail the workflow immediately.
-2. Optional: Run a dry run by dispatching **release-cli** manually from GitHub **Actions** with that version to build all assets and run the Defender scan without publishing.
+1. Update `version` in `apps/connector/package.json`, and merge the change to `main`. A tag that does not match makes the workflow fail immediately.
+2. Optional: Do a dry run. From GitHub **Actions**, start **release-cli** manually with that version. It builds all assets and runs the Defender scan, and does not publish.
 3. Tag and push the merged commit:
 
    ```bash
@@ -126,9 +147,16 @@ You need the following:
    Replace the following:
    - `VERSION`: The version string in `apps/connector/package.json`, for example `0.2.0`.
    - `COMMIT_SHA`: The merged commit on `main`.
-4. Wait for the workflow to build all assets, generate `checksums.txt`, scan all Windows executables (`chopin-windows-x64.exe`, its bundled helper programs, `chopin-standby-purge-windows-x64.exe`, and every `.exe` inside `chopin-guest-tools-windows-x64.zip`) with Microsoft Defender (any detection fails the run), and upload SPDX and CycloneDX SBOMs as `chopin-cli-sbom`.
-5. Wait for `preflight` to pass and have a required reviewer approve the `publish` job in GitHub **Actions**.
-6. Wait for `publish` to run `sha256sum --check --strict checksums.txt`, attest build provenance for all five CLI binaries, `chopin-standby-purge-windows-x64.exe`, and both guest-tools archives, and create the `cli-vVERSION` release with `--latest`. Confirm the release by verifying a downloaded binary's attestation:
+4. Wait for the workflow to do these steps:
+   - Build all assets, and make `checksums.txt`.
+   - Scan all Windows executables with Microsoft Defender: `chopin-windows-x64.exe`, its bundled helper programs, `chopin-standby-purge-windows-x64.exe`, and each `.exe` in `chopin-guest-tools-windows-x64.zip`. Any detection makes the run fail.
+   - Upload SPDX and CycloneDX SBOMs as `chopin-cli-sbom`.
+5. Wait for `preflight` to pass. Then let a required reviewer approve the `publish` job in GitHub **Actions**.
+6. Wait for `publish` to do these steps:
+   - Run `sha256sum --check --strict checksums.txt`.
+   - Attest the build provenance for all five CLI binaries, `chopin-standby-purge-windows-x64.exe`, and both guest-tools archives.
+   - Create the `cli-vVERSION` release with `--latest`.
+7. To confirm the release, verify the attestation of a downloaded binary:
 
    ```bash
    gh attestation verify chopin-linux-x64 -R githubnext/chopin
@@ -136,9 +164,15 @@ You need the following:
 
    The command prints `Verification succeeded!`.
 
-If a run fails before creating the GitHub release, delete the tag (`git push origin :refs/tags/cli-vVERSION`), fix the failure, and re-tag or bump the version. Never replace assets on an already-published release. Released binaries aren't code-signed or notarized; downloading them with `curl` or `irm` avoids browser quarantine marks.
+These rules apply to failures and assets:
 
-## What's next
+- If a run fails before it creates the GitHub release, delete the tag (`git push origin :refs/tags/cli-vVERSION`). Correct the failure, and tag again or increase the version.
+- Never replace assets on a release that is already published.
+- Released binaries are not code-signed or notarized. A download with `curl` or `irm` does not get the quarantine marks of a browser.
 
-- Stage and operate pool VMs with the new release using [Hosted runner pool and `chopin` CLI](chopin-cli.md).
-- Read how guest tools disks boot inside pool VMs in [Guest protocol](sessions/guest-protocol.md).
+<a id="whats-next"></a>
+
+## Next steps
+
+- To stage and operate pool VMs with the new release, see [Hosted runner pool and `chopin` CLI](chopin-cli.md).
+- To learn how guest tools disks boot in pool VMs, see [Guest protocol](sessions/guest-protocol.md).
