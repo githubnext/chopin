@@ -151,7 +151,9 @@ Chopin enforces these rules when it records a checkpoint:
 
 - **Expiry and clock skew:** The helper signs checkpoints to expire 400 days after the signing. Chopin accepts an `expiresAt` up to 400 days and 5 minutes ahead of its own clock. This allows a helper clock that is up to 5 minutes fast. Chopin refuses expired checkpoints, with no grace period.
 - **Lease and manifest verification:** Chopin records a generation only for a turn that it granted to the lease of that machine. Before the record, Chopin reads the manifest of the generation from the snapshot store with a read-only credential, and stores its SHA-256 hash. Later reads, for example for a restore alias, must match that hash.
-- **Scope and restores:** The expiry of a checkpoint does not expire the stored generation. Chopin can still remove the generation: it revokes its signer, or the cleanup collects old chains and deleted documents. These rules apply:
+- **Scope and restores:** The expiry of a checkpoint does not expire the stored generation. These rules apply:
+  - A revocation of the signer of a generation blocks restores from it. It does not delete the data.
+  - The cleanup deletes the data of old chains and of deleted documents.
   - A checkpoint attests a save. It does not authorize the mount of an image.
   - Generations that a restore or a restore alias publishes have no checkpoint, because no helper saved them.
   - Chopin records them only when they match the exact content of an accepted saved point. It keeps the signer of that point.
