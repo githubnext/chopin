@@ -211,7 +211,7 @@ With `ai-credentials` and `turn-launches`, Chopin sends 12-hour grants for each 
 - Call the `baseUrl` of each provider with `placeholder` in its authentication header, and `launch` in `x-chopin-launch`. Never show `launch` to sandboxed tools.
 - For each session, apply each earlier `start`, `fork`, or `ai` grant before you run `turn`. Stop all remaining work if `payer` changes or `providers` becomes empty. Renewals for the same payer keep a grace window of 2 minutes.
 - Use an explicit `turn.model` exactly as it is.
-- Attach `x-chopin-launch` to each `/mcp` call made in a turn of a session. This includes the own calls of the client, for example an image that it uploads for the turn. A call without a live launch can only read. Each tool that changes a document or starts work answers `turn-required`.
+- Attach `x-chopin-launch` to each `/mcp` call made in a turn of a session. This includes the own calls of the client, for example an image that it uploads for the turn. A call without a live launch can only read. Without a live launch, each tool that changes a document or starts work answers `turn-required`.
 - To tell ended launches from upstream `401` responses, probe `GET /api/v1/ai/launch` (`live` or `ended`). See [Credential proxy and usage](hosted-agent.md#credential-proxy-and-usage).
 
 <a id="when-the-persons-accounts-change"></a>
@@ -220,7 +220,8 @@ With `ai-credentials` and `turn-launches`, Chopin sends 12-hour grants for each 
 
 With `ai-catalog`, send `{ "type": "ai-catalog" }` after `attached` or `resumed`, to request a read-only 12-hour catalog launch. These rules apply:
 
-- Inference gets `403 catalog-only`. After a change of provider, it gets `410 account-changed`.
+- Inference on a catalog-only launch gets `403 catalog-only`, also after the account changes.
+- A model-list request on an old grant gets `410 account-changed` when the connected account no longer matches that grant. The provider name does not have to change.
 - Any change of accounts makes earlier catalogs not valid, until the client repeats the new `catalogLaunch` (`catalog-launches`) in `capabilities`.
 - With `account-ids`, matching `(provider, account)` sets can publish a cached list immediately under the new `catalogLaunch`, while the list refreshes.
 
@@ -301,7 +302,7 @@ To keep an armed turn alive across a server that stops without warning, obey the
 - **Keep it running:** When the link closes with no `turn-handover`, keep the turn running, and keep its host calls open. Hold back the frames that it makes after the close.
 - **Resume it:** Reconnect, and list the turn in `resume.turns`. Try `resume` again every 250 ms until `reattachWithinMs` passes. The server replies `resumed` with `{ session, turn, after }`. Send again each kept frame after `after`, in sequence. Then continue to send live frames.
 - **End it:** Abort the turn when no `resumed` lists it within `reattachWithinMs`.
-- **Cap it:** Stop to keep frames when they are larger than your memory limit (32 MiB in the reference client). The turn is then no longer armed. It ends with its link, as it would without the feature.
+- **Cap it:** The total bytes of the kept frames can become larger than your memory limit (32 MiB in the reference client). Then discard the replay buffer, and disarm the turn. Continue to send live frames while the link is connected. The turn then ends with its link, as it would without the feature.
 
 Arming covers a server that stops. It does not cover a link that drops while the server continues to run. In that case, the server ends the turn as it would without `turn-reattach`. Its `resumed` does not list the turn, so you abort it.
 
@@ -357,7 +358,7 @@ Replace the following:
 
 To connect with stand-in files, do these steps:
 
-1. Parse the JSON object from `CHOPIN_MCP_TOKEN_FILE` or `CHOPIN_PLANNER_TOKEN_FILE`. A file from a connector that does not declare it starts with a plain token. Send that token to `CHOPIN_URL` as before.
+1. Parse the JSON object from `CHOPIN_MCP_TOKEN_FILE` or `CHOPIN_PLANNER_TOKEN_FILE`. A file starts with a plain token in two cases. The launch does not declare `relay-credentials`, or the connector does not support it. A connector that supports it still gives raw token files to a launch that does not declare it. In that case, send the token to `CHOPIN_URL` as before.
 2. For `/mcp` tool calls, send HTTP `POST`, `GET`, or `DELETE` requests to `url`, with `Authorization: Bearer RELAY_TOKEN`. `RELAY_TOKEN` is the parsed `token` field. On `turn-launches` clients, also send `x-chopin-launch`. Never send a `chopin_relay_` stand-in directly to `CHOPIN_URL`.
 3. For the Planner link, change the `http:` scheme of `url` to `ws:`. Open a WebSocket with the subprotocol `chopin.agent.v1`, the header `Chopin-Agent-Features` (see [Features (`Chopin-Agent-Features`)](#features-chopin-agent-features)), and the header `Authorization: Bearer RELAY_TOKEN`.
 4. Keep the `url` and the `token` of the stand-in stable for the life of the launch. The connector renews the real credentials in memory behind them. These rules apply on the disk:
