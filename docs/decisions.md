@@ -41,8 +41,8 @@ When you save a decision, Chopin can do up to two follow-up actions:
    - Chopin puts answers into one turn when they come within 5 seconds of each other. This continues for up to 30 seconds after the first answer.
    - Chat posts a short notice, for example `@ana answered 3 decisions`.
    - Answers wait in storage until an authorized Planner is available. Chopin never delivers an answer two times.
-   - **Authority from a browser save:** The turn runs as the person who saved the earliest answer that still stands. Thus, `create_document` and `orchestrate` can run with the write access of that person.
-   - **No delegated authority:** Some turns run without the authority of a person. These are answers from an agent (through MCP `answer_decision` or `orchestrate`), answers that Chopin delivers after a server restart, and answers older than 1 hour. For these, ask the Planner in Chat.
+   - **Authority from a browser save:** When each answer in the turn has a known browser saver, the turn runs as the person who saved the earliest answer that still stands. Thus, `create_document` and `orchestrate` can run with the write access of that person.
+   - **No delegated authority:** If one answer in the turn has no known browser saver, the full turn runs without the authority of a person. Such answers are answers from an agent (through MCP `answer_decision` or `orchestrate`), answers that Chopin delivers after a server restart, and answers older than 1 hour. For these, ask the Planner in Chat.
 
 When the Planner writes a section again directly, `anchor_plan` links the existing decisions again, up to eight blocks for each passage. When an external agent replaces the document through MCP `update_document`, each card stays linked to its block, if the block is still there. If not, the card links to the nearest heading before it.
 
@@ -66,6 +66,8 @@ Each open decision in a top-level document has a **Research** menu. The menu has
 - **Ask someone:** Sends a message in Chat to a teammate and asks for their opinion. The answer has the tag **Supports** or **Objects** under **Takes**. Only the person that you asked can submit it.
 
 While research or an investigation runs, the button changes to a status badge with **Stop**. You can still use **Save**. Only the person who started a finding, or who asked a teammate, can stop it. A decision keeps up to 20 findings. When there are more, Chopin drops the oldest completed research or investigation first, and keeps the active work and the takes. Chopin uses the completed findings in later updates to the document text.
+
+<a id="decision-pages-rationale-and-collapsing"></a>
 
 ## Decision pages, rationale, and collapsed cards
 
@@ -129,6 +131,8 @@ At startup, `CONVERSATION_PLAN` needs a helper model. Use one of these:
 - **Exact source quotes:** A quoted span refers to the exact saved Chat message. Chopin never shows a generated label as the words of a person.
 - **Safe updates at the same time:** Before Chopin saves an old classification result, it checks the current state of the document again. Thus, a result never overwrites edits that a person made in the meantime.
 - **Known limits:** A multi-step Planner refinement can have an interruption. It can then leave earlier saved edits behind. Useful discussion can also stay unused until a person acts on it.
+
+<a id="whats-next"></a>
 
 ## Next steps
 

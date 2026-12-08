@@ -38,7 +38,7 @@ You can send messages before a machine is ready, or while a turn is in progress:
 
 ### Retries, disconnects, and server restarts
 
-Chopin does not run side effects two times, and only the original sender can retry:
+Chopin tries not to repeat side effects, and only the original sender can retry:
 
 - **Who can retry:** **Retry** runs the message again only for the account that sent it. Only the browsers of that account show the button. Chopin checks a retry before it requests a machine, and again before the message runs. You cannot retry a reply that failed before a server restart. The exception is a reply that the restart itself stopped. To try again, send the message again.
 - **Machine disconnect during a reply:** The reply stops. Chat tells you that the machine disconnected, and also tells you if Chopin kept the open questions. After the Planner runs again, Chat shows **Retry** to the sender. If the same machine connects again, the Planner starts again on it automatically. While the machine is away, Chopin refuses retries and does not run the message again automatically.

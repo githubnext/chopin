@@ -53,6 +53,8 @@ Completed investigations work with builds, native report views, and Decisions:
 - **Shared selections and decisions:** Filters and row selections in the published child document update for all collaborators. To save a decision that rests on the evidence, click **Record decision** below a view. Then, to put the snapshot in the parent document, click **Insert decision evidence in document**.
 - **Retention:** You cannot delete a published child document while an investigation links to it. You can archive both the parent and the child. A child document cannot start its own investigations or builds.
 
+<a id="whats-next"></a>
+
 ## Next steps
 
 - For the rules to write a report, see the [local-investigations skill](../skills/local-investigations/SKILL.md).

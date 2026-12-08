@@ -5,6 +5,8 @@ This guide is for developers who want a coding agent to work with Chopin documen
 > [!IMPORTANT]
 > `/mcp` stays active when `AGENT=off`. An app that you connect can edit documents and answer decisions. With your approval, it can also start builds. Connect only apps that you trust, and always use HTTPS.
 
+<a id="set-up-a-client"></a>
+
 ## Configure a client
 
 Each client signs in to Chopin with OAuth, so you do not put a token in a file or an environment variable. Your MCP endpoint is the address of your Chopin server followed by `/mcp`, for example `https://chopin.example.com/mcp`.
@@ -105,7 +107,7 @@ The following rules apply to each app that you connect:
 - **Work needs its own approval.** These rules apply:
   - A client that names no scope gets `documents:read` and `documents:write`.
   - A client that names scopes gets the named scopes that Chopin knows, and `documents:read`.
-  - Chopin refuses the first call that starts work with `insufficient_scope`. A client that supports it then asks you to approve `work:start` with a new sign-in.
+  - If the grant does not include `work:start`, Chopin refuses the first call that starts work with `insufficient_scope`. A client that supports it then asks you to approve `work:start` with a new sign-in.
   - The scope alone is not sufficient. A call that starts work also needs your admission and an AI account to pay for the work, as in the browser.
 - **Approval needs a recent GitHub sign-in.** If your Chopin sign-in is older than 10 minutes, Chopin sends you through GitHub first. The GitHub account must be the account that you use for your Chopin sign-in. A stolen Chopin cookie alone cannot connect an app.
 - **What an app keeps.** An app gets a Chopin token only for `/mcp`, and never your GitHub token. The token is valid for one hour, and the app renews it. When Chopin reads GitHub for you, it uses your Chopin sign-in. An app that supports DPoP (Demonstrating Proof of Possession) binds its renewals to a key that it keeps. Thus, a copy of its refresh token is not usable without that key ([DPoP-bound refresh tokens](authentication.md#dpop-bound-refresh-tokens)).
@@ -173,10 +175,13 @@ For the input of each tool and how each tool refuses a call, see [Chopin MCP too
 - **HTTP `503`:** One of these conditions occurred:
   - GitHub was not available or limited the rate of calls while Chopin checked your identity, membership, or role.
   - The database of Chopin did not answer while Chopin checked the sign-in of the app or ran the call. This can occur during a database failover.
+  - The server waits for a handover, and the server that takes over does not serve yet. This `503` has `Retry-After: 1`, and its error says that nothing in the request ran.
 
-  Try again after the number of seconds in `Retry-After`. A call that changes something possibly made part or all of its change already. Check what it changes before you send it again. A `503` does not mean that the sign-in of the app ended. Keep the sign-in, and do not sign in again.
+  Try again after the number of seconds in `Retry-After`. After a storage failure, a call that changes something possibly made part or all of its change already. Check what it changes before you send it again. A `503` does not mean that the sign-in of the app ended. Keep the sign-in, and do not sign in again.
 - **The consent page says that you signed in to GitHub as a different person:** The GitHub session in your browser is for a different account than your Chopin sign-in. Sign out of Chopin, and then start again from the app.
 - **`repository-forbidden`:** Your account cannot get to the repository, or it does not have the necessary role. `list`, `read`, and decisions need read access. Changes need write access. `invoke_planner` also needs a Planner owner or a live browser sign-in.
+
+<a id="whats-next"></a>
 
 ## Next steps
 
