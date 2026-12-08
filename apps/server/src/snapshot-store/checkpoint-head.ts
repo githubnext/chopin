@@ -8,12 +8,69 @@ const MANIFEST_BYTES = 16 * 1024 * 1024;
 const MAX_STACK_LAYERS = 16;
 const MAX_MANIFEST_IMAGE_BYTES = 1024 * 1024 * 1024 * 1024;
 const MAX_SNAPSHOT_CHUNK_SIZE_BYTES = 64 * 1024 * 1024;
-const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const BASE_RAW_SEGMENT_BYTES = 1024 * 1024 * 1024;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_BASE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SNAPSHOT_ID_RE = /^snap-[0-9a-f]{32}$/;
+const MEMORY_SNAPSHOT_ID_RE = /^mem-[0-9a-f]{32}$/;
+const MEMORY_KEY_ID_RE = /^[0-9a-f]{16}$/;
+const OS_RE = /^[a-z0-9]{1,32}$/;
+const ARCH_RE = /^[a-z0-9_]{1,32}$/;
+const ALLOWED_V4_KEYS = new Set([
+	"version",
+	"chain",
+	"snapshotId",
+	"generation",
+	"baseId",
+	"createdAt",
+	"os",
+	"arch",
+	"imageFormat",
+	"imageBytes",
+	"attestation",
+	"base",
+	"diff",
+	"engine",
+	"rolledBackFromGeneration",
+	"forkedFrom",
+	"history",
+	"blobs",
+	"memory",
+	"layers",
+]);
+const ALLOWED_DIFF_KEYS = new Set([
+	"chunkSizeBytes",
+	"chunks",
+	"rangeCount",
+	"diffDataBytes",
+	"storedBytes",
+	"rawBdiffSha256",
+	"targetRawSha256",
+]);
+const ALLOWED_LAYER_KEYS = new Set([
+	...ALLOWED_DIFF_KEYS,
+	"generation",
+	"snapshotId",
+	"against",
+	"imageBytes",
+]);
+const ALLOWED_CHUNK_KEYS = new Set([
+	"bucket",
+	"ranges",
+	"dataKey",
+	"dataSha256",
+	"dataBytes",
+	"encoding",
+	"rawSha256",
+	"rawBytes",
+]);
+const ALLOWED_RANGE_KEYS = new Set(["offset", "length"]);
+const IMAGE_FORMATS = new Set(["xfs-raw", "vhdx-ntfs", "apfs-sparseimage"]);
+const ENGINES = new Set(["metadata-only", "clone-base", "content"]);
+const digest = z.string().regex(SHA256_HEX_RE);
 const generation = z.number().int().positive();
-export const snapshotId = z.string().regex(/^snap-[0-9a-f]{32}$/);
-const safeSnapshotId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).refine(id =>
-	!id.includes("..")
-);
+export const snapshotId = z.string().regex(SNAPSHOT_ID_RE);
 const headSchema = z.object({
 	version: z.literal(1),
 	generation,
@@ -22,101 +79,77 @@ const headSchema = z.object({
 	manifestSha256: digest,
 });
 const baseId = z.string().min(1).max(128);
-const rangeSchema = z.strictObject({
-	offset: z.number().int().nonnegative(),
-	length: z.number().int().positive(),
-});
-const chunkSchema = z.strictObject({
-	bucket: z.number().int().nonnegative(),
-	ranges: z.array(rangeSchema).min(1),
-	dataKey: z.string(),
-	dataSha256: digest,
-	dataBytes: z.number().int().nonnegative(),
-	encoding: z.enum(["zstd", "none"]),
-	rawSha256: digest,
-	rawBytes: z.number().int().nonnegative(),
-});
-const diffSchema = z.strictObject({
-	chunkSizeBytes: z.number().int(),
-	chunks: z.array(chunkSchema),
-	rangeCount: z.number().int().nonnegative(),
-	diffDataBytes: z.number().int().nonnegative(),
-	storedBytes: z.number().int().nonnegative(),
-	rawBdiffSha256: digest,
-	targetRawSha256: digest.optional(),
-});
-const againstSchema = z.union([
-	z.literal("base"),
-	z.strictObject({ generation, snapshotId: safeSnapshotId }),
-]);
-const layerSchema = z.strictObject({
-	...diffSchema.shape,
-	generation,
-	snapshotId: safeSnapshotId,
-	against: againstSchema,
-	imageBytes: z.number().int().positive().max(MAX_MANIFEST_IMAGE_BYTES),
-});
-const v3ManifestSchema = z.object({
-	version: z.literal(3),
-	chain: z.string(),
-	snapshotId,
-	generation,
-	baseId,
-	// Only on a generation a save recorded through the helper's checkpoint: none on one a restore,
-	// an alias or a fork published.
-	attestation: z.unknown().optional(),
-	rolledBackFromGeneration: generation.optional(),
-	forkedFrom: z.unknown().optional(),
-	history: z.array(z.object({ generation, baseId })).optional(),
-});
-const v4ManifestSchema = z.strictObject({
-	version: z.literal(4),
-	chain: z.string(),
-	snapshotId,
-	generation,
-	baseId,
-	createdAt: z.string(),
-	os: z.string(),
-	arch: z.string(),
-	imageFormat: z.string(),
-	imageBytes: z.number().int().positive().max(MAX_MANIFEST_IMAGE_BYTES),
-	attestation: z.unknown().optional(),
-	base: z.record(z.string(), z.unknown()),
-	diff: diffSchema,
-	engine: z.string(),
-	rolledBackFromGeneration: generation.optional(),
-	forkedFrom: z.unknown().optional(),
-	history: z.array(z.object({ generation, baseId })).optional(),
-	blobs: z.array(z.string()),
-	memory: z.strictObject({ snapshotId: z.string(), keyId: z.string() }).optional(),
-	layers: z.array(layerSchema).min(2).max(MAX_STACK_LAYERS),
-});
-type ParsedManifest = z.infer<typeof v3ManifestSchema> | z.infer<typeof v4ManifestSchema>;
-type ManifestChunk = z.infer<typeof chunkSchema>;
-type ManifestDiff = z.infer<typeof diffSchema>;
-const imageContentV3 = z.object({
-	version: z.literal(3),
-	os: z.string(),
-	arch: z.string(),
-	imageFormat: z.string(),
-	imageBytes: z.number().int().nonnegative(),
-	base: z.record(z.string(), z.unknown()),
-	diff: z.record(z.string(), z.unknown()),
-	engine: z.string(),
-	blobs: z.array(z.string()),
-});
-const imageContentV4 = z.object({
-	version: z.literal(4),
-	os: z.string(),
-	arch: z.string(),
-	imageFormat: z.string(),
-	imageBytes: z.number().int().nonnegative(),
-	base: z.record(z.string(), z.unknown()),
-	diff: diffSchema,
-	layers: z.array(layerSchema).min(2).max(MAX_STACK_LAYERS),
-	engine: z.string(),
-	blobs: z.array(z.string()),
-});
+type ValidatedV3Manifest = {
+	version: 3;
+	chain: string;
+	snapshotId: string;
+	generation: number;
+	baseId: string;
+	attestation?: unknown;
+	rolledBackFromGeneration?: number;
+	forkedFrom?: unknown;
+	history?: Array<{ generation: number; baseId: string }>;
+};
+type ManifestRange = { offset: number; length: number };
+type ManifestChunk = {
+	bucket: number;
+	ranges: ManifestRange[];
+	dataKey: string;
+	dataSha256: string;
+	dataBytes: number;
+	encoding: "zstd" | "none";
+	rawSha256: string;
+	rawBytes: number;
+};
+type ManifestDiff = {
+	chunkSizeBytes: number;
+	chunks: ManifestChunk[];
+	rangeCount: number;
+	diffDataBytes: number;
+	storedBytes: number;
+	rawBdiffSha256: string;
+	targetRawSha256?: string;
+};
+type ManifestLayer = ManifestDiff & {
+	generation: number;
+	snapshotId: string;
+	against: "base" | { generation: number; snapshotId: string };
+	imageBytes: number;
+};
+export type ValidatedV4Manifest = {
+	version: 4;
+	chain: string;
+	snapshotId: string;
+	generation: number;
+	baseId: string;
+	createdAt: string;
+	os: string;
+	arch: string;
+	imageFormat: "xfs-raw" | "vhdx-ntfs" | "apfs-sparseimage";
+	imageBytes: number;
+	attestation?: unknown;
+	base: Record<string, unknown> & {
+		baseId: string;
+		rawSha256: string;
+		compactSha256: string;
+		compactRawSha256: string;
+		compactKey: string;
+		compactEncoding: "bdiff" | "bdiff+zstd";
+		imageBytes: number;
+		compactBytes: number;
+		compactRawBytes: number;
+		envHash: string;
+	};
+	diff: ManifestDiff;
+	layers: ManifestLayer[];
+	engine: "metadata-only" | "clone-base" | "content";
+	blobs: string[];
+	rolledBackFromGeneration?: number;
+	forkedFrom?: { chain: string; generation: number; snapshotId: string };
+	history?: Array<{ generation: number; baseId: string }>;
+	memory?: { snapshotId: string; keyId: string };
+};
+type ParsedManifest = ValidatedV3Manifest | ValidatedV4Manifest;
 
 type Unavailable = { kind: "unreachable" };
 type Skipped = { kind: "skipped" };
@@ -221,59 +254,134 @@ async function readHead(chain: string, get: SnapshotObjectReader) {
 	return parsed.data;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+	for (let key of Object.keys(obj)) {
+		if (!allowed.has(key)) return false;
+	}
+	return true;
+}
+
+function isSafeId(value: unknown, pattern: RegExp): value is string {
+	return typeof value === "string" && pattern.test(value) && !value.includes("..");
+}
+
+function isValidIsoTimestamp(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= 64
+		&& !Number.isNaN(Date.parse(value));
+}
+
+function computeBaseId(imageFormat: string, rawSha256: string): string {
+	return `base-${
+		createHash("sha256").update(`${imageFormat}\0${rawSha256}`).digest("hex").slice(0, 32)
+	}`;
+}
+
+function validRawSha256SegmentStates(states: unknown, imageBytes: number): boolean {
+	if (states === undefined) return true;
+	if (!Array.isArray(states)) return false;
+	let expected = imageBytes === 0 ? 0 : Math.ceil(imageBytes / BASE_RAW_SEGMENT_BYTES) - 1;
+	if (states.length !== expected) return false;
+	for (let state of states) {
+		if (typeof state !== "string" || !SHA256_HEX_RE.test(state)) return false;
+	}
+	return true;
+}
+
 function dataObjectKey(sha256: string): string {
 	return `data/sha256/${sha256.slice(0, 2)}/${sha256}`;
 }
 
-function validateDiffBlock(diff: ManifestDiff, imageBytes: number): Set<string> | undefined {
+/** Fail-fast check of a v4 diff or layer block; returns its chunk keys or undefined on the first bad element. */
+function validateDiffBlock(
+	raw: unknown,
+	imageBytes: number,
+	allowedKeys: ReadonlySet<string>,
+): Set<string> | undefined {
+	if (!isRecord(raw) || !hasOnlyKeys(raw, allowedKeys)) return undefined;
+	let {
+		chunkSizeBytes,
+		chunks,
+		rangeCount,
+		diffDataBytes,
+		storedBytes,
+		rawBdiffSha256,
+		targetRawSha256,
+	} = raw;
 	if (
-		!Number.isSafeInteger(diff.chunkSizeBytes) || diff.chunkSizeBytes < 4096
-		|| diff.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES || diff.chunkSizeBytes % 4096 !== 0
-		|| !Number.isSafeInteger(diff.rangeCount) || !Number.isSafeInteger(diff.diffDataBytes)
-		|| diff.diffDataBytes > imageBytes || !Number.isSafeInteger(diff.storedBytes)
+		typeof chunkSizeBytes !== "number" || !Number.isSafeInteger(chunkSizeBytes)
+		|| chunkSizeBytes < 4096 || chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES
+		|| chunkSizeBytes % 4096 !== 0 || typeof rangeCount !== "number"
+		|| !Number.isSafeInteger(rangeCount) || rangeCount < 0
+		|| typeof diffDataBytes !== "number" || !Number.isSafeInteger(diffDataBytes)
+		|| diffDataBytes < 0 || diffDataBytes > imageBytes || typeof storedBytes !== "number"
+		|| !Number.isSafeInteger(storedBytes) || storedBytes < 0
+		|| typeof rawBdiffSha256 !== "string" || !SHA256_HEX_RE.test(rawBdiffSha256)
+		|| (targetRawSha256 !== undefined
+			&& (typeof targetRawSha256 !== "string" || !SHA256_HEX_RE.test(targetRawSha256)))
+		|| !Array.isArray(chunks)
 	) return undefined;
 	let prevBucket = -1;
 	let totalRaw = 0;
 	let totalData = 0;
 	let totalRanges = 0;
 	let keys = new Set<string>();
-	for (let chunk of diff.chunks) {
+	for (let chunk of chunks) {
+		if (!isRecord(chunk) || !hasOnlyKeys(chunk, ALLOWED_CHUNK_KEYS)) return undefined;
+		let {
+			bucket,
+			ranges,
+			dataKey,
+			dataSha256,
+			dataBytes,
+			encoding,
+			rawSha256,
+			rawBytes,
+		} = chunk;
 		if (
-			!Number.isSafeInteger(chunk.bucket) || chunk.bucket <= prevBucket
-			|| !Number.isSafeInteger(chunk.rawBytes) || !Number.isSafeInteger(chunk.dataBytes)
-			|| chunk.dataKey !== dataObjectKey(chunk.dataSha256)
-			|| chunk.rawBytes > diff.chunkSizeBytes
-			|| (chunk.encoding === "none" && chunk.dataBytes !== chunk.rawBytes)
-			|| (chunk.encoding === "zstd"
-				&& (chunk.dataBytes < 1
-					|| chunk.dataBytes > chunk.rawBytes + Math.floor(chunk.rawBytes / 128) + 512))
+			typeof bucket !== "number" || !Number.isSafeInteger(bucket) || bucket <= prevBucket
+			|| typeof dataSha256 !== "string" || !SHA256_HEX_RE.test(dataSha256)
+			|| typeof rawSha256 !== "string" || !SHA256_HEX_RE.test(rawSha256)
+			|| dataKey !== dataObjectKey(dataSha256)
+			|| (encoding !== "zstd" && encoding !== "none")
+			|| typeof dataBytes !== "number" || !Number.isSafeInteger(dataBytes) || dataBytes < 0
+			|| typeof rawBytes !== "number" || !Number.isSafeInteger(rawBytes) || rawBytes < 0
+			|| rawBytes > chunkSizeBytes
+			|| (encoding === "none" && (dataBytes !== rawBytes || dataSha256 !== rawSha256))
+			|| (encoding === "zstd"
+				&& (dataBytes < 1 || dataBytes > rawBytes + Math.floor(rawBytes / 128) + 512))
+			|| !Array.isArray(ranges) || ranges.length === 0
 		) return undefined;
-		prevBucket = chunk.bucket;
-		keys.add(chunk.dataKey);
-		let bucketStart = chunk.bucket * diff.chunkSizeBytes;
-		let bucketEnd = Math.min(bucketStart + diff.chunkSizeBytes, imageBytes);
+		prevBucket = bucket;
+		keys.add(dataKey);
+		let bucketStart = bucket * chunkSizeBytes;
+		let bucketEnd = Math.min(bucketStart + chunkSizeBytes, imageBytes);
 		if (!(bucketStart < bucketEnd)) return undefined;
 		let sumRange = 0;
 		let prevEnd = -1;
-		for (let range of chunk.ranges) {
+		for (let range of ranges) {
+			if (!isRecord(range) || !hasOnlyKeys(range, ALLOWED_RANGE_KEYS)) return undefined;
+			let { offset, length } = range;
 			if (
-				!Number.isSafeInteger(range.offset) || !Number.isSafeInteger(range.length)
-				|| range.offset < bucketStart || range.offset % 4096 !== 0
-				|| (range.length % 4096 !== 0 && range.offset + range.length !== imageBytes)
-				|| range.offset < prevEnd || range.offset + range.length > bucketEnd
+				typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < bucketStart
+				|| offset % 4096 !== 0 || typeof length !== "number" || !Number.isSafeInteger(length)
+				|| length <= 0 || (length % 4096 !== 0 && offset + length !== imageBytes)
+				|| offset < prevEnd || offset + length > bucketEnd
 			) return undefined;
-			prevEnd = range.offset + range.length;
-			sumRange += range.length;
+			prevEnd = offset + length;
+			sumRange += length;
 			totalRanges += 1;
 		}
-		if (sumRange !== chunk.rawBytes) return undefined;
-		totalRaw += chunk.rawBytes;
-		totalData += chunk.dataBytes;
+		if (sumRange !== rawBytes) return undefined;
+		totalRaw += rawBytes;
+		totalData += dataBytes;
 	}
-	if (
-		totalRanges !== diff.rangeCount || totalRaw !== diff.diffDataBytes
-		|| totalData !== diff.storedBytes
-	) return undefined;
+	if (totalRanges !== rangeCount || totalRaw !== diffDataBytes || totalData !== storedBytes) {
+		return undefined;
+	}
 	return keys;
 }
 
@@ -290,77 +398,244 @@ function sameChunks(a: readonly ManifestChunk[], b: readonly ManifestChunk[]): b
 	});
 }
 
-function validateV4Manifest(manifest: z.infer<typeof v4ManifestSchema>): boolean {
+/**
+ * Fail-fast validation of a stacked v4 snapshot manifest matching the snapshot engine's restore
+ * contract. Returns undefined on the first invalid field without accumulating per-element errors.
+ */
+export function parseV4Manifest(raw: unknown): ValidatedV4Manifest | undefined {
+	if (!isRecord(raw) || !hasOnlyKeys(raw, ALLOWED_V4_KEYS)) return undefined;
+	let {
+		version,
+		chain,
+		snapshotId: id,
+		generation: gen,
+		baseId: topBaseId,
+		createdAt,
+		os,
+		arch,
+		imageFormat,
+		imageBytes,
+		attestation,
+		base,
+		diff,
+		engine,
+		rolledBackFromGeneration,
+		forkedFrom,
+		history,
+		blobs,
+		memory,
+		layers,
+	} = raw;
 	if (
-		manifest.attestation !== undefined
-		&& (manifest.rolledBackFromGeneration !== undefined || manifest.forkedFrom !== undefined)
-	) return false;
+		version !== 4 || !isSafeId(chain, SAFE_SNAPSHOT_ID_RE)
+		|| typeof id !== "string" || !SNAPSHOT_ID_RE.test(id)
+		|| typeof gen !== "number" || !Number.isSafeInteger(gen) || gen < 1
+		|| !isValidIsoTimestamp(createdAt)
+		|| typeof os !== "string" || !OS_RE.test(os)
+		|| typeof arch !== "string" || !ARCH_RE.test(arch)
+		|| typeof imageFormat !== "string" || !IMAGE_FORMATS.has(imageFormat)
+		|| typeof imageBytes !== "number" || !Number.isSafeInteger(imageBytes)
+		|| imageBytes < 1 || imageBytes > MAX_MANIFEST_IMAGE_BYTES
+		|| typeof engine !== "string" || !ENGINES.has(engine)
+		|| !isRecord(base)
+	) return undefined;
+	// Base metadata required by the engine's restore reader.
+	let {
+		baseId: innerBaseId,
+		rawSha256,
+		compactSha256,
+		compactRawSha256,
+		compactKey,
+		compactEncoding,
+		imageBytes: baseImageBytes,
+		compactBytes,
+		compactRawBytes,
+		envHash,
+		rawSha256SegmentStates,
+	} = base;
 	if (
-		manifest.rolledBackFromGeneration !== undefined
-		&& manifest.rolledBackFromGeneration >= manifest.generation
-	) return false;
+		!isSafeId(innerBaseId, SAFE_BASE_ID_RE) || topBaseId !== innerBaseId
+		|| typeof rawSha256 !== "string" || !SHA256_HEX_RE.test(rawSha256)
+		|| typeof compactSha256 !== "string" || !SHA256_HEX_RE.test(compactSha256)
+		|| typeof compactRawSha256 !== "string" || !SHA256_HEX_RE.test(compactRawSha256)
+		|| innerBaseId !== computeBaseId(imageFormat, rawSha256)
+		|| (compactEncoding !== "bdiff" && compactEncoding !== "bdiff+zstd")
+		|| typeof envHash !== "string" || envHash.length > 256
+		|| compactKey !== dataObjectKey(compactSha256)
+		|| typeof baseImageBytes !== "number" || !Number.isSafeInteger(baseImageBytes)
+		|| baseImageBytes < 1 || baseImageBytes > MAX_MANIFEST_IMAGE_BYTES
+		|| typeof compactBytes !== "number" || !Number.isSafeInteger(compactBytes) || compactBytes < 0
+		|| typeof compactRawBytes !== "number" || !Number.isSafeInteger(compactRawBytes)
+		|| compactRawBytes < 0
+		|| (imageFormat === "xfs-raw" && imageBytes !== baseImageBytes)
+		|| !validRawSha256SegmentStates(rawSha256SegmentStates, baseImageBytes)
+	) return undefined;
+	if (rolledBackFromGeneration !== undefined) {
+		if (
+			typeof rolledBackFromGeneration !== "number"
+			|| !Number.isSafeInteger(rolledBackFromGeneration)
+			|| rolledBackFromGeneration < 1 || rolledBackFromGeneration >= gen
+		) return undefined;
+	}
+	if (forkedFrom !== undefined) {
+		if (
+			!isRecord(forkedFrom) || !isSafeId(forkedFrom.chain, SAFE_SNAPSHOT_ID_RE)
+			|| typeof forkedFrom.generation !== "number"
+			|| !Number.isSafeInteger(forkedFrom.generation) || forkedFrom.generation < 1
+			|| !isSafeId(forkedFrom.snapshotId, SAFE_SNAPSHOT_ID_RE)
+			|| gen !== 1 || rolledBackFromGeneration !== undefined
+			|| (history !== undefined && (!Array.isArray(history) || history.length > 0))
+		) return undefined;
+	}
 	if (
-		manifest.forkedFrom !== undefined
-		&& (manifest.generation !== 1 || manifest.rolledBackFromGeneration !== undefined)
-	) return false;
-	if (!validateDiffBlock(manifest.diff, manifest.imageBytes)) return false;
+		attestation !== undefined
+		&& (rolledBackFromGeneration !== undefined || forkedFrom !== undefined)
+	) return undefined;
+	if (history !== undefined) {
+		if (!Array.isArray(history)) return undefined;
+		let prevHistGen = 0;
+		for (let entry of history) {
+			if (!isRecord(entry)) return undefined;
+			let {
+				generation: hGen,
+				snapshotId: hId,
+				manifestKey: hKey,
+				manifestSha256: hSha,
+				baseId: hBase,
+				dataBytes: hData,
+				diffDataBytes: hDiff,
+				createdAt: hAt,
+			} = entry;
+			if (
+				typeof hGen !== "number" || !Number.isSafeInteger(hGen) || hGen <= prevHistGen
+				|| hGen >= gen || !isSafeId(hId, SAFE_SNAPSHOT_ID_RE)
+				|| hKey !== `manifests/${hId}.json`
+				|| typeof hSha !== "string" || !SHA256_HEX_RE.test(hSha)
+				|| !isSafeId(hBase, SAFE_BASE_ID_RE)
+				|| typeof hData !== "number" || !Number.isSafeInteger(hData) || hData < 0
+				|| typeof hDiff !== "number" || !Number.isSafeInteger(hDiff) || hDiff < 0
+				|| !isValidIsoTimestamp(hAt)
+			) return undefined;
+			prevHistGen = hGen;
+		}
+	}
+	if (memory !== undefined) {
+		if (
+			!isRecord(memory) || Object.keys(memory).length !== 2
+			|| typeof memory.snapshotId !== "string" || !MEMORY_SNAPSHOT_ID_RE.test(memory.snapshotId)
+			|| typeof memory.keyId !== "string" || !MEMORY_KEY_ID_RE.test(memory.keyId)
+		) return undefined;
+	}
+	if (!validateDiffBlock(diff, imageBytes, ALLOWED_DIFF_KEYS)) return undefined;
+	if (!Array.isArray(layers) || layers.length < 2 || layers.length > MAX_STACK_LAYERS) {
+		return undefined;
+	}
 	let seenIds = new Set<string>();
 	let chunkKeys = new Set<string>();
-	let baseImageBytes = typeof manifest.base.imageBytes === "number"
-			&& Number.isSafeInteger(manifest.base.imageBytes) && manifest.base.imageBytes > 0
-		? manifest.base.imageBytes
-		: undefined;
-	if (manifest.imageFormat === "xfs-raw" && baseImageBytes === undefined) return false;
-	let previous: z.infer<typeof layerSchema> | undefined;
-	for (let layer of manifest.layers) {
-		if (seenIds.has(layer.snapshotId)) return false;
-		seenIds.add(layer.snapshotId);
+	let previous: { generation: number; snapshotId: string } | undefined;
+	for (let layer of layers) {
+		if (!isRecord(layer)) return undefined;
+		let { generation: lGen, snapshotId: lId, against, imageBytes: lBytes } = layer;
+		if (
+			typeof lGen !== "number" || !Number.isSafeInteger(lGen) || lGen < 1
+			|| !isSafeId(lId, SAFE_SNAPSHOT_ID_RE) || seenIds.has(lId)
+			|| typeof lBytes !== "number" || !Number.isSafeInteger(lBytes)
+			|| lBytes < 1 || lBytes > MAX_MANIFEST_IMAGE_BYTES
+			|| (imageFormat === "xfs-raw" && lBytes !== baseImageBytes)
+		) return undefined;
 		if (previous === undefined) {
-			if (layer.against !== "base") return false;
+			if (against !== "base") return undefined;
 		} else if (
-			layer.against === "base" || layer.against.generation !== previous.generation
-			|| layer.against.snapshotId !== previous.snapshotId
-		) return false;
-		if (manifest.imageFormat === "xfs-raw" && layer.imageBytes !== baseImageBytes) return false;
-		let layerKeys = validateDiffBlock(layer, layer.imageBytes);
-		if (!layerKeys) return false;
+			!isRecord(against) || Object.keys(against).length !== 2
+			|| against.generation !== previous.generation || against.snapshotId !== previous.snapshotId
+		) return undefined;
+		let layerKeys = validateDiffBlock(layer, lBytes, ALLOWED_LAYER_KEYS);
+		if (!layerKeys) return undefined;
+		seenIds.add(lId);
 		for (let key of layerKeys) chunkKeys.add(key);
-		previous = layer;
+		previous = { generation: lGen, snapshotId: lId };
 	}
-	let last = manifest.layers[manifest.layers.length - 1]!;
-	let { diff } = manifest;
+	let typedDiff = diff as ManifestDiff;
+	let typedLayers = layers as ManifestLayer[];
+	let last = typedLayers[typedLayers.length - 1]!;
 	if (
-		last.imageBytes !== manifest.imageBytes || last.chunkSizeBytes !== diff.chunkSizeBytes
-		|| last.rangeCount !== diff.rangeCount || last.diffDataBytes !== diff.diffDataBytes
-		|| last.storedBytes !== diff.storedBytes || last.rawBdiffSha256 !== diff.rawBdiffSha256
-		|| last.targetRawSha256 !== diff.targetRawSha256 || !sameChunks(last.chunks, diff.chunks)
-	) return false;
-	let declaredBlobs = new Set(manifest.blobs);
-	if (declaredBlobs.size !== manifest.blobs.length) return false;
+		last.imageBytes !== imageBytes || last.chunkSizeBytes !== typedDiff.chunkSizeBytes
+		|| last.rangeCount !== typedDiff.rangeCount || last.diffDataBytes !== typedDiff.diffDataBytes
+		|| last.storedBytes !== typedDiff.storedBytes
+		|| last.rawBdiffSha256 !== typedDiff.rawBdiffSha256
+		|| last.targetRawSha256 !== typedDiff.targetRawSha256
+		|| !sameChunks(last.chunks, typedDiff.chunks)
+	) return undefined;
+	if (!Array.isArray(blobs)) return undefined;
+	let declaredBlobs = new Set<string>();
+	for (let key of blobs) {
+		if (typeof key !== "string" || declaredBlobs.has(key)) return undefined;
+		declaredBlobs.add(key);
+	}
 	let matchesChunksOnly = declaredBlobs.size === chunkKeys.size
 		&& [...chunkKeys].every(key => declaredBlobs.has(key));
-	let baseCompactKey = typeof manifest.base.compactKey === "string"
-		? manifest.base.compactKey
-		: undefined;
-	let expectedWithBase = baseCompactKey ? new Set([baseCompactKey, ...chunkKeys]) : undefined;
-	let matchesWithBase = expectedWithBase !== undefined
-		&& declaredBlobs.size === expectedWithBase.size
+	let expectedWithBase = new Set([compactKey, ...chunkKeys]);
+	let matchesWithBase = declaredBlobs.size === expectedWithBase.size
 		&& [...expectedWithBase].every(key => declaredBlobs.has(key));
-	return matchesChunksOnly || matchesWithBase;
+	if (!matchesChunksOnly && !matchesWithBase) return undefined;
+	return raw as ValidatedV4Manifest;
+}
+
+function parseV3Manifest(raw: Record<string, unknown>): ValidatedV3Manifest | undefined {
+	if ("layers" in raw) return undefined;
+	let {
+		version,
+		chain,
+		snapshotId: id,
+		generation: gen,
+		baseId: bId,
+		attestation,
+		rolledBackFromGeneration,
+		forkedFrom,
+		history,
+	} = raw;
+	if (
+		version !== 3 || typeof chain !== "string"
+		|| typeof id !== "string" || !SNAPSHOT_ID_RE.test(id)
+		|| typeof gen !== "number" || !Number.isSafeInteger(gen) || gen < 1
+		|| typeof bId !== "string" || bId.length < 1 || bId.length > 128
+	) return undefined;
+	if (
+		rolledBackFromGeneration !== undefined
+		&& (typeof rolledBackFromGeneration !== "number"
+			|| !Number.isSafeInteger(rolledBackFromGeneration) || rolledBackFromGeneration < 1)
+	) return undefined;
+	let parsedHistory: Array<{ generation: number; baseId: string }> | undefined;
+	if (history !== undefined) {
+		if (!Array.isArray(history)) return undefined;
+		parsedHistory = [];
+		for (let entry of history) {
+			if (!isRecord(entry)) return undefined;
+			let { generation: hGen, baseId: hBase } = entry;
+			if (
+				typeof hGen !== "number" || !Number.isSafeInteger(hGen) || hGen < 1
+				|| typeof hBase !== "string" || hBase.length < 1 || hBase.length > 128
+			) return undefined;
+			parsedHistory.push({ generation: hGen, baseId: hBase });
+		}
+	}
+	return {
+		version: 3,
+		chain,
+		snapshotId: id,
+		generation: gen,
+		baseId: bId,
+		...(attestation !== undefined ? { attestation } : {}),
+		...(rolledBackFromGeneration !== undefined ? { rolledBackFromGeneration } : {}),
+		...(forkedFrom !== undefined ? { forkedFrom } : {}),
+		...(parsedHistory !== undefined ? { history: parsedHistory } : {}),
+	};
 }
 
 function parseManifest(raw: unknown): ParsedManifest | undefined {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-	let version = (raw as { version?: unknown }).version;
-	if (version === 3) {
-		if ("layers" in raw) return undefined;
-		let parsed = v3ManifestSchema.safeParse(raw);
-		return parsed.success ? parsed.data : undefined;
-	}
-	if (version === 4) {
-		let parsed = v4ManifestSchema.safeParse(raw);
-		return parsed.success && validateV4Manifest(parsed.data) ? parsed.data : undefined;
-	}
+	if (!isRecord(raw)) return undefined;
+	if (raw.version === 3) return parseV3Manifest(raw);
+	if (raw.version === 4) return parseV4Manifest(raw);
 	return undefined;
 }
 
@@ -400,17 +675,40 @@ function matches(
 		&& parsed.data.base.compactSha256 === stored.compactSha256;
 }
 
-function contentHash(raw: unknown): string | undefined {
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-	let version = (raw as { version?: unknown }).version;
-	let content = version === 4
-		? imageContentV4.safeParse(raw)
-		: version === 3 && !("layers" in raw)
-		? imageContentV3.safeParse(raw)
-		: undefined;
-	if (!content?.success) return undefined;
+function contentHash(manifest: { data: ParsedManifest; raw: unknown }): string | undefined {
+	let { data, raw } = manifest;
+	let projection: unknown;
+	if (data.version === 4) {
+		projection = {
+			version: 4,
+			os: data.os,
+			arch: data.arch,
+			imageFormat: data.imageFormat,
+			imageBytes: data.imageBytes,
+			base: data.base,
+			diff: data.diff,
+			layers: data.layers,
+			engine: data.engine,
+			blobs: data.blobs,
+		};
+	} else {
+		// Preserves the exact pre-v4 v3 projection (without `version`) so durable alias intents begun
+		// before a server swap still match v3 candidates byte-for-byte.
+		if (!isRecord(raw)) return undefined;
+		let { os, arch, imageFormat, imageBytes, base, diff, engine, blobs } = raw;
+		if (
+			typeof os !== "string" || typeof arch !== "string" || typeof imageFormat !== "string"
+			|| typeof imageBytes !== "number" || !Number.isSafeInteger(imageBytes) || imageBytes < 0
+			|| !isRecord(base) || !isRecord(diff) || typeof engine !== "string"
+			|| !Array.isArray(blobs)
+		) return undefined;
+		for (let blob of blobs) {
+			if (typeof blob !== "string") return undefined;
+		}
+		projection = { os, arch, imageFormat, imageBytes, base, diff, engine, blobs };
+	}
 	try {
-		return createHash("sha256").update(canonicalJson(content.data as CanonicalValue)).digest("hex");
+		return createHash("sha256").update(canonicalJson(projection as CanonicalValue)).digest("hex");
 	} catch (error) {
 		if (error instanceof TypeError || error instanceof RangeError) return undefined;
 		throw error;
@@ -513,7 +811,7 @@ export async function readAliasPreparation(
 		typeof sourceManifest === "string"
 		|| !isSource(sourceManifest, chain, source.snapshotId, source)
 	) return { kind: "skipped" };
-	let content = contentHash(sourceManifest.raw);
+	let content = contentHash(sourceManifest);
 	return content ? { kind: "ready", contentHash: content } : { kind: "skipped" };
 }
 
@@ -537,7 +835,7 @@ export async function readAliasCandidate(
 		// The engine writes a restored generation with no attestation of its own: no checkpoint
 		// produced it. What binds it to the saved point is its content, equal to the source's.
 		|| manifest.data.attestation !== undefined
-		|| contentHash(manifest.raw) !== expected.contentHash
+		|| contentHash(manifest) !== expected.contentHash
 	) return { kind: "skipped" };
 	return {
 		kind: "candidate",
@@ -570,7 +868,7 @@ export async function readRollbackCandidate(
 		typeof sourceManifest === "string"
 		|| !isSource(sourceManifest, chain, source.snapshotId, source)
 	) return { kind: "skipped" };
-	let content = contentHash(sourceManifest.raw);
+	let content = contentHash(sourceManifest);
 	if (!content) return { kind: "skipped" };
 	let head = await readHead(chain, get);
 	if (head === "unreachable") return { kind: "unreachable" };
@@ -585,7 +883,7 @@ export async function readRollbackCandidate(
 		// No attestation of its own, as the engine writes a restored generation: its content, equal
 		// to the source manifest's that Chopin checked above, is what binds it to the saved point.
 		|| manifest.data.attestation !== undefined
-		|| contentHash(manifest.raw) !== content
+		|| contentHash(manifest) !== content
 	) return { kind: "skipped" };
 	return {
 		kind: "candidate",

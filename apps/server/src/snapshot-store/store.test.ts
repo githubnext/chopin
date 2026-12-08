@@ -976,6 +976,16 @@ describe("the snapshot store's sweep", () => {
 				}),
 				[],
 			],
+			[
+				"head manifestSha256 mismatch",
+				JSON.stringify({
+					version: 1,
+					manifestKey: "manifests/snap-head.json",
+					manifestSha256: "0".repeat(64),
+				}),
+				manifest("snap-head", []).body,
+				[],
+			],
 			["manifest naming nothing", head, manifest("snap-head", []).body, [`repo/doc/${named}`]],
 		];
 		for (let [kind, headBody, manifestBody, deleted] of cases) {
@@ -1112,30 +1122,147 @@ describe("the snapshot store's sweep", () => {
 		expect(azure.deleted).toEqual([]);
 	});
 
-	test("keeps every layer's chunks of a stacked v4 manifest (including manifests over 1 MiB) and deletes unreferenced blobs", async () => {
-		let layer0Chunk = data("1");
-		let layer1Chunk = data("2");
-		let orphan = data("9");
-		let v4Body = JSON.stringify({
-			version: 4,
-			snapshotId: "snap-v4",
-			blobs: [layer0Chunk, layer1Chunk],
-			diff: { chunks: [{ dataKey: layer1Chunk }] },
-			layers: [
-				{ chunks: [{ dataKey: layer0Chunk }] },
-				{ chunks: [{ dataKey: layer1Chunk }] },
-			],
-			// Pad past 1 MiB (within 16 MiB) with harmless history entries to prove large v4 manifests sweep cleanly.
-			history: Array.from({ length: 30_000 }, (_, i) => ({ generation: i + 1, baseId: "base-1" })),
+	test("keeps every layer's chunks of a valid stacked v4 manifest (including >1 MiB and sealed) and fails closed on head hash mismatch or malformed v4 shape", async () => {
+		let buildV4 = (opts: {
+			snapshotId: string;
+			generation?: number;
+			layer0Hex: string;
+			layer1Hex: string;
+			historyCount?: number;
+		}) => {
+			let imageBytes = 16_777_216;
+			let baseRawSha = "7".repeat(64);
+			let baseIdValue = `base-${
+				createHash("sha256").update(`xfs-raw\0${baseRawSha}`).digest("hex").slice(0, 32)
+			}`;
+			let baseCompactSha = "9".repeat(64);
+			let baseCompactKey = `data/sha256/${baseCompactSha.slice(0, 2)}/${baseCompactSha}`;
+			let sha0 = opts.layer0Hex.repeat(64);
+			let sha1 = opts.layer1Hex.repeat(64);
+			let key0 = `data/sha256/${sha0.slice(0, 2)}/${sha0}`;
+			let key1 = `data/sha256/${sha1.slice(0, 2)}/${sha1}`;
+			let id1 = "snap-" + "1".repeat(32);
+			let chunk0 = {
+				bucket: 0,
+				ranges: [{ offset: 4096, length: 4096 }],
+				dataKey: key0,
+				dataSha256: sha0,
+				dataBytes: 4096,
+				encoding: "none" as const,
+				rawSha256: sha0,
+				rawBytes: 4096,
+			};
+			let chunk1 = {
+				bucket: 1,
+				ranges: [{ offset: 65_536, length: 4096 }],
+				dataKey: key1,
+				dataSha256: sha1,
+				dataBytes: 4096,
+				encoding: "none" as const,
+				rawSha256: sha1,
+				rawBytes: 4096,
+			};
+			let gen = opts.generation ?? (opts.historyCount ? opts.historyCount + 1 : 2);
+			let layer0 = {
+				generation: 1,
+				snapshotId: id1,
+				against: "base" as const,
+				imageBytes,
+				chunkSizeBytes: 65_536,
+				chunks: [chunk0],
+				rangeCount: 1,
+				diffDataBytes: 4096,
+				storedBytes: 4096,
+				rawBdiffSha256: "d".repeat(64),
+			};
+			let layer1 = {
+				generation: gen,
+				snapshotId: opts.snapshotId,
+				against: { generation: 1, snapshotId: id1 },
+				imageBytes,
+				chunkSizeBytes: 65_536,
+				chunks: [chunk1],
+				rangeCount: 1,
+				diffDataBytes: 4096,
+				storedBytes: 4096,
+				rawBdiffSha256: "e".repeat(64),
+			};
+			let history = opts.historyCount
+				? Array.from({ length: opts.historyCount }, (_, i) => {
+					let hId = `snap-${String(i + 1).padStart(32, "0")}`;
+					return {
+						generation: i + 1,
+						snapshotId: hId,
+						manifestKey: `manifests/${hId}.json`,
+						manifestSha256: "a".repeat(64),
+						baseId: baseIdValue,
+						dataBytes: 4096,
+						diffDataBytes: 4096,
+						createdAt: "2026-12-08T00:00:00.000Z",
+					};
+				})
+				: undefined;
+			let obj = {
+				version: 4 as const,
+				chain: "planner-5",
+				snapshotId: opts.snapshotId,
+				generation: gen,
+				baseId: baseIdValue,
+				createdAt: "2026-12-08T00:00:00.000Z",
+				os: "linux",
+				arch: "x64",
+				imageFormat: "xfs-raw" as const,
+				imageBytes,
+				base: {
+					baseId: baseIdValue,
+					rawSha256: baseRawSha,
+					imageBytes,
+					compactKey: baseCompactKey,
+					compactSha256: baseCompactSha,
+					compactBytes: 4096,
+					compactEncoding: "bdiff+zstd" as const,
+					compactRawSha256: "8".repeat(64),
+					compactRawBytes: 8192,
+					envHash: `sha256:${"6".repeat(64)}`,
+				},
+				diff: {
+					chunkSizeBytes: layer1.chunkSizeBytes,
+					chunks: [structuredClone(chunk1)],
+					rangeCount: 1,
+					diffDataBytes: 4096,
+					storedBytes: 4096,
+					rawBdiffSha256: layer1.rawBdiffSha256,
+				},
+				layers: [layer0, layer1],
+				engine: "metadata-only" as const,
+				blobs: [key0, key1].sort(),
+				...(history ? { history } : {}),
+			};
+			return { obj, key0, key1 };
+		};
+
+		// 1. Valid >1 MiB (within 16 MiB) v4 manifest with head hash verified: keeps both layers, sweeps orphan.
+		let snapId = "snap-" + "2".repeat(32);
+		let { obj: bigObj, key0: layer0Chunk, key1: layer1Chunk } = buildV4({
+			snapshotId: snapId,
+			layer0Hex: "1",
+			layer1Hex: "2",
+			historyCount: 4_000,
 		});
+		let orphan = data("9");
+		let v4Body = JSON.stringify(bigObj);
 		expect(Buffer.byteLength(v4Body, "utf8")).toBeGreaterThan(1024 * 1024);
 		let v4Sha = createHash("sha256").update(v4Body).digest("hex");
+		let headWithSha = JSON.stringify({
+			version: 1,
+			generation: bigObj.generation,
+			snapshotId: snapId,
+			manifestKey: `manifests/${snapId}.json`,
+			manifestSha256: v4Sha,
+		});
 		let azure = container({
-			"repo/doc/heads/planner-5.json": {
-				at: now,
-				body: JSON.stringify({ manifestKey: "manifests/snap-v4.json" }),
-			},
-			"repo/doc/manifests/snap-v4.json": { at: now, body: v4Body },
+			"repo/doc/heads/planner-5.json": { at: now, body: headWithSha },
+			[`repo/doc/manifests/${snapId}.json`]: { at: now, body: v4Body },
 			[`repo/doc/${layer0Chunk}`]: now,
 			[`repo/doc/${layer1Chunk}`]: now,
 			[`repo/doc/${orphan}`]: now,
@@ -1148,8 +1275,8 @@ describe("the snapshot store's sweep", () => {
 						chain: "planner-5",
 						generations: [{
 							chain: "planner-5",
-							generation: 2,
-							snapshotId: "snap-v4",
+							generation: bigObj.generation,
+							snapshotId: snapId,
 							manifestSha256: v4Sha,
 						}],
 					},
@@ -1158,54 +1285,109 @@ describe("the snapshot store's sweep", () => {
 		);
 		expect(azure.deleted).toEqual([`repo/doc/${orphan}`]);
 
-		// Even if blobs omitted a lower layer's chunk, manifestNames still retains every layer's chunk dataKey.
-		let layerOnlyBody = JSON.stringify({
-			version: 4,
-			snapshotId: "snap-v4-lo",
-			blobs: [layer1Chunk],
-			diff: { chunks: [{ dataKey: layer1Chunk }] },
-			layers: [
-				{ chunks: [{ dataKey: layer0Chunk }] },
-				{ chunks: [{ dataKey: layer1Chunk }] },
+		// 2. Unrecorded head: fail-closed (delete nothing) on head hash mismatch, head missing manifestSha256,
+		//    broken `against` link, unexpected field naming an object, missing blobs entry, or bad base.
+		let smallId = "snap-" + "3".repeat(32);
+		let { obj: smallObj } = buildV4({ snapshotId: smallId, layer0Hex: "1", layer1Hex: "2" });
+		let smallBody = JSON.stringify(smallObj);
+		let smallSha = createHash("sha256").update(smallBody).digest("hex");
+		let makeHead = (body: string, shaOverride?: string | null) =>
+			JSON.stringify({
+				version: 1,
+				manifestKey: `manifests/${smallId}.json`,
+				...(shaOverride === null
+					? {}
+					: { manifestSha256: shaOverride ?? createHash("sha256").update(body).digest("hex") }),
+			});
+		let mutateBad = (fn: (m: Record<string, unknown>) => void) => {
+			let copy = structuredClone(smallObj) as Record<string, unknown>;
+			fn(copy);
+			return JSON.stringify(copy);
+		};
+		let failClosedCases: Array<[string, string, string]> = [
+			["v4 head manifestSha256 mismatch", makeHead(smallBody, "0".repeat(64)), smallBody],
+			[
+				"v4 head omitting manifestSha256",
+				JSON.stringify({ manifestKey: `manifests/${smallId}.json` }),
+				smallBody,
 			],
-		});
-		let azure2 = container({
-			"repo/doc/heads/planner-5.json": {
-				at: now,
-				body: JSON.stringify({ manifestKey: "manifests/snap-v4-lo.json" }),
-			},
-			"repo/doc/manifests/snap-v4-lo.json": { at: now, body: layerOnlyBody },
-			[`repo/doc/${layer0Chunk}`]: now,
-			[`repo/doc/${layer1Chunk}`]: now,
-			[`repo/doc/${orphan}`]: now,
-		});
-		let store2 = new SnapshotStore(config, { fetch: azure2.fetch, now: () => now });
-		await store2.sweep(
-			...collections({ documents: { "repo/doc": { chain: "planner-5", generations: [] } } }).args,
-		);
-		expect(azure2.deleted).toEqual([`repo/doc/${orphan}`]);
+			[
+				"v4 head with broken against link",
+				makeHead(
+					mutateBad(m => {
+						(m.layers as Array<Record<string, unknown>>)[1]!.against = {
+							generation: 99,
+							snapshotId: "snap-" + "1".repeat(32),
+						};
+					}),
+				),
+				mutateBad(m => {
+					(m.layers as Array<Record<string, unknown>>)[1]!.against = {
+						generation: 99,
+						snapshotId: "snap-" + "1".repeat(32),
+					};
+				}),
+			],
+			[
+				"v4 head with unexpected layer field naming an object",
+				makeHead(
+					mutateBad(m => {
+						(m.layers as Array<Record<string, unknown>>)[0]!.extraRef = orphan;
+					}),
+				),
+				mutateBad(m => {
+					(m.layers as Array<Record<string, unknown>>)[0]!.extraRef = orphan;
+				}),
+			],
+			[
+				"v4 head with blobs missing lower layer chunk",
+				makeHead(
+					mutateBad(m => {
+						m.blobs = [layer1Chunk];
+					}),
+				),
+				mutateBad(m => {
+					m.blobs = [layer1Chunk];
+				}),
+			],
+			[
+				"v4 head with invalid base.compactKey",
+				makeHead(
+					mutateBad(m => {
+						(m.base as Record<string, unknown>).compactKey = `data/sha256/00/${"0".repeat(64)}`;
+					}),
+				),
+				mutateBad(m => {
+					(m.base as Record<string, unknown>).compactKey = `data/sha256/00/${"0".repeat(64)}`;
+				}),
+			],
+		];
+		for (let [label, headBody, manifestBody] of failClosedCases) {
+			let badAzure = container({
+				"repo/doc/heads/planner-5.json": { at: now, body: headBody },
+				[`repo/doc/manifests/${smallId}.json`]: { at: now, body: manifestBody },
+				[`repo/doc/${layer0Chunk}`]: now,
+				[`repo/doc/${layer1Chunk}`]: now,
+				[`repo/doc/${orphan}`]: now,
+			});
+			let badStore = new SnapshotStore(config, { fetch: badAzure.fetch, now: () => now });
+			await badStore.sweep(
+				...collections({ documents: { "repo/doc": { chain: "planner-5", generations: [] } } }).args,
+			);
+			expect([label, badAzure.deleted]).toEqual([label, []]);
+		}
 
-		// Sealed (ATENC2 encrypted) v4 manifest: sweep opens it with the document's key, retains all
-		// layer chunks by their keyed names, and deletes unreferenced keyed blobs.
+		// 3. Sealed (ATENC2 encrypted) valid v4 manifest with head hash verified: opens with document key,
+		//    retains all layer chunks by their keyed names, and deletes unreferenced keyed blobs.
 		let keyBytes = Buffer.from(ENGINE.key, "hex");
 		let keys = objectKeys(keyBytes);
-		let sealedKey = "manifests/snap-v4-sealed.json";
-		let plain = JSON.stringify({
-			version: 4,
-			snapshotId: "snap-v4-sealed",
-			blobs: [layer0Chunk, layer1Chunk],
-			diff: { chunks: [{ dataKey: layer1Chunk }] },
-			layers: [
-				{ chunks: [{ dataKey: layer0Chunk }] },
-				{ chunks: [{ dataKey: layer1Chunk }] },
-			],
-		});
+		let sealedKey = `manifests/${smallId}.json`;
 		let iv = Buffer.alloc(12, 7);
 		let cipher = createCipheriv("aes-256-gcm", keys.contentKey, iv);
 		cipher.setAAD(
 			Buffer.from(`atomic-snapshot-object/v2\0${keys.keyId.toString("hex")}\0${sealedKey}\0`),
 		);
-		let encrypted = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+		let encrypted = Buffer.concat([cipher.update(smallBody, "utf8"), cipher.final()]);
 		let envelope = Buffer.concat([
 			Buffer.from("ATENC2\0\0", "latin1"),
 			keys.keyId,
@@ -1219,7 +1401,11 @@ describe("the snapshot store's sweep", () => {
 		let azureSealed = container({
 			"repo/doc/heads/planner-5.json": {
 				at: now,
-				body: JSON.stringify({ manifestKey: sealedKey }),
+				body: JSON.stringify({
+					version: 1,
+					manifestKey: sealedKey,
+					manifestSha256: smallSha,
+				}),
 			},
 			[`repo/doc/${sealedKey}`]: { at: now, body: new Uint8Array(envelope) },
 			[`repo/doc/${keyed0}`]: now,
@@ -1239,8 +1425,8 @@ describe("the snapshot store's sweep", () => {
 						generations: [{
 							chain: "planner-5",
 							generation: 2,
-							snapshotId: "snap-v4-sealed",
-							manifestSha256: createHash("sha256").update(plain).digest("hex"),
+							snapshotId: smallId,
+							manifestSha256: smallSha,
 						}],
 					},
 				},
