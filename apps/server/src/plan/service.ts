@@ -185,9 +185,10 @@ export type Backend = {
 	onBuildNotice?: (channelId: string, notice: BuildNotice) => void;
 	/**
 	 * A document's in-memory plan was discarded after storage refused a write as archived or missing:
-	 * detach it from the active rooms map so the next open reloads cleanly from storage.
+	 * detach it from the active rooms map and reset/close connected sockets so the next open reloads
+	 * cleanly from storage.
 	 */
-	onDiscard?: (channelId: string) => void;
+	onDiscard?: (channelId: string, reason: ChannelArchived | ChannelMissing) => void;
 };
 
 export type DocumentTarget = {
@@ -507,6 +508,8 @@ export type Plan = {
 	 */
 	outlines: Map<number, Block[]>;
 	queue: Queued[];
+	/** Browser batch currently awaiting `commitHosted`, so `discardPlan` fails senders before closing sockets. */
+	committing?: Queued[];
 	timer: ReturnType<typeof setTimeout> | undefined;
 	/** Repeats the agent's cursor while it has one, so peers do not drop it. */
 	attention: ReturnType<typeof setInterval> | undefined;
@@ -1430,7 +1433,11 @@ function scheduleCheckpoint(plan: Plan, changed = true): void {
 	if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 	durable.checkpointTimer = setTimeout(() => {
 		durable.checkpointTimer = undefined;
-		let checkpoint = () => checkpointIfStale(plan);
+		let checkpoint = () =>
+			checkpointIfStale(plan).catch(err => {
+				if (err instanceof ChannelMissing) return;
+				throw err;
+			});
 		plan.flushing = plan.flushing.then(checkpoint, checkpoint);
 	}, checkpointDelay(durable.sequence - durable.journalFrom, now - durable.uncheckpointedSince));
 }
@@ -1495,16 +1502,17 @@ function discardPlan(plan: Plan, reason: ChannelArchived | ChannelMissing): void
 	if (persistence.checkpointTimer) clearTimeout(persistence.checkpointTimer);
 	persistence.checkpointTimer = undefined;
 	persistence.changes?.stop();
-	let queued = plan.queue;
-	if (queued.length > 0) {
+	let pending = [...(plan.committing ?? []), ...plan.queue];
+	if (pending.length > 0) {
+		plan.committing = undefined;
 		plan.queue = [];
 		let message = reason instanceof ChannelArchived
 			? "document is archived"
 			: "document is unavailable";
-		for (let item of queued) fail(item.ws, item.rid, message);
+		for (let item of pending) fail(item.ws, item.rid, message);
 	}
 	try {
-		persistence.onDiscard?.(plan.id);
+		persistence.onDiscard?.(plan.id, reason);
 	} finally {
 		destroyResources(plan);
 	}
@@ -3155,7 +3163,12 @@ function schedule(plan: Plan): void {
 	if (plan.timer) return;
 	plan.timer = setTimeout(() => {
 		plan.timer = undefined;
-		plan.flushing = plan.flushing.then(() => commit(plan), () => commit(plan));
+		let flush = () =>
+			commit(plan).catch(err => {
+				if (err instanceof ChannelArchived || err instanceof ChannelMissing) return;
+				throw err;
+			});
+		plan.flushing = plan.flushing.then(flush, flush);
 	}, GROUP_MS);
 }
 
@@ -3199,11 +3212,16 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
 	} catch (err) {
 		console.error("[plan] could not carry anchors onto the rebuilt document:", err);
 	}
-	await replaceHosted(
-		plan,
-		`epoch:${rebuilt.epoch}`,
-		capture(plan, undefined, undefined, false, undefined, true),
-	);
+	try {
+		await replaceHosted(
+			plan,
+			`epoch:${rebuilt.epoch}`,
+			capture(plan, undefined, undefined, false, undefined, true),
+		);
+	} catch (err) {
+		if (err instanceof ChannelArchived || err instanceof ChannelMissing) return;
+		throw err;
+	}
 
 	broadcast(plan.server, plan.id, {
 		kind: "plan:reset",
@@ -3314,6 +3332,7 @@ async function commit(plan: Plan): Promise<void> {
 		createHash("sha256").update(merged).digest("hex")
 	}`;
 	try {
+		plan.committing = batch;
 		plan.persistence.editor = batch.at(-1)?.ws.data.principalId;
 		await commitHosted(
 			plan,
@@ -3332,10 +3351,12 @@ async function commit(plan: Plan): Promise<void> {
 			plan.titleChosen = previousChosen;
 			plan.records = previousRecords;
 			plan.threads = previousThreads;
-			let reason = err instanceof ChannelArchived
-				? "document is archived"
-				: "document is unavailable";
-			for (let item of batch) fail(item.ws, item.rid, reason);
+			if (plan.committing) {
+				let reason = err instanceof ChannelArchived
+					? "document is archived"
+					: "document is unavailable";
+				for (let item of batch) fail(item.ws, item.rid, reason);
+			}
 			return;
 		}
 		if (!(err instanceof ResearchProjectionConflict)) throw err;
@@ -3346,6 +3367,7 @@ async function commit(plan: Plan): Promise<void> {
 		await rejectBatch(plan, batch, ["research-reference-conflict"]);
 		return;
 	} finally {
+		plan.committing = undefined;
 		plan.persistence.editor = undefined;
 	}
 

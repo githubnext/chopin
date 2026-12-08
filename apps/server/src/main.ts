@@ -755,7 +755,7 @@ function documentBackend(): Service.Backend {
 			wake: opened => conversationRuntime.wake(opened),
 			onError: (message, err) => console.error(message, err),
 		}),
-		onDiscard: channelId => {
+		onDiscard: (channelId, reason) => {
 			let room = Rooms.get(channelId);
 			if (!room) return;
 			let held = room.plan;
@@ -767,6 +767,16 @@ function documentBackend(): Service.Backend {
 				void Chat.close(held.chat).catch(err => {
 					console.error(`[plan] could not close discarded chat for ${channelId}:`, err);
 				});
+			}
+			let missing = reason instanceof ChannelMissing;
+			for (let ws of room.members.values()) {
+				ws.data.canEdit = false;
+				if (ws.data.closed) continue;
+				tell(ws, { kind: "plan:reset", ts: 0, epoch: "", reason: "rebuilt" });
+				ws.close(
+					missing ? 4404 : SERVICE_RESTART,
+					missing ? "document deleted" : "document reload required",
+				);
 			}
 			if (room.members.size === 0 && !room.holds) Rooms.forget(room);
 		},
@@ -2303,7 +2313,7 @@ function modelKnownSoon(channelId: string, waited = false): boolean {
 	if (waited || !plannerFirstOfferPending(config.harness, channelId)) return true;
 	if (!awaitingOffers.has(channelId)) {
 		awaitingOffers.add(channelId);
-		void plannerOffered(config.harness, channelId).finally(() => {
+		void plannerOffered(config.harness, channelId).catch(() => {}).finally(() => {
 			awaitingOffers.delete(channelId);
 			if (plannerFirstOfferPending(config.harness, channelId)) announceModel(channelId, true);
 		});
@@ -2634,6 +2644,7 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 		case "plan:update":
 			// One made while the document still opened has waited for it (`admitFrame`).
 			if (room.plan) Service.submit(room.plan, ws, frame);
+			else fail(ws, frame.rid, "document is unavailable", PASSING);
 			return;
 
 		case "plan:awareness":
