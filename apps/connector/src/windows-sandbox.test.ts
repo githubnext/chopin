@@ -17,7 +17,13 @@ import type { AgentSize } from "@chopin/protocol/connector";
 import { type ResourcePool, resourcePool } from "./resources";
 import { type Launch, OutOfMemory, type Sandbox } from "./sandbox";
 import { HelperRefused, type SessionHelper } from "./windows-helper";
-import { createWindowsSandbox, ENDED_ASK_MS, relocate, runsIn } from "./windows-sandbox";
+import {
+	createWindowsSandbox,
+	ENDED_ASK_MS,
+	expandImage,
+	relocate,
+	runsIn,
+} from "./windows-sandbox";
 import {
 	type AgentUser,
 	appIdFor,
@@ -31,6 +37,34 @@ const moves: Array<[string, string]> = [
 	["C:\\chopin-work", "C:\\ProgramData\\chopin-1\\launches\\ab\\work"],
 	["C:\\Users\\ada\\src\\shop", "C:\\ProgramData\\chopin-1\\launches\\ab\\reads\\0"],
 ];
+
+test("expandImage replaces only token-boundary {image} placeholders inside imageRoot", () => {
+	let root = "C:\\ProgramData\\chopin-939bbdde\\tools\\ready\\fd6605285ed2c1a0";
+	expect(expandImage("{image}", root)).toBe(root);
+	expect(expandImage("{image}\\node_modules\\@scope\\pkg", root)).toBe(
+		`${root}\\node_modules\\@scope\\pkg`,
+	);
+	expect(expandImage("{image}/node_modules/@scope/pkg", root)).toBe(
+		`${root}\\node_modules\\@scope\\pkg`,
+	);
+	expect(expandImage("--ext={image}/pkg", root)).toBe(`--ext=${root}\\pkg`);
+	expect(expandImage("{image}\\a;{image}/b", root)).toBe(`${root}\\a;${root}\\b`);
+	expect(expandImage("{image}\\..\\escape", root)).toBe("{image}\\..\\escape");
+	expect(expandImage("{image}/../escape", root)).toBe("{image}/../escape");
+	expect(expandImage("{image}\\My Folder\\..\\..\\escape", root)).toBe(
+		"{image}\\My Folder\\..\\..\\escape",
+	);
+	expect(expandImage("node {image}/a.js https://example.com", root)).toBe(
+		`node ${root}\\a.js https://example.com`,
+	);
+	expect(expandImage("{image}\\..\\escape;{image}\\ok", root)).toBe(
+		`{image}\\..\\escape;${root}\\ok`,
+	);
+	expect(expandImage("{images}\\pkg", root)).toBe("{images}\\pkg");
+	expect(expandImage("foo\\{image}", root)).toBe("foo\\{image}");
+	expect(expandImage("{IMAGE}\\pkg", root)).toBe("{IMAGE}\\pkg");
+	expect(expandImage("{image}\\pkg", "")).toBe("{image}\\pkg");
+});
 
 test("a launch's command and environment name its folders where the launch has them", () => {
 	expect(relocate("C:\\chopin-work\\shop", moves)).toBe(
@@ -281,17 +315,19 @@ async function sandboxFor(
 		pool?: ResourcePool;
 		mxc?: { version: string; sha256: string };
 		environments?: Record<string, string | undefined>[];
+		toolsRoot?: string;
 	} = {},
 ) {
 	let base = options.base ?? mkdtempSync(join(tmpdir(), "chopin-windows-sandbox-"));
 	made.push(base);
 	let directory = join(base, "state");
 	let programData = join(base, "ProgramData");
+	let toolsRoot = options.toolsRoot ?? base;
 	let tools = {
 		ready: async () => new Map(),
 		has: () => true,
 		found: () => undefined,
-		tools: async () => ({ key: "k", root: base, path: [], environment: {}, homes: {} }),
+		tools: async () => ({ key: "k", root: toolsRoot, path: [], environment: {}, homes: {} }),
 		keys: () => ["k"],
 	} as unknown as WindowsToolsStore;
 	let sandbox = await createWindowsSandbox({
@@ -1542,5 +1578,45 @@ describe("session detach completes before launch stop and sandbox close return",
 		);
 		expect(spawned.relocate!("C:\\chopin-work")).toBe(expectedWork.replaceAll("/", "\\"));
 		await sandbox.close();
+	});
+
+	test("a Windows launch expands {image} in command arguments to its tools root, never in the program or escaping the root", async () => {
+		let log: Log = [];
+		let imageRoot = "C:\\ProgramData\\chopin-939bbdde\\tools\\ready\\fd6605285ed2c1a0";
+		let { sandbox, launches } = await sandboxFor(log, { toolsRoot: imageRoot });
+		await ran(sandbox, {
+			kind: "build",
+			command: [
+				"{image}\\atomic-acp.cmd",
+				"--",
+				"-e",
+				"{image}\\node_modules\\@scope\\pkg",
+				"--ext={image}/extra/ext.mjs",
+				"{image}",
+				"C:\\chopin-work\\{image}",
+				"{images}\\untouched",
+				"foo\\{image}",
+				"{image}\\..\\escape",
+			],
+			cwd: "C:\\chopin-work",
+			env: {},
+			stdin: "ignore",
+		});
+		let expectedWork = win32.join(join(launches, "0000000000000001", "work"), "{image}");
+		expect(log).toContain(
+			[
+				"run",
+				"atomic-acp",
+				"--",
+				"-e",
+				`${imageRoot}\\node_modules\\@scope\\pkg`,
+				`--ext=${imageRoot}\\extra\\ext.mjs`,
+				imageRoot,
+				expectedWork,
+				"{images}\\untouched",
+				"foo\\{image}",
+				"{image}\\..\\escape",
+			].join(" "),
+		);
 	});
 });
