@@ -96,7 +96,8 @@ Resource limits use Windows job objects for each launch, together with a coordin
 - **Shared pool limits:** One job contains one session. As a result, every second, the helper adjusts the active launch jobs together, to enforce the combined CPU and memory caps of the pool. Jobs stay after restarts of the helper, and attach again by name.
 - **One budget on a pool runner:** When the connector requests a shared budget, the Planner and the builds of a document share all the memory of the runner. They do not get fixed shares for each launch. These rules apply:
   - Builds cannot take the reserve of the Planner. The reserve is the larger of two values: the committed memory of the Planner plus a margin (`min(pool / 16, 512 MiB)`), or its floor (`min(pool / 4, 4 GiB)`).
-  - The helper stops builds, the largest first (`code: "out-of-memory"`), when builds get to their limit, or when the Planner grows into its margin or floor. It never stops the Planner.
+  - When a build gets to its own limit, and there is no room for it to grow, the helper stops that build (`code: "out-of-memory"`).
+  - When the Planner grows into its margin or floor, the helper stops builds to make room for the Planner, the largest first. It never stops the Planner.
   - Combined limits stay within the pool, plus 1 MiB for each ended build that waits to detach.
   - CPU is shared by weight (Planner `9`, builds `5`). There is no cap, unless the pool has fewer cores than the host.
 
