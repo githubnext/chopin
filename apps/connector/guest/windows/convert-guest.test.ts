@@ -99,7 +99,11 @@ describe("convert-guest.sh", () => {
 			];
 			let psProgram = [
 				"$ErrorActionPreference = 'Stop'",
-				"class FakeAcl { [string]$V; FakeAcl([string]$v) { $this.V = $v }; [string] GetSecurityDescriptorSddlForm([string]$s) { return $this.V } }",
+				"class FakeAcl {",
+				"  [string]$V",
+				"  FakeAcl([string]$v) { $this.V = $v }",
+				"  [string] GetSecurityDescriptorSddlForm([string]$s) { return $this.V }",
+				"}",
 				"function Get-Acl { param($Path, $ErrorAction) return [FakeAcl]::new($global:TestSddl) }",
 				...cases.map(
 					([sddl]) => `$global:TestSddl = '${sddl}'; if (${expr}) { 'PASS' } else { 'FAIL' }`,
