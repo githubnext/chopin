@@ -9,7 +9,12 @@ import {
 	parseResearchEvidenceArtifact,
 } from "../jobs/research-workspace";
 import { RESEARCH_REPOSITORY_WORKSPACE_LIMIT, researchAttemptDisposition } from "../storage/model";
-import { ChannelArchived, ChannelMissing, StorageError } from "../storage/errors";
+import {
+	ChannelArchived,
+	ChannelEpochChanged,
+	ChannelMissing,
+	StorageError,
+} from "../storage/errors";
 import { MAX_TITLE_LENGTH } from "../channels/title";
 import { publishInitialResearchChild } from "./publication";
 import { projectRequestView } from "./request-view";
@@ -601,7 +606,10 @@ export class ResearchWorkspaceService {
 					try {
 						placement = await placeReference(workspace.channelId, workspace.id);
 					} catch (err) {
-						if (err instanceof ChannelArchived || err instanceof ChannelMissing) return "skipped";
+						if (
+							err instanceof ChannelArchived || err instanceof ChannelMissing
+							|| err instanceof ChannelEpochChanged
+						) return "skipped";
 						throw err;
 					}
 					if (placement === "deferred") return "deferred";

@@ -93,6 +93,18 @@ export class ChannelMissing extends StorageError {
 	}
 }
 
+/**
+ * A collaboration commit or checkpoint targeted a channel whose collaboration epoch rotated (for
+ * example across an archive or restore transition): nothing was written, and only that document's
+ * live room is discarded (never a writer-wide failure).
+ */
+export class ChannelEpochChanged extends StorageError {
+	constructor(readonly channelId: string) {
+		super("conflict", `channel ${channelId} epoch changed`);
+		this.name = "ChannelEpochChanged";
+	}
+}
+
 export function conflict(message: string): StorageError {
 	return new StorageError("conflict", message);
 }

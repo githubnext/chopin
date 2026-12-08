@@ -1,7 +1,9 @@
+import { ulid } from "@chopin/dialect";
 import { digestPrefix, inventoryTime, type PoolWorkRow, sessionsPrefix } from "../pool-work";
 import { finalizeTitleReceipt } from "../title";
 import {
 	ChannelArchived,
+	ChannelEpochChanged,
 	ChannelMissing,
 	conflict,
 	missing,
@@ -1596,7 +1598,19 @@ export class MemoryStorage implements StorageAdapter {
 			saved = { ...active, updatedAt };
 		}
 		this.#channels.set(saved.id, saved);
-		return { channel: channel(saved), changed: true };
+		let epoch = ulid();
+		let existingSnapshot = this.#snapshots.get(input.id);
+		if (existingSnapshot) {
+			this.#snapshots.set(input.id, { ...existingSnapshot, epoch });
+		}
+		let existingUpdates = this.#updates.get(input.id);
+		if (existingUpdates?.length) {
+			this.#updates.set(
+				input.id,
+				existingUpdates.map(item => ({ ...item, epoch })),
+			);
+		}
+		return { channel: channel(saved), changed: true, epoch };
 	}
 
 	async #deleteChannel(input: ChannelDelete): Promise<ChannelRecord[]> {
@@ -2109,6 +2123,13 @@ export class MemoryStorage implements StorageAdapter {
 		if (input.allowArchived && (input.update || input.events.length > 0)) {
 			throw conflict("archived channel maintenance must be sidecar-only");
 		}
+		if (input.update) {
+			let storedEpoch = this.#snapshots.get(input.channelId)?.epoch
+				?? this.#updates.get(input.channelId)?.at(-1)?.epoch;
+			if (storedEpoch !== undefined && storedEpoch !== input.epoch) {
+				throw new ChannelEpochChanged(input.channelId);
+			}
+		}
 		if (found.revision !== input.expectedRevision) {
 			throw conflict(
 				`channel ${input.channelId} is at revision ${found.revision}, expected ${input.expectedRevision}`,
@@ -2227,14 +2248,18 @@ export class MemoryStorage implements StorageAdapter {
 		return { ...sidecar, transcript };
 	}
 
-	#checkpoint(input: SaveCheckpoint): Promise<void> {
+	async #checkpoint(input: SaveCheckpoint): Promise<void> {
 		this.#assertLease(input.lease);
 		let found = this.#channels.get(input.channelId);
 		if (!found) throw new ChannelMissing(input.channelId);
+		let previous = this.#snapshots.get(input.channelId);
+		let storedEpoch = previous?.epoch ?? this.#updates.get(input.channelId)?.at(-1)?.epoch;
+		if (storedEpoch !== undefined && storedEpoch !== input.epoch) {
+			throw new ChannelEpochChanged(input.channelId);
+		}
 		if (found.revision !== input.expectedRevision || input.revision !== input.expectedRevision) {
 			throw conflict(`channel ${input.channelId} changed before its checkpoint`);
 		}
-		let previous = this.#snapshots.get(input.channelId);
 		if (previous && previous.throughSequence > input.throughSequence) {
 			throw conflict(`channel ${input.channelId} already has a newer checkpoint`);
 		}
@@ -2252,7 +2277,7 @@ export class MemoryStorage implements StorageAdapter {
 				),
 			);
 		}
-		return Promise.resolve();
+		return;
 	}
 
 	#replace(input: ReplaceChannel): Promise<CommitResult> {

@@ -1194,4 +1194,74 @@ describe("delivering local edits", () => {
 		expect(peerWire.serverDoc.getText("plan").toString()).toBe("Original. PEER UNSENT");
 		peer.disconnect();
 	});
+
+	it("discards an unacknowledged outbox without replaying it when the server rotates the epoch while the socket was down", async () => {
+		jest.useFakeTimers();
+		let currentEpoch = EPOCH;
+		let sentUpdates: Array<{ epoch?: unknown; id?: unknown }> = [];
+		let openRequests: Array<Record<string, unknown>> = [];
+		let listeners = new Map<string, Set<(frame: unknown) => void>>();
+		let connected = true;
+		let generation = 1;
+		let transport: Transport = {
+			get connected() {
+				return connected;
+			},
+			get generation() {
+				return generation;
+			},
+			on<T>(kind: string, handler: (frame: T) => void): Unsubscribe {
+				let set = listeners.get(kind) ?? new Set();
+				set.add(handler as (frame: unknown) => void);
+				listeners.set(kind, set);
+				return () => set.delete(handler as (frame: unknown) => void);
+			},
+			send(kind: string, payload: Record<string, unknown> = {}) {
+				if (kind === "plan:update") {
+					sentUpdates.push({ epoch: payload.epoch, id: payload.id });
+				}
+			},
+			async ask<T>(kind: string, payload: Record<string, unknown> = {}): Promise<T> {
+				if (kind === "plan:open") {
+					openRequests.push(payload);
+					return reply(currentEpoch) as unknown as T;
+				}
+				throw new Error(`unexpected ask ${kind}`);
+			},
+		};
+
+		let resets: Array<[Plan.Reset["reason"], boolean]> = [];
+		let doc = new Y.Doc();
+		let provider = new PlanProvider({
+			wire: transport,
+			doc,
+			onReset: (reason, lost) => resets.push([reason, lost]),
+		});
+		await provider.connect();
+		expect(provider.synced).toBe(true);
+		expect(openRequests).toHaveLength(1);
+
+		// Local edit enters the unacknowledged outbox and sends once on EPOCH, then socket drops
+		// before any session:error or plan:reset arrives.
+		doc.getText("plan").insert(0, "REFUSED OUTBOX EDIT");
+		jest.advanceTimersByTime(20);
+		expect(sentUpdates).toHaveLength(1);
+		expect(sentUpdates[0]?.epoch).toBe(EPOCH);
+		expect(provider.unsaved).toBe(true);
+		connected = false;
+
+		// While disconnected, the server rotates the persisted epoch (archive/restore).
+		currentEpoch = "01K0N4TR8K7JGM4R1J7PW4R9ZZ";
+		connected = true;
+		generation++;
+		await provider.resume();
+
+		// Same provider instance takes its reset branch, clears the outbox, and replays nothing.
+		expect(openRequests).toHaveLength(2);
+		expect(openRequests[1]).toMatchObject({ epoch: EPOCH });
+		expect(resets).toEqual([["replaced", true]]);
+		expect(provider.unsaved).toBe(false);
+		expect(provider.synced).toBe(false);
+		expect(sentUpdates).toHaveLength(1);
+	});
 });

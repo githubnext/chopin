@@ -1156,6 +1156,8 @@ export type ChannelArchive = ChannelArchiveInput & { lease: Lease };
 export type ChannelArchiveResult = {
 	channel: ChannelRecord;
 	changed: boolean;
+	/** Rotated collaboration epoch persisted atomically with the transition when `changed` is true. */
+	epoch?: string;
 };
 
 /**
