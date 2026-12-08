@@ -1,49 +1,59 @@
 # Codebase investigations
 
-This guide shows Chopin writers and agent authors how to run codebase investigations on the hosted runner pool, inspect structured reports, and record evidence-backed decisions. For authoring investigation reports as an agent, see the [local-investigations skill](../skills/local-investigations/SKILL.md); for build runs, see [Build from a plan](implementation-lifecycle.md).
+This guide shows Chopin writers and agent authors how to run codebase investigations on the hosted runner pool. It also shows how to read the structured reports and record decisions that rest on evidence. To write investigation reports as an agent, see the [local-investigations skill](../skills/local-investigations/SKILL.md). For build runs, see [Build from a plan](implementation-lifecycle.md).
 
-Chopin delegates codebase investigations to a coding agent running on the hosted runner pool. The agent inspects one exact Git commit in an isolated sandbox and submits a structured report with tables, charts, and evidence. Collaborators filter results live and record decisions anchored to that evidence.
+Chopin gives codebase investigations to a coding agent on the hosted runner pool. The agent examines one exact Git commit in an isolated sandbox. Then it submits a structured report with tables, charts, and evidence. Collaborators filter the results live and record decisions that have an anchor in that evidence.
 
 ## Start and inspect an investigation
 
-Run an investigation from any top-level document when you want evidence from the repository before making a decision.
+When you want evidence from the repository before you make a decision, run an investigation from a top-level document.
 
 ### Before you begin
 
-You need the following:
+Make sure that you have these items:
 
-- Write access to a top-level Chopin document (child documents can't start investigations).
-- An active hosted runner pool matching the document's OS and needs (see [Hosted runner pool](chopin-cli.md#the-pool)).
-- No active build locking the document.
+- Write access to a top-level Chopin document. A child document cannot start an investigation.
+- An active hosted runner pool that matches the OS and the needs of the document (see [Hosted runner pool](chopin-cli.md#the-pool)).
+- No active build that locks the document.
 
 ### Run the investigation
 
 1. On a blank line in a top-level document, type `/` and select **Investigate**.
-2. Enter your brief and click **Propose investigation**. Chopin inserts an investigation card marked **Ready to run**. (The Planner can also propose investigations, but a person must always click **Run**.)
-3. Click **Run**. Chopin places the investigation on the document's pool runner, or claims an idle VM matching the document's OS and needs. If the pool is busy, the job waits in line and starts in turn by person.
-4. Watch live progress on the card. When the agent finishes, Chopin publishes the report as a child document and turns the card into a link to that report.
+2. Write your brief, and then click **Propose investigation**. Chopin adds an investigation card with the mark **Ready to run**. The Planner can also propose investigations, but a person must always click **Run**.
+3. Click **Run**. Chopin puts the investigation on the pool runner of the document. If there is no such runner, Chopin claims an idle VM that matches the OS and needs of the document. If the pool is busy, the job waits in line. Jobs start in turn by person.
+4. Watch the live progress on the card. When the agent finishes, Chopin publishes the report as a child document. The card then becomes a link to that report.
 
 ## Rules and boundaries
 
-Investigations enforce these isolation, permission, and retry rules:
+Investigations obey these rules for isolation, permissions, and retries:
 
-- **Exact Git commit:** On the host, the pool runner fetches from GitHub using a 1-hour, single-repository GitHub App token bound to the run's recorded machine (ignoring the machine's own Git configuration) — from the plan's recorded commit, or else the default branch head — then clones the working copy inside an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md). Retrying reuses the exact commit so findings stay comparable.
-- **Permissions and locks:** Any repository writer can cancel a **Ready to run** card; only the starter can cancel a running investigation. Chopin rechecks server admission, push access, and archive state before running. Investigations can't run while a build locks the document, and stop cleanly if the document is archived or locked mid-run.
-- **Card lifecycle:** Deleting a **Ready to run** card cancels it. You can remove failed, stopped, or interrupted cards directly. Running and completed cards stay in the document, and the Planner can't move or delete them.
-- **Screenshots and tools:** Investigations can attach up to three screenshots (`PNG`, `JPEG`, or `WebP`, at most 1 MiB each) by saving files inside the repository and calling `upload_image_file({ path })`, which rejects files larger than 1 MiB as well as paths or symlinks leaving the repository (direct server `upload_investigation_image` calls resize images up to 16 MiB to fit 1 MiB). The agent reads its brief with `read_investigation` and submits its report with `submit_investigation_result`.
-- **Server restarts:** A running investigation continues if its pool machine reconnects and reports the same run within two minutes after the server restarts. If the machine is lost or misses that window, Chopin marks the run **Interrupted**. After a restart, a report can cite only screenshots uploaded since the restart (`missing-image` is returned for earlier ones so the agent can re-upload them), and the three-screenshot cap resets from the restart.
-- **Retries:** Interrupted investigations don't restart automatically. To run one again, click **Retry** to return the card to **Ready to run**, then click **Run**.
+- **Exact Git commit:** The run uses the commit that the plan recorded. If there is no recorded commit, the run uses the head of the default branch. These steps occur:
+  1. On the host, the pool runner fetches the commit from GitHub. It uses a GitHub App token for one repository. The token is valid for 1 hour, and only for the machine that the run recorded. The runner ignores the Git configuration of the machine.
+  2. The runner clones the working copy inside an isolated [Linux MXC sandbox](sessions/linux.md) or [Windows isolation session](sessions/windows.md).
+
+  A retry uses the same exact commit, so you can compare the findings.
+- **Permissions and locks:** Any repository writer can cancel a **Ready to run** card. Only the person who started an investigation can cancel it while it runs. Before a run, Chopin checks the server admission, the push access, and the archive state again. An investigation cannot run while a build locks the document. If a person archives or locks the document during a run, the investigation stops safely.
+- **Card lifecycle:** When you delete a **Ready to run** card, Chopin cancels it. You can remove failed, stopped, or interrupted cards directly. Cards that run or that are complete stay in the document. The Planner cannot move or delete them.
+- **Screenshots and tools:** An investigation can attach up to three screenshots (`PNG`, `JPEG`, or `WebP`). Each screenshot can be 1 MiB at most. These rules apply:
+  - The agent saves the files in the repository and calls `upload_image_file({ path })`.
+  - `upload_image_file` refuses files larger than 1 MiB. It also refuses paths and symlinks that go outside the repository.
+  - A direct server call to `upload_investigation_image` makes images up to 16 MiB smaller, so that they fit in 1 MiB.
+  - The agent reads its brief with `read_investigation` and submits its report with `submit_investigation_result`.
+- **Server restarts:** An investigation in progress continues if its pool machine connects again within two minutes after the server restarts. The machine must report the same run. If Chopin loses the machine, or the machine is too late, Chopin marks the run **Interrupted**. After a restart, these rules apply:
+  - A report can use only screenshots that the agent uploaded after the restart. For earlier screenshots, the server returns `missing-image`, so that the agent can upload them again.
+  - The limit of three screenshots starts again at the restart.
+- **Retries:** An interrupted investigation does not start again automatically. To run it again, click **Retry**. The card goes back to **Ready to run**. Then click **Run**.
 
 ## Results, required investigations, and decisions
 
-Completed investigations integrate with builds, native report views, and Decisions:
+Completed investigations work with builds, native report views, and Decisions:
 
-- **Required investigations:** The Planner can mark an investigation as required before building and explain why. **Build plan** stays disabled until the required investigation finishes and the Planner incorporates its findings. Optional investigations never block builds. If the follow-up review fails, click **Apply findings** on the completed card.
-- **Native views:** Reports support Markdown prose, structured datasets, native tables, metric comparisons, bar charts, line charts, and text evidence. Arbitrary UI code and external embeds are rejected.
-- **Shared selections and decisions:** Filters and row selections in the published child document sync across collaborators. Click **Record decision** beneath any view to save an evidence-backed decision, then click **Insert decision evidence in document** to embed the snapshot in the parent document.
-- **Retention:** Published child documents can't be deleted while linked from an investigation, though both parent and child can be archived. Child documents can't start their own investigations or builds.
+- **Required investigations:** Before a build, the Planner can mark an investigation as required and give the reason. **Build plan** stays disabled until the required investigation finishes and the Planner adds its findings. Optional investigations never block builds. If the follow-up review fails, click **Apply findings** on the completed card.
+- **Native views:** A report can contain Markdown text, structured datasets, native tables, metric comparisons, bar charts, line charts, and text evidence. Chopin refuses arbitrary UI code and external embeds.
+- **Shared selections and decisions:** Filters and row selections in the published child document update for all collaborators. To save a decision that rests on the evidence, click **Record decision** below a view. Then, to put the snapshot in the parent document, click **Insert decision evidence in document**.
+- **Retention:** You cannot delete a published child document while an investigation links to it. You can archive both the parent and the child. A child document cannot start its own investigations or builds.
 
-## What's next
+## Next steps
 
-- Read report authoring rules in the [local-investigations skill](../skills/local-investigations/SKILL.md).
-- Learn how builds consume plan sources in [Build from a plan](implementation-lifecycle.md).
+- For the rules to write a report, see the [local-investigations skill](../skills/local-investigations/SKILL.md).
+- To learn how builds use plan sources, see [Build from a plan](implementation-lifecycle.md).
