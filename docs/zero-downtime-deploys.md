@@ -1,47 +1,68 @@
 # Deploys nobody can see
 
-This guide explains how to deploy Chopin updates with zero downtime on a single server so editors and active Planners see no reload, banner, lost keystroke, or duplicate reply. It is for operators running Chopin behind a reverse proxy. It covers Stage 1 (overlapping two-slot restarts on one host), not multi-host active-active scaling.
+This guide explains how to deploy Chopin updates on a single server with zero downtime. Editors and active Planners then see no reload, no banner, no lost keystroke, and no duplicate reply. It is for operators who run Chopin behind a reverse proxy. It covers Stage 1 (overlapping restarts with two slots on one host). It does not cover active-active scaling across many hosts.
 
-To achieve zero downtime, run two container slots (`chopin-a` and `chopin-b`) behind a reverse proxy sharing one PostgreSQL database. Start the idle slot in standby (`HANDOVER=wait`), then stop the active slot so it finishes draining before handing over the `chopin:writer` lease. See [`deploy/overlap`](../deploy/overlap) for a reference Caddy and Docker Compose configuration.
+For zero downtime, run two container slots (`chopin-a` and `chopin-b`) behind a reverse proxy. The two slots share one PostgreSQL database. Start the idle slot in standby (`HANDOVER=wait`). Then stop the active slot, so that it finishes its drain before it gives the `chopin:writer` lease to the new slot. For a reference configuration of Caddy and Docker Compose, see [`deploy/overlap`](../deploy/overlap).
 
 ## Handover lifecycle
 
-Starting the new slot with `HANDOVER=wait` while the active slot holds `chopin:writer` puts the new slot in **standby**:
+When you start the new slot with `HANDOVER=wait` while the active slot holds `chopin:writer`, the new slot goes into **standby**. These rules apply in standby:
 
-- `GET /api/health/live` returns `200 standby`, `GET /api/health/ready` returns `503`, and `GET /api/health/handover` returns `200 standby` (and stays `200` through startup and for 2 seconds after readiness, then returns `503 steady` so steady-state deploys route handover pre-connects to the incoming standby; if a second deploy begins within that 2-second grace window, clients fall back cleanly to `/ws`).
-- Static assets serve immediately; other requests (including pre-connected `/ws/handover` upgrades, capped at 512 concurrently held requests) wait up to `HANDOVER_HOLD_MS` before returning `503` with `Retry-After: 1` and run authentication and admission only after the slot holds `chopin:writer` and reaches readiness. For a call to `/mcp`, that response's body is a JSON-RPC error saying that Chopin is restarting, that nothing in the request ran, and to send it again.
-- On readiness, ordinary held requests wake immediately, while parked `/ws/handover` upgrades are released with random delays spread across a bounded window of up to 150 ms (sized from the held count at an 840-per-second target, capped at 150 ms) to reduce the simultaneous reconnect burst.
-- Standby listens on PostgreSQL `NOTIFY` (`chopin_writer_lease`) so it wakes immediately when the active slot releases the lease, while continuing to check lock-free (`leases.peek`) every 100 ms as a backstop for lease expiry after a crash or a dropped listener.
-- With stored credentials sealed under Key Vault, standby has Key Vault unwrap the keys of the stored sign-ins and their people's AI credentials while it waits, so taking over asks Key Vault less. This is best effort, within limits ([Seal stored credentials under a Key Vault key](self-hosting.md#seal-stored-credentials-under-a-key-vault-key)).
+- **Health endpoints:** `GET /api/health/live` returns `200 standby`, and `GET /api/health/ready` returns `503`. `GET /api/health/handover` returns `200 standby`. It stays `200` through startup and for 2 seconds after readiness. Then it returns `503 steady`, so that steady-state deploys send handover pre-connects to the incoming standby. If a second deploy starts within that grace window of 2 seconds, clients use `/ws` instead, with no error.
+- **Held requests:** Static assets load immediately. Other requests wait up to `HANDOVER_HOLD_MS`, and then return `503` with `Retry-After: 1`. These requests include pre-connected `/ws/handover` upgrades, with a cap of 512 held requests at the same time. The slot runs authentication and admission only after it holds `chopin:writer` and is ready. For a call to `/mcp`, the body of the `503` is a JSON-RPC error. This error tells that Chopin restarts, that nothing in the request ran, and to send it again.
+- **Release at readiness:** At readiness, ordinary held requests continue immediately. Parked `/ws/handover` upgrades continue after random delays, spread across a window of up to 150 ms, to decrease the burst of reconnects. The window size comes from the held count at a target of 840 each second, with a cap of 150 ms.
+- **Lease watch:** Standby listens on PostgreSQL `NOTIFY` (`chopin_writer_lease`), so that it wakes immediately when the active slot releases the lease. It also checks without a lock (`leases.peek`) every 100 ms. This check is a backstop for a lease that expires after a crash, or for a listener that stopped.
+- **Key Vault:** Stored credentials can be sealed under Key Vault. Then, while standby waits, Key Vault unwraps the keys of the stored sign-ins, and of the AI credentials of their people. As a result, the takeover makes fewer requests to Key Vault. This is best effort, within limits ([Seal stored credentials under a Key Vault key](self-hosting.md#seal-stored-credentials-under-a-key-vault-key)).
 
-Sending `SIGTERM` to the active slot drains it in four phases:
+When you send `SIGTERM` to the active slot, it drains in four phases:
 
-1. **Stops taking new work:** Sends `Connection: close` on HTTP responses, stops refreshing GitHub tokens, and stops starting new Planner turns. An `invoke_planner` instruction, or an `orchestrate` `instruct` instruction, that arrives meanwhile waits in line, saved, and the new server starts it. An automatic follow-up that would have run at once is kept, and the new server delivers it as soon as its Planner can take it. Stops starting experiment sweeps and cleanup for expired machine connections. Waits for any of that work already running, including cleanup a connecting machine started. A slow sweep delays the cut. While it waits, the server logs pending work and `experiment_sweep_drain_ms` every 30 seconds, then logs the final wait.
-2. **Waits for active Planner turns:** Waits up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. At the deadline, `turn-handover` remote turns hand off to the new server (see [A Planner turn across a deploy](#a-planner-turn-across-a-deploy)); other running turns stop cleanly and re-queue once where appropriate.
-3. **Checkpoints documents:** Saves and checkpoints open documents while continuing to serve traffic.
-4. **Runs the cut in strict order:**
-   1. Returns `503 draining` from `/api/health/ready` and `/api/health/handover` for `HANDOVER_UNREADY_MS` while finishing in-flight requests and continuing to acknowledge edits on open WebSockets (logs readiness-check count; zero indicates proxy misconfiguration). When `HANDOVER=wait` is enabled, sends an early `session:restarting` notice (`early: true`, `nextPath: "/ws/handover"`) to open document sockets without closing them so browsers pre-connect to the standby slot during `unready`.
-   2. Stops accepting new TCP connections while keeping open sockets alive.
-   3. Waits up to `HANDOVER_REQUEST_WAIT_MS` for in-flight HTTP calls and cancels any leftovers. A machine connector's call that waits for work is answered at once with no work, so it asks the new slot.
-   4. Stops document edits, commits final state, and saves remote Planner holds to `planner_link_holds`.
-   5. Waits up to 20 seconds (from phase 1) for in-flight GitHub token refreshes to save their answers, then releases `chopin:writer` (warning in logs if any exceeded 20 seconds; spent refresh tokens would otherwise fail on reload — see [When GitHub refuses a token refresh](authentication.md#when-github-refuses-a-token-refresh)).
+1. **It stops new work:** These rules apply:
+   - It sends `Connection: close` on HTTP responses, stops the refresh of GitHub tokens, and starts no new Planner turns.
+   - An `invoke_planner` instruction, or an `orchestrate` `instruct` instruction, that comes during this time waits in the line, saved. The new server starts it.
+   - An automatic follow-up that would run immediately stays. The new server sends it as soon as its Planner can accept it.
+   - It starts no experiment sweeps, and no cleanup of expired machine connections. It waits for that work if it already runs, including cleanup that a connecting machine started. A slow sweep delays the cut.
+   - While it waits, the server logs the pending work and `experiment_sweep_drain_ms` every 30 seconds. Then it logs the final wait.
+2. **It waits for active Planner turns:** It waits up to `HANDOVER_TURN_WAIT_MS`, and does not drop WebSockets. At the deadline, `turn-handover` remote turns go to the new server (see [A Planner turn across a deploy](#a-planner-turn-across-a-deploy)). Other running turns stop cleanly, and go back into the line one time where applicable.
+3. **It checkpoints documents:** It saves and checkpoints open documents, and continues to serve traffic.
+4. **It runs the cut in this strict sequence:**
+   1. It returns `503 draining` from `/api/health/ready` and `/api/health/handover` for `HANDOVER_UNREADY_MS`. These rules apply during this time:
+      - It finishes requests in progress, and continues to acknowledge edits on open WebSockets.
+      - It logs the count of readiness checks. A count of zero shows that the proxy is not configured correctly.
+      - When `HANDOVER=wait` is enabled, it sends an early `session:restarting` notice to open document sockets (`early: true`, `nextPath: "/ws/handover"`). It does not close them. As a result, browsers pre-connect to the standby slot during `unready`.
+   2. It stops new TCP connections, and keeps open sockets alive.
+   3. It waits up to `HANDOVER_REQUEST_WAIT_MS` for HTTP calls in progress, and cancels the calls that remain. A call of a machine connector that waits for work gets an answer immediately, with no work. As a result, the connector asks the new slot.
+   4. It stops document edits, commits the final state, and saves remote Planner holds to `planner_link_holds`.
+   5. It waits up to 20 seconds (from phase 1) for GitHub token refreshes in progress to save their answers. Then it releases `chopin:writer`. If a refresh took more than 20 seconds, it logs a warning. Without this wait, used refresh tokens would fail at reload (see [When GitHub refuses a token refresh](authentication.md#when-github-refuses-a-token-refresh)).
 
-      Before releasing the lease, the slot retries once to store any in-memory renewals held during a Key Vault outage under a credential retirement ([`/api/health/credentials`](self-hosting.md#health-endpoints-and-smoke-test)): each unstored renewed sign-in token is revoked at GitHub (that renewed token alone — clearing its custody record, or marking it unknown after 20 seconds for operator acknowledgement; users sign in again after their current token expires), while unstored AI sign-in renewals or crash-lost renewals stay in custody records for an operator.
-   6. Sends restart notices, closes WebSockets with code `1012`, and exits `0`.
+      During a Key Vault outage under a credential retirement, the slot can hold renewals in memory ([`/api/health/credentials`](self-hosting.md#health-endpoints-and-smoke-test)). Before it releases the lease, the slot tries one more time to store them. These rules apply:
+      - Chopin revokes at GitHub each renewed sign-in token that it did not store, and only that renewed token. It then clears its custody record. After 20 seconds, it marks the record unknown, for an operator to acknowledge. Users sign in again after their current token expires.
+      - AI sign-in renewals that Chopin did not store, and renewals lost in a crash, stay in custody records for an operator.
+   6. It sends restart notices, closes WebSockets with code `1012`, and exits with `0`.
 
-The new slot wakes on lease release, claims the lease, returns `200` from `/api/health/ready`, and serves held requests within a 750 ms worst-case budget. Browsers stay silent for 5 seconds after an announced restart, unacknowledged editor updates replay cleanly, and Chat messages sent during the cut resend with the same request ID. With `HANDOVER=wait`, the restart notice tells each browser to reconnect at once, because the proxy holds that attempt until the new slot is ready. A server without `HANDOVER=wait` doesn't say this, so each browser waits a random moment of up to 1 second first, and open tabs don't all return in the same instant.
+The new slot wakes when the lease is released. It claims the lease, returns `200` from `/api/health/ready`, and serves the held requests, within a worst-case budget of 750 ms. These rules apply to browsers:
+
+- Browsers stay silent for 5 seconds after an announced restart.
+- Editor updates without an acknowledgement are sent again, with no error.
+- Chat messages sent during the cut are sent again with the same request ID.
+- With `HANDOVER=wait`, the restart notice tells each browser to reconnect immediately, because the proxy holds that try until the new slot is ready.
+- A server without `HANDOVER=wait` does not tell this. Each browser first waits a random time of up to 1 second, so that open tabs do not all return at the same instant.
 
 ## Reverse proxy requirements
 
-Your reverse proxy must actively poll `/api/health/ready` faster than `HANDOVER_UNREADY_MS` (the reference polls every 100 ms with `HANDOVER_UNREADY_MS=150`; `/api/health/ready` reads in-memory state only, never PostgreSQL), queue and retry all HTTP methods while no slot is ready, leave open WebSockets alone, and never synthesize `4xx` errors during failover.
+Your reverse proxy must do these things:
 
-If no slot becomes ready before the proxy hold timeout, return `503` with `Retry-After` only when the proxy never forwarded the request to a slot:
+- Poll `/api/health/ready` actively, faster than `HANDOVER_UNREADY_MS`. The reference polls every 100 ms with `HANDOVER_UNREADY_MS=150`. `/api/health/ready` reads only state in memory, never PostgreSQL.
+- Queue and try again all HTTP methods while no slot is ready.
+- Leave open WebSockets alone.
+- Never make `4xx` errors itself during failover.
+
+No slot can become ready before the hold timeout of the proxy. Then return `503` with `Retry-After`, but only when the proxy never sent the request to a slot. These rules apply:
 
 - On `/oauth/token` and `/oauth/revoke`, return the JSON error `temporarily_unavailable`.
-- On `/mcp`, return a JSON-RPC error stating nothing ran and when to retry.
-- Pass Chopin's own responses through unchanged, and never rewrite proxy `502`/`504` errors as safe-to-retry because a slot might have read the request.
+- On `/mcp`, return a JSON-RPC error that tells that nothing ran, and when to try again.
+- Send the own responses of Chopin through without changes. Never change proxy `502`/`504` errors into errors that are safe to try again, because a slot possibly read the request.
 
-The following snippet from [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyfile) shows a verified Caddy 2.11 configuration:
+The following part of [`deploy/overlap/Caddyfile`](../deploy/overlap/Caddyfile) shows a verified configuration for Caddy 2.11:
 
 ```caddyfile
 @handover {
@@ -88,36 +109,36 @@ handle_errors 503 {
 }
 ```
 
-Each request waits up to `lb_try_duration` (5 seconds) for a ready slot, retrying every `lb_try_interval` (25 ms) while no slot is ready. During a hand-over, that wait goes unnoticed. While no slot answers at all, each request takes about 5 seconds to get its `503`. Omit `lb_retry_match`. If you raise `health_fails` to `2`, double `HANDOVER_UNREADY_MS` plus margin.
+Each request waits up to `lb_try_duration` (5 seconds) for a ready slot. It tries again every `lb_try_interval` (25 ms) while no slot is ready. During a handover, nobody sees that wait. While no slot answers at all, each request takes about 5 seconds to get its `503`. Do not set `lb_retry_match`. If you increase `health_fails` to `2`, double `HANDOVER_UNREADY_MS`, and add a margin.
 
 ## Deploy across two slots
 
-Run two alternating container slots (`chopin-a` and `chopin-b`) so a new release warms in standby before the serving slot drains.
+Run two container slots (`chopin-a` and `chopin-b`) that take turns. A new release then warms up in standby before the serving slot drains.
 
 ### Before you begin
 
-Confirm the following prerequisites:
+Make sure of these conditions:
 
-- Both slots share one PostgreSQL database and identical `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, `PREVIOUS_ORIGINS`, and `GITHUB_APP_CLIENT_ID` values (plus `/var/lib/chopin` when running `HARNESS=atomic`).
-- Every new database migration is **expand-only** so old and new slots can share PostgreSQL during handover.
+- Both slots share one PostgreSQL database. They have the same `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, `PREVIOUS_ORIGINS`, and `GITHUB_APP_CLIENT_ID` values. When you run `HARNESS=atomic`, they also share `/var/lib/chopin`.
+- Each new database migration is **expand-only**. As a result, old and new slots can share PostgreSQL during the handover.
 
-Both slots use the handover settings listed in the following table:
+Both slots use the handover settings in the following table:
 
-| Setting                                      | Reference value            | Notes                                                                                                                         |
-| -------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `HANDOVER`                                   | `wait`                     | Required on both slots.                                                                                                       |
-| `HANDOVER_UNREADY_MS`                        | `150`                      | Proxy `health_interval` plus 50 ms (default `300`, safe for intervals up to 250 ms).                                          |
-| `HANDOVER_TURN_WAIT_MS` / `_REQUEST_WAIT_MS` | `10000` / `1000`           | Defaults; ensure the sum plus 3 s fits `stop_grace_period`.                                                                   |
-| `HANDOVER_PLANNER_WINDOW_MS` / `_HOLD_MS`    | `10000` / `20000`          | Remote Planner reconnect window and standby hold cap.                                                                         |
-| `stop_grace_period` / `HEALTHCHECK`          | `60s` / `/api/health/live` | Allow time for an active experiment sweep before Docker forces a stop. Never point container `HEALTHCHECK` at `/api/session`. |
+| Setting                                      | Reference value            | Notes                                                                                                                             |
+| -------------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `HANDOVER`                                   | `wait`                     | Necessary on both slots.                                                                                                          |
+| `HANDOVER_UNREADY_MS`                        | `150`                      | The proxy `health_interval` plus 50 ms. The default is `300`, safe for intervals up to 250 ms.                                    |
+| `HANDOVER_TURN_WAIT_MS` / `_REQUEST_WAIT_MS` | `10000` / `1000`           | The defaults. Make sure that the sum plus 3 s fits in `stop_grace_period`.                                                        |
+| `HANDOVER_PLANNER_WINDOW_MS` / `_HOLD_MS`    | `10000` / `20000`          | The reconnect window of a remote Planner, and the hold cap of standby.                                                            |
+| `stop_grace_period` / `HEALTHCHECK`          | `60s` / `/api/health/live` | Gives time for an active experiment sweep before Docker forces a stop. Never point the container `HEALTHCHECK` at `/api/session`. |
 
-The Docker grace period covers the full stop: background work, the Planner turn wait, and the readiness and request windows. It also covers document saves and storage shutdown. The reference 60-second grace period leaves time to report an unfinished sweep at 30 seconds. If Docker forces a stop, check the outgoing slot's logs for `experiment_sweep_drain_ms` and extend the grace period before retrying a deploy.
+The Docker grace period covers the full stop: background work, the wait for the Planner turn, and the readiness and request windows. It also covers document saves and the shutdown of storage. The reference grace period of 60 seconds leaves time to report a sweep that did not finish at 30 seconds. If Docker forces a stop, examine the logs of the outgoing slot for `experiment_sweep_drain_ms`. Then make the grace period longer before you try a deploy again.
 
 ### Run the two-slot deploy
 
-Never run bare `docker compose up --detach`, which recreates both slots at once. Always target only the idle slot:
+Never run only `docker compose up --detach`, because it creates both slots again at the same time. Always use only the idle slot as the target:
 
-1. Build the new image with `--build-arg PREVIOUS_IMAGE=RUNNING_IMAGE` so open browser tabs can keep loading prior JavaScript chunks. Replace `RUNNING_IMAGE` with the tag of the image serving traffic, such as `chopin:one`; BuildKit doesn't take an image ID there.
+1. Build the new image with `--build-arg PREVIOUS_IMAGE=RUNNING_IMAGE`, so that open browser tabs can continue to load earlier JavaScript chunks. Replace `RUNNING_IMAGE` with the tag of the image that serves traffic, for example `chopin:one`. BuildKit does not accept an image ID there.
 2. Pull the updated images for both slots:
 
    ```bash
@@ -132,42 +153,48 @@ Never run bare `docker compose up --detach`, which recreates both slots at once.
 
    Replace `IDLE_SLOT` with `a` or `b`.
 4. Poll `GET /api/health/live` on the new slot until it returns `200 standby` (or `200 ready`).
-5. Wait at least `health_timeout + health_interval` (1.1 seconds in the Caddy reference; the reference script waits 1.5 seconds) so proxy DNS discovers the new slot.
+5. Wait at least `health_timeout + health_interval`, so that the DNS of the proxy finds the new slot. This is 1.1 seconds in the Caddy reference. The reference script waits 1.5 seconds.
 6. Stop the active slot gracefully (`SIGTERM`):
 
    ```bash
    docker compose stop chopin-SERVING_SLOT
    ```
 
-   Replace `SERVING_SLOT` with the slot that was serving traffic.
-7. Confirm that `GET /api/health/ready` returns `200` on the new slot.
+   Replace `SERVING_SLOT` with the slot that served traffic.
+7. Make sure that `GET /api/health/ready` returns `200` on the new slot.
 
 ## A remote Planner and its machine
 
-Remote Planners survive overlapping restarts through these behaviors:
+Remote Planners continue to work across overlapping restarts because of these behaviors:
 
-- **Persisted holds:** At the cut, Chopin saves active remote Planner links, sessions, open questions, and unacknowledged answers to `planner_link_holds` for `HANDOVER_PLANNER_WINDOW_MS` (counted from lease load). Chat requests, `invoke_planner`, and **Retry** wait inside that window, and model pickers keep their state until the client reports back.
-- **Fast reconnect (`restart-notice`):** Clients receive `restarting` (`reconnectWithinMs`) before WebSocket close `1012` and retry `resume` every 250 ms. Pool runner `chopin_p_` credentials validate immediately from PostgreSQL with no `401`. See [When the server is restarting](agent-connection.md#when-the-server-is-restarting).
-- **Credential withdrawal:** Only the server holding the writer lease can remove a machine's Planner credentials. If a withdrawal finishes late, it can't remove credentials issued by the next server.
+- **Persisted holds:** At the cut, Chopin saves these items to `planner_link_holds`: active remote Planner links, sessions, open questions, and answers without an acknowledgement. It keeps them for `HANDOVER_PLANNER_WINDOW_MS`, counted from the load of the lease. Chat requests, `invoke_planner`, and **Retry** wait in that window. Model pickers keep their state until the client reports again.
+- **Fast reconnect (`restart-notice`):** Clients get `restarting` (`reconnectWithinMs`) before the WebSocket close `1012`. They try `resume` again every 250 ms. Pool runner `chopin_p_` credentials are validated immediately from PostgreSQL, with no `401`. See [When the server is restarting](agent-connection.md#when-the-server-is-restarting).
+- **Credential withdrawal:** Only the server that holds the writer lease can remove the Planner credentials of a machine. If a withdrawal finishes late, it cannot remove credentials that the next server issued.
 
-If the outgoing server tries to close an AI launch after losing the writer lease, it logs that it skipped cleanup. This message is informational; it doesn't mean the Planner lost its connection. The incoming server removes launches it doesn't own when it starts and on later sweeps. Other cleanup failures still appear as errors.
+The outgoing server can try to close an AI launch after it lost the writer lease. Then it logs that it skipped the cleanup. This message is for information only. It does not mean that the Planner lost its connection. The incoming server removes launches that it does not own, when it starts and at later sweeps. Other cleanup failures still show as errors.
 
 ## A Planner turn across a deploy
 
-In-flight Planner turns handle a deploy as follows:
+Planner turns in progress continue across a deploy as follows:
 
-- **Remote clients with `turn-handover`:** The outgoing server finishes in-flight write tools, sends `turn-handover` (`after` and `withinMs`), saves the turn cursor and completed write results in `planner_link_holds`, and exits. The new server resumes the same reply without replaying frames. If the client doesn't return within the window (at least 30 seconds), Chat posts a reconnect notice. See [A turn across a restart](agent-connection.md#a-turn-across-a-restart).
-- **Other turns:** Stopped cleanly with a notice:
-  - Read-only turns re-queue once in place, and `HARNESS=atomic` turns that might have changed state re-queue once from their saved session.
-  - `HARNESS=remote` turns that started running offer **Retry** (because the machine runs its own tools).
-  - Turns still opening their Planner session when drain began sent nothing under any harness; their message re-queues with the notice "A restart interrupted this reply, so @NAME's message waits to be answered again." for the new server to run once.
-  - Background jobs return to `pending` without spending retry attempts. Unclean crashes defer recovery to the next server from last saved state (see [Chat](chat.md)).
+- **Remote clients with `turn-handover`:** These rules apply:
+  - The outgoing server finishes the write tools in progress, and sends `turn-handover` (`after` and `withinMs`).
+  - It saves the turn cursor and the results of the completed writes in `planner_link_holds`, and exits.
+  - The new server continues the same reply, and does not send frames again.
+  - If the client does not return within the window (at least 30 seconds), Chat posts a reconnect notice.
 
-**Rollback:** Keep migrations expand-only so old and new slots can share PostgreSQL during handover. Rolling back past new migrations requires restoring a pre-upgrade backup.
+  See [A turn across a restart](agent-connection.md#a-turn-across-a-restart).
+- **Other turns:** They stop cleanly, with a notice. These rules apply:
+  - Read-only turns go back into the line one time, in place. `HARNESS=atomic` turns that possibly changed state go back into the line one time, from their saved session.
+  - `HARNESS=remote` turns that started to run offer **Retry**, because the machine runs its own tools.
+  - Turns that still opened their Planner session when the drain started sent nothing, under each harness. Their message goes back into the line. Chat shows the notice "A restart interrupted this reply, so @NAME's message waits to be answered again." The new server runs it one time.
+  - Background jobs go back to `pending`, and do not use retry attempts. After a crash that is not clean, the next server recovers from the last saved state (see [Chat](chat.md)).
+
+**Rollback:** Keep migrations expand-only, so that old and new slots can share PostgreSQL during the handover. To roll back past new migrations, you must restore a backup from before the upgrade.
 
 ## Verify locally and under load
 
-To run the two-slot Docker Compose handover test locally, run these commands:
+To run the handover test with two Docker Compose slots locally, run these commands:
 
 ```bash
 docker build --tag chopin:one .
@@ -177,13 +204,13 @@ bun scripts/overlap.ts compose deploy --image chopin:two
 bun scripts/overlap.ts compose down
 ```
 
-To run the browser handover suite (set `CHOPIN_E2E_PROXY=caddy` to test against real Caddy), run:
+To run the browser handover suite, run this command. To test against real Caddy, set `CHOPIN_E2E_PROXY=caddy`.
 
 ```bash
 bun run e2e e2e/handover.e2e.ts
 ```
 
-To stress-test handovers under concurrent editors, Model Context Protocol (MCP) clients, pool builds, and Planners, run:
+To test handovers under load from editors, Model Context Protocol (MCP) clients, pool builds, and Planners at the same time, run this command:
 
 ```bash
 bun scripts/deploy-under-load.ts \
@@ -195,12 +222,21 @@ bun scripts/deploy-under-load.ts \
   --type-ms 1000
 ```
 
-`scripts/deploy-under-load.ts` (and the manual `.github/workflows/deploy-under-load.yml` workflow) asserts zero non-zero exits, a failover gap of 750 ms or less, zero non-2xx HTTP responses, zero lost or duplicated edits or Planner turns, zero dropped pool Planners, and completed builds. Keep server CPU under 90% so readiness checks and draining finish inside `stop_grace_period`.
+`scripts/deploy-under-load.ts`, and the manual `.github/workflows/deploy-under-load.yml` workflow, make sure of these results:
+
+- Zero exits with a code other than zero.
+- A failover gap of 750 ms or less.
+- Zero HTTP responses outside 2xx.
+- Zero lost or duplicate edits or Planner turns.
+- Zero dropped pool Planners.
+- Completed builds.
+
+Keep the CPU of the server below 90%, so that readiness checks and the drain finish in `stop_grace_period`.
 
 ## Scope limits
 
-This guide doesn't cover these unimplemented capabilities:
+This guide does not cover these capabilities, which are not implemented:
 
-- **Release safety (Stage 2):** Automated expand-only migration checks, canary rollback, and out-of-band migrations aren't implemented.
-- **Multi-process scaling (Stage 3):** Multiple active writer servers with per-document routing aren't implemented.
-- **Load test scheduling:** Scheduled load runs aren't implemented; run `.github/workflows/deploy-under-load.yml` manually from GitHub Actions.
+- **Release safety (Stage 2):** Automatic checks of expand-only migrations, canary rollback, and out-of-band migrations.
+- **Multi-process scaling (Stage 3):** More than one active writer server, with routing for each document.
+- **Load test scheduling:** Scheduled load runs. Run `.github/workflows/deploy-under-load.yml` manually from GitHub Actions.
