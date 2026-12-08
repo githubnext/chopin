@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
 
 import { renewedCredential } from "./planner";
 
@@ -8,18 +8,19 @@ import type { IssuedCredential } from "./planner";
  * Credentials Chopin issues in turn, each made as it is answered (so its end counts from then), or
  * `undefined` for a request it didn't answer.
  */
-function issuer(answers: Array<(() => IssuedCredential) | undefined>, answerAfterMs = 0) {
+function issuer(
+	answers: Array<(() => IssuedCredential | Promise<IssuedCredential | undefined>) | undefined>,
+) {
 	let asked: number[] = [];
 	return {
 		get asked() {
 			return asked.length;
 		},
-		/** When each request was made (`performance.now()`). */
+		/** When each request was made (`Date.now()` under fake timers). */
 		at: asked,
 		issue: async () => {
-			asked.push(performance.now());
-			if (answerAfterMs) await Bun.sleep(answerAfterMs);
-			return answers.shift()?.();
+			asked.push(Date.now());
+			return await answers.shift()?.();
 		},
 	};
 }
@@ -30,24 +31,42 @@ const endingIn = (token: string, ms: number): IssuedCredential => ({
 	expiresAt: Date.now() + ms,
 });
 
-async function until(check: () => boolean, ms = 2_000): Promise<void> {
-	for (let waited = 0; !check(); waited += 5) {
-		if (waited > ms) throw new Error("timed out");
-		await Bun.sleep(5);
-	}
+/** Flush microtasks after an async renewal resolves. */
+async function flush(): Promise<void> {
+	for (let i = 0; i < 6; i++) await Promise.resolve();
+}
+
+/** Advance fake timers by `ms` and drain the microtasks any fired async renewal queued. */
+async function advance(ms: number): Promise<void> {
+	jest.advanceTimersByTime(ms);
+	await flush();
 }
 
 /** Renewed `renewBeforeMs` before each ends, at once if that has passed; asked again after `retryMs`. */
 const QUICK = { renewBeforeMs: 40, retryMs: 10, floorMs: 0 };
 
 describe("a load backend's Planner credential", () => {
+	beforeEach(() => {
+		jest.useFakeTimers();
+	});
+
+	afterEach(() => {
+		jest.useRealTimers();
+	});
+
 	it("is renewed before the one it holds ends, by when Chopin said it ends, and the renewed one is current", async () => {
 		let chopin = issuer([() => endingIn("second", 300), () => endingIn("third", 1_000)]);
 		let credential = renewedCredential(chopin.issue, endingIn("first", 60), QUICK);
 		try {
 			expect(credential.current()).toBe("first");
-			await until(() => credential.current() === "second");
-			await until(() => credential.current() === "third");
+			await advance(19);
+			expect(credential.current()).toBe("first");
+			await advance(1);
+			expect(credential.current()).toBe("second");
+			await advance(259);
+			expect(credential.current()).toBe("second");
+			await advance(1);
+			expect(credential.current()).toBe("third");
 			expect(credential.report()).toEqual({ renewed: 2, retried: 0, lapses: 0 });
 		} finally {
 			credential.stop();
@@ -58,9 +77,17 @@ describe("a load backend's Planner credential", () => {
 		let chopin = issuer([undefined, () => endingIn("second", 1_000)]);
 		let credential = renewedCredential(chopin.issue, endingIn("first", 200), QUICK);
 		try {
-			await until(() => chopin.asked === 1);
+			await advance(159);
+			expect(chopin.asked).toBe(0);
+			await advance(1);
+			expect(chopin.asked).toBe(1);
 			expect(credential.current()).toBe("first");
-			await until(() => credential.current() === "second");
+			await advance(9);
+			expect(chopin.asked).toBe(1);
+			expect(credential.current()).toBe("first");
+			await advance(1);
+			expect(chopin.asked).toBe(2);
+			expect(credential.current()).toBe("second");
 			expect(credential.report()).toEqual({ renewed: 1, retried: 1, lapses: 0 });
 		} finally {
 			credential.stop();
@@ -68,13 +95,21 @@ describe("a load backend's Planner credential", () => {
 	});
 
 	it("counts a credential that ended while its renewal, asked in time, was still being answered", async () => {
-		// Asked 10 ms in, answered 100 ms later: the first ended at 50 ms meanwhile.
-		let chopin = issuer([() => endingIn("second", 1_000)], 100);
+		let answer = Promise.withResolvers<IssuedCredential>();
+		let chopin = issuer([() => answer.promise]);
 		let credential = renewedCredential(chopin.issue, endingIn("first", 50), QUICK);
 		try {
-			await Bun.sleep(70);
+			await advance(10);
+			expect(chopin.asked).toBe(1);
+			expect(credential.report().lapses).toBe(0);
+			await advance(60);
 			expect(credential.report().lapses).toBe(1);
-			await until(() => credential.current() === "second");
+			// Reading again does not double-count the same expired credential.
+			expect(credential.current()).toBe("first");
+			expect(credential.report().lapses).toBe(1);
+			answer.resolve(endingIn("second", 1_000));
+			await flush();
+			expect(credential.current()).toBe("second");
 			expect(credential.report()).toEqual({ renewed: 1, retried: 0, lapses: 1 });
 		} finally {
 			credential.stop();
@@ -88,7 +123,12 @@ describe("a load backend's Planner credential", () => {
 			retryMs: 60,
 		});
 		try {
-			await until(() => credential.current() === "second");
+			await advance(10);
+			expect(chopin.asked).toBe(1);
+			expect(credential.current()).toBe("first");
+			await advance(60);
+			expect(chopin.asked).toBe(2);
+			expect(credential.current()).toBe("second");
 			expect(credential.report()).toEqual({ renewed: 1, retried: 1, lapses: 1 });
 		} finally {
 			credential.stop();
@@ -104,8 +144,15 @@ describe("a load backend's Planner credential", () => {
 			floorMs: 300,
 		});
 		try {
-			await until(() => chopin.asked === 2);
-			expect(chopin.at[1]! - chopin.at[0]!).toBeLessThan(200);
+			await advance(299);
+			expect(chopin.asked).toBe(0);
+			await advance(1);
+			expect(chopin.asked).toBe(1);
+			await advance(19);
+			expect(chopin.asked).toBe(1);
+			await advance(1);
+			expect(chopin.asked).toBe(2);
+			expect(chopin.at[1]! - chopin.at[0]!).toBe(20);
 		} finally {
 			credential.stop();
 		}
@@ -118,8 +165,21 @@ describe("a load backend's Planner credential", () => {
 			renewBeforeMs: 980,
 		});
 		credential.stop();
-		await Bun.sleep(60);
+		await advance(1_000);
 		expect(chopin.asked).toBe(0);
 		expect(credential.current()).toBe("first");
+
+		// An in-flight renewal that resolves after stop() neither replaces the credential nor schedules again.
+		let pending = Promise.withResolvers<IssuedCredential>();
+		let late = issuer([() => pending.promise, () => endingIn("third", 1_000)]);
+		let stoppedInFlight = renewedCredential(late.issue, endingIn("first", 100), QUICK);
+		await advance(60);
+		expect(late.asked).toBe(1);
+		stoppedInFlight.stop();
+		pending.resolve(endingIn("second", 100));
+		await advance(1_000);
+		expect(late.asked).toBe(1);
+		expect(stoppedInFlight.current()).toBe("first");
+		expect(stoppedInFlight.report().renewed).toBe(0);
 	});
 });
