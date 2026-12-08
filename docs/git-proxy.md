@@ -24,9 +24,9 @@ For each request, the proxy does these steps:
    - `POST …/git-upload-pack` (`application/x-git-upload-pack-request`).
    - `GET …/info/refs?service=git-receive-pack`.
    - `POST …/git-receive-pack` (`application/x-git-receive-pack-request`).
-   - `POST …/info/lfs/objects/batch` (`application/vnd.git-lfs+json`, with `"operation": "download"` only).
+   - `POST …/info/lfs/objects/batch` (`application/vnd.git-lfs+json` or `application/json`, with `"operation": "download"` only).
 
-   The repository path can end with nothing, `.git`, or `/`. Each other path is an unknown repository path.
+   The repository name can end with `.git`, or not. A git remote URL can end with `/`, but the HTTP request path has exactly one `/` before the endpoint. Each other path is an unknown repository path.
 2. It reads the git token of the launch from the `Authorization` header. The token is a bearer token, or the password of Basic credentials. The proxy verifies the signature with the public keys of the git audience. The machine of the launch exchanges the credential of the launch for that token, for `APP_ORIGIN/git`. See [Launch tokens by token exchange](authentication.md#launch-tokens-by-token-exchange).
 3. It asks the Chopin server whether the launch of the token is still live. These rules apply:
    - The server checks the Planner or run, the machine and its token, and the document.
@@ -179,7 +179,7 @@ The proxy reads the public keys from the Chopin server when it starts, and every
 
 ## What a git client sees
 
-When the proxy refuses a request, it answers with plain text. git shows that text to its user when it sent credentials. The relay of a launch sends the git token as the password, so git shows the text. With no credentials, git asks for a user name. The following table lists the answers:
+When the proxy refuses a git request, it answers with plain text. Refusals from the Git LFS batch handler are JSON, with the text in `message`. git shows the text to its user when it sent credentials. The relay of a launch sends the git token as the password, so git shows the text. With no credentials, git asks for a user name. The following table lists the answers:
 
 | Status | Text starts with                                                      | What to do                                                                |
 | ------ | --------------------------------------------------------------------- | ------------------------------------------------------------------------- |
