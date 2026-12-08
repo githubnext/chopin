@@ -2,7 +2,7 @@
 
 This guide shows how to change a Windows installation into the disk image that the virtual machine of a Planner boots under Cloud Hypervisor. It is for operators who build Windows images for pool machines that run each Planner in its own virtual machine. It is also for contributors who change the scripts in `apps/connector/guest/windows/`. It does not cover how a pool machine starts, saves, or wakes those virtual machines.
 
-You prepare a Windows machine with one PowerShell script, and stop it cleanly. Then you convert its disk with one shell script, on a Linux machine with KVM. The result is a raw disk image at the `--output` path that you give, with its SHA-256 recorded in sidecar files. It boots under Cloud Hypervisor with its virtio drivers bound, and its guest agent answers on COM1. The conversion removes or replaces these items of the source machine: the cloud agent, the SSH host keys, and the known password. The machine SID stays.
+You prepare a Windows machine with one PowerShell script, and stop it cleanly. Then you convert its disk with one shell script, on a Linux machine with KVM. The result is a raw disk image at the output path that you give to `convert-guest.sh`, with its SHA-256 recorded in sidecar files. It boots under Cloud Hypervisor with its virtio drivers bound, and its guest agent answers on COM1. The conversion removes or replaces these items of the source machine: the cloud agent, the SSH host keys, and the known password. The machine SID stays.
 
 ## What the image holds
 
