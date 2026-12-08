@@ -783,29 +783,70 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		live
 	}
 
-	/// Removes what each ended launch's account left that would outlive it, once no record names the
-	/// account: nothing of it runs, or is policed, any more. Its agent-desktop lock folder first
-	/// (`Platform::remove_agent_lock`), then the rest (`Platform::remove_leftovers`). Its SID stays
-	/// kept until all of it is done, through a helper that starts again. Then the lock folders of every
-	/// other account no record names go (`Platform::sweep_agent_locks`). Answers why Windows wouldn't,
-	/// for each it wouldn't.
+	/// Removes what each ended launch's account left that would outlive it, once no active record
+	/// names the account: nothing of it runs, or is policed, any more. A deleting record whose
+	/// endpoints are already undone, that isn't still being torn down by `finish_ending`, and whose
+	/// account has no running processes in a whole process list taken after observing `deleting`
+	/// doesn't hold back cleanup while Windows' HCN namespace deletion waits on TCP TIME_WAIT (the
+	/// record itself still stays until namespace deletion completes). Its agent-desktop lock folder
+	/// goes first (`Platform::remove_agent_lock`), then the rest (`Platform::remove_leftovers`). Its
+	/// SID stays kept until all of it is done, through a helper that starts again. Then the lock
+	/// folders of every other account no active record names go (`Platform::sweep_agent_locks`).
+	/// Answers why Windows wouldn't, for each it wouldn't.
 	pub fn leftovers_tick(&self) -> Vec<String> {
-		let named = |records: &[Record], sid: &str| {
-			records.iter().any(|r| r.sid.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sid)))
+		let deleting_candidates: Vec<(String, String, String)> = {
+			let _guard = self.lock();
+			let ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
+			self.store
+				.records()
+				.into_iter()
+				.filter(|r| {
+					r.deleting && r.endpoints_undone && !ending.contains_key(&(r.agent.clone(), r.namespace.clone()))
+				})
+				.filter_map(|r| Some((r.agent, r.namespace, r.sid?)))
+				.collect()
+		};
+		let idle_deleting: BTreeSet<(String, String, String)> = if deleting_candidates.is_empty() {
+			BTreeSet::new()
+		} else if let Some(processes) = self.platform.processes().filter(|p| p.whole) {
+			deleting_candidates
+				.into_iter()
+				.filter(|(_, _, sid)| !processes.listed.iter().any(|(_, user)| user.eq_ignore_ascii_case(sid)))
+				.collect()
+		} else {
+			BTreeSet::new()
+		};
+		let holds_account = |r: &Record, ending: &BTreeMap<(String, String), Ending>| -> bool {
+			let Some(sid) = r.sid.as_deref() else { return false };
+			!(r.deleting
+				&& r.endpoints_undone
+				&& !ending.contains_key(&(r.agent.clone(), r.namespace.clone()))
+				&& idle_deleting
+					.iter()
+					.any(|(a, n, s)| a == &r.agent && n == &r.namespace && s.eq_ignore_ascii_case(sid)))
+		};
+		let active = |records: &[Record], ending: &BTreeMap<(String, String), Ending>, sid: &str| {
+			records
+				.iter()
+				.any(|r| holds_account(r, ending) && r.sid.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sid)))
 		};
 		let ended: Vec<(String, String)> = {
 			let _guard = self.lock();
 			let records = self.store.records();
-			self.store.leftovers().into_iter().filter(|(sid, _)| !named(&records, sid)).collect()
+			let ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
+			self.store.leftovers().into_iter().filter(|(sid, _)| !active(&records, &ending, sid)).collect()
 		};
 		let mut refused = Vec::new();
 		for (sid, agent) in ended {
 			// Under the lock, so no attach of an account of the same SID makes its folder meanwhile.
 			let lock_removed = {
 				let _guard = self.lock();
-				if named(&self.store.records(), &sid) {
+				let records = self.store.records();
+				let ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
+				if active(&records, &ending, &sid) {
 					continue;
 				}
+				drop(ending);
 				self.platform.remove_agent_lock(&sid)
 			};
 			if let Err(error) = lock_removed {
@@ -815,7 +856,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			match self.platform.remove_leftovers(&sid, &agent) {
 				Ok(()) => {
 					let _guard = self.lock();
-					if !named(&self.store.records(), &sid) {
+					let records = self.store.records();
+					let ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
+					if !active(&records, &ending, &sid) {
 						self.store.forget_leftovers(&sid);
 					}
 				}
@@ -824,7 +867,11 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		}
 		{
 			let _guard = self.lock();
-			let live: Vec<String> = self.store.records().into_iter().filter_map(|r| r.sid).collect();
+			let records = self.store.records();
+			let ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
+			let live: Vec<String> =
+				records.into_iter().filter(|r| holds_account(r, &ending)).filter_map(|r| r.sid).collect();
+			drop(ending);
 			if let Err(error) = self.platform.sweep_agent_locks(&live) {
 				refused.push(error);
 			}
@@ -2538,6 +2585,15 @@ mod tests {
 		fn remove_leftovers(&self, sid: &str, agent: &str) -> Result<(), String> {
 			(&**self).remove_leftovers(sid, agent)
 		}
+		fn make_agent_lock(&self, sid: &str) -> Result<(), String> {
+			(&**self).make_agent_lock(sid)
+		}
+		fn remove_agent_lock(&self, sid: &str) -> Result<(), String> {
+			(&**self).remove_agent_lock(sid)
+		}
+		fn sweep_agent_locks(&self, live: &[String]) -> Result<Vec<String>, String> {
+			(&**self).sweep_agent_locks(live)
+		}
 		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
 			(&**self).set_session_compartment(session, compartment)
 		}
@@ -2954,6 +3010,117 @@ mod tests {
 		assert!((&memory).leftovers().is_empty());
 		// With no launch left, no SID is live to the sweep.
 		assert_eq!(fake.lock().lock_sweeps.last().unwrap(), &Vec::<String>::new());
+	}
+
+	#[test]
+	fn a_detached_launch_waiting_on_namespace_deletion_clears_its_lock_folder_and_leftovers_once_idle() {
+		let fake = fake();
+		fake.lock().slow_delete = true;
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		let sid = "S-1-5-21-1-2-3-1006";
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		// The record stays in the store for namespace recovery while HcnDeleteNamespace waits on TIME_WAIT.
+		let kept = (&memory).records();
+		assert_eq!(kept.len(), 1);
+		assert!(kept[0].deleting && kept[0].endpoints_undone && !kept[0].namespace_deleted);
+
+		// While any process of the account still runs, or the process list is incomplete/unavailable,
+		// leftovers_tick keeps both the lock folder and leftovers entry intact.
+		fake.lock().running = vec![(4200, sid.into())];
+		assert!(helper.leftovers_tick().is_empty());
+		assert_eq!(fake.lock().locks, [format!("make {sid}")]);
+		assert_eq!((&memory).leftovers(), [(sid.to_string(), "E3-M6".to_string())]);
+		assert_eq!(fake.lock().lock_sweeps.last().unwrap(), &[sid.to_string()]);
+
+		fake.lock().running.clear();
+		fake.lock().torn = true;
+		assert!(helper.leftovers_tick().is_empty());
+		assert_eq!(fake.lock().locks, [format!("make {sid}")]);
+		assert_eq!(fake.lock().lock_sweeps.last().unwrap(), &[sid.to_string()]);
+
+		fake.lock().torn = false;
+		fake.lock().unlisted = true;
+		assert!(helper.leftovers_tick().is_empty());
+		assert_eq!(fake.lock().locks, [format!("make {sid}")]);
+		assert_eq!(fake.lock().lock_sweeps.last().unwrap(), &[sid.to_string()]);
+
+		// Once a whole process list confirms nothing of the account runs, its lock folder and leftovers
+		// go right away without waiting for TIME_WAIT, while its record stays until namespace deletion finishes.
+		fake.lock().unlisted = false;
+		assert!(helper.leftovers_tick().is_empty());
+		assert_eq!(fake.lock().locks, [format!("make {sid}"), format!("remove {sid}")]);
+		assert!(fake.lock().calls.contains(&format!("leftovers of {sid} (E3-M6)")));
+		assert!((&memory).leftovers().is_empty());
+		assert_eq!(fake.lock().lock_sweeps.last().unwrap(), &Vec::<String>::new());
+		assert_eq!((&memory).records().len(), 1);
+
+		// Background HcnDeleteNamespace completion still removes the record afterward.
+		helper.complete_namespace_delete("E3-M6", "ns-0");
+		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn a_deleting_launch_with_pending_endpoints_or_concurrent_reattach_keeps_its_lock_folder() {
+		// Case 1: endpoints failed during detach (deleting=true, endpoints_undone=false) -> must stay live.
+		let fake1 = fake();
+		fake1.lock().slow_delete = true;
+		let memory = Memory::default();
+		let helper = Helper::new(&fake1, &memory, OWNER.into());
+		let sid = "S-1-5-21-1-2-3-1006";
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
+		fake1.lock().fail_endpoints = true;
+		assert!(matches!(
+			helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
+			Response::Refused { code: "detach-failed", .. }
+		));
+		assert!(helper.leftovers_tick().is_empty());
+		assert_eq!(fake1.lock().locks, [format!("make {sid}")]);
+		assert_eq!((&memory).leftovers(), [(sid.to_string(), "E3-M6".to_string())]);
+		assert_eq!(fake1.lock().lock_sweeps.last().unwrap(), &[sid.to_string()]);
+
+		// Case 2: if a fresh launch attaches for the same SID between the process snapshot and the
+		// locked removal step, the re-check sees the new namespace and leaves its lock folder alone.
+		let fake2 = Arc::new(fake());
+		fake2.lock().slow_delete = true;
+		let memory2 = Arc::new(Memory::default());
+		let helper2 = Arc::new(Helper::new(fake2.clone(), memory2.clone(), OWNER.into()));
+		assert!(matches!(helper2.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
+		assert_eq!(helper2.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		let h_reattach = helper2.clone();
+		let f_reattach = fake2.clone();
+		fake2.lock().on_list = Some(Box::new(move || {
+			// Finish old namespace delete and attach a fresh generation before leftovers_tick takes the lock again.
+			h_reattach.complete_namespace_delete("E3-M6", "ns-0");
+			f_reattach.lock().slow_delete = false;
+			assert!(matches!(h_reattach.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
+		}));
+		assert!(helper2.leftovers_tick().is_empty());
+		assert_eq!(fake2.lock().locks, [format!("make {sid}"), format!("make {sid}")]);
+		assert_eq!((&*memory2).leftovers(), [(sid.to_string(), "E3-M6".to_string())]);
+		assert_eq!(fake2.lock().lock_sweeps.last().unwrap(), &[sid.to_string()]);
+
+		// Case 3: a deleting record still tracked in `ending` (finish_ending still in progress) must stay live.
+		let fake3 = fake();
+		fake3.lock().slow_delete = true;
+		let memory3 = Memory::default();
+		let helper3 = Helper::new(&fake3, &memory3, OWNER.into());
+		assert!(matches!(helper3.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
+		assert_eq!(helper3.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		helper3.ending.lock().unwrap().insert(
+			("E3-M6".into(), "ns-0".into()),
+			Ending { sid: Some(sid.into()), session: 4, relay: None, owner_gone: true },
+		);
+		assert!(helper3.leftovers_tick().is_empty());
+		assert_eq!(fake3.lock().locks, [format!("make {sid}")]);
+		assert_eq!((&memory3).leftovers(), [(sid.to_string(), "E3-M6".to_string())]);
+		assert_eq!(fake3.lock().lock_sweeps.last().unwrap(), &[sid.to_string()]);
+		helper3.ending.lock().unwrap().remove(&("E3-M6".into(), "ns-0".into()));
+		assert!(helper3.leftovers_tick().is_empty());
+		assert_eq!(fake3.lock().locks, [format!("make {sid}"), format!("remove {sid}")]);
+		assert!((&memory3).leftovers().is_empty());
+		assert_eq!(fake3.lock().lock_sweeps.last().unwrap(), &Vec::<String>::new());
 	}
 
 	#[test]
