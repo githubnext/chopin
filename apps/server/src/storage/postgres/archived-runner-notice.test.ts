@@ -766,11 +766,12 @@ if (database) {
 			}
 		});
 
-		it("resets and closes connected browser editors on archived refusal so refused edits are never replayed and a restored room reopens cleanly", async () => {
+		it("resets only the refused sender while preserving non-sender unsent edits across restart and saving fresh post-reset edits", async () => {
 			let storage = new PostgresStorage(database);
 			let now = new Date();
 			let userId = `U_ws_arch_${crypto.randomUUID().slice(0, 8)}`;
 			let docId = crypto.randomUUID();
+			let sidecarDocId = crypto.randomUUID();
 			let cookie: string;
 
 			let setupLease = await storage.leases.acquire(
@@ -796,35 +797,42 @@ if (database) {
 				});
 				cookie = issued.cookie.split(";", 1)[0]!;
 
-				await storage.channels.create({
-					id: docId,
-					repositoryId: "R_pg_arch",
-					repositoryOwner: "octo-org",
-					repositoryName: "score",
-					title: "Connected",
-					createdBy: userId,
-					now,
-				});
 				let seedServer = { publish() {} } as unknown as Server<SocketData>;
-				let seedPlan = await Service.open(
-					docId,
-					{
-						documentTitles: true,
-						storage,
-						lease: () => setupLease,
-						fatal: err => {
-							throw err;
+				for (
+					let [id, title, body] of [
+						[docId, "Connected", "# Connected\n\nOriginal.\n"],
+						[sidecarDocId, "SidecarPeer", "# SidecarPeer\n\nInitial.\n"],
+					] as const
+				) {
+					await storage.channels.create({
+						id,
+						repositoryId: "R_pg_arch",
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						title,
+						createdBy: userId,
+						now,
+					});
+					let seedPlan = await Service.open(
+						id,
+						{
+							documentTitles: true,
+							storage,
+							lease: () => setupLease,
+							fatal: err => {
+								throw err;
+							},
 						},
-					},
-					seedServer,
-				);
-				try {
-					let seed = Edit.replace(seedPlan, seedPlan.revision, "# Connected\n\nOriginal.\n");
-					if (!seed.ok || !seed.mutation) throw new Error("expected seed mutation");
-					await Service.publish(seedPlan, seedServer, docId, seed.mutation);
-					await Service.settle(seedPlan);
-				} finally {
-					await Service.close(seedPlan);
+						seedServer,
+					);
+					try {
+						let seed = Edit.replace(seedPlan, seedPlan.revision, body);
+						if (!seed.ok || !seed.mutation) throw new Error("expected seed mutation");
+						await Service.publish(seedPlan, seedServer, id, seed.mutation);
+						await Service.settle(seedPlan);
+					} finally {
+						await Service.close(seedPlan);
+					}
 				}
 			} finally {
 				await storage.leases.release(setupLease);
@@ -835,18 +843,21 @@ if (database) {
 			let stderrSink = { text: "" };
 			void drainStream(child.stderr as ReadableStream<Uint8Array>, stderrSink);
 
-			let connectEditor = async (wsOrigin: string) => {
+			let connectEditor = async (wsOrigin: string, channelId = docId) => {
 				let frames: Array<Record<string, unknown>> = [];
 				let closed = Promise.withResolvers<{ code: number; reason: string }>();
 				let opened = Promise.withResolvers<void>();
-				let ws = new WebSocket(`${wsOrigin}/ws?channel=${docId}`, {
+				let ws = new WebSocket(`${wsOrigin}/ws?channel=${channelId}`, {
 					headers: { origin: APP_ORIGIN, cookie },
 				} as unknown as string[]);
 				ws.addEventListener("open", () => opened.resolve());
 				ws.addEventListener("error", async () => {
-					let probe = await fetch(`${wsOrigin.replace("ws:", "http:")}/ws?channel=${docId}`, {
-						headers: { origin: APP_ORIGIN, cookie, "x-chopin-socket-probe": "1" },
-					}).catch(() => undefined);
+					let probe = await fetch(
+						`${wsOrigin.replace("ws:", "http:")}/ws?channel=${channelId}`,
+						{
+							headers: { origin: APP_ORIGIN, cookie, "x-chopin-socket-probe": "1" },
+						},
+					).catch(() => undefined);
 					let body = probe ? `${probe.status} ${await probe.text()}` : "no-probe";
 					opened.reject(new Error(`ws open error (${body}) stderr=${stderrSink.text}`));
 				});
@@ -970,9 +981,9 @@ if (database) {
 				expect(resetIdx).toBeGreaterThan(errIdx);
 				expect(sender.frames[errIdx]).toMatchObject({ message: "document is archived" });
 
-				// Peer also received plan:reset with a rotated/empty epoch before disconnect.
-				expect(peer.frames.some(frame => frame.kind === "plan:reset" && frame.epoch !== epoch))
-					.toBe(true);
+				// Non-sender peer closes cleanly via SERVICE_RESTART WITHOUT plan:reset (outbox preserved).
+				expect(peer.frames.some(frame => frame.kind === "plan:reset")).toBe(false);
+				expect(peer.frames.some(frame => frame.kind === "session:error")).toBe(false);
 
 				// Server stays writer and ready with zero fatal persistence failures.
 				expect(child.exitCode).toBeNull();
@@ -1051,6 +1062,111 @@ if (database) {
 				let finalRead = await Service.readStored(storedFinal);
 				expect(finalRead.source).toContain("AFTER RESTORE");
 				expect(finalRead.source).not.toContain("REFUSED BROWSER EDIT");
+
+				// Subtest B: A non-sender's unsent edit survives a sidecar-only archived refusal
+				// (no plan:reset sent to peer; closes via SERVICE_RESTART, reconnects after restore,
+				// and commits cleanly).
+				let sidecarPeer = await connectEditor(wsOrigin, sidecarDocId);
+				sockets.push(sidecarPeer.ws);
+				let openSidecarRid = crypto.randomUUID();
+				sidecarPeer.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openSidecarRid }));
+				let openedSidecar = await sidecarPeer.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openSidecarRid,
+				);
+				let sidecarEpoch = String(openedSidecar.epoch);
+				let peerDoc = await Room.restore(
+					sidecarEpoch,
+					Buffer.from(String(openedSidecar.update), "base64"),
+					"# SidecarPeer\n\nInitial.\n",
+					[],
+				);
+				let peerUnsentUpdate: Uint8Array;
+				try {
+					let beforeVec = Y.encodeStateVector(peerDoc.doc);
+					peerDoc.editor.update(() => {
+						let last = $getRoot().getLastChild();
+						if (!$isParagraphNode(last)) throw new Error("expected body paragraph");
+						last.append($createTextNode(" PEER UNSENT EDIT"));
+					}, { discrete: true });
+					await Room.settle();
+					peerUnsentUpdate = Y.encodeStateAsUpdate(peerDoc.doc, beforeVec);
+				} finally {
+					peerDoc.doc.destroy();
+				}
+
+				// Trigger a sidecar-only archived refusal via POST /api/pool/notices racing archive.
+				let sqlSidecar = new SQL(database);
+				let noticePromise: Promise<Response> | undefined;
+				await sqlSidecar.begin(async tx => {
+					await tx`SELECT 1 FROM channels WHERE id = ${sidecarDocId} FOR UPDATE`;
+					noticePromise = fetch(`${origin}/api/pool/notices`, {
+						method: "POST",
+						headers: {
+							authorization: "Bearer gho_operator",
+							origin: APP_ORIGIN,
+							"content-type": "application/json",
+						},
+						body: JSON.stringify({
+							id: "sidecar-archived-race",
+							text: "Sidecar notice racing archive.",
+							documents: [sidecarDocId],
+						}),
+					});
+					await Bun.sleep(100);
+					await tx`UPDATE channels SET archived_at = NOW(), updated_at = NOW() WHERE id = ${sidecarDocId}`;
+				});
+				await sqlSidecar.close();
+				let noticeRes = await noticePromise!;
+				expect(noticeRes.status).toBe(200);
+				expect(await noticeRes.json()).toEqual({ documents: { [sidecarDocId]: "skipped" } });
+
+				let sidecarPeerClose = await Promise.race([
+					sidecarPeer.closed,
+					Bun.sleep(3_000).then(() => {
+						throw new Error(
+							`sidecarPeer did not close; frames=${JSON.stringify(sidecarPeer.frames)}`,
+						);
+					}),
+				]);
+				expect(sidecarPeerClose.code).toBe(SERVICE_RESTART);
+				// Unaffected peer receives NO plan:reset and NO session:error -> outbox survives!
+				expect(sidecarPeer.frames.some(frame => frame.kind === "plan:reset")).toBe(false);
+				expect(sidecarPeer.frames.some(frame => frame.kind === "session:error")).toBe(false);
+
+				// Restore the channel -> peer reconnects on the same epoch and commits its preserved edit.
+				let restoreSidecarRes = await fetch(`${origin}/api/channels/${sidecarDocId}/restore`, {
+					method: "POST",
+					headers: { cookie, origin: APP_ORIGIN },
+				});
+				expect(restoreSidecarRes.status).toBe(200);
+				let sidecarReconnected = await connectEditor(wsOrigin, sidecarDocId);
+				sockets.push(sidecarReconnected.ws);
+				let openReconnRid = crypto.randomUUID();
+				sidecarReconnected.ws.send(JSON.stringify({
+					kind: "plan:open",
+					ts: 0,
+					rid: openReconnRid,
+					epoch: sidecarEpoch,
+				}));
+				let openedReconn = await sidecarReconnected.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openReconnRid,
+				);
+				expect(String(openedReconn.epoch)).toBe(sidecarEpoch);
+				let replayPeerRid = crypto.randomUUID();
+				sidecarReconnected.ws.send(JSON.stringify({
+					kind: "plan:update",
+					ts: 0,
+					rid: replayPeerRid,
+					id: "upd-peer-preserved",
+					epoch: sidecarEpoch,
+					update: Buffer.from(peerUnsentUpdate).toString("base64"),
+				}));
+				let peerAcked = await sidecarReconnected.waitFrame(
+					frame => frame.kind === "plan:ack" && frame.rid === replayPeerRid,
+				);
+				expect(peerAcked.id).toBe("upd-peer-preserved");
+				let storedSidecar = (await storage.collaboration.load(sidecarDocId, new Date()))!;
+				expect((await Service.readStored(storedSidecar)).source).toContain("PEER UNSENT EDIT");
 			} finally {
 				for (let ws of sockets) {
 					if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {

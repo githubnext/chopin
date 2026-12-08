@@ -1057,4 +1057,141 @@ describe("delivering local edits", () => {
 		expect(waits[Math.floor(waits.length * 0.95)]).toBeLessThanOrEqual(10);
 		expect(waits.at(-1)).toBeLessThanOrEqual(10);
 	});
+
+	it("resets a refused sender's outbox while preserving a non-sender's outbox across restart without reset, and saves a fresh post-reset edit", async () => {
+		jest.useFakeTimers();
+
+		let makeHarness = () => {
+			let listeners = new Map<string, Set<(frame: unknown) => void>>();
+			let sent: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+			let connected = true;
+			let generation = 1;
+			let serverDoc = new Y.Doc();
+			serverDoc.getText("plan").insert(0, "Original.");
+			let transport: Transport = {
+				get connected() {
+					return connected;
+				},
+				get generation() {
+					return generation;
+				},
+				on<T>(kind: string, handler: (frame: T) => void): Unsubscribe {
+					let set = listeners.get(kind) ?? new Set();
+					set.add(handler as (frame: unknown) => void);
+					listeners.set(kind, set);
+					return () => set.delete(handler as (frame: unknown) => void);
+				},
+				send(kind: string, payload: Record<string, unknown> = {}) {
+					sent.push({ kind, payload });
+				},
+				async ask<T>(kind: string): Promise<T> {
+					if (kind === "plan:open") {
+						let bytes = Y.encodeStateAsUpdate(serverDoc);
+						let binary = "";
+						for (let byte of bytes) binary += String.fromCharCode(byte);
+						return { ...reply(EPOCH), update: btoa(binary) } as unknown as T;
+					}
+					throw new Error(`unexpected ask ${kind}`);
+				},
+			};
+			let emit = (kind: string, frame: unknown) => {
+				for (let handler of listeners.get(kind) ?? []) handler(frame);
+			};
+			let reconnect = () => {
+				connected = false;
+				connected = true;
+				generation++;
+			};
+			return { transport, sent, emit, reconnect, serverDoc };
+		};
+
+		// 1. Refused sender receives session:error + plan:reset (empty epoch) -> drops outbox &
+		//    never replays refused edit, then remounted fresh Doc saves a new post-reset edit.
+		let senderWire = makeHarness();
+		let senderResets: Array<[Plan.Reset["reason"], boolean]> = [];
+		let senderDoc1 = new Y.Doc();
+		let sender1 = new PlanProvider({
+			wire: senderWire.transport,
+			doc: senderDoc1,
+			onReset: (reason, lost) => senderResets.push([reason, lost]),
+		});
+		await sender1.connect();
+		senderDoc1.getText("plan").insert(senderDoc1.getText("plan").length, " REFUSED");
+		jest.advanceTimersByTime(20);
+		expect(sender1.unsaved).toBe(true);
+		let refusedRid = senderWire.sent.find(item => item.kind === "plan:update")!.payload.rid;
+
+		senderWire.emit("session:error", {
+			kind: "session:error",
+			rid: refusedRid,
+			message: "document is archived",
+		});
+		senderWire.emit("plan:reset", {
+			kind: "plan:reset",
+			epoch: "",
+			reason: "rebuilt",
+		});
+		expect(senderResets).toEqual([["rebuilt", true]]);
+		expect(sender1.unsaved).toBe(false);
+		sender1.disconnect();
+
+		// Remount on fresh Y.Doc after restore: refused edit is gone, and a new edit saves cleanly.
+		senderWire.reconnect();
+		let senderDoc2 = new Y.Doc();
+		let sender2 = new PlanProvider({ wire: senderWire.transport, doc: senderDoc2 });
+		await sender2.connect();
+		expect(senderDoc2.getText("plan").toString()).toBe("Original.");
+		let beforeFresh = senderWire.sent.filter(item => item.kind === "plan:update").length;
+		senderDoc2.getText("plan").insert(senderDoc2.getText("plan").length, " FRESH");
+		jest.advanceTimersByTime(20);
+		let freshUpdates = senderWire.sent.filter(item => item.kind === "plan:update").slice(
+			beforeFresh,
+		);
+		expect(freshUpdates).toHaveLength(1);
+		let freshId = freshUpdates[0]!.payload.id;
+		let freshBytes = Uint8Array.from(
+			atob(String(freshUpdates[0]!.payload.update)),
+			c => c.charCodeAt(0),
+		);
+		Y.applyUpdate(senderWire.serverDoc, freshBytes);
+		senderWire.emit("plan:ack", { kind: "plan:ack", id: freshId });
+		expect(sender2.unsaved).toBe(false);
+		expect(senderWire.serverDoc.getText("plan").toString()).toBe("Original. FRESH");
+		expect(senderWire.serverDoc.getText("plan").toString()).not.toContain("REFUSED");
+		sender2.disconnect();
+
+		// 2. Non-sender peer with an unsent edit closes via SERVICE_RESTART WITHOUT plan:reset ->
+		//    keeps outbox and replays + saves cleanly after restore.
+		let peerWire = makeHarness();
+		let peerResets: Array<[Plan.Reset["reason"], boolean]> = [];
+		let peerDoc = new Y.Doc();
+		let peer = new PlanProvider({
+			wire: peerWire.transport,
+			doc: peerDoc,
+			onReset: (reason, lost) => peerResets.push([reason, lost]),
+		});
+		await peer.connect();
+		peerDoc.getText("plan").insert(peerDoc.getText("plan").length, " PEER UNSENT");
+		jest.advanceTimersByTime(20);
+		expect(peer.unsaved).toBe(true);
+		let sentBeforeRestart = peerWire.sent.filter(item => item.kind === "plan:update").length;
+
+		// Socket closes with SERVICE_RESTART without plan:reset, then reconnects after restore.
+		peerWire.reconnect();
+		await peer.resume();
+		jest.advanceTimersByTime(20);
+		expect(peerResets).toEqual([]);
+		let replayed = peerWire.sent.filter(item => item.kind === "plan:update").slice(
+			sentBeforeRestart,
+		);
+		expect(replayed.length).toBeGreaterThanOrEqual(1);
+		for (let item of replayed) {
+			let bytes = Uint8Array.from(atob(String(item.payload.update)), c => c.charCodeAt(0));
+			Y.applyUpdate(peerWire.serverDoc, bytes);
+			peerWire.emit("plan:ack", { kind: "plan:ack", id: item.payload.id });
+		}
+		expect(peer.unsaved).toBe(false);
+		expect(peerWire.serverDoc.getText("plan").toString()).toBe("Original. PEER UNSENT");
+		peer.disconnect();
+	});
 });
