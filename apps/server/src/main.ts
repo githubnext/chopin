@@ -755,6 +755,21 @@ function documentBackend(): Service.Backend {
 			wake: opened => conversationRuntime.wake(opened),
 			onError: (message, err) => console.error(message, err),
 		}),
+		onDiscard: channelId => {
+			let room = Rooms.get(channelId);
+			if (!room) return;
+			let held = room.plan;
+			if (held && Service.discarded(held)) {
+				room.plan = undefined;
+				void conversationRuntime.stop(held).catch(err => {
+					console.error(`[plan] could not stop discarded runtime for ${channelId}:`, err);
+				});
+				void Chat.close(held.chat).catch(err => {
+					console.error(`[plan] could not close discarded chat for ${channelId}:`, err);
+				});
+			}
+			if (room.members.size === 0 && !room.holds) Rooms.forget(room);
+		},
 	};
 }
 

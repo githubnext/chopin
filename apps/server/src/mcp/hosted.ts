@@ -277,13 +277,19 @@ const OPENING_READ_WAIT_MS = 5_000;
  * `OPENING_READ_WAIT_MS` and never past `signal`: after a hand-over every document opens at once,
  * and loading each again beside its open would hold the database meanwhile.
  */
+function livePlan(channelId: string): Plan.Plan | undefined {
+	let live = Rooms.get(channelId)?.plan;
+	return live && !Plan.discarded(live) ? live : undefined;
+}
+
 async function openedPlan(
 	id: string,
 	signal: AbortSignal | undefined,
 ): Promise<{ plan?: Plan.Plan; waited: boolean }> {
 	let room = Rooms.get(id);
-	if (room?.plan || !room?.opening) {
-		return { ...(room?.plan ? { plan: room.plan } : {}), waited: false };
+	let live = room?.plan && !Plan.discarded(room.plan) ? room.plan : undefined;
+	if (live || !room?.opening) {
+		return { ...(live ? { plan: live } : {}), waited: false };
 	}
 	let bound = AbortSignal.timeout(OPENING_READ_WAIT_MS);
 	let until = signal ? AbortSignal.any([signal, bound]) : bound;
@@ -296,7 +302,8 @@ async function openedPlan(
 			resolve(value);
 		});
 	});
-	return { ...(opened && room.plan ? { plan: room.plan } : {}), waited: true };
+	let ready = opened && room.plan && !Plan.discarded(room.plan) ? room.plan : undefined;
+	return { ...(ready ? { plan: ready } : {}), waited: true };
 }
 
 /** A document's approved graph as `read_implementation` gives it, from its open room or storage. */
@@ -780,10 +787,19 @@ export function hosted(
 		channelId: string,
 		action: (plan: Plan.Plan) => Promise<T>,
 	): Promise<T> {
-		let live = Rooms.get(channelId)?.plan;
+		let live = livePlan(channelId);
 		if (live) {
 			await Plan.drain(live);
-			return action(live);
+			if (!Plan.discarded(live)) {
+				try {
+					return await action(live);
+				} finally {
+					if (Plan.discarded(live)) {
+						let room = Rooms.get(channelId);
+						if (room?.plan === live) room.plan = undefined;
+					}
+				}
+			}
 		}
 		if (!persistence) throw new Error("document is unavailable");
 		let opened = await Plan.open(channelId, {
@@ -795,6 +811,10 @@ export function hosted(
 			},
 			onDocumentPersisted: callbacks.onDocumentPersisted,
 			onChannelRenamed: callbacks.onChannelRenamed,
+			onDiscard: id => {
+				let room = Rooms.get(id);
+				if (room?.plan && Plan.discarded(room.plan)) room.plan = undefined;
+			},
 		}, silentServer);
 		try {
 			return await action(opened);
@@ -814,7 +834,7 @@ export function hosted(
 		channelId: string,
 		filter?: DecisionFilter,
 	): Promise<ReadDecisionsResult> {
-		let live = Rooms.get(channelId)?.plan;
+		let live = livePlan(channelId);
 		if (live) {
 			return Plan.exclusive(
 				live,
@@ -909,14 +929,14 @@ export function hosted(
 
 	function plannerStateOf(channelId: string): PlannerState {
 		if (callbacks.plannerState) return callbacks.plannerState(channelId);
-		let chat = Rooms.get(channelId)?.plan?.chat;
+		let chat = livePlan(channelId)?.chat;
 		if (chat?.busy || chat?.starting) return "working";
 		if (chat?.agent) return "idle";
 		return "stopped";
 	}
 
 	async function planStateOf(channelId: string) {
-		let plan = Rooms.get(channelId)?.plan;
+		let plan = livePlan(channelId);
 		if (plan) return createdPlanState(plan.planState, plan.revision);
 		let stored = storedPlanState(
 			(await Plan.loadStored(auth.storage, channelId, auth.clock()))?.sidecar,
@@ -925,7 +945,7 @@ export function hosted(
 	}
 
 	async function buildStateOf(channelId: string) {
-		let plan = Rooms.get(channelId)?.plan;
+		let plan = livePlan(channelId);
 		if (plan) return buildState(plan);
 		let stored = await Plan.loadStored(auth.storage, channelId, auth.clock());
 		let sidecar = stored?.sidecar as { builds?: unknown; live?: unknown } | null | undefined;
@@ -1620,21 +1640,41 @@ export function hosted(
 							// Refreshing the source's index table edits it: a call made as nobody (a
 							// Planner's in no live turn) only reads, so `list` leaves the table as it is.
 							if (!canWrite || caller.launch?.unpaid) return { state: "absent" };
-							return serializeDocument(source.id, () =>
-								withOpenedPlan(source.id, async plan => {
-									let room: DocumentRoom = {
-										id: source.id,
-										plan,
-										server: plan.server,
-										publish: mutation => Plan.publish(plan, plan.server, source.id, mutation),
-										persist: () => Plan.persistExclusive(plan),
-										exclusive: action => Plan.exclusive(plan, action),
-										anchors: () => Plan.anchors(plan, plan.server, source.id),
-										changes: found =>
-											Plan.changes(plan, plan.server, source.id, found, { cursor: false }),
+							try {
+								return await serializeDocument(source.id, async () => {
+									let current = await auth.storage.channels.get(source.id);
+									if (!current || callbacks.isChannelDeleting?.(source.id) || current.archivedAt) {
+										return {
+											state: "refused" as const,
+											reason: "document-unavailable",
+											message: "This document is archived, deleted or closing.",
+										};
+									}
+									return withOpenedPlan(source.id, async plan => {
+										let room: DocumentRoom = {
+											id: source.id,
+											plan,
+											server: plan.server,
+											publish: mutation => Plan.publish(plan, plan.server, source.id, mutation),
+											persist: () => Plan.persistExclusive(plan),
+											exclusive: action => Plan.exclusive(plan, action),
+											anchors: () => Plan.anchors(plan, plan.server, source.id),
+											changes: found =>
+												Plan.changes(plan, plan.server, source.id, found, { cursor: false }),
+										};
+										return writeIndex(room, documents, create, caller.signal);
+									});
+								});
+							} catch (err) {
+								if (err instanceof ChannelArchived || err instanceof ChannelMissing) {
+									return {
+										state: "refused",
+										reason: "document-unavailable",
+										message: "This document is archived, deleted or closing.",
 									};
-									return writeIndex(room, documents, create, caller.signal);
-								}));
+								}
+								throw err;
+							}
 						};
 						let openViaMcp = async (req: NewDocumentRequest): Promise<NewDocumentResult> => {
 							if (caller.launch) {
@@ -1649,7 +1689,7 @@ export function hosted(
 							let key = `planner:${source.id}:${req.arguments.idempotencyKey}`;
 							let earlierId = deterministicId(source.repositoryId, key);
 							let loadOrigin = async (channelId: string) => {
-								let live = Rooms.get(channelId)?.plan;
+								let live = livePlan(channelId);
 								if (live) return live.creation?.origin;
 								let stored = await Plan.loadStored(auth.storage, channelId, auth.clock());
 								return stored ? (await Plan.readStored(stored)).creation?.origin : undefined;
@@ -2040,7 +2080,7 @@ export function hosted(
 								return { kind: "refused" as const, reason: "document-archived" };
 							}
 							let claimRun = run(caller, input);
-							let live = Rooms.get(input.id)?.plan;
+							let live = livePlan(input.id);
 							if (live) {
 								return claimResult(
 									await claimImplementation(live, {
@@ -2095,7 +2135,7 @@ export function hosted(
 							let access = await writableChannel(caller, input.id);
 							if (access.kind !== "allowed") return access;
 							let { id: _id, ...event } = input;
-							let live = Rooms.get(input.id)?.plan;
+							let live = livePlan(input.id);
 							if (live) {
 								let result = await reportImplementationLifecycle(live, event);
 								if (result.kind === "refused") return result;
