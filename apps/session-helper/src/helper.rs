@@ -488,6 +488,11 @@ pub struct Helper<P: Platform, S: Store> {
 	owner_watch: std::sync::atomic::AtomicU8,
 	/// Held while a launch is taken toward its end (`Helper::finish_ending`), so no two do so at once.
 	finishing: Mutex<()>,
+	/// Accounts `(sid_lower, agent_lower)` whose leftovers sweep (`Helper::leftovers_tick`) is
+	/// running outside `self.lock`: `attach` refuses a launch matching either the SID or the agent
+	/// name until the sweep finishes, so `remove_leftovers` never tears down a newly attached launch.
+	/// Taken after `self.lock` where both are held.
+	sweeping_leftovers: Mutex<BTreeSet<(String, String)>>,
 }
 
 /// One launch the owner watch waits on: which record it is, its account, session and relay (its compartment and the
@@ -526,6 +531,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			ending: Mutex::new(BTreeMap::new()),
 			owner_watch: std::sync::atomic::AtomicU8::new(0),
 			finishing: Mutex::new(()),
+			sweeping_leftovers: Mutex::new(BTreeSet::new()),
 			store,
 		}
 	}
@@ -836,10 +842,21 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			let ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
 			self.store.leftovers().into_iter().filter(|(sid, _)| !active(&records, &ending, sid)).collect()
 		};
+		struct SweepingGuard<'a> {
+			set: &'a Mutex<BTreeSet<(String, String)>>,
+			entry: (String, String),
+		}
+		impl Drop for SweepingGuard<'_> {
+			fn drop(&mut self) {
+				self.set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.entry);
+			}
+		}
 		let mut refused = Vec::new();
 		for (sid, agent) in ended {
-			// Under the lock, so no attach of an account of the same SID makes its folder meanwhile.
-			let lock_removed = {
+			// Under the lock, so no attach of an account of the same SID makes its folder meanwhile;
+			// also reserve `(sid, agent)` across `remove_leftovers` so a concurrent HCN completion
+			// cannot let a new launch attach for this SID or agent name while cleanup is in flight.
+			let _sweeping = {
 				let _guard = self.lock();
 				let records = self.store.records();
 				let ending = self.ending.lock().unwrap_or_else(|e| e.into_inner());
@@ -847,12 +864,15 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					continue;
 				}
 				drop(ending);
-				self.platform.remove_agent_lock(&sid)
+				let entry = (sid.to_ascii_lowercase(), agent.to_ascii_lowercase());
+				self.sweeping_leftovers.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.clone());
+				let guard = SweepingGuard { set: &self.sweeping_leftovers, entry };
+				if let Err(error) = self.platform.remove_agent_lock(&sid) {
+					refused.push(error);
+					continue;
+				}
+				guard
 			};
-			if let Err(error) = lock_removed {
-				refused.push(error);
-				continue;
-			}
 			match self.platform.remove_leftovers(&sid, &agent) {
 				Ok(()) => {
 					let _guard = self.lock();
@@ -861,6 +881,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					if !active(&records, &ending, &sid) {
 						self.store.forget_leftovers(&sid);
 					}
+					drop(ending);
+					drop(_sweeping);
 				}
 				Err(error) => refused.push(error),
 			}
@@ -963,6 +985,18 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				return Response::refused(
 					"owner-ended",
 					"This session's launch ended with the process that attached it, so it can't be attached again.",
+				);
+			}
+			let marker_sid = marker.as_ref().and_then(|m| m.sid.as_deref());
+			if self.sweeping_leftovers.lock().unwrap_or_else(|e| e.into_inner()).iter().any(
+				|(sweeping_sid, sweeping_agent)| {
+					sweeping_agent.eq_ignore_ascii_case(agent)
+						|| marker_sid.is_some_and(|sid| sweeping_sid.eq_ignore_ascii_case(sid))
+				},
+			) {
+				return Response::refused(
+					"attached",
+					"The helper is still removing what this account's previous launch left, so it can't be attached yet.",
 				);
 			}
 			let sessions = self.platform.sessions_of(agent, marker.as_ref().and_then(|m| m.sid.as_deref()));
@@ -2244,6 +2278,8 @@ mod tests {
 		forks: Option<(u32, (u32, String))>,
 		/// What happens once the list is taken, before anything else of the pass.
 		on_list: Option<Box<dyn FnOnce() + Send>>,
+		/// What happens while `remove_leftovers` is running outside `Helper::lock`.
+		on_remove_leftovers: Option<Box<dyn FnOnce() + Send>>,
 		/// The processes the helper can't end.
 		protected: Vec<u32>,
 		/// The list holds a process without its user.
@@ -2335,9 +2371,15 @@ mod tests {
 			Ok(Vec::new())
 		}
 		fn remove_leftovers(&self, sid: &str, agent: &str) -> Result<(), String> {
-			let mut s = self.lock();
-			s.calls.push(format!("leftovers of {sid} ({agent})"));
-			match s.refuse_leftovers.clone() {
+			let (refused, hook) = {
+				let mut s = self.lock();
+				s.calls.push(format!("leftovers of {sid} ({agent})"));
+				(s.refuse_leftovers.clone(), s.on_remove_leftovers.take())
+			};
+			if let Some(hook) = hook {
+				hook();
+			}
+			match refused {
 				Some(error) => Err(error),
 				None => Ok(()),
 			}
@@ -3121,6 +3163,40 @@ mod tests {
 		assert_eq!(fake3.lock().locks, [format!("make {sid}"), format!("remove {sid}")]);
 		assert!((&memory3).leftovers().is_empty());
 		assert_eq!(fake3.lock().lock_sweeps.last().unwrap(), &Vec::<String>::new());
+
+		// Case 4: while `remove_leftovers` is in flight outside `self.lock`, even if HCN namespace
+		// deletion completes and removes the old record, re-attaching the same SID (or the same agent
+		// name under a new SID) is refused until cleanup returns, and succeeds afterward.
+		let fake4 = Arc::new(fake());
+		fake4.lock().slow_delete = true;
+		let memory4 = Arc::new(Memory::default());
+		let helper4 = Arc::new(Helper::new(fake4.clone(), memory4.clone(), OWNER.into()));
+		assert!(matches!(helper4.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
+		assert_eq!(helper4.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		let h_during = helper4.clone();
+		let f_during = fake4.clone();
+		fake4.lock().on_remove_leftovers = Some(Box::new(move || {
+			h_during.complete_namespace_delete("E3-M6", "ns-0");
+			f_during.lock().slow_delete = false;
+			// Same SID + same agent name is refused while cleanup is in flight.
+			assert!(matches!(h_during.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
+			// Reused agent name under a fresh SID is also refused while cleanup is in flight.
+			f_during.lock().markers.insert(
+				"E3-M6".into(),
+				Marker { sid: Some("S-1-5-21-1-2-3-1099".into()), registration_id: APP.into() },
+			);
+			assert!(matches!(h_during.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
+			// Restore original marker SID for post-cleanup attach check.
+			f_during
+				.lock()
+				.markers
+				.insert("E3-M6".into(), Marker { sid: Some(sid.into()), registration_id: APP.into() });
+		}));
+		assert!(helper4.leftovers_tick().is_empty());
+		assert!((&*memory4).leftovers().is_empty());
+		assert!((&*memory4).records().is_empty());
+		// Once `leftovers_tick` returns, the reservation is released and attach succeeds.
+		assert!(matches!(helper4.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, .. }));
 	}
 
 	#[test]
