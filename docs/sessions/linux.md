@@ -199,7 +199,7 @@ The launches of a pool VM share one resource pool (`apps/connector/src/resources
   - **What Chopin hears:** While each launch has its own share, `chopin` sends `chopin-connector-shared-budget: 1` with its limits. Chopin then admits the builds of a document next to its Planner, limited only by build slots. A pool runner serves one document. As a result, a build that decreases its own score can cause only the end of the Planner of its own document.
   - **Without a share:** These rules apply where `chopin` cannot prepare the own cgroup of a launch:
     - The launch joins `agents/launches` without one. A build that the pool image helper pins does not start (see **Pinned build out-of-memory (OOM) score (`--image-helper`)**).
-    - `chopin` stops to send the header until that launch ended and `agents/launches` is empty, because what the launch started can continue there after it.
+    - `chopin` does not send the header until that launch ended, and `agents/launches` is empty. What the launch started can continue there after it.
     - Where `agents` still holds a process that an earlier `chopin` left at startup, launches join `agents` itself. Pinned builds again do not start.
     - In both cases, `chopin connect` and `chopin status` tell the reason.
 - **No cap, no work:** If `chopin connect --service` cannot make the `agents` cgroup, or cannot set the first limits of the machine on it, it accepts no work. This occurs in these cases:
