@@ -82,7 +82,8 @@ Edit a copied file only through a **recorded patch** (`FILE_PATH.patch`, where `
 
 [The design contract](design-contract.md#copied-registry-source) verifies that a reverse of `FILE_PATH.patch` makes the exact upstream bytes again. Patches must never change the visual styling or sizing. These rules apply:
 
-- Added strings have no spaces.
+- A patch does not remove or change existing upstream string literals, even strings with no spaces.
+- Added strings contain no whitespace.
 - Patches add no `className`, `class`, `style`, `cn(`, `cva(`, `clsx(`, or `twMerge(`.
 
 To create a recorded patch, or to apply one again, do these steps:
@@ -109,7 +110,7 @@ To create a recorded patch, or to apply one again, do these steps:
 
 The theme of Chopin changes Tailwind defaults. For example, `rounded-xl` is 10 px, and `text-sm` uses a fluid scale. The generated `apps/web/src/components/geometry.css` restores the standard Tailwind variables in copied roots (`[data-slot|="PREFIX"]`). `PREFIX` is the `data-slot` root prefix of the component, and the roots include portals under `<body>`. These rules apply:
 
-- Never edit `geometry.css` by hand. CI checks it against the `theme.css` of Tailwind.
+- Never edit `geometry.css` by hand. Chopin makes it from the `theme.css` of Tailwind. CI checks its recorded hash, and compares its recorded Tailwind version with the installed version.
 - The own components of Chopin never use a copied `data-slot` prefix again. Unit tests enforce this. Global button rules of Chopin skip copied components.
 - On coarse-pointer devices (`data-plan-coarse-pointer`), copied controls get an invisible 44 px `::after` hit target (`--control-target-coarse`). The visible boxes do not move.
 - Add `data-chopin-control=""` to each native Chopin control in a patch slot. It then keeps the sizing, the focus rings, and the touch targets of Chopin.
