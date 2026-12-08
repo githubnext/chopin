@@ -169,17 +169,33 @@ describe("a load backend's Planner credential", () => {
 		expect(chopin.asked).toBe(0);
 		expect(credential.current()).toBe("first");
 
-		// An in-flight renewal that resolves after stop() neither replaces the credential nor schedules again.
-		let pending = Promise.withResolvers<IssuedCredential>();
+		// An in-flight renewal that resolves (or fails unanswered) after stop() neither replaces the credential nor schedules again.
+		let pending = Promise.withResolvers<IssuedCredential | undefined>();
 		let late = issuer([() => pending.promise, () => endingIn("third", 1_000)]);
 		let stoppedInFlight = renewedCredential(late.issue, endingIn("first", 100), QUICK);
 		await advance(60);
 		expect(late.asked).toBe(1);
 		stoppedInFlight.stop();
 		pending.resolve(endingIn("second", 100));
+		await flush();
 		await advance(1_000);
 		expect(late.asked).toBe(1);
 		expect(stoppedInFlight.current()).toBe("first");
 		expect(stoppedInFlight.report().renewed).toBe(0);
+		expect(stoppedInFlight.report().retried).toBe(0);
+
+		let unanswered = Promise.withResolvers<IssuedCredential | undefined>();
+		let lateRetry = issuer([() => unanswered.promise, () => endingIn("third", 1_000)]);
+		let stoppedBeforeRetry = renewedCredential(lateRetry.issue, endingIn("first", 100), QUICK);
+		await advance(60);
+		expect(lateRetry.asked).toBe(1);
+		stoppedBeforeRetry.stop();
+		unanswered.resolve(undefined);
+		await flush();
+		await advance(1_000);
+		expect(lateRetry.asked).toBe(1);
+		expect(stoppedBeforeRetry.current()).toBe("first");
+		expect(stoppedBeforeRetry.report().renewed).toBe(0);
+		expect(stoppedBeforeRetry.report().retried).toBe(0);
 	});
 });
