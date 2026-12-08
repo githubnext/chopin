@@ -58,13 +58,14 @@ bun run docker:down         # tear down the local Compose project
 
 **CI layout (`.github/workflows/ci.yml`):** Starts all jobs in parallel, except that the jobs that run containers (`PostgreSQL contract`, browser integration and `conversation plan`) wait for `container images`. That job pulls each image the workflow pins by digest (`POSTGRES_ALPINE_IMAGE`, `POSTGRES_IMAGE`, `BUN_IMAGE`) once and saves it in the Actions cache; the others load it from there (`.github/actions/pinned-image`, `scripts/pinned-image.sh`), checked by its pinned IDs (`*_IMAGE_IDS`), and pull it by digest only where its cache entry is gone or isn't that image:
 
-- **Gate `format, lint, types, tests`:** `format, lint, and types`, unit tests in 3 shards (`.github/bun-test-timings.json`), and `PostgreSQL contract`.
+- **Gate `format, lint, types, tests`:** `format, lint, and types`, unit tests in 3 shards (`.github/bun-test-timings.json`), and `PostgreSQL contract` in 2 shards, each with its own database (`.github/bun-postgres-test-timings.json`).
 - **Gate `e2e`:** browser integration in 32 shards (`e2e/shard-timings.json`), browser design in 8 shards (`e2e/design/shard-timings.json`; shard 1 also runs development startup checks), and `browser diagrams`.
-- **Independent jobs (outside those two gates):** `container` (Docker image build), `chopin CLI` (compiled binary smoke test) followed by `chopin CLI (Windows)` (`.exe` startup, `install.ps1`, and the Windows tests of tools directories, launch folders and the session helper's pipe), and `conversation plan` in 6 shards of its sealed image (`e2e/conversation-plan.Dockerfile`, `e2e/conversation-plan.shard-timings.json`).
+- **Independent jobs (outside those two gates):** `container` (Docker image build), `chopin CLI` (compiled binary smoke test) followed by `chopin CLI (Windows)` (`.exe` startup, `install.ps1`, and the Windows tests of tools directories, launch folders and the session helper's pipe), and `conversation plan` in 3 shards of its sealed image (`e2e/conversation-plan.Dockerfile`, `e2e/conversation-plan.shard-timings.json`).
 
 `e2e/shard-balance.ts` assigns whole files and splits files longer than a worker's share of a shard into runs of consecutive tests unless the file runs in `serial` mode. Timings files only balance shards; a missing or stale entry never drops a test. Refresh timings with:
 
 - Unit shards: `bun test --parallel --no-isolate --timings=.github/bun-test-timings.json --update-timings`
+- PostgreSQL contract shards, against a database (`bun run db:up`): `bun run test:postgres --timings=.github/bun-postgres-test-timings.json --update-timings`
 - Browser or conversation-plan shards: `bun scripts/e2e-shard-timings.ts <report.json> <timings.json>` (using the `browser-test-summary` artifact, or the `report.json` left beside conversation-plan results)
 
 Browser shards reuse a client build cached on a hash of its sources. A documentation-only change must still pass `bun run ci`.

@@ -3,8 +3,8 @@
 # eight design shards and the diagram suite, the container, the CLI, the
 # session helper, the standby purge and the guest bridge all start together,
 # as does `container images`;
-# the jobs that run containers (the PostgreSQL contract, thirty-two browser
-# shards and six shards of the sealed conversation-plan suite) start once it has
+# the jobs that run containers (two PostgreSQL contract shards, thirty-two browser
+# shards and three shards of the sealed conversation-plan suite) start once it has
 # the images they run saved for them. Two small gates keep the required check
 # names, `format, lint, types, tests` and `e2e`, over the jobs they summarise.
 name: ci
@@ -32,9 +32,10 @@ env:
   BUN_VERSION: 1.4.5
   # Shard counts; keep each matrix below, and its job name, in step with its count.
   UNIT_SHARDS: 3
+  POSTGRES_SHARDS: 2
   E2E_SHARDS: 32
   DESIGN_SHARDS: 8
-  CONVERSATION_PLAN_SHARDS: 6
+  CONVERSATION_PLAN_SHARDS: 3
   # The container images the jobs below run, each pinned by its digest. `container images` pulls
   # each once and saves it in the Actions cache, which every other job loads it from
   # (.github/actions/pinned-image), so no job but that one pulls from a registry: forty jobs
@@ -167,10 +168,18 @@ jobs:
 
   # Every durable provider passes the same behavioral contract. The ordinary
   # unit command leaves this one skipped so it stays usable without Docker.
+  # Its files run one after another against one database, so they are split
+  # across two shards, each with a database of its own, placed by recorded
+  # duration. Refresh the timings against a database with
+  # `bun run test:postgres --timings=.github/bun-postgres-test-timings.json --update-timings`.
   postgres:
-    name: PostgreSQL contract
+    name: PostgreSQL contract (${{ matrix.shard }}/2)
     needs: images
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
 
@@ -214,7 +223,9 @@ jobs:
       - name: Wait for PostgreSQL
         wait: [database]
 
-      - run: bun run test:postgres
+      - run: >-
+          bun run test:postgres --shard=${{ matrix.shard }}/${{ env.POSTGRES_SHARDS }}
+          --timings=.github/bun-postgres-test-timings.json
 
   # The required check. It does no work of its own, so it reports as soon as the
   # last job above does, and a failed, skipped or cancelled one fails it.
@@ -224,7 +235,7 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require static checks, every unit shard and PostgreSQL to pass
+      - name: Require static checks, every unit shard and both PostgreSQL shards to pass
         env:
           STATIC_RESULT: ${{ needs.static.result }}
           UNIT_RESULT: ${{ needs.unit.result }}
@@ -881,19 +892,19 @@ jobs:
           retention-days: 7
 
   # The conversation-plan suite in its sealed image, beside a fresh PostgreSQL with no network but
-  # loopback (scripts/conversation-plan.ts), in six shards placed by
+  # loopback (scripts/conversation-plan.ts), in three shards placed by
   # `e2e/conversation-plan.shard-timings.json`; each runner builds the image itself. It covers
   # CONVERSATION_PLAN, which is off by default, so neither gate waits on it. No layer cache: the
   # Playwright base image would crowd the application image out of the repository's.
   conversation-plan:
-    name: conversation plan (${{ matrix.shard }}/6)
+    name: conversation plan (${{ matrix.shard }}/3)
     needs: images
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v7
 
