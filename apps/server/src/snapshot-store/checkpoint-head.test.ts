@@ -458,6 +458,22 @@ test("preserves the pre-upgrade v3 contentHash digest for durable alias intents 
 		snapshotId: "snap-6051a24d0eff18800c123a80f0bb637c",
 		manifestSha256: "10bda70934fba2ce6372c11b724c452ce7d8aece316a7a442d03efe959df158e",
 	});
+	// Preserve pre-upgrade z.record() own-__proto__ stripping in v3 base/diff projections too.
+	let withProtoBase = restored.manifest.replace(
+		'"base":{"baseId":',
+		'"base":{"__proto__":{"polluted":1},"baseId":',
+	);
+	expect(
+		await readAliasCandidate(
+			restoredChain,
+			{ ...restoredSource, contentHash: preUpgradeV3Digest },
+			restoredStore(withProtoBase),
+		),
+	).toEqual({
+		kind: "candidate",
+		snapshotId: "snap-6051a24d0eff18800c123a80f0bb637c",
+		manifestSha256: sha(withProtoBase),
+	});
 });
 
 type V4Chunk = {

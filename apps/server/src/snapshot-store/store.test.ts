@@ -979,7 +979,6 @@ describe("the snapshot store's sweep", () => {
 			[
 				"head manifestSha256 mismatch",
 				JSON.stringify({
-					version: 1,
 					manifestKey: "manifests/snap-head.json",
 					manifestSha256: "0".repeat(64),
 				}),
@@ -1291,25 +1290,67 @@ describe("the snapshot store's sweep", () => {
 		let { obj: smallObj } = buildV4({ snapshotId: smallId, layer0Hex: "1", layer1Hex: "2" });
 		let smallBody = JSON.stringify(smallObj);
 		let smallSha = createHash("sha256").update(smallBody).digest("hex");
-		let makeHead = (body: string, shaOverride?: string | null) =>
+		let makeHead = (
+			body: string,
+			overrides: Partial<{
+				version: number;
+				generation: number;
+				snapshotId: string;
+				manifestKey: string;
+				manifestSha256: string | null;
+			}> = {},
+		) =>
 			JSON.stringify({
-				version: 1,
-				manifestKey: `manifests/${smallId}.json`,
-				...(shaOverride === null
+				version: overrides.version ?? 1,
+				generation: overrides.generation ?? smallObj.generation,
+				snapshotId: overrides.snapshotId ?? smallId,
+				manifestKey: overrides.manifestKey ?? `manifests/${smallId}.json`,
+				...(overrides.manifestSha256 === null
 					? {}
-					: { manifestSha256: shaOverride ?? createHash("sha256").update(body).digest("hex") }),
+					: {
+						manifestSha256: overrides.manifestSha256
+							?? createHash("sha256").update(body).digest("hex"),
+					}),
 			});
 		let mutateBad = (fn: (m: Record<string, unknown>) => void) => {
 			let copy = structuredClone(smallObj) as Record<string, unknown>;
 			fn(copy);
 			return JSON.stringify(copy);
 		};
+		let otherChainBody = mutateBad(m => {
+			m.chain = "planner-9";
+		});
+		let otherSnapId = "snap-" + "4".repeat(32);
 		let failClosedCases: Array<[string, string, string]> = [
-			["v4 head manifestSha256 mismatch", makeHead(smallBody, "0".repeat(64)), smallBody],
+			[
+				"v4 head manifestSha256 mismatch",
+				makeHead(smallBody, { manifestSha256: "0".repeat(64) }),
+				smallBody,
+			],
 			[
 				"v4 head omitting manifestSha256",
 				JSON.stringify({ manifestKey: `manifests/${smallId}.json` }),
 				smallBody,
+			],
+			[
+				"v4 head with unsupported version 2 (matching digest)",
+				makeHead(smallBody, { version: 2 }),
+				smallBody,
+			],
+			[
+				"v4 head generation mismatch (matching digest)",
+				makeHead(smallBody, { generation: 99 }),
+				smallBody,
+			],
+			[
+				"v4 head snapshotId differs from manifestKey (matching digest)",
+				makeHead(smallBody, { snapshotId: otherSnapId }),
+				smallBody,
+			],
+			[
+				"v4 head manifest chain differs from active chain (matching digest)",
+				makeHead(otherChainBody),
+				otherChainBody,
 			],
 			[
 				"v4 head with broken against link",
@@ -1377,6 +1418,24 @@ describe("the snapshot store's sweep", () => {
 			expect([label, badAzure.deleted]).toEqual([label, []]);
 		}
 
+		// Also verify an unrecorded valid v4 head with matching version/chain/generation/snapshotId/digest
+		// retains both layer chunks and sweeps only the orphan.
+		let validUnrecordedAzure = container({
+			"repo/doc/heads/planner-5.json": { at: now, body: makeHead(smallBody) },
+			[`repo/doc/manifests/${smallId}.json`]: { at: now, body: smallBody },
+			[`repo/doc/${layer0Chunk}`]: now,
+			[`repo/doc/${layer1Chunk}`]: now,
+			[`repo/doc/${orphan}`]: now,
+		});
+		let validUnrecordedStore = new SnapshotStore(config, {
+			fetch: validUnrecordedAzure.fetch,
+			now: () => now,
+		});
+		await validUnrecordedStore.sweep(
+			...collections({ documents: { "repo/doc": { chain: "planner-5", generations: [] } } }).args,
+		);
+		expect(validUnrecordedAzure.deleted).toEqual([`repo/doc/${orphan}`]);
+
 		// 3. Sealed (ATENC2 encrypted) valid v4 manifest with head hash verified: opens with document key,
 		//    retains all layer chunks by their keyed names, and deletes unreferenced keyed blobs.
 		let keyBytes = Buffer.from(ENGINE.key, "hex");
@@ -1403,6 +1462,8 @@ describe("the snapshot store's sweep", () => {
 				at: now,
 				body: JSON.stringify({
 					version: 1,
+					generation: smallObj.generation,
+					snapshotId: smallId,
 					manifestKey: sealedKey,
 					manifestSha256: smallSha,
 				}),

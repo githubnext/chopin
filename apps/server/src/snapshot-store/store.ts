@@ -742,7 +742,11 @@ export class SnapshotStore {
 			}
 			let sha = createHash("sha256").update(text).digest("hex");
 			let names = text.length && sha === generation.manifestSha256
-				? manifestNames(text.toString("utf8"))
+				? manifestNames(text.toString("utf8"), {
+					chain: generation.chain,
+					generation: generation.generation,
+					snapshotId: generation.snapshotId,
+				})
 				: undefined;
 			if (!names) return undefined;
 			keep.add(key);
@@ -777,7 +781,15 @@ export class SnapshotStore {
 		if (headRef.manifestSha256 !== undefined && sha !== headRef.manifestSha256) {
 			return undefined;
 		}
-		let names = manifestNames(text.toString("utf8"), headRef.manifestSha256 !== undefined);
+		let expected = headRef.version === 1 && headRef.manifestSha256 !== undefined
+				&& headRef.generation !== undefined && headRef.snapshotId !== undefined
+			? {
+				chain: begun.chain,
+				generation: headRef.generation,
+				snapshotId: headRef.snapshotId,
+			}
+			: undefined;
+		let names = manifestNames(text.toString("utf8"), expected);
 		if (!names) {
 			if (this.options.documentKey) this.#unreadable.unopened.push(segments[1]!);
 			return undefined;
@@ -1380,13 +1392,23 @@ async function managedIdentityToken(fetch: Fetch, clientId?: string): Promise<st
 	return token;
 }
 
+type ExpectedManifestIdentity = {
+	chain: string;
+	generation: number;
+	snapshotId: string;
+};
+
 /**
  * Every object a manifest names, by name under its document's prefix (`blobs`, each diff chunk's
  * `dataKey`, and for stacked v4 manifests each layer chunk's `dataKey`), or none for a manifest
  * that isn't a supported shape naming them as strings. Stacked v4 manifests must pass the full
- * restore validator and have a verified manifest SHA-256 before their mark set is trusted.
+ * restore validator and match a verified head/generation identity tuple before their mark set is
+ * trusted for deletion.
  */
-function manifestNames(text: string, hashVerified = true): string[] | undefined {
+function manifestNames(
+	text: string,
+	expected?: ExpectedManifestIdentity,
+): string[] | undefined {
 	let manifest: unknown;
 	try {
 		manifest = JSON.parse(text);
@@ -1403,9 +1425,12 @@ function manifestNames(text: string, hashVerified = true): string[] | undefined 
 	};
 	if (version !== undefined && version !== 3 && version !== 4) return undefined;
 	if (version === 4) {
-		if (!hashVerified) return undefined;
+		if (!expected) return undefined;
 		let v4 = parseV4Manifest(manifest);
-		if (!v4) return undefined;
+		if (
+			!v4 || v4.chain !== expected.chain || v4.generation !== expected.generation
+			|| v4.snapshotId !== expected.snapshotId
+		) return undefined;
 		let names = [
 			...v4.blobs,
 			...v4.diff.chunks.map(chunk => chunk.dataKey),
@@ -1441,16 +1466,27 @@ function manifestNames(text: string, hashVerified = true): string[] | undefined 
 		: undefined;
 }
 
+type HeadManifestRef = {
+	manifestKey: string;
+	manifestSha256?: string;
+	version?: 1;
+	generation?: number;
+	snapshotId?: string;
+};
+
 /**
- * The manifest a chain's head file names (`manifests/ID.json`) and its SHA-256 where recorded,
- * or none for a head that isn't valid. Versioned heads must carry a valid 64-hex `manifestSha256`.
+ * The manifest a chain's head file names (`manifests/ID.json`) and its verified head metadata where
+ * present, or none for a head that isn't valid. Versioned heads must be version 1 and carry a valid
+ * `generation`, canonical `snapshotId` matching `manifestKey`, and 64-hex `manifestSha256`.
  */
-function headManifest(text: string): { manifestKey: string; manifestSha256?: string } | undefined {
+function headManifest(text: string): HeadManifestRef | undefined {
 	try {
 		let parsed: unknown = JSON.parse(text);
 		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
-		let { version, manifestKey, manifestSha256 } = parsed as {
+		let { version, generation, snapshotId, manifestKey, manifestSha256 } = parsed as {
 			version?: unknown;
+			generation?: unknown;
+			snapshotId?: unknown;
 			manifestKey?: unknown;
 			manifestSha256?: unknown;
 		};
@@ -1458,7 +1494,16 @@ function headManifest(text: string): { manifestKey: string; manifestSha256?: str
 			typeof manifestKey !== "string"
 			|| !/^manifests\/[A-Za-z0-9._-]{1,128}\.json$/.test(manifestKey)
 		) return undefined;
-		if (version !== undefined || manifestSha256 !== undefined) {
+		if (version !== undefined) {
+			if (
+				version !== 1 || typeof generation !== "number" || !Number.isSafeInteger(generation)
+				|| generation < 1 || typeof snapshotId !== "string"
+				|| !/^snap-[0-9a-f]{32}$/.test(snapshotId) || manifestKey !== `manifests/${snapshotId}.json`
+				|| typeof manifestSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifestSha256)
+			) return undefined;
+			return { version: 1, generation, snapshotId, manifestKey, manifestSha256 };
+		}
+		if (manifestSha256 !== undefined) {
 			if (typeof manifestSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifestSha256)) {
 				return undefined;
 			}
