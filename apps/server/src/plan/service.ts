@@ -2370,6 +2370,15 @@ async function buildStandbyFromLoaded(
 		document.doc.destroy();
 		return undefined;
 	}
+	// Warm parsed block offsets and digests in standby (off the takeover critical path) so
+	// delta catch-up, anchor rebase, and the first post-takeover edit hit the incremental
+	// `blockwise` path instead of reparsing and hashing every block under burst.
+	try {
+		room.digests(document);
+	} catch (err) {
+		document.doc.destroy();
+		throw err;
+	}
 	return {
 		channelId: id,
 		channel: loaded.channel,
@@ -2467,7 +2476,11 @@ export async function refreshStandby(
 	try {
 		let next = await applyCatchUpToStandby(entry, caught, storage);
 		if (next === "stale") staleTranscript = true;
-		else if (next) return next;
+		else if (next) {
+			// Keep block offsets and digests warm after a checkpoint or non-blockwise standby refresh.
+			room.digests(next.document);
+			return next;
+		}
 	} catch {
 		// Fall through to clean rebuild.
 	}
