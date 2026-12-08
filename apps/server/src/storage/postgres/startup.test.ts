@@ -189,8 +189,15 @@ if (database) {
 			// had left, finds it renewed, and is refused, saying until when it's held and what to do.
 			let refused = spawn("pipe", {}, "pipe");
 			expect(await refused.exited).toBe(1);
+			let exitedAt = Date.now();
 			let said = await new Response(refused.stdout as ReadableStream).text();
-			expect(said).toMatch(/waiting up to \d+s for the previous server's writer lease to expire/);
+			let heldUntil = said.match(
+				/waiting up to \d+s for the previous server's writer lease to expire \(held until ([^)]+)\)/,
+			)?.[1];
+			expect(heldUntil).toBeDefined();
+			// It waited out all the time the lease had left when it read it, most of its 30 seconds, before finding it
+			// renewed.
+			expect(exitedAt).toBeGreaterThanOrEqual(Date.parse(heldUntil!));
 			let reason = await new Response(refused.stderr as ReadableStream).text();
 			expect(reason).toContain(
 				"another Chopin instance is running and still renews the database's writer lease, held until",
