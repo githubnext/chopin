@@ -4,7 +4,7 @@ This guide explains the PostgreSQL storage model of Chopin, the schema tables, t
 
 Chopin stores all durable state in PostgreSQL, behind one internal interface (`StorageAdapter` in `apps/server/src/storage/port.ts`). PostgreSQL 17 is the only production storage driver. `MemoryStorage` exists only for unit tests and contract tests.
 
-Chopin never writes these items to PostgreSQL: plaintext GitHub tokens, raw browser cookie secrets, open rooms, live cursors, and Copilot SDK sessions. Stored credentials are encrypted with `SESSION_ENCRYPTION_KEY`, which stays outside the database (see [Session boundary](authentication.md#session-boundary)). Browsers keep a read-only cache in IndexedDB (see [Documents kept in the browser](#documents-kept-in-the-browser)). PostgreSQL stays the single source of truth.
+Chopin never writes these items to PostgreSQL: plaintext GitHub tokens, raw browser cookie secrets, open rooms, live cursors, and Copilot SDK sessions. Stored credentials are encrypted with `SESSION_ENCRYPTION_KEY`, which stays outside the database. Key Vault sealing adds a layer, and `SESSION_ENCRYPTION_KEY` is still necessary (see [Session boundary](authentication.md#session-boundary)). Browsers keep a read-only cache in IndexedDB (see [Documents kept in the browser](#documents-kept-in-the-browser)). PostgreSQL stays the single source of truth.
 
 ## State model and adapter guarantees
 
@@ -27,7 +27,8 @@ The storage adapter enforces these invariants:
 - **Queued automatic instructions:** `planner_system_instructions` (migration `086_planner_system_instructions`) keeps automatic follow-ups separate from the messages of members. These rules apply:
   - Each expires after one hour, and cannot request a runner.
   - Rows track the delivery eligibility (`eligible`), the prompt sends in progress (`sending`), and the retries of turns that were not sent (`unsent_tries`, migration `093_planner_system_instruction_tries`).
-  - Chopin writes these rows under the writer lease. As a result, server handovers never lose or duplicate an instruction, and never try it again more than three times.
+  - Chopin writes these rows under the writer lease. As a result, a handover never sends again a prompt that was possibly sent already. If an earlier attempt recorded that it was sending, the next writer settles it without a second send.
+  - If a turn ends before the prompt was sent, Chopin drops the instruction after three attempts that were not sent, in total.
 - **Plan state:** `planState` in the sidecar tracks the `draft` and `ready` marks, and the last 256 idempotency keys.
 - **Conversation analysis (v2):** Separate durable queues in the sidecar track decision cards and [research offers](chat.md#research-offers-from-chat).
 - **Non-blocking lease checks:** `leases.peek` reads `chopin:writer` without locks. As a result, standby handover servers never stop active traffic.
@@ -41,7 +42,12 @@ Storage keeps these counters for each document:
 - **Checkpoint `through_sequence` and Yjs epoch:** Track the updates that the checkpoint contains, and isolate collaborative histories that are not compatible.
 - **Generated-description revision:** Tracks `document-summary@1` updates, without an increase of the document revision or `updated_at`.
 
-An archive or a restore of a document changes only `archived_at` and `updated_at`, and no counter. For the complete counter table, see [Architecture](architecture.md). For job generations, see [Background jobs](background-jobs.md).
+An archive or a restore of a document does not increase the document revision or sequence. These rules apply:
+
+- Both change the persisted Yjs epoch, and set `archived_at` and `updated_at`.
+- An archive also increases `archive_generation`. It removes the AI placeholders that apply, and the queued automatic instructions.
+
+For the complete counter table, see [Architecture](architecture.md). For job generations, see [Background jobs](background-jobs.md).
 
 ## PostgreSQL schema
 
