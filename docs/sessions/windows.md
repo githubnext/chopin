@@ -189,7 +189,9 @@ In a Windows guest virtual machine, `chopin` runs each launch in a Windows isola
 
 When a Windows guest virtual machine goes to sleep, `chopin` saves the full machine from one instant. This includes the `C:` drive (registry, `Program Files`, `ProgramData`, user profiles, services, and installed Windows features), the memory, and the processor state. Running programs continue only at the first wake from a sleep save. In other cases, the guest does a cold boot from its verified disk. The same rules apply as for a Linux Planner: single-use memory resume, the network fence, and the fallback. See [When a Planner starts from its disk](linux.md#when-a-planner-starts-from-its-disk).
 
-A copy (fork) of a document always starts from the copied disk, with a cold boot. Before network access opens, `identity.ps1 -ColdBoot` gives the guest new identifiers. These are a computer name, Secure Shell (SSH) host keys, a `MachineGuid`, and a Windows Update client ID. It restarts Windows one time, so that the computer name applies. A fork keeps none of the running programs of the original. The SID of the machine does not change, so do not join the guest of a Planner to a domain.
+A copy (fork) of a document always starts from the copied disk, with a cold boot. Before network access opens, `identity.ps1 -ColdBoot` gives the guest new identifiers. These are a computer name, Secure Shell (SSH) host keys, and a `MachineGuid`. It also clears the Windows Update client ID values.
+
+The script restarts Windows one time, so that the computer name applies. A fork keeps none of the running programs of the original. The SID of the machine does not change, so do not join the guest of a Planner to a domain.
 
 ### Page file and memory on disk
 

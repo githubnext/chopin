@@ -2,13 +2,13 @@
 
 This guide shows how to change a Windows installation into the disk image that the virtual machine of a Planner boots under Cloud Hypervisor. It is for operators who build Windows images for pool machines that run each Planner in its own virtual machine. It is also for contributors who change the scripts in `apps/connector/guest/windows/`. It does not cover how a pool machine starts, saves, or wakes those virtual machines.
 
-You prepare a Windows machine with one PowerShell script, and stop it cleanly. Then you convert its disk with one shell script, on a Linux machine with KVM. The result is a raw disk image, named by its SHA-256. It boots under Cloud Hypervisor with its virtio drivers bound, and its guest agent answers on COM1. It holds nothing that identifies the source machine: no cloud agent, no SSH host key, and no known password.
+You prepare a Windows machine with one PowerShell script, and stop it cleanly. Then you convert its disk with one shell script, on a Linux machine with KVM. The result is a raw disk image at the `--output` path that you give, with its SHA-256 recorded in sidecar files. It boots under Cloud Hypervisor with its virtio drivers bound, and its guest agent answers on COM1. The conversion removes or replaces these items of the source machine: the cloud agent, the SSH host keys, and the known password. The machine SID stays.
 
 ## What the image holds
 
 The Windows guest of a Planner needs **Windows 11 Enterprise 26H2, build 26300.9550 or later**. This is the release that creates the Windows isolation sessions that `chopin` runs each launch in (see [Windows pool sessions (MXC)](windows.md)). Build `26300.9974` is tested. The conversion refuses builds earlier than `26300.9550`.
 
-The steps in [Prepare the Windows machine](#prepare-the-windows-machine) configure the following items. The conversion verifies each one:
+The steps in [Prepare the Windows machine](#prepare-the-windows-machine) configure the following items. The conversion verifies selected prepared settings among them:
 
 | Piece                   | Setting                                                                                                                                               | Why                                                                                                                                                             |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -154,15 +154,15 @@ The conversion runs QEMU and Cloud Hypervisor as the `chopin-guest-vmm` system u
 1. **QEMU boot:** It attaches virtio disk and network devices next to NVMe, so that Windows binds `viostor` and `NetKVM`. These steps occur:
    - The prepared task makes `viostor` a boot driver, clears cached serial ports, and removes the cloud VM agent and the provisioning artifacts.
    - It sets a random administrator password, and stops the machine.
-   - Any failed step stops the next boot, with no output image.
+   - A failed step records the failure. The conversion finds it, and writes no output image.
 2. **Cloud Hypervisor boot and checks:** It installs the devices of Cloud Hypervisor one time. It locks `viosock` with `vsock-lock.ps1 -Set`, which restarts the device. Then it verifies these items through the guest agent:
-   - VSS freeze and thaw match the volumes, including `C:` alone with a read-only tools disk attached.
+   - VSS freeze and thaw match the volumes. It tests a freeze of all volumes, and a freeze of `C:` alone, without a tools disk attached. At runtime, the freeze of `C:` alone is used with the read-only tools disk attached.
    - TRIM runs, and commands that are not allowed are refused.
-   - All settings in [What the image holds](#what-the-image-holds) pass, including the refusal of writes to `C:\ProgramData`, and the refusal of `viosock` for launch accounts.
+   - Selected settings in [What the image holds](#what-the-image-holds) pass, including the refusal of writes to `C:\ProgramData`, and the refusal of `viosock` for launch accounts.
 3. **KMS activation and teardown:** These steps occur:
    - It enables outbound TCP 1688 to Azure KMS only, for a short time.
    - It verifies the activation (with the KMS host `20.118.99.224:1688`) and the restoration of DHCP.
-   - It removes the network path, and asserts that the firewall rules, addresses, and forwarding went back to the baseline. If not, it stops.
+   - It closes the KMS grant: it removes the allow rules and the address, and restores forwarding. The TAP device and the deny rules stay for the isolated verification boot. The cleanup removes them after that boot.
    - It deletes the temporary SSH host keys, and stops the machine.
 4. **Sparsify and cold-boot verification:** It writes the image again in sequence, with aligned 1 MiB zero holes, so that reflink copies take milliseconds. Then it does a cold boot of a copy with no network, to verify the activation and the `viosock` lockdown. After that, it writes the final image.
 
@@ -219,7 +219,7 @@ sudo python3 qga.py /run/planner/agent.sock call guest-get-osinfo
 
 Obey two rules when you call the guest agent:
 
-- Keep each request below 2 KiB. `qga.py` enforces this. Windows serial can drop requests of about 4 KiB silently.
+- Keep each request at 2 KiB or less. `qga.py` accepts requests up to and including 2 KiB. Windows serial can drop requests of about 4 KiB silently.
 - Never give secrets in `guest-exec` arguments. The agent logs command lines to the Windows Application event log, on the saved disk. Give secrets on `input-data` stdin instead.
 
 ## Give each chain its own identity
@@ -246,9 +246,9 @@ Add `-ColdBoot` on the first run after Windows booted. The script writes one JSO
 
 Identity transitions work as follows:
 
-- **Same chain:** It keeps the identity, and prints `"changed":false`. When the guest is restored into a different slot, it updates only the IP address.
+- **Same chain:** It keeps the identity, and prints `"changed":false`. `-Address` can still correct the IPv4 address, the route, and DHCP of the adapter, for example when the guest is restored into a different slot.
 - **New chain, cold boot (`-ColdBoot`):** For the first boot and for document forks. These steps occur:
-  1. It makes new SSH host keys, a new `MachineGuid`, a new Windows Update client ID, and the host name `NAME`.
+  1. It makes new SSH host keys, a new `MachineGuid`, and the host name `NAME`. It clears the Windows Update client ID values.
   2. It restarts within 5 seconds, before the network opens.
   3. While `"restarting":true`, wait for the agent. Run the script again with the same arguments until it prints `"changed":false,"restarting":false`.
 - **New chain, memory restore:** Only from a sleep checkpoint that was never restored. It applies the new identity without a reboot, so that running processes continue. The DNS host name updates immediately. The computer name updates at the next boot.
