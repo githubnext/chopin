@@ -1,6 +1,6 @@
 # Test GitHub Next PR previews with Playwright
 
-This runbook shows maintainers how to let a coding agent verify authenticated GitHub Next pull request (PR) previews in Chrome. The repository stores no passwords, and the model never sees them. It is for maintainers who test Coolify PR previews, not for self-hosting Chopin (see [Self-hosting](self-hosting.md)).
+This runbook shows maintainers how to let a coding agent verify authenticated GitHub Next pull request (PR) previews in Chrome. The repository stores no passwords. Secret substitution and redaction keep passwords away from the model, but they are safeguards, not a guarantee. It is for maintainers who test Coolify PR previews, not for self-hosting Chopin (see [Self-hosting](self-hosting.md)).
 
 GitHub Next uses Coolify to build a preview URL for each trusted pull request. Coolify posts a bot comment when the deployment is ready.
 
@@ -21,7 +21,7 @@ Never store a time-based one-time password (TOTP) seed, a passkey, a recovery co
 
 ### Two isolated agent sessions
 
-Keep preview pages that are not trusted separate from privileged repository tools. Split the work across two sessions:
+Keep all preview page content away from privileged repository tools, also the content from a reviewed commit. Treat each page as not trusted. Split the work across two sessions:
 
 - **Provenance coordinator:** Has `git`, read-only `gh` on `githubnext/chopin`, `jq`, and repository read access. It has no browser tools and no login secrets. It checks the PR metadata, the preview URL, and the Coolify ready comment. The operator confirms that the deployed commit matches the reviewed head.
 - **Browser worker:** Gets only the validated preview URL, the expected commit markers, and the test scope. These rules apply:
@@ -156,8 +156,8 @@ After you edit `opencode.json`, run `opencode reload`.
 2. Run the provenance coordinator to check the preview URL and the Coolify ready comment for the reviewed PR.
 3. Make sure that the running deployment matches the reviewed head commit. The timestamp of the comment does not identify the deployed commit.
 4. Give the work to the restricted `preview-browser` worker, with only that validated metadata.
-5. After the worker fills the password field, make sure that the generated Playwright action uses a `process.env` reference for `CHOPIN_PREVIEW_GITHUB_PASSWORD`. If it uses the key as a quoted literal, stop without a submission.
-6. Make sure that the report of the worker lists the redacted username and the one sandbox repository. It must also list each check and all failures.
+5. The worker fills the two sign-in fields. Then make sure that the generated Playwright actions use `process.env` references for `CHOPIN_PREVIEW_GITHUB_USERNAME` and `CHOPIN_PREVIEW_GITHUB_PASSWORD`. If either action uses the key as a quoted literal, stop without a submission.
+6. Make sure that the report of the worker tells whether the expected account and the one sandbox repository matched. It must also list each check and all failures. It must not include page content or identifiers.
 
 ## Troubleshoot preview runs
 

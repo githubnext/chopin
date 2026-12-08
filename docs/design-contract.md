@@ -42,7 +42,7 @@ UI components copied with `shadcn add` (assistant-ui elements and shadcn primiti
 - A direct edit of a copied file breaks its hash check. To upgrade, run `shadcn add --overwrite` again, and record again.
 - An extension point is a hook, prop, slot, or `data-` attribute, never classes or sizes. To add one, apply a recorded `FILE_PATH.patch`, where `FILE_PATH` is the path of the copied file. Give a reason for each hunk. A reverse of the patch must make the exact upstream bytes again. See [Patch a copy](assistant-ui.md#patch-a-copy).
 - Copied files never get exceptions for each finding. The own code of Chopin keeps each rule.
-- The generated Tailwind geometry layer (`tailwindcss/theme.css`) is checked against the installed Tailwind version automatically.
+- The generated Tailwind geometry layer is `apps/web/src/components/geometry.css`, made from `tailwindcss/theme.css`. The registry check verifies the recorded hash of the generated file. It also compares its recorded Tailwind version with the installed version. CI does not make it again from `theme.css`.
 
 For the full copy and patch workflow, see [Add an assistant-ui element](assistant-ui.md).
 

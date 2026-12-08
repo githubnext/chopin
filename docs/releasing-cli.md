@@ -4,13 +4,12 @@ This guide shows maintainers how to configure the release environment, and how t
 
 ## Release artifacts
 
-A push of a `cli-vVERSION` tag starts [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml). The workflow does these steps:
+A push of a `cli-vVERSION` tag starts [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml). The workflow has these jobs:
 
-1. It builds all binaries and guest-tools archives.
-2. It scans each Windows binary with Microsoft Defender.
-3. It makes Software Bills of Materials (SBOMs).
-4. It waits for human approval.
-5. It publishes the GitHub release.
+- `session-helper` and `build` build all binaries and guest-tools archives. `build` runs after `session-helper`.
+- After `build`, two jobs run in parallel. `defender` scans each Windows binary with Microsoft Defender, and `sbom` makes Software Bills of Materials (SBOMs).
+- `preflight` checks the release environment. It does not depend on the other jobs.
+- `publish` needs `build`, `defender`, `sbom`, and `preflight`, and the approval of a reviewer. It publishes the GitHub release.
 
 The following table lists the published release assets:
 
@@ -135,7 +134,7 @@ Make sure that you have these items:
 
 ### Tag and publish
 
-1. Update `version` in `apps/connector/package.json`, and merge the change to `main`. A tag that does not match makes the workflow fail immediately.
+1. Update `version` in `apps/connector/package.json`, and merge the change to `main`. The version check runs at the start of `build`, after `session-helper`. A tag that does not match makes `build` fail before it builds the CLI assets.
 2. Optional: Do a dry run. From GitHub **Actions**, start **release-cli** manually with that version. It builds all assets and runs the Defender scan, and does not publish.
 3. Tag and push the merged commit:
 
