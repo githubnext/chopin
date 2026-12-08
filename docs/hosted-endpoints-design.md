@@ -1,6 +1,6 @@
 # Hosted endpoints only: pool machines reach GitHub and Chopin only through Chopin
 
-> **Design record:** This page is a design record, and keeps its original wording. Its decisions and its **Today** statements describe the code as of 2026-12-07. For the current behavior, read [Authentication and authorization](authentication.md), [GitHub App identity](github-app-identity.md), [The git proxy](git-proxy.md), [Hosted agent (Planner)](hosted-agent.md), and [Hosted runner pool and `chopin` CLI](chopin-cli.md).
+> **Design record:** This page is a design record, and keeps its original wording. Its last update was on 2026-12-07. On this page, **Today** means the code before the phase that the text describes, not the code now. For the current behavior, read [Authentication and authorization](authentication.md), [GitHub App identity](github-app-identity.md), [The git proxy](git-proxy.md), [Hosted agent (Planner)](hosted-agent.md), and [Hosted runner pool and `chopin` CLI](chopin-cli.md).
 
 This page is for Chopin's maintainers and reviewers. It says what each hosted-endpoints phase changes, why, and how its pull request is tested. For how Chopin signs people in and authorizes apps as built, see [Authentication and authorization](authentication.md).
 
