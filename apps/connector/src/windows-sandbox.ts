@@ -156,9 +156,9 @@ const IMAGE_PLACEHOLDER = "{image}";
 
 /**
  * `value` with each `{image}` placeholder at a token boundary expanded to `imageRoot`, normalizing
- * slashes in any path tail under it. Leaves occurrences preceded by a path or identifier character,
- * followed by a non-boundary character (such as `{images}`), or traversing outside `imageRoot`
- * unchanged.
+ * slashes in its path tail. Validates and emits the same complete path span (up to `"`, `'`, `;`,
+ * `,`, or end of string), leaving occurrences preceded by a path or identifier character, followed
+ * by a non-boundary character (such as `{images}`), or traversing outside `imageRoot` unchanged.
  */
 export function expandImage(value: string, imageRoot: string): string {
 	if (!imageRoot) return value;
@@ -176,17 +176,19 @@ export function expandImage(value: string, imageRoot: string): string {
 			index = afterStart;
 			continue;
 		}
-		let tail = /^[\\/][^\s"';,]*/.exec(after)?.[0] ?? "";
 		let span = /^[\\/][^"';,]*/.exec(after)?.[0] ?? "";
-		let joined = tail ? win32.join(imageRoot, tail.replaceAll("/", "\\")) : imageRoot;
-		let checked = span ? win32.join(imageRoot, span.replaceAll("/", "\\")) : imageRoot;
-		if (!under(joined, imageRoot) || !under(checked, imageRoot)) {
-			out += value.slice(index, afterStart + tail.length);
-			index = afterStart + tail.length;
+		let shortTail = /^[\\/][^\s"';,]*/.exec(after)?.[0] ?? "";
+		let joined = span ? win32.join(imageRoot, span.replaceAll("/", "\\")) : imageRoot;
+		let shortJoined = shortTail
+			? win32.join(imageRoot, shortTail.replaceAll("/", "\\"))
+			: imageRoot;
+		if (!under(joined, imageRoot) || !under(shortJoined, imageRoot)) {
+			out += value.slice(index, afterStart + span.length);
+			index = afterStart + span.length;
 			continue;
 		}
 		out += value.slice(index, at) + joined;
-		index = afterStart + tail.length;
+		index = afterStart + span.length;
 	}
 	return out;
 }

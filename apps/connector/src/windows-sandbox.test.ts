@@ -49,14 +49,24 @@ test("expandImage replaces only token-boundary {image} placeholders inside image
 	);
 	expect(expandImage("--ext={image}/pkg", root)).toBe(`--ext=${root}\\pkg`);
 	expect(expandImage("{image}\\a;{image}/b", root)).toBe(`${root}\\a;${root}\\b`);
+	expect(expandImage("{image}/plugins/. cache/extension.mjs", root)).toBe(
+		`${root}\\plugins\\. cache\\extension.mjs`,
+	);
+	expect(expandImage("{image}\\. hidden\\file", root)).toBe(`${root}\\. hidden\\file`);
+	expect(expandImage('"{image}/plugins/. cache/ext.mjs" "{image}/other.mjs"', root)).toBe(
+		`"${root}\\plugins\\. cache\\ext.mjs" "${root}\\other.mjs"`,
+	);
 	expect(expandImage("{image}\\..\\escape", root)).toBe("{image}\\..\\escape");
 	expect(expandImage("{image}/../escape", root)).toBe("{image}/../escape");
 	expect(expandImage("{image}\\My Folder\\..\\..\\escape", root)).toBe(
 		"{image}\\My Folder\\..\\..\\escape",
 	);
-	expect(expandImage("node {image}/a.js https://example.com", root)).toBe(
-		`node ${root}\\a.js https://example.com`,
+	expect(expandImage("{image}\\. ..\\..\\..\\escape", root)).toBe(
+		"{image}\\. ..\\..\\..\\escape",
 	);
+	expect(expandImage("{image}\\. \\..\\..\\escape", root)).toBe("{image}\\. \\..\\..\\escape");
+	expect(expandImage("{image}/.. --flag", root)).toBe("{image}/.. --flag");
+	expect(expandImage("{image}\\a\\..\\.. hidden", root)).toBe("{image}\\a\\..\\.. hidden");
 	expect(expandImage("{image}\\..\\escape;{image}\\ok", root)).toBe(
 		`{image}\\..\\escape;${root}\\ok`,
 	);
@@ -1591,6 +1601,8 @@ describe("session detach completes before launch stop and sandbox close return",
 				"--",
 				"-e",
 				"{image}\\node_modules\\@scope\\pkg",
+				"{image}/plugins/. cache/extension.mjs",
+				"{image}\\. hidden\\file",
 				"--ext={image}/extra/ext.mjs",
 				"{image}",
 				"C:\\chopin-work\\{image}",
@@ -1610,6 +1622,8 @@ describe("session detach completes before launch stop and sandbox close return",
 				"--",
 				"-e",
 				`${imageRoot}\\node_modules\\@scope\\pkg`,
+				`${imageRoot}\\plugins\\. cache\\extension.mjs`,
+				`${imageRoot}\\. hidden\\file`,
 				`--ext=${imageRoot}\\extra\\ext.mjs`,
 				imageRoot,
 				expectedWork,
