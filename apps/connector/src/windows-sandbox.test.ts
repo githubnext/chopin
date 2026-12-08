@@ -38,7 +38,7 @@ const moves: Array<[string, string]> = [
 	["C:\\Users\\ada\\src\\shop", "C:\\ProgramData\\chopin-1\\launches\\ab\\reads\\0"],
 ];
 
-test("expandImage replaces whole-path and flag-value {image} arguments inside imageRoot", () => {
+test("expandImage replaces whole-path and flag/NAME-value {image} arguments inside imageRoot", () => {
 	let root = "C:\\ProgramData\\chopin-939bbdde\\tools\\ready\\fd6605285ed2c1a0";
 	expect(expandImage("{image}", root)).toBe(root);
 	expect(expandImage("{image}\\node_modules\\@scope\\pkg", root)).toBe(
@@ -51,28 +51,42 @@ test("expandImage replaces whole-path and flag-value {image} arguments inside im
 	expect(expandImage("--ext={image}/plugins/. cache/extension.mjs", root)).toBe(
 		`--ext=${root}\\plugins\\. cache\\extension.mjs`,
 	);
+	expect(expandImage("NAME={image}/plugins/. cache/extension.mjs", root)).toBe(
+		`NAME=${root}\\plugins\\. cache\\extension.mjs`,
+	);
 	expect(expandImage("{image}/plugins/. cache/extension.mjs", root)).toBe(
 		`${root}\\plugins\\. cache\\extension.mjs`,
 	);
 	expect(expandImage("{image}\\. hidden\\file", root)).toBe(`${root}\\. hidden\\file`);
-	expect(expandImage("{image}\\..\\escape", root)).toBe("{image}\\..\\escape");
-	expect(expandImage("{image}/../escape", root)).toBe("{image}/../escape");
-	expect(expandImage("{image}\\My Folder\\..\\..\\escape", root)).toBe(
-		"{image}\\My Folder\\..\\..\\escape",
-	);
-	expect(expandImage("{image}\\. ..\\..\\..\\escape", root)).toBe(
-		"{image}\\. ..\\..\\..\\escape",
-	);
-	expect(expandImage("{image}\\. \\..\\..\\escape", root)).toBe("{image}\\. \\..\\..\\escape");
-	expect(expandImage("node {image}/a.js https://example.com", root)).toBe(
-		"node {image}/a.js https://example.com",
-	);
-	expect(expandImage("{image}/first.js {image}/second.js", root)).toBe(
-		"{image}/first.js {image}/second.js",
-	);
-	expect(expandImage("{images}\\pkg", root)).toBe("{images}\\pkg");
-	expect(expandImage("foo\\{image}", root)).toBe("foo\\{image}");
-	expect(expandImage("{IMAGE}\\pkg", root)).toBe("{IMAGE}\\pkg");
+	// Marker-first opaque values (embedded URLs, shell ops, invalid components, non-flag prefixes) stay unchanged.
+	for (
+		let untouched of [
+			"{image}/a.js https://example.com",
+			"--ext={image}/a.js https://example.com",
+			"node {image}/a.js https://example.com",
+			"{image}/first.js {image}/second.js",
+			"label@host={image}/file",
+			"1+2={image}/pkg",
+			"--={image}/pkg",
+			"not a flag={image}/pkg",
+			"{image}/a.js | cat",
+			"{image}/a<b",
+			"{image}/bad./x",
+			"{image}/bad /x",
+			"{image}/CON/x",
+			"{image}//a",
+			"{image}\\..\\escape",
+			"{image}/../escape",
+			"{image}\\My Folder\\..\\..\\escape",
+			"{image}\\. ..\\..\\..\\escape",
+			"{image}\\. \\..\\..\\escape",
+			"{images}\\pkg",
+			"foo\\{image}",
+			"{IMAGE}\\pkg",
+		]
+	) {
+		expect(expandImage(untouched, root)).toBe(untouched);
+	}
 	expect(expandImage("{image}\\pkg", "")).toBe("{image}\\pkg");
 });
 
@@ -1604,8 +1618,11 @@ describe("session detach completes before launch stop and sandbox close return",
 				"{image}/plugins/. cache/extension.mjs",
 				"{image}\\. hidden\\file",
 				"--ext={image}/extra/ext.mjs",
+				"NAME={image}/plugins/. cache/extension.mjs",
 				"{image}",
 				"C:\\chopin-work\\{image}",
+				"{image}/a.js https://example.com",
+				"label@host={image}/file",
 				"{images}\\untouched",
 				"foo\\{image}",
 				"{image}\\..\\escape",
@@ -1625,8 +1642,11 @@ describe("session detach completes before launch stop and sandbox close return",
 				`${imageRoot}\\plugins\\. cache\\extension.mjs`,
 				`${imageRoot}\\. hidden\\file`,
 				`--ext=${imageRoot}\\extra\\ext.mjs`,
+				`NAME=${imageRoot}\\plugins\\. cache\\extension.mjs`,
 				imageRoot,
 				expectedWork,
+				"{image}/a.js https://example.com",
+				"label@host={image}/file",
 				"{images}\\untouched",
 				"foo\\{image}",
 				"{image}\\..\\escape",

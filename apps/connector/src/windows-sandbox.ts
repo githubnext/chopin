@@ -54,6 +54,7 @@ import {
 import type { StartProbe } from "./workspace";
 import {
 	icaclsAccess,
+	invalidWindowsName,
 	seedHomes,
 	type ToolsRunner,
 	windowsChopinRoot,
@@ -153,30 +154,35 @@ export function icaclsFolders(systemRoot = process.env.SystemRoot || "C:\\Window
 export type Move = [from: string, to: string];
 
 const IMAGE_PLACEHOLDER = "{image}";
+const FLAG_OR_NAME_PREFIX = /^(?:--?[A-Za-z0-9][A-Za-z0-9._-]*|[A-Za-z_][A-Za-z0-9_]*)=/;
 
 /**
- * Expands a Windows launch command argument whose whole value (or the value after `<flag>=` /
- * `<NAME>=`) starts with `{image}` to `imageRoot`, normalizing slashes in its relative path.
- * Leaves opaque inline text, embedded placeholders, and paths traversing outside `imageRoot`
- * unchanged.
+ * Expands a Windows launch command argument whose whole value (or the value after a single
+ * `<flag>=` or `<NAME>=` prefix) is `{image}` or `{image}` followed by a valid Windows relative
+ * path under `imageRoot`, normalizing slashes in that relative path. Leaves opaque inline text,
+ * non-flag/non-NAME prefixes, embedded placeholders, invalid Windows path components (such as `:`,
+ * quotes, pipes, control characters, trailing dots/spaces, `.`, `..`, or reserved device names),
+ * and any path traversing outside `imageRoot` byte-for-byte unchanged.
  */
 export function expandImage(value: string, imageRoot: string): string {
 	if (!imageRoot) return value;
-	let prefix = "";
-	let candidate = value;
-	let eq = value.indexOf("=");
-	if (
-		eq > 0
-		&& !/[\s\\/"';,]/.test(value.slice(0, eq))
-		&& value.startsWith(IMAGE_PLACEHOLDER, eq + 1)
-	) {
-		prefix = value.slice(0, eq + 1);
-		candidate = value.slice(eq + 1);
-	}
+	let matched = FLAG_OR_NAME_PREFIX.exec(value);
+	let prefix = matched ? matched[0] : "";
+	let candidate = matched ? value.slice(prefix.length) : value;
 	if (!candidate.startsWith(IMAGE_PLACEHOLDER)) return value;
 	let tail = candidate.slice(IMAGE_PLACEHOLDER.length);
 	if (tail !== "" && tail[0] !== "\\" && tail[0] !== "/") return value;
 	if (tail.includes(IMAGE_PLACEHOLDER)) return value;
+	if (tail) {
+		let body = tail.length > 1 && (tail.endsWith("\\") || tail.endsWith("/"))
+			? tail.slice(1, -1)
+			: tail.slice(1);
+		if (body) {
+			for (let part of body.split(/[\\/]/)) {
+				if (invalidWindowsName(part) !== undefined) return value;
+			}
+		}
+	}
 	let joined = tail ? win32.join(imageRoot, tail.replaceAll("/", "\\")) : imageRoot;
 	if (!under(joined, imageRoot)) return value;
 	return prefix + joined;
