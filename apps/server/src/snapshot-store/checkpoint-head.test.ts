@@ -443,6 +443,23 @@ test("a restored saved point is itself one a later alias or restore starts from"
 	expect(await rollback({ ...recorded, aliasedFrom: 2 })).toEqual({ kind: "skipped" });
 });
 
+test("preserves the pre-upgrade v3 contentHash digest for durable alias intents across a server swap", async () => {
+	// Literal canonical contentHash produced by the prior server's v3 projection (without `version`)
+	// for `restored-source-manifest.fixture.txt`. Must stay byte-for-byte compatible across upgrades.
+	let preUpgradeV3Digest = "1391f021e2a46d1220de7fbbdf0e2ddf28f0b3cb9d75bc01ee1c7be64af34ee8";
+	expect(
+		await readAliasCandidate(
+			restoredChain,
+			{ ...restoredSource, contentHash: preUpgradeV3Digest },
+			restoredStore(restored.manifest),
+		),
+	).toEqual({
+		kind: "candidate",
+		snapshotId: "snap-6051a24d0eff18800c123a80f0bb637c",
+		manifestSha256: "10bda70934fba2ce6372c11b724c452ce7d8aece316a7a442d03efe959df158e",
+	});
+});
+
 type V4Chunk = {
 	bucket: number;
 	ranges: Array<{ offset: number; length: number }>;
@@ -471,9 +488,25 @@ type V4Layer = V4Diff & {
 	imageBytes: number;
 };
 
+type V4HistoryEntry = {
+	generation: number;
+	snapshotId: string;
+	manifestKey: string;
+	manifestSha256: string;
+	baseId: string;
+	dataBytes: number;
+	diffDataBytes: number;
+	createdAt: string;
+};
+
+function v4BaseId(imageFormat: string, rawSha256: string): string {
+	return `base-${
+		createHash("sha256").update(`${imageFormat}\0${rawSha256}`).digest("hex").slice(0, 32)
+	}`;
+}
+
 function v4Chunk(hexByte: string, bucket: number, offset: number, length = 4096): V4Chunk {
 	let dataSha256 = hexByte.repeat(64);
-	let rawSha256 = (hexByte === "a" ? "b" : "a").repeat(64);
 	return {
 		bucket,
 		ranges: [{ offset, length }],
@@ -481,8 +514,22 @@ function v4Chunk(hexByte: string, bucket: number, offset: number, length = 4096)
 		dataSha256,
 		dataBytes: length,
 		encoding: "none",
-		rawSha256,
+		rawSha256: dataSha256,
 		rawBytes: length,
+	};
+}
+
+function v4HistoryEntry(gen: number, baseIdValue: string): V4HistoryEntry {
+	let id = `snap-${String(gen).padStart(32, "0")}`;
+	return {
+		generation: gen,
+		snapshotId: id,
+		manifestKey: `manifests/${id}.json`,
+		manifestSha256: "a".repeat(64),
+		baseId: baseIdValue,
+		dataBytes: 4096,
+		diffDataBytes: 4096,
+		createdAt: "2026-12-08T00:00:00.000Z",
 	};
 }
 
@@ -520,19 +567,23 @@ function v4Manifest(opts: {
 	chain?: string;
 	snapshotId?: string;
 	generation?: number;
-	baseId?: string;
-	imageFormat?: string;
+	imageFormat?: "xfs-raw" | "vhdx-ntfs" | "apfs-sparseimage";
 	imageBytes?: number;
 	layers?: V4Layer[];
 	includeBaseBlob?: boolean;
 	attestation?: unknown;
 	rolledBackFromGeneration?: number;
-	history?: Array<{ generation: number; baseId: string }>;
+	history?: V4HistoryEntry[];
+	memory?: { snapshotId: string; keyId: string };
 } = {}) {
+	let imageFormat = opts.imageFormat ?? "xfs-raw";
 	let imageBytes = opts.imageBytes ?? 16_777_216;
 	let id1 = "snap-" + "1".repeat(32);
 	let id2 = opts.snapshotId ?? ("snap-" + "2".repeat(32));
+	let baseRawSha = "7".repeat(64);
+	let computedBaseId = v4BaseId(imageFormat, baseRawSha);
 	let baseCompactSha = "9".repeat(64);
+	let baseCompactRawSha = "8".repeat(64);
 	let baseCompactKey = `data/sha256/${baseCompactSha.slice(0, 2)}/${baseCompactSha}`;
 	let layers = opts.layers ?? [
 		v4Layer({
@@ -569,32 +620,38 @@ function v4Manifest(opts: {
 		]),
 	].sort();
 	let base = {
-		baseId: opts.baseId ?? "base-1",
-		rawSha256: "7".repeat(64),
-		compactSha256: baseCompactSha,
-		compactKey: baseCompactKey,
+		baseId: computedBaseId,
+		rawSha256: baseRawSha,
 		imageBytes,
+		compactKey: baseCompactKey,
+		compactSha256: baseCompactSha,
+		compactBytes: 4096,
+		compactEncoding: "bdiff+zstd" as const,
+		compactRawSha256: baseCompactRawSha,
+		compactRawBytes: 8192,
+		envHash: `sha256:${"6".repeat(64)}`,
 	};
 	return {
 		version: 4 as const,
 		chain: opts.chain ?? chain,
 		snapshotId: id2,
 		generation: opts.generation ?? 2,
-		baseId: opts.baseId ?? "base-1",
+		baseId: computedBaseId,
 		createdAt: "2026-12-08T00:00:00.000Z",
 		os: "linux",
 		arch: "x64",
-		imageFormat: opts.imageFormat ?? "xfs-raw",
+		imageFormat,
 		imageBytes,
 		...(opts.attestation !== undefined ? { attestation: opts.attestation } : {}),
 		...(opts.rolledBackFromGeneration !== undefined
 			? { rolledBackFromGeneration: opts.rolledBackFromGeneration }
 			: {}),
 		...(opts.history !== undefined ? { history: opts.history } : {}),
+		...(opts.memory !== undefined ? { memory: opts.memory } : {}),
 		base,
 		diff,
 		layers,
-		engine: "metadata-only",
+		engine: "metadata-only" as const,
 		blobs,
 	};
 }
@@ -610,8 +667,13 @@ function v4Head(body: string, manifestObj: { generation: number; snapshotId: str
 }
 
 test("accepts valid stacked v4 manifests (2-layer, 4-layer with 64 MiB chunks, and forked non-monotonic layer generations)", async () => {
-	// 2-layer v4 manifest on base with base compact key included in blobs.
-	let two = v4Manifest({ attestation, includeBaseBlob: true, generation: 2 });
+	// 2-layer v4 manifest on base with base compact key included in blobs and valid memory ref.
+	let two = v4Manifest({
+		attestation,
+		includeBaseBlob: true,
+		generation: 2,
+		memory: { snapshotId: "mem-" + "a".repeat(32), keyId: "0123456789abcdef" },
+	});
 	let twoBody = JSON.stringify(two);
 	let twoHead = v4Head(twoBody, two);
 	let expectedBase = {
@@ -713,20 +775,18 @@ test("accepts valid stacked v4 manifests (2-layer, 4-layer with 64 MiB chunks, a
 	});
 });
 
-test("reads a valid v4 manifest over 1 MiB (within 16 MiB cap) and skips one past 16 MiB", async () => {
-	// Many history entries pad a valid v4 manifest past 1 MiB while staying strictly valid and well under 16 MiB.
-	let history = Array.from({ length: 30_000 }, (_, i) => ({
-		generation: i + 1,
-		baseId: "base-1",
-	}));
-	let big = v4Manifest({ generation: 30_001, attestation, history });
+test("reads a valid engine-compatible v4 manifest over 1 MiB (within 16 MiB cap), skips past 16 MiB, and fails fast on hostile large arrays", async () => {
+	let computedBaseId = v4BaseId("xfs-raw", "7".repeat(64));
+	// Full engine-compatible history entries pad a valid v4 manifest past 1 MiB (within 16 MiB).
+	let history = Array.from({ length: 4_000 }, (_, i) => v4HistoryEntry(i + 1, computedBaseId));
+	let big = v4Manifest({ generation: 4_001, attestation, history });
 	let bigBody = JSON.stringify(big);
 	expect(Buffer.byteLength(bigBody, "utf8")).toBeGreaterThan(1024 * 1024);
 	let bigHead = v4Head(bigBody, big);
 	expect(
 		await readCheckpointHead(
 			chain,
-			{ generation: 30_001, baseId: "base-1" },
+			{ generation: 4_001, baseId: computedBaseId },
 			async key => new Response(key.startsWith("heads/") ? JSON.stringify(bigHead) : bigBody),
 		),
 	).toEqual({
@@ -744,26 +804,45 @@ test("reads a valid v4 manifest over 1 MiB (within 16 MiB cap) and skips one pas
 	expect(
 		await readCheckpointHead(
 			chain,
-			{ generation: 30_001, baseId: "base-1" },
+			{ generation: 4_001, baseId: computedBaseId },
 			async key => new Response(key.startsWith("heads/") ? JSON.stringify(overHead) : overCap),
 		),
 	).toEqual({ kind: "skipped" });
+
+	// Hostile multi-MiB v4 manifest with tens of thousands of invalid history entries fails fast
+	// on the first bad element without building per-element schema error lists.
+	let hostileV4 = JSON.stringify({
+		...v4Manifest({ generation: 60_000, attestation }),
+		history: Array.from({ length: 50_000 }, () => ({ bad: true })),
+	});
+	expect(Buffer.byteLength(hostileV4, "utf8")).toBeGreaterThan(500_000);
+	let hostileHead = v4Head(hostileV4, { generation: 60_000, snapshotId: big.snapshotId });
+	let started = performance.now();
+	expect(
+		await readCheckpointHead(
+			chain,
+			{ generation: 60_000, baseId: computedBaseId },
+			async key => new Response(key.startsWith("heads/") ? JSON.stringify(hostileHead) : hostileV4),
+		),
+	).toEqual({ kind: "skipped" });
+	expect(performance.now() - started).toBeLessThan(2_000);
 });
 
-test("refuses unknown manifest versions, v3 carrying layers, and malformed or extra-field v4 manifests", async () => {
+test("refuses unknown manifest versions, v3 carrying layers, and malformed, un-restorable, or extra-field v4 manifests", async () => {
 	let baseV4 = v4Manifest({ attestation, generation: 2 });
 	let mutateV4 = (fn: (m: Record<string, unknown>) => void) => {
 		let copy = structuredClone(baseV4) as Record<string, unknown>;
 		fn(copy);
 		return JSON.stringify(copy);
 	};
-	let cases: Array<[string, string, number]> = [
+	let cases: Array<[string, string, number, string]> = [
 		[
 			"unknown version 5",
 			mutateV4(m => {
 				m.version = 5;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"unknown version 2",
@@ -771,11 +850,13 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				m.version = 2;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v3 carrying layers",
 			JSON.stringify({ ...JSON.parse(manifest), layers: baseV4.layers }),
 			7,
+			"base-1",
 		],
 		[
 			"v4 missing layers",
@@ -783,6 +864,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				delete m.layers;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 with only 1 layer",
@@ -790,6 +872,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				m.layers = [baseV4.layers[1]];
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 with 17 layers (over MAX_STACK_LAYERS)",
@@ -813,6 +896,71 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				m.blobs = [layers[0]!.chunks[0]!.dataKey];
 			}),
 			2,
+			baseV4.baseId,
+		],
+		[
+			"v4 base.compactKey does not match base.compactSha256",
+			mutateV4(m => {
+				(m.base as Record<string, unknown>).compactKey = `data/sha256/00/${"0".repeat(64)}`;
+			}),
+			2,
+			baseV4.baseId,
+		],
+		[
+			"v4 base.baseId does not match computeBaseId(imageFormat, rawSha256)",
+			mutateV4(m => {
+				(m.base as Record<string, unknown>).rawSha256 = "0".repeat(64);
+			}),
+			2,
+			baseV4.baseId,
+		],
+		[
+			"v4 missing required base.compactRawSha256",
+			mutateV4(m => {
+				delete (m.base as Record<string, unknown>).compactRawSha256;
+			}),
+			2,
+			baseV4.baseId,
+		],
+		[
+			"v4 invalid base.compactEncoding",
+			mutateV4(m => {
+				(m.base as Record<string, unknown>).compactEncoding = "gzip";
+			}),
+			2,
+			baseV4.baseId,
+		],
+		[
+			"v4 invalid base.rawSha256SegmentStates count",
+			mutateV4(m => {
+				(m.base as Record<string, unknown>).rawSha256SegmentStates = ["a".repeat(64)];
+			}),
+			2,
+			baseV4.baseId,
+		],
+		[
+			"v4 abbreviated history entry missing manifestKey/manifestSha256",
+			mutateV4(m => {
+				m.history = [{ generation: 1, baseId: baseV4.baseId }];
+			}),
+			2,
+			baseV4.baseId,
+		],
+		[
+			"v4 invalid memory.keyId format",
+			mutateV4(m => {
+				m.memory = { snapshotId: "mem-" + "a".repeat(32), keyId: "not-16-hex" };
+			}),
+			2,
+			baseV4.baseId,
+		],
+		[
+			"v4 encoding none with dataSha256 !== rawSha256",
+			mutateV4(m => {
+				(m.layers as V4Layer[])[0]!.chunks[0]!.rawSha256 = "f".repeat(64);
+			}),
+			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 duplicate layer snapshotId",
@@ -821,6 +969,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				layers[1]!.snapshotId = layers[0]!.snapshotId;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 first layer against not base",
@@ -829,6 +978,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				layers[0]!.against = { generation: 0, snapshotId: "snap-" + "0".repeat(32) };
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 broken against link on second layer",
@@ -837,6 +987,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				layers[1]!.against = { generation: 99, snapshotId: layers[0]!.snapshotId };
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 extra key on against",
@@ -849,6 +1000,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				};
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 last layer differs from diff",
@@ -856,6 +1008,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				(m.diff as V4Diff).rawBdiffSha256 = "f".repeat(64);
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 unexpected top-level key",
@@ -863,6 +1016,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				m.extraField = "nope";
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 unexpected diff key",
@@ -870,6 +1024,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				(m.diff as Record<string, unknown>).extra = 1;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 unexpected layer key",
@@ -877,6 +1032,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				(m.layers as Array<Record<string, unknown>>)[0]!.extra = 1;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 unexpected chunk key",
@@ -884,6 +1040,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				((m.layers as V4Layer[])[0]!.chunks[0] as Record<string, unknown>).extra = 1;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 unexpected range key",
@@ -891,6 +1048,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				((m.layers as V4Layer[])[0]!.chunks[0]!.ranges[0] as Record<string, unknown>).extra = 1;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 xfs-raw layer imageBytes differs from base.imageBytes",
@@ -898,6 +1056,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				(m.layers as V4Layer[])[0]!.imageBytes = 8_388_608;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 chunkSizeBytes over 64 MiB",
@@ -906,6 +1065,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				layers[0]!.chunkSizeBytes = 128 * 1024 * 1024;
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 blobs missing lower layer chunk",
@@ -913,6 +1073,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				m.blobs = [baseV4.layers[1]!.chunks[0]!.dataKey];
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 blobs with extra unreferenced key",
@@ -921,6 +1082,7 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				m.blobs = [...baseV4.blobs, `data/sha256/ff/${extraSha}`];
 			}),
 			2,
+			baseV4.baseId,
 		],
 		[
 			"v4 blobs with duplicate key",
@@ -928,15 +1090,16 @@ test("refuses unknown manifest versions, v3 carrying layers, and malformed or ex
 				m.blobs = [baseV4.blobs[0], ...baseV4.blobs];
 			}),
 			2,
+			baseV4.baseId,
 		],
 	];
-	for (let [label, body, gen] of cases) {
+	for (let [label, body, gen, expectedBaseId] of cases) {
 		let parsed = JSON.parse(body) as { snapshotId: string; generation: number };
 		let h = v4Head(body, { generation: gen, snapshotId: parsed.snapshotId });
 		expect(
 			await readCheckpointHead(
 				chain,
-				{ generation: gen, baseId: "base-1" },
+				{ generation: gen, baseId: expectedBaseId },
 				async key => new Response(key.startsWith("heads/") ? JSON.stringify(h) : body),
 			),
 			label,

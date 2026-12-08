@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 
 import {
 	type AcceptedManifest,
+	parseV4Manifest,
 	readAcceptedManifest,
 	readCheckpointHead,
 	type SnapshotObjectReader,
@@ -133,7 +134,6 @@ const MEMORY_NAME = /^memory\/(mem-[0-9a-f]{32})\/(?:manifest\.json|chunks\/[0-9
 /** The longest head and manifest a collection reads, as Chopin reads them elsewhere. */
 const HEAD_BYTES = 4 * 1024;
 const MANIFEST_BYTES = 16 * 1024 * 1024;
-const MAX_STACK_LAYERS = 16;
 /** A blob that is there, but longer than a read of it may take: never taken for one that isn't. */
 const TOO_LARGE = Symbol("too large");
 /** How many times a planned delete is asked before a sweep leaves its collection for the next. */
@@ -757,10 +757,10 @@ export class SnapshotStore {
 		// isn't there means the chain and the store disagree: everything is kept, and said.
 		let head = await this.#readWhole(segments, headKey, HEAD_BYTES);
 		if (head === undefined) return keep;
-		let manifestKey = head === TOO_LARGE ? undefined : headManifest(head);
-		if (manifestKey === undefined) return undefined;
-		keep.add(manifestKey);
-		let text = await manifest.read(manifestKey);
+		let headRef = head === TOO_LARGE ? undefined : headManifest(head);
+		if (headRef === undefined) return undefined;
+		keep.add(headRef.manifestKey);
+		let text = await manifest.read(headRef.manifestKey);
 		if (text === NO_KEY) {
 			this.#unreadable.keyUnavailable.push(segments[1]!);
 			return undefined;
@@ -769,9 +769,15 @@ export class SnapshotStore {
 			this.#unmatched.push(segments[1]!);
 			return undefined;
 		}
-		let names = text !== TOO_LARGE && text.length
-			? manifestNames(text.toString("utf8"))
-			: undefined;
+		if (text === TOO_LARGE || !text.length) {
+			if (this.options.documentKey) this.#unreadable.unopened.push(segments[1]!);
+			return undefined;
+		}
+		let sha = createHash("sha256").update(text).digest("hex");
+		if (headRef.manifestSha256 !== undefined && sha !== headRef.manifestSha256) {
+			return undefined;
+		}
+		let names = manifestNames(text.toString("utf8"), headRef.manifestSha256 !== undefined);
 		if (!names) {
 			if (this.options.documentKey) this.#unreadable.unopened.push(segments[1]!);
 			return undefined;
@@ -1377,9 +1383,10 @@ async function managedIdentityToken(fetch: Fetch, clientId?: string): Promise<st
 /**
  * Every object a manifest names, by name under its document's prefix (`blobs`, each diff chunk's
  * `dataKey`, and for stacked v4 manifests each layer chunk's `dataKey`), or none for a manifest
- * that isn't a supported shape naming them as strings.
+ * that isn't a supported shape naming them as strings. Stacked v4 manifests must pass the full
+ * restore validator and have a verified manifest SHA-256 before their mark set is trusted.
  */
-function manifestNames(text: string): string[] | undefined {
+function manifestNames(text: string, hashVerified = true): string[] | undefined {
 	let manifest: unknown;
 	try {
 		manifest = JSON.parse(text);
@@ -1389,14 +1396,28 @@ function manifestNames(text: string): string[] | undefined {
 	if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
 		return undefined;
 	}
-	let { version, blobs, diff, layers } = manifest as {
+	let { version, blobs, diff } = manifest as {
 		version?: unknown;
 		blobs?: unknown;
 		diff?: { chunks?: unknown } | null;
-		layers?: unknown;
 	};
 	if (version !== undefined && version !== 3 && version !== 4) return undefined;
-	if (version !== 4 && "layers" in manifest) return undefined;
+	if (version === 4) {
+		if (!hashVerified) return undefined;
+		let v4 = parseV4Manifest(manifest);
+		if (!v4) return undefined;
+		let names = [
+			...v4.blobs,
+			...v4.diff.chunks.map(chunk => chunk.dataKey),
+			...v4.layers.flatMap(layer => layer.chunks.map(chunk => chunk.dataKey)),
+		];
+		return names.every(name =>
+				name.split("/").every(part => /^[A-Za-z0-9._-]{1,128}$/.test(part) && !/^\.+$/.test(part))
+			)
+			? names
+			: undefined;
+	}
+	if ("layers" in manifest) return undefined;
 	// The engine's manifest always lists `blobs` and `diff.chunks`, empty or not: one without them isn't
 	// a manifest of no names, but one this can't read.
 	if (typeof diff !== "object" || diff === null) return undefined;
@@ -1411,21 +1432,6 @@ function manifestNames(text: string): string[] | undefined {
 		if (typeof dataKey !== "string") return undefined;
 		names.push(dataKey);
 	}
-	if (version === 4) {
-		if (!Array.isArray(layers) || layers.length < 2 || layers.length > MAX_STACK_LAYERS) {
-			return undefined;
-		}
-		for (let layer of layers as unknown[]) {
-			if (typeof layer !== "object" || layer === null || Array.isArray(layer)) return undefined;
-			let layerChunks = (layer as { chunks?: unknown }).chunks;
-			if (!Array.isArray(layerChunks)) return undefined;
-			for (let chunk of layerChunks as unknown[]) {
-				let dataKey = (chunk as { dataKey?: unknown } | null)?.dataKey;
-				if (typeof dataKey !== "string") return undefined;
-				names.push(dataKey);
-			}
-		}
-	}
 	// A name that isn't a plain path under the document's own prefix, as another document's would
 	// be, can't be judged here: the collection keeps everything.
 	return names.every(name =>
@@ -1435,13 +1441,30 @@ function manifestNames(text: string): string[] | undefined {
 		: undefined;
 }
 
-/** The manifest a chain's head file names (`manifests/ID.json`), or none for a head that isn't one. */
-function headManifest(text: string): string | undefined {
+/**
+ * The manifest a chain's head file names (`manifests/ID.json`) and its SHA-256 where recorded,
+ * or none for a head that isn't valid. Versioned heads must carry a valid 64-hex `manifestSha256`.
+ */
+function headManifest(text: string): { manifestKey: string; manifestSha256?: string } | undefined {
 	try {
-		let key = (JSON.parse(text) as { manifestKey?: unknown } | null)?.manifestKey;
-		return typeof key === "string" && /^manifests\/[A-Za-z0-9._-]{1,128}\.json$/.test(key)
-			? key
-			: undefined;
+		let parsed: unknown = JSON.parse(text);
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		let { version, manifestKey, manifestSha256 } = parsed as {
+			version?: unknown;
+			manifestKey?: unknown;
+			manifestSha256?: unknown;
+		};
+		if (
+			typeof manifestKey !== "string"
+			|| !/^manifests\/[A-Za-z0-9._-]{1,128}\.json$/.test(manifestKey)
+		) return undefined;
+		if (version !== undefined || manifestSha256 !== undefined) {
+			if (typeof manifestSha256 !== "string" || !/^[0-9a-f]{64}$/.test(manifestSha256)) {
+				return undefined;
+			}
+			return { manifestKey, manifestSha256 };
+		}
+		return { manifestKey };
 	} catch {
 		return undefined;
 	}
