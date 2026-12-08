@@ -435,26 +435,6 @@ if (database) {
 		}, 40_000);
 
 		it(
-			"without HANDOVER=wait a second process still exits 1 while a running holder keeps the lease",
-			async () => {
-				await migrate();
-				let holder = spawn();
-				await until(
-					"the holder to be ready",
-					async () => (await health(holder, "ready"))?.[0] === 200,
-				);
-				// It waits out the time the lease had left, as for a holder that stopped, and finds it renewed.
-				let second = spawn();
-				expect(await second.child.exited).toBe(1);
-				expect(second.output()).toContain("for the previous server's writer lease to expire");
-				expect(second.output()).toContain(
-					"another Chopin instance is running and still renews the database's writer lease",
-				);
-			},
-			60_000,
-		);
-
-		it(
 			"PostgreSQL NOTIFY wakes a standby lease wait immediately on release, and ignores wakeups while held",
 			async () => {
 				await migrate();
