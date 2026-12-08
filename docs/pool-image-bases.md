@@ -305,6 +305,7 @@ The following table lists the error codes that the base-build endpoints return i
 | `403`  | `attestation-required`       | The machine has no registered helper key.                                                                                                                 |
 | `403`  | `attestation-invalid`        | The attestation does not verify with the helper key of the machine, or does not name what the lease builds. Or, its position does not agree with `setup`. |
 | `403`  | `repository-forbidden`       | The App cannot read the repository that the lease builds, so Chopin gives no clone credential.                                                            |
+| `409`  | `snapshot-keys-unfit`        | Snapshot encryption is on, and the connector did not report that it keeps keys only in memory.                                                            |
 | `409`  | `base-missing`               | The store holds no files under the prefix of the base yet. Upload them, and then report again.                                                            |
 | `409`  | `run-unknown`                | The machine holds no such builder lease. It ended, or Chopin recorded a base for it and the report is not the recorded one.                               |
 | `400`  | `invalid-request`            | The request does not have one of the forms that this guide describes.                                                                                     |
