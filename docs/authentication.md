@@ -164,7 +164,7 @@ The following rules apply to token lifetime, origin checks, and revocation:
   - Chopin renews the GitHub token of the kept login only while that turn runs.
   - Only the AI launch of that turn, or the launch that it was renewed to, reads the kept login. A different launch of the same person does not, on the same document or on a different one.
   - The kept login starts no new turn and no new build, for any person. To start new work, the person signs in again.
-  - The server deletes the kept login after three conditions: the turn ended, its files are saved, and nothing ran on it for two minutes. A deploy at that time keeps the login. The next server process restores it, with the turn that depends on it.
+  - The server deletes the kept login after three conditions: the turn ended, its files are saved, and nothing ran on it for two minutes. A deploy before this cleanup keeps the login. The next server process restores the login, and counts the two minutes again on its own clock.
   - Chopin does not keep a Planner that runs inside the server process (`HARNESS=atomic` or `copilot-sdk`). That Planner ends at the sign-out.
 
   If the server process no longer holds the writer lease when it writes, it returns `503` with `Retry-After: 1`. It keeps the cookie while the browser tries again for up to 30 seconds. Chopin refuses the credentials of an ended login immediately.
@@ -185,7 +185,7 @@ The following rules apply to token lifetime, origin checks, and revocation:
     - A credential retirement can block renewals while Key Vault is down. These renewals stay only in the memory of the process. If the process exits, they are lost, and a custody record stays that an operator must acknowledge (see [Retire a key version or the key](self-hosting.md#retire-a-key-version-or-the-key)).
     - For a new sign-in, storage can confirm that it did not save the login. Then Chopin revokes the grant in the background, and holds the custody record until GitHub confirms.
     - If the outcome of the storage is not known, or the revocation fails, Chopin marks the custody record as unknown for an operator.
-- **Sign out everywhere:** In the web app, choose your account at the bottom of the Projects sidebar. On a phone, use the account sheet. Then choose **Sign out everywhere…**, and confirm. Local sign-in does not offer this. Browsers call `POST /auth/logout?everywhere=1`. Operators call `POST /api/operators/people/:login/sign-out-everywhere`. Access ends in two phases:
+- **Sign out everywhere:** In the web app, choose your account at the bottom of the Projects sidebar. On a phone, use the account sheet. Then choose **Sign out everywhere…**, and confirm. Local sign-in does not offer this. Browsers call `POST /auth/logout?everywhere=1`, and operators call `POST /api/operators/people/:login/sign-out-everywhere`. Access ends in two phases:
   - **Fenced database write:** Under the writer lease, one write ends each login, kept or not. It disconnects each OAuth app that a browser session approved. It marks the sign-out as pending, so that Chopin refuses all launches.
   - **Stop downstream and revoke upstream:** After the write commits, Chopin stops active Planner turns. It starts to revoke the tracked pool App tokens at GitHub, in the background. It tries again for revocations without an answer until the tokens expire. After a server restart, Chopin no longer tracks some tokens, and these tokens expire.
   - **Launch cutoff on the clock of PostgreSQL:** Chopin records the time of the sign-out, and increases a sign-out generation for the user in PostgreSQL. These rules apply:
@@ -278,15 +278,16 @@ The following rules apply to challenges, scopes, approvals, grants, and tokens:
 
   **Disconnect** ends the grant immediately.
 - **The new-app notice:** Each browser session, other than the approving session, shows a notice that names the new app. The notice stays until the person reviews it or dismisses it in one of the sessions. A visit to **Connected apps** counts as a review. These rules apply:
-  - Open tabs check after 1 minute. A tab that becomes visible again also checks immediately, after 1 minute.
-  - Project pickers on a first visit wait for the first check, so that they never cover the notice.
+  - A visible tab checks when it opens, and then every minute. A hidden tab does not check.
+  - A tab that becomes visible again checks immediately, but only if at least one minute passed since the start of its last check.
+  - On a first visit, the project picker waits for the first check, so that it never covers the notice. It waits 5 seconds at most. A check that does not answer in that time counts as no notice.
   - A sign-out of the approving session ends its grants, and the sign-in page lists the disconnected apps.
 - **The routes behind them:** These rules apply:
   - `GET /api/oauth/grants` lists the grants.
   - `DELETE /api/oauth/grants/:id` disconnects one grant.
   - `POST /api/oauth/grants/:id/acknowledge` records that the person saw it.
   - The last two routes accept a request only from the own origin of Chopin.
-  - Each route answers `404` for a grant of a different person. It gives the same answer for a grant that does not exist.
+  - The two routes with a grant ID answer `404` for a grant of a different person. They give the same answer for a grant that does not exist.
   - An acknowledgement from the approving session answers `409`.
 - **Apps that identify themselves with a URL:** An app can use an HTTPS URL as its client ID, and not register. An example is `https://vscode.dev/oauth/client-metadata.json`. Chopin reads the name and redirect URIs of the app from the JSON document at that URL. This is the method that the [Client ID Metadata Documents](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration#client-id-metadata-documents) section of the MCP specification describes. For the rules, see [Client ID metadata documents](#client-id-metadata-documents).
 - **Registrations store nothing:** Any person can register an app. As a result, the client ID itself carries the registered name and redirect URIs, signed with a key from `SESSION_ENCRYPTION_KEY`. Chopin stores an app only when a person first approves it. These limits apply:
@@ -332,14 +333,18 @@ These rules apply to a client that sends a `DPoP` header with its token requests
 
 Any person who starts a sign-in can make Chopin fetch a URL of their choice. As a result, Chopin limits what it fetches and where it fetches from. These rules apply:
 
-- **The URL:** Chopin compares the client ID exactly as written. As a result, the client ID must already be in the form that a URL parser gives. It must use HTTPS and a fully qualified host name, not an IP address. It must have a path and no port, so the port is 443. It must have no query, fragment, or user name. It cannot be on `APP_ORIGIN`, and it has 1,024 characters at most. A client ID that is an `http://` address gets a page that says it must use HTTPS.
+- **The URL:** Chopin compares the client ID exactly as written. As a result, the client ID must already be in the form that a URL parser gives. These rules apply:
+  - It must use HTTPS and a fully qualified host name, not an IP address.
+  - It must have a path and no port, so the port is 443. It must have no query, fragment, or user name.
+  - It cannot be on `APP_ORIGIN`, and it has 1,024 characters at most.
+  - A client ID that is an `http://` address gets a page that says it must use HTTPS.
 - **The addresses:** Each address that the host resolves to must be a public unicast address. Chopin connects to one of those addresses. As a result, a DNS answer that changes between the check and the connection cannot send Chopin to a different place. TLS still checks the certificate against the host name. Chopin refuses these addresses:
   - Private, loopback, link-local, and shared (`100.64.0.0/10`) addresses.
   - Multicast, reserved, and other special-use addresses.
   - IPv6 outside global unicast. This includes the IPv4-mapped and translated forms.
   - `168.63.129.16`.
 - **The fetch:** Chopin connects directly, even when the server has `HTTPS_PROXY` or `ALL_PROXY` set. It checks the certificate, even when `NODE_TLS_REJECT_UNAUTHORIZED=0`. It follows no redirect, and reads 5 KiB (5,120 bytes) at most. It stops after 5 seconds, from the DNS question to the last byte. It sends no cookie or credential.
-- **The document:** It must come with status `200` as JSON. It must name its own URL as `client_id`, and give a `client_name` and `redirect_uris`. Chopin uses the listed redirect URIs that obey the registration rules (HTTPS or loopback), and ignores the others. Chopin refuses a document with a client secret, with a secret-based method for the token endpoint, or without a `none` method.
+- **The document:** It must come with status `200` as JSON. It must name its own URL as `client_id`, and give a `client_name` and `redirect_uris`. Chopin uses the listed redirect URIs that obey the registration rules (HTTPS or loopback), and ignores the others. Chopin refuses a document with a client secret, or with a secret-based method for the token endpoint. If the document names no method for the token endpoint, the method is `none`. Chopin refuses a document that names a method, or a list of methods, without `none`.
 - **The cache:** Each process keeps a valid document as long as its `Cache-Control`, `Expires`, `Date`, and `Age` headers allow. It reads these headers as a shared cache does (RFC 9111). It keeps a document for one day at most, or 5 minutes when the headers say nothing. These rules apply:
   - It does not keep a document marked `no-store`, `no-cache`, or `private`. It does not keep a document that already expired, or a document with a date or an age that it cannot read. As a result, each step of a sign-in reads that document again.
   - It never keeps an error or a document that is not valid.
@@ -515,7 +520,7 @@ Chopin cannot always tell whether GitHub refused a person. Then it records a pen
   - An approval of a new app returns `temporarily_unavailable`.
   - A device approval asks the person to try again soon.
   - Device polls, agent links, `/oauth/token`, and `/mcp` return `503` with `Retry-After: 60`.
-  - `/oauth/token` never returns `invalid_grant` at this time, so that refresh tokens stay valid. A replay after the grace period still revokes.
+  - `/oauth/token` answers a refresh that is valid in all other respects with `503`, and does not use its refresh token. The usual validation errors still apply. An older refresh token that a client sends again after the grace period still gets `invalid_grant`, and ends the grant.
 - Nothing ends while the refusal is pending. These rules apply:
   - Browser sign-ins continue to work.
   - Existing launch tokens and AI launches continue until their renewal or exit.
@@ -550,7 +555,7 @@ The following rules apply to the sign-in of the agent link:
   These rules apply to frames that wait:
   - Frames that the client sends while a check, a takeover, or a `resume` is pending wait. At most 256 frames (8 MiB) can wait.
   - Frames that the client sends after a `resume` wait until Chopin answers the `resume`.
-  - A takeover can keep frames waiting for more than 30 seconds. So can a `resume`, with all its checks and its wait for Chat. Then the link ends.
+  - If a takeover or a `resume` still holds frames at the timeout of 30 seconds, Chopin closes the link. For a `resume`, the 30 seconds include all its checks and its wait for Chat.
   - A takeover that Chopin decides after its link ended takes nothing. What a closed earlier link kept stays for its client to resume.
 
   These events close the link: an ended grant, a login that is gone, or a refused person. A login can sign out or end in a different way before its expiry, or GitHub can refuse a person. If this occurs in the same Chopin process, Chopin checks the link immediately, after the grant that the login approved ended. When the grant ends in a different process, the link can stay open for up to 5 minutes. But nothing that it starts or asks for during that time takes effect.
@@ -642,12 +647,14 @@ To change the signing key from key 1 to key 2 without a refusal of any token in 
 
 ## End sign-ins when someone revokes the App
 
-A person can revoke the GitHub App under **Settings > Applications > Authorized GitHub Apps**. GitHub then delivers a `github_app_authorization` webhook event. With the webhook configured, Chopin records the refusal immediately. Then these things occur:
+A person can revoke the GitHub App under **Settings > Applications > Authorized GitHub Apps**. GitHub then delivers a `github_app_authorization` webhook event. With the webhook configured, Chopin records a confirmed refusal immediately. Then these things occur:
 
 - In the same write, Chopin ends all connected `/mcp` app grants of the person.
 - Chopin blocks new launch tokens.
 - Chopin ends the sign-ins that started before the refusal.
 - Chopin revokes the tracked launch tokens in the background. Tokens that stopped processes made expire without a renewal within the hour.
+
+If Chopin cannot confirm the revocation, it holds the refusal as pending (see [How Chopin checks a revocation](#how-chopin-checks-a-revocation)). Chopin then makes no new launch credentials for the person, but existing sign-ins continue.
 
 Without the webhook, Chopin finds the revocation at the next GitHub token refresh of the person, up to 8 hours later. Until then, connected apps continue to work under the active Chopin sign-in of the person.
 
@@ -709,10 +716,10 @@ Chopin reads only which files a push changed. These rules apply:
 
 The signed webhook body from GitHub carries no timestamp, and GitHub does not sign the delivery ID and the event name. As a result, a late redelivery or a replay can come after the person authorized the App again. Before Chopin records a refusal, it checks some tokens with the [check a token](https://docs.github.com/en/rest/apps/oauth-applications#check-a-token) endpoint of GitHub. These are the 3 most recently refreshed tokens among the 10 newest sign-ins of the person, in memory or in storage. If GitHub accepts any of them, Chopin records nothing.
 
-When the check is not sure, it signs out. These rules apply:
+These rules apply to the result of the check:
 
-- If GitHub refuses all three checked tokens, Chopin acts. It does this even if older sign-ins exist, or sign-ins that expired after more than 8 hours without use.
-- Chopin records a pending refusal (see [Pending refusals](#pending-refusals)) and returns `202 pending` in these cases:
+- If GitHub refuses all three checked tokens, Chopin records the refusal and signs the person out. It does this even if older sign-ins exist, or sign-ins that expired after more than 8 hours without use.
+- Chopin records a pending refusal (see [Pending refusals](#pending-refusals)) and returns `202 pending` in the cases that follow. Existing sign-ins continue, but Chopin makes no new launch credentials for the person.
   - GitHub or storage is not available.
   - Chopin cannot open a stored sign-in.
   - A refresh at the same time completes during the check.
