@@ -1,46 +1,46 @@
 # Pair Azure pool machines for snapshot images
 
-If you operate an Azure pool or implement a pool connector, use this guide to pair a Linux VM and register its privileged helper's signing key. **Image snapshots support Linux pool machines only.** Windows pairs as before without a helper or an image key. Pairing doesn't configure snapshot storage or write a snapshot.
+Use this guide if you operate an Azure pool or implement a pool connector. It tells how to pair a Linux VM, and how to register the signing key of its privileged helper. **Image snapshots support only Linux pool machines.** Windows pairs as before, without a helper or an image key. A pairing does not configure snapshot storage, and does not write a snapshot.
 
 ## Before you begin
 
-Complete these prerequisites before enabling snapshot pairing:
+Complete these prerequisites before you enable snapshot pairing:
 
 - Configure [Azure managed-identity pairing](chopin-cli.md#server-configuration-and-pool-api).
-- For Windows pools, set `CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES` to a comma-separated list of Windows Flexible scale-set ARM IDs inside `CHOPIN_POOL_ATTESTATION_RESOURCES`:
-  - Chopin checks the validated resource ID and the `SCALE_SET_HEX8` VM name (the scale-set name, an underscore, and 8 lowercase hex digits), not the connector's OS label.
-  - Keep the list stable and exclude Linux sets. Limit VM creation in those resource groups to trusted operators and the scaler.
-  - With this flag set, standalone Windows VMs can't use managed-identity pairing; use an operator one-time key instead. An empty list allows no Windows managed-identity pairing.
-- Set `CHOPIN_OPERATORS` so an operator can issue the scaler's bearer token.
-- Deploy a scaler that registers Linux VM identities from Azure inventory.
-- Pass each Linux connector its expected Azure Resource Manager (ARM) resource ID during provisioning.
-- Synchronize server clocks so Azure documents arrive within the allowed time difference.
-- Restrict Instance Metadata Service (IMDS) access so only the privileged helper can reach IMDS directly.
-- Restrict who can invoke the helper to authorized callers.
-- Install OpenSSL and the operating system's certificate authority (CA) certificates on the server (included in the runtime image). Azure document verification uses its own bundled trust, not the operating system's CA list.
+- For Windows pools, set `CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES` to a list of the ARM IDs of Windows Flexible scale sets, separated by commas. These IDs must be in `CHOPIN_POOL_ATTESTATION_RESOURCES`. These rules apply:
+  - Chopin checks the validated resource ID and the `SCALE_SET_HEX8` VM name: the scale-set name, an underscore, and 8 lowercase hex digits. It does not check the OS label of the connector.
+  - Keep the list stable, and do not include Linux sets. Let only trusted operators and the scaler create VMs in those resource groups.
+  - With this setting, standalone Windows VMs cannot use managed-identity pairing. Use a one-time key from an operator for them. An empty list allows no Windows managed-identity pairing.
+- Set `CHOPIN_OPERATORS`, so that an operator can issue the bearer token of the scaler.
+- Deploy a scaler that registers the identities of Linux VMs from the Azure inventory.
+- During provisioning, give each Linux connector its expected Azure Resource Manager (ARM) resource ID.
+- Synchronize the server clocks, so that Azure documents arrive within the allowed time difference.
+- Restrict Instance Metadata Service (IMDS) access, so that only the privileged helper can get to IMDS directly.
+- Let only authorized callers call the helper.
+- Install OpenSSL and the certificate authority (CA) certificates of the operating system on the server. The runtime image includes them. The verification of Azure documents uses its own bundled trust, not the CA list of the operating system.
 
 ## Enable pairing
 
-To generate the pool signing key and turn on snapshot pairing, follow these steps:
+To make the pool signing key and enable snapshot pairing, do these steps:
 
-1. Create a private Ed25519 key in PKCS#8 PEM format on the server:
+1. On the server, create a private Ed25519 key in PKCS#8 PEM format:
 
    ```sh
    (umask 077 && openssl genpkey -algorithm ED25519 -out pool-signing.pem)
    ```
 
-2. Give every server slot the key through one of these settings in its secret environment (don't put the private key in the pool image):
+2. Give each server slot the key through one of these settings in its secret environment. Do not put the private key in the pool image.
 
-   - **`POOL_SIGNING_KEY_FILE`:** Path to a copy of the key readable only by the server account. Use this when your environment file can't hold multiline values, such as `docker run --env-file`. Install the copy:
+   - **`POOL_SIGNING_KEY_FILE`:** The path to a copy of the key that only the server account can read. Use this setting when your environment file cannot hold multiline values, for example with `docker run --env-file`. Install the copy:
 
      ```sh
      sudo install -D -m 0600 -o SERVICE_USER \
        pool-signing.pem /etc/chopin/pool-signing.pem
      ```
 
-     Replace `SERVICE_USER` with the Linux user running Chopin (`1000` for the Docker image's `bun` user), then set `POOL_SIGNING_KEY_FILE=/etc/chopin/pool-signing.pem`.
+     Replace `SERVICE_USER` with the Linux user that runs Chopin (`1000` for the `bun` user of the Docker image). Then set `POOL_SIGNING_KEY_FILE=/etc/chopin/pool-signing.pem`.
 
-     In Docker, mount the file read-only so the container refuses to start if the file is missing (unlike `-v`, which creates an empty directory):
+     In Docker, mount the file read-only, so that the container does not start if the file is missing. (`-v` creates an empty directory instead.)
 
      ```sh
      docker run \
@@ -48,9 +48,9 @@ To generate the pool signing key and turn on snapshot pairing, follow these step
        -e POOL_SIGNING_KEY_FILE=/run/secrets/pool-signing.pem ...
      ```
 
-   - **`POOL_SIGNING_KEY`:** Inline contents of `pool-signing.pem`, for example in a Docker Compose `env_file` as a quoted multiline value.
+   - **`POOL_SIGNING_KEY`:** The inline contents of `pool-signing.pem`, for example as a quoted multiline value in a Docker Compose `env_file`.
 
-   Set only one of these variables. If both are set or the server can't read the key, startup fails and names the setting to fix.
+   Set only one of these variables. If both are set, or the server cannot read the key, startup fails and names the setting to correct.
 
 3. On the host that holds `pool-signing.pem`, export the public key as 32 raw bytes in unpadded base64url:
 
@@ -59,32 +59,38 @@ To generate the pool signing key and turn on snapshot pairing, follow these step
      | tail -c 32 | openssl base64 -A | tr '+/' '-_' | tr -d '='
    ```
 
-   The output is a 43-character public key. If you installed a copy in step 2, delete the working copy with `rm pool-signing.pem`.
+   The output is a public key of 43 characters. If you installed a copy in step 2, delete the working copy with `rm pool-signing.pem`.
 
 4. Put only that public key in the pool image.
 
-5. Deploy pool images whose helper registers a key and reports its version as an `image:` label (see [Set up bases](pool-image-bases.md#set-up-bases)), then set `SNAPSHOT_IMAGES=on`.
+5. Deploy pool images whose helper registers a key, and reports its version as an `image:` label (see [Prepare bases](pool-image-bases.md#set-up-bases)).
 
-6. Confirm that each server slot returns `snapshotImages: true` and `snapshotImagesOs: ["linux"]` from `GET /api/connector/version`.
+6. Set `SNAPSHOT_IMAGES=on`.
+
+7. Make sure that each server slot returns `snapshotImages: true` and `snapshotImagesOs: ["linux"]` from `GET /api/connector/version`.
 
 Before a connector tries to pair, configure [Scaler registration](#scaler-registration).
 
-`SNAPSHOT_IMAGES` defaults to `off`, including on upgrade. While it's off, Chopin doesn't advertise the feature, the snapshot pairing routes return `404`, and existing pairing works as before. Operator one-time keys still pair VMs, but those machines can't register a snapshot key.
+`SNAPSHOT_IMAGES` is `off` by default, also after an upgrade. While it is off, these rules apply:
 
-The database migration (`080_snapshot_pairing`) runs even with pairing off. A server build that doesn't recognize it can't start against an upgraded database.
+- Chopin does not advertise the feature.
+- The snapshot pairing routes return `404`.
+- Existing pairing works as before. One-time keys from operators still pair VMs, but those machines cannot register a snapshot key.
+
+The database migration (`080_snapshot_pairing`) runs even with pairing off. A server build that does not know this migration cannot start against an upgraded database.
 
 ## Scaler registration
 
-When the server advertises Linux image snapshots, the scaler registers each Linux VM before it pairs using the existing scaler bearer token. Don't register Windows VMs through this endpoint.
+When the server advertises Linux image snapshots, the scaler registers each Linux VM before it pairs. It uses the existing bearer token of the scaler. Do not register Windows VMs through this endpoint.
 
 ### Register a Linux VM
 
-Read both values from Azure inventory, not from the connector, and send `{ "resourceId": ARM_ID, "vmId": VM_UUID }` to `PUT /api/pool/attestations/mappings`:
+Read both values from the Azure inventory, not from the connector. Send `{ "resourceId": ARM_ID, "vmId": VM_UUID }` to `PUT /api/pool/attestations/mappings`. These answers are possible:
 
-- Returns `204` for a new mapping or an identical repeat while the mapping is still unused.
-- Returns `409` if the resource or UUID can't be registered again. Chopin consumes the mapping at pairing and never reuses a consumed or removed UUID.
+- `204` for a new mapping, or for an identical repeat while the mapping is not used yet.
+- `409` if the resource or the UUID cannot be registered again. Chopin consumes the mapping at the pairing, and never uses a consumed or removed UUID again.
 
-For a VM in a Flexible scale set, also include `scaleSet` set to the VM's `virtualMachineScaleSet.id` from Azure Resource Manager:
+For a VM in a Flexible scale set, also include `scaleSet`, set to the `virtualMachineScaleSet.id` of the VM from Azure Resource Manager:
 
 ```json
 {
@@ -94,25 +100,33 @@ For a VM in a Flexible scale set, also include `scaleSet` set to the VM's `virtu
 }
 ```
 
-Replace `ARM_ID`, `VM_UUID`, `SUB`, `GROUP`, and `NAME` with the VM's values from Azure inventory. The following rules govern `scaleSet`:
+Replace `ARM_ID`, `VM_UUID`, `SUB`, `GROUP`, and `NAME` with the values of the VM from the Azure inventory. These rules apply to `scaleSet`:
 
-- Send `scaleSet` only when `GET /api/connector/version` returns `"poolVmScaleSet": true`. Older Chopin versions refuse it with `400 invalid-request`, which blocks pairing. Omit it for VMs outside a scale set.
-- Chopin stores `scaleSet` lower-cased and treats a machine as a fork copier only when its stored value matches `POOL_COPIER_SCALE_SET`. A VM's name or connector labels never grant copier status.
-- The first `PUT` locks `scaleSet` for that VM. Any repeat that changes, adds, or drops `scaleSet` — or any `PUT` for an already-paired or removed VM — returns `409 attestation-in-use` with no change and logs the resource ID, `vmId`, and reason. A non-scale-set value returns `400 invalid-request`.
+- Send `scaleSet` only when `GET /api/connector/version` returns `"poolVmScaleSet": true`. Older Chopin versions refuse it with `400 invalid-request`, which blocks the pairing. Omit it for VMs outside a scale set.
+- Chopin stores `scaleSet` in lowercase. It treats a machine as a fork copier only when its stored value matches `POOL_COPIER_SCALE_SET`. The name of a VM, or the labels of its connector, never make it a copier.
+- The first `PUT` locks `scaleSet` for that VM. These requests return `409 attestation-in-use`, change nothing, and log the resource ID, the `vmId`, and the reason:
+  - A repeat that changes, adds, or drops `scaleSet`.
+  - A `PUT` for a VM that is already paired or removed.
+
+  A value that is not a scale set returns `400 invalid-request`.
 
 ### Remove a mapping or fence a legacy VM
 
-- **Remove a Linux VM mapping:** Before deleting a Linux VM, send `{ "resourceId": ARM_ID, "vmId": VM_UUID }` to `DELETE /api/pool/attestations/mappings` and wait for `204`. If the VM still has a live paired machine, removal returns `409`; retire that machine through the pool API first. Removal permanently records the UUID so later scaler runs can't reuse it under any resource ID.
-- **Revoked scaler tokens:** Chopin rechecks the scaler token inside every mapping write. After a token's revocation is stored, no mapping or removal sent with it takes effect.
-- **Reused resource IDs:** When a new VM pairs at a revoked machine's resource ID, the revoked row retains its old path in `superseded_resource_id` so each resource ID belongs to one active row.
-- **Fence a legacy Windows VM:** Before deleting a legacy Windows VM, send `{ "resourceId": ARM_ID, "os": "windows" }` to `POST /api/pool/attestations/fence` with the scaler token and wait for `204` (`409` if live). Chopin accepts fences only for configured Windows scale sets and refuses Linux resources. Fences are permanent because Flexible scale sets give replacement VMs fresh resource paths.
-- **Supersede a legacy Linux name fence:** UUID removal replaces name fencing on Linux. To supersede an older name fence, include `createdAt` from the VM's `properties.timeCreated` in ISO 8601 UTC (such as `2026-01-01T12:00:00Z`) on the mapping `PUT`. The timestamp must be strictly after the fence (or after a UUID-less machine's revocation) and no more than 30 seconds ahead of Chopin's clock. Chopin still refuses burned UUIDs regardless of `createdAt`. Omit `createdAt` when no legacy fence exists.
+- **Remove a Linux VM mapping:** Before you delete a Linux VM, send `{ "resourceId": ARM_ID, "vmId": VM_UUID }` to `DELETE /api/pool/attestations/mappings`, and wait for `204`. If the VM still has a live paired machine, the removal returns `409`. Then retire that machine through the pool API first. The removal records the UUID permanently, so that later scaler runs cannot use it again under any resource ID.
+- **Revoked scaler tokens:** Chopin checks the scaler token again in each mapping write. After Chopin stores the revocation of a token, no mapping or removal sent with that token has an effect.
+- **Reused resource IDs:** A new VM can pair at the resource ID of a revoked machine. Then the revoked row keeps its old path in `superseded_resource_id`, so that each resource ID belongs to one active row.
+- **Fence a legacy Windows VM:** Before you delete a legacy Windows VM, send `{ "resourceId": ARM_ID, "os": "windows" }` to `POST /api/pool/attestations/fence` with the scaler token. Wait for `204` (`409` if the VM is live). Chopin accepts fences only for configured Windows scale sets, and refuses Linux resources. Fences are permanent, because Flexible scale sets give new resource paths to replacement VMs.
+- **Replace a legacy Linux name fence:** On Linux, UUID removal replaces name fencing. To replace an older name fence, include `createdAt` on the mapping `PUT`. Take it from the `properties.timeCreated` of the VM, in ISO 8601 UTC (for example `2026-01-01T12:00:00Z`). These rules apply:
+  - The timestamp must be strictly after the fence, or after the revocation of a machine without a UUID.
+  - The timestamp must be no more than 30 seconds ahead of the clock of Chopin.
+  - Chopin still refuses burned UUIDs, whatever `createdAt` is.
+  - Omit `createdAt` when no legacy fence exists.
 
 ## Pair a Linux pool VM on first boot
 
-When the server advertises snapshot images for Linux, `chopin connect --attest` pairs through the pool image's privileged helper instead of reading Azure IMDS directly. Windows keeps its existing managed-identity pairing when only Linux snapshot images are advertised.
+When the server advertises snapshot images for Linux, `chopin connect --attest` pairs through the privileged helper of the pool image. It does not read Azure IMDS directly. When only Linux snapshot images are advertised, Windows keeps its existing managed-identity pairing.
 
-1. Before boot, configure the privileged helper with the pairing identity and audience, and stage [the pool image](chopin-cli.md#2-stage-the-image-chopin-init) with its socket:
+1. Before boot, configure the privileged helper with the pairing identity and the audience. Then stage [the pool image](chopin-cli.md#2-stage-the-image-chopin-init) with its socket:
 
    ```sh
    CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
@@ -128,79 +142,108 @@ When the server advertises snapshot images for Linux, `chopin connect --attest` 
 
    Replace the following values:
 
-   - `CHOPIN_HOST`: Your Chopin server's host.
-   - `SOCKET_PATH`: The absolute path of the helper's Unix socket.
-   - `AUDIENCE`: The Azure pairing audience, such as `https://management.azure.com/`.
-   - `RESOURCE_ID`: The VM's full Azure resource ID from provisioning, not its name or UUID.
+   - `CHOPIN_HOST`: The host of your Chopin server.
+   - `SOCKET_PATH`: The absolute path of the Unix socket of the helper.
+   - `AUDIENCE`: The Azure pairing audience, for example `https://management.azure.com/`.
+   - `RESOURCE_ID`: The full Azure resource ID of the VM from provisioning, not its name or UUID.
 
-3. Confirm that the connection and installed service are active by running `chopin status`.
+3. To make sure that the connection and the installed service are active, run `chopin status`.
 
 ### Helper trust, timeouts, and exit codes
 
-The connector enforces these checks when pairing:
+The connector enforces these checks when it pairs:
 
-- **Trusted helper socket:** When Chopin advertises snapshot images for this OS, `--image-helper` must point to a real path owned by root, accessible only to root and the socket's group, inside folders only root can modify. If the socket is missing or untrusted — or if Chopin's version endpoint can't be checked — `chopin connect` fails closed without reading IMDS, pairing, or touching the socket.
-- **Snapshot images off:** If Chopin reports snapshot images off for this OS and the socket is stopped or absent, a prepared pool image pairs without the helper and records that choice in `machine.json`. Service restarts keep running without the helper or snapshot work (Chopin requires a registered helper key for snapshot leases and base builds). To enable snapshot images on an existing pool, replace helperless VMs so fresh VMs pair through the helper.
-- **Helper timeout:** After the socket check passes, the connector waits up to 57 seconds for each helper response (or less if the challenge expires sooner). Give the helper service a longer start timeout, such as `TimeoutStartSec=60s`, so the connector reports stuck helpers itself. On timeout or unexpected close, `chopin connect` exits with code `1` and prints either the socket unit's log command (such as `journalctl -u NAME.socket -u 'NAME@*.service'`) or `systemctl list-sockets` to locate it.
-- **Credential handling and key resumption:** The connector never logs or saves the Azure token or document. It saves the returned machine token and registers the helper key before opening a connection. If key confirmation is lost, the next `connect` resumes registration with a fresh challenge while the socket remains configured.
+- **Trusted helper socket:** When Chopin advertises snapshot images for this OS, `--image-helper` must point to a real path. Root owns it, only root and the group of the socket can get to it, and it is in folders that only root can change. `chopin connect` fails closed, and does not read IMDS, pair, or touch the socket, in these cases:
+  - The socket is missing or not trusted.
+  - The connector cannot check the version endpoint of Chopin.
+- **Snapshot images off:** Chopin can report that snapshot images are off for this OS, while the socket is stopped or absent. Then a prepared pool image pairs without the helper, and records that choice in `machine.json`. These rules apply:
+  - Service restarts continue to run without the helper, and without snapshot work, because snapshot leases and base builds need a registered helper key.
+  - To enable snapshot images on an existing pool, replace the VMs without a helper. New VMs then pair through the helper.
+- **Helper timeout:** After the socket check passes, the connector waits up to 57 seconds for each response of the helper, or less if the challenge expires sooner. Give the helper service a longer start timeout, for example `TimeoutStartSec=60s`, so that the connector itself reports a helper that does not answer. On a timeout or an unexpected close, `chopin connect` exits with code `1`. It prints the log command of the socket unit (for example `journalctl -u NAME.socket -u 'NAME@*.service'`), or `systemctl list-sockets` to find it.
+- **Credential handling and key resumption:** The connector never logs or saves the Azure token or document. It saves the returned machine token, and registers the helper key before it opens a connection. If the key confirmation is lost, the next `connect` continues the registration with a new challenge, while the socket stays configured.
 
-The following table lists `chopin connect` failure exit codes during snapshot pairing:
+The following table lists the failure exit codes of `chopin connect` during snapshot pairing:
 
-| Exit code | When it happens                                                                                                                                                                            | Next action                                      |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------ |
-| `1`       | The helper couldn't read Azure metadata, timed out, closed early, or the pairing proof expired before confirmation.                                                                        | Retry on boot.                                   |
-| `3`       | The helper reports an already-used pairing token, the server returns `409 attestation-in-use` after a lost response or gateway error, or key registration fails (leased or different key). | Stop retrying and let the scaler replace the VM. |
+| Exit code | When it occurs                                                                                                                                                                                                   | Next action                                          |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `1`       | The helper could not read Azure metadata, timed out, or closed early. Or, the pairing proof expired before the confirmation.                                                                                     | Try again at boot.                                   |
+| `3`       | The helper reports a pairing token that was already used. Or, the server returns `409 attestation-in-use` after a lost response or a gateway error. Or, the key registration fails (leased, or a different key). | Stop the retries, and let the scaler replace the VM. |
 
-If a boot retry after an exit `1` reaches the helper and the helper reports an already-used token, the command stops with code `3`.
+A boot retry after an exit `1` can get to the helper, and the helper can report a token that was already used. Then the command stops with code `3`.
 
 ## Connector protocol
 
-The connector uses this protocol only when `GET /api/connector/version` returns `snapshotImages: true` and includes its OS in `snapshotImagesOs`. Send the connector's standard protocol headers on every call. Challenges use the [pool signed-object format](pool-signed-objects.md), include a 10-digit decimal `nonce` string (preserve leading zeros), and expire within five minutes.
+The connector uses this protocol only when `GET /api/connector/version` returns `snapshotImages: true`, and includes the OS of the connector in `snapshotImagesOs`. Send the standard protocol headers of the connector on each call. These rules apply to challenges:
 
-The following table lists the protocol requests in order:
+- They use the [pool signed-object format](pool-signed-objects.md).
+- They include a `nonce` string of 10 decimal digits. Keep the leading zeros.
+- They expire within five minutes.
 
-| Step                       | Request                                                                                                   | Result                                                                                                                |
-| -------------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| 1. Get a pairing challenge | `POST /api/connector/pair-challenges` with the provisioned `resourceId`                                   | `{ "challenge": envelope }`. The signed purpose is `pair`, and `resourceId` names the VM's ARM resource.              |
-| 2. Pair the VM             | `POST /api/connector/pairings` with `pool: true`, `attestation`, `challenge`, and `document`              | `{ "token": machineToken }`. The server saves the Azure `vmId` with the machine.                                      |
-| 3. Get a key challenge     | `POST /api/connector/register-key-challenges` with the machine bearer token and `publicKey`               | `{ "challenge": envelope }`. The signed purpose is `register-key`; it includes `machineId` and the exact `publicKey`. |
-| 4. Register the key        | `POST /api/connector/register-key` with the machine bearer token and `challenge`, `document`, and `proof` | `204`. The server saves the helper's full public key.                                                                 |
+The following table lists the protocol requests in sequence:
+
+| Step                       | Request                                                                                                    | Result                                                                                                                |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| 1. Get a pairing challenge | `POST /api/connector/pair-challenges` with the provisioned `resourceId`                                    | `{ "challenge": envelope }`. The signed purpose is `pair`, and `resourceId` names the ARM resource of the VM.         |
+| 2. Pair the VM             | `POST /api/connector/pairings` with `pool: true`, `attestation`, `challenge`, and `document`               | `{ "token": machineToken }`. The server saves the Azure `vmId` with the machine.                                      |
+| 3. Get a key challenge     | `POST /api/connector/register-key-challenges` with the machine bearer token and `publicKey`                | `{ "challenge": envelope }`. The signed purpose is `register-key`. It includes `machineId` and the exact `publicKey`. |
+| 4. Register the key        | `POST /api/connector/register-key` with the machine bearer token, and `challenge`, `document`, and `proof` | `204`. The server saves the full public key of the helper.                                                            |
 
 ### Proof validation and certificate pins
 
-- **Helper inputs:** The helper validates the server's challenge before contacting IMDS. Put the managed-identity JSON Web Token in `attestation` and the raw Azure `{ "encoding": "pkcs7", "signature": "…" }` response in `document`. For key registration, `publicKey` is the helper's raw Ed25519 public key in unpadded base64url; the helper verifies the challenge names its own key and returns the detached `proof` described in [Helper key proof](pool-signed-objects.md#helper-key-proof).
-- **Certificate pinning:** Chopin verifies the managed-identity token against configured Azure resources and checks that the document signer matches a pinned Microsoft issuing certificate chaining to a pinned Microsoft TLS G2 root. The OS trust store can't add an issuer. The signer must be a valid TLS server certificate for `metadata.azure.com` or a regional name under it. Chopin performs no network fetches, certificate revocation list (CRL) checks, or Online Certificate Status Protocol (OCSP) checks.
-- **Unpinned issuer errors:** If pairing returns `attestation-issuer-unpinned`, compare the issuer and authority-key fingerprint in the server log against [Azure Certificate Authority details](https://learn.microsoft.com/en-us/azure/security/fundamentals/azure-ca-details). Update the verified issuer bundle and its SHA-256 fingerprints as described in [Rotate Azure IMDS certificate pins](self-hosting.md#rotate-azure-imds-certificate-pins) before retrying.
+- **Helper inputs:** The helper validates the challenge of the server before it contacts IMDS. These rules apply:
+  - Put the managed-identity JSON Web Token in `attestation`, and the raw Azure `{ "encoding": "pkcs7", "signature": "…" }` response in `document`.
+  - For the key registration, `publicKey` is the raw Ed25519 public key of the helper, in unpadded base64url.
+  - The helper verifies that the challenge names its own key. It returns the detached `proof` that [Helper key proof](pool-signed-objects.md#helper-key-proof) describes.
+- **Certificate pinning:** Chopin verifies the managed-identity token against the configured Azure resources. It checks that the signer of the document matches a pinned Microsoft issuing certificate, which chains to a pinned Microsoft TLS G2 root. These rules apply:
+  - The OS trust store cannot add an issuer.
+  - The signer must be a valid TLS server certificate for `metadata.azure.com`, or for a regional name under it.
+  - Chopin does no network fetches, no certificate revocation list (CRL) checks, and no Online Certificate Status Protocol (OCSP) checks.
+- **Errors for issuers that are not pinned:** If pairing returns `attestation-issuer-unpinned`, compare the issuer and the authority-key fingerprint in the server log with [Azure Certificate Authority details](https://learn.microsoft.com/en-us/azure/security/fundamentals/azure-ca-details). Before you try again, update the verified issuer bundle and its SHA-256 fingerprints, as [Rotate Azure IMDS certificate pins](self-hosting.md#rotate-azure-imds-certificate-pins) tells.
 
 ### Retries, clock skew, and refusal handling
 
-- **Challenge eligibility:** A successful pair-challenge response confirms an unused scaler mapping without writing a reservation; refusals don't distinguish missing, fenced, and already-paired resources. At pairing, Chopin matches the signed resource to the managed-identity token, matches the document's VM ID to the scaler mapping, and records the nonce only on success.
-- **Waiting for a challenge:** If the mapping isn't ready (`503 attestation-not-registered` with `Retry-After: 60`) or the server returns `429` or `503 attestation-busy`, the connector waits up to two minutes before calling the helper. The same `attestation-not-registered` refusal answers disallowed resource IDs and already-paired VMs (even one that never received its token). If the wait expires before a challenge arrives, `chopin connect` exits with code `1` and asks you to check the scaler log and server pool settings; the scaler replaces VMs that paired before.
-- **Retrying a proof:** After obtaining a proof, the connector resends the same proof on network failures, timeouts, or HTTP `429`, `502`, `503`, or `504`, honoring `Retry-After` (seconds or GMT date such as `Sun, 06 Dec 2026 12:00:00 GMT`). It stops if `Retry-After` is unreadable or outlasts the challenge, never follows redirects (set `CHOPIN_URL` to the final HTTPS origin), and never asks the helper for a second proof.
-- **Ambiguous gateway errors:** Because a `502`, `504`, or non-pre-pairing `503` (anything except `attestation-clock`, `attestation-busy`, or `attestation-not-registered`) might follow a completed pairing, a subsequent `409 attestation-in-use` causes exit code `3` so the scaler replaces the VM.
-- **Clock skew:** If Azure document timestamps differ from the server clock by more than two minutes, Chopin returns `503 attestation-clock` with `Retry-After: 5`. Check server clock synchronization if this persists. The two-minute tolerance doesn't extend the signed challenge's expiry.
-- **Key registration atomicity:** Key registration verifies that the document names the paired VM and that the challenge's full key verifies the proof. PostgreSQL consumes the nonce and writes the key atomically across slots, and refused writes never alter an issued challenge's key or VM. On `503 attestation-clock` or `503 attestation-busy`, the connector retries the same request while its challenge is live.
-- **No re-enrollment after lease:** Register the key before taking work. If a leased machine calls either key-registration endpoint, Chopin revokes it and ends its work as for a lost VM. Before the first lease, a fresh challenge and proof for the same key can recover a lost `204` without changing the key (a consumed challenge never works again). Don't re-enroll when a connector with a registered key restarts after taking work.
+- **Challenge eligibility:** A pair-challenge response that succeeds confirms an unused scaler mapping. It does not write a reservation. Refusals do not tell a missing resource from a fenced or already-paired resource. At the pairing, Chopin does these checks:
+  - It matches the signed resource to the managed-identity token.
+  - It matches the VM ID of the document to the scaler mapping.
+  - It records the nonce only on success.
+- **Wait for a challenge:** The mapping can be not ready (`503 attestation-not-registered` with `Retry-After: 60`), or the server can return `429` or `503 attestation-busy`. Then the connector waits up to two minutes before it calls the helper. These rules apply:
+  - The same `attestation-not-registered` refusal answers resource IDs that are not allowed, and VMs that already paired (even one that never got its token).
+  - If the wait expires before a challenge comes, `chopin connect` exits with code `1`. It asks you to examine the scaler log and the pool settings of the server. The scaler replaces VMs that paired before.
+- **Retry of a proof:** After the connector gets a proof, it sends the same proof again on network failures, timeouts, or HTTP `429`, `502`, `503`, or `504`. These rules apply:
+  - It obeys `Retry-After`, in seconds or as a GMT date, for example `Sun, 06 Dec 2026 12:00:00 GMT`.
+  - It stops if it cannot read `Retry-After`, or if `Retry-After` lasts longer than the challenge.
+  - It never follows redirects. Set `CHOPIN_URL` to the final HTTPS origin.
+  - It never asks the helper for a second proof.
+- **Ambiguous gateway errors:** A `502`, a `504`, or a `503` that is not a refusal before pairing can follow a completed pairing. The `503` refusals before pairing are `attestation-clock`, `attestation-busy`, and `attestation-not-registered`. A later `409 attestation-in-use` then causes exit code `3`, so that the scaler replaces the VM.
+- **Clock skew:** If the timestamps of the Azure document are more than two minutes different from the server clock, Chopin returns `503 attestation-clock` with `Retry-After: 5`. If this continues, examine the clock synchronization of the server. The tolerance of two minutes does not make the signed challenge last longer.
+- **Atomic key registration:** The key registration verifies that the document names the paired VM, and that the full key of the challenge verifies the proof. These rules apply:
+  - PostgreSQL consumes the nonce and writes the key in one step, across slots.
+  - Refused writes never change the key or the VM of an issued challenge.
+  - On `503 attestation-clock` or `503 attestation-busy`, the connector sends the same request again while its challenge is live.
+- **No new enrollment after a lease:** Register the key before you accept work. These rules apply:
+  - If a leased machine calls either key-registration endpoint, Chopin revokes it, and ends its work as for a lost VM.
+  - Before the first lease, a new challenge and proof for the same key can recover a lost `204` without a change of the key. A consumed challenge never works again.
+  - Do not enroll again when a connector with a registered key restarts after it accepted work.
 
 ### Rate limits and nonce retention
 
-The following table lists per-slot and pool-wide limits during snapshot pairing:
+The following table lists the limits for each slot and for the pool during snapshot pairing:
 
-| Resource                              | Limit                                                                                   | Overflow behavior                                             |
-| ------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| Pair-challenge signing (per slot)     | 1,000 burst, then 20/second (spent only on eligible resources)                          | `429` with `Retry-After`                                      |
-| Public eligibility lookups (per slot) | Two concurrent lookups, 2-second timeout (caps usage at 2 of 10 PostgreSQL connections) | `503` with `Retry-After: 1` (excess requests skip PostgreSQL) |
-| Key-challenge signing (per slot)      | 2,000 burst, then 20/second                                                             | `429` with `Retry-After`                                      |
-| Unexpired key reservations (pool)     | 2,000 across slots (consumed entries count until original expiry); four per machine     | `429` with `Retry-After` for oldest reservation               |
-| Document verifications (per slot)     | 16 concurrent                                                                           | `503` with `Retry-After`                                      |
+| Resource                               | Limit                                                                                                           | Behavior above the limit                                                     |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Pair-challenge signing (each slot)     | 1,000 burst, then 20 each second (used only on eligible resources)                                              | `429` with `Retry-After`                                                     |
+| Public eligibility lookups (each slot) | Two lookups at the same time, with a timeout of 2 seconds (this caps the use at 2 of 10 PostgreSQL connections) | `503` with `Retry-After: 1` (requests above the limit do not use PostgreSQL) |
+| Key-challenge signing (each slot)      | 2,000 burst, then 20 each second                                                                                | `429` with `Retry-After`                                                     |
+| Unexpired key reservations (pool)      | 2,000 across slots (consumed entries count until their original expiry), and four for each machine              | `429` with `Retry-After` for the oldest reservation                          |
+| Document verifications (each slot)     | 16 at the same time                                                                                             | `503` with `Retry-After`                                                     |
 
-Chopin doesn't rate-limit by reverse-proxy IP because that can group unrelated callers; apply per-client fairness at your ingress instead. Consuming a key challenge frees a slot for that machine, not for the pool-wide cap.
+Chopin does not limit the rate by the IP address of the reverse proxy, because that can put unrelated callers in one group. Apply fairness for each client at your ingress. When Chopin consumes a key challenge, a slot becomes free for that machine, but not for the cap of the pool.
 
-Pair nonces start with `0`–`4`; key-registration nonces start with `5`–`9`. Chopin retains accepted pair nonces and all issued key-registration nonces for six hours and five minutes after challenge expiry. Expired entries don't count against the live cap; at full issuance, about 150,000 key entries can age through the live window and quarantine.
+Pair nonces start with `0`–`4`. Key-registration nonces start with `5`–`9`. Chopin keeps accepted pair nonces, and all issued key-registration nonces, for six hours and five minutes after the challenge expires. Expired entries do not count against the live cap. At full issuance, about 150,000 key entries can move through the live window and quarantine.
 
 ## Prepare a pool image for repository base builds
 
-To let a Linux pool machine build repository bases, stage its image with one `image:` capability label (using the VM image version, such as `image:2026.1205.1345`) and its snapshot settings:
+To let a Linux pool machine build repository bases, stage its image with its snapshot settings and one `image:` capability label. The label uses the version of the VM image, for example `image:2026.1205.1345`:
 
 ```sh
 CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
@@ -210,22 +253,30 @@ CHOPIN_URL=https://CHOPIN_HOST chopin init --agent atomic \
   --snapshot-image-size 64GiB
 ```
 
-Replace `CHOPIN_HOST` with your Chopin server's host, `IMAGE_VERSION` with the image's version, and `SNAPSHOT_DISK` and `HELPER_SOCKET` as described in the following table:
+Replace `CHOPIN_HOST` with the host of your Chopin server, and `IMAGE_VERSION` with the version of the image. Replace `SNAPSHOT_DISK` and `HELPER_SOCKET` as the following table tells:
 
-| Option                          | Value                                                                                                                                                                                                                                                                                                                             |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--snapshot-root SNAPSHOT_DISK` | The absolute path to the root-owned snapshot directory, with `images`, `exports`, and `staging` folders. The connector's user must be able to write to `staging`. Install the snapshot engine's launcher at `SNAPSHOT_DISK/engine/bin/atomic` and that release's packages in `SNAPSHOT_DISK/engine/node_modules`, all root-owned. |
-| `--image-helper HELPER_SOCKET`  | The absolute path to the image helper's Unix socket.                                                                                                                                                                                                                                                                              |
-| `--snapshot-image-size SIZE`    | The size of the base image, in bytes or GiB, such as `64GiB`: at least 1 GiB and a multiple of 4096 bytes.                                                                                                                                                                                                                        |
+| Option                          | Value                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--snapshot-root SNAPSHOT_DISK` | The absolute path to the snapshot directory that root owns, with `images`, `exports`, and `staging` folders. The user of the connector must be able to write to `staging`. Install the launcher of the snapshot engine at `SNAPSHOT_DISK/engine/bin/atomic`, and the packages of that release in `SNAPSHOT_DISK/engine/node_modules`, all owned by root. |
+| `--image-helper HELPER_SOCKET`  | The absolute path to the Unix socket of the image helper.                                                                                                                                                                                                                                                                                                |
+| `--snapshot-image-size SIZE`    | The size of the base image, in bytes or GiB, for example `64GiB`. It is at least 1 GiB, and a multiple of 4096 bytes.                                                                                                                                                                                                                                    |
 
-`chopin init` saves these settings with the image's other options so `chopin connect` and its service reuse them. See [The snapshot disk](chopin-cli.md#the-snapshot-disk---snapshot-root) for the ownership checks enforced at startup.
+`chopin init` saves these settings with the other options of the image, so that `chopin connect` and its service use them again. For the ownership checks at startup, see [The snapshot disk](chopin-cli.md#the-snapshot-disk---snapshot-root).
 
-Confirm that `GET /api/connector/version` returns `baseBuilds: true` and `snapshotImages: true`. Without both, the connector doesn't request base builds. Windows machines don't take builder leases.
+Make sure that `GET /api/connector/version` returns `baseBuilds: true` and `snapshotImages: true`. Without both, the connector does not request base builds. Windows machines do not accept builder leases.
 
-While idle, a Linux pool machine polls Chopin for waiting base builds. After accepting a build, it stops polling for document work, clones the commit using a read-only repository credential, and runs the repository's blueprint commands inside the sandbox without adding install flags. Neither the checkout credential nor the upload credential enters the sandbox.
+While a Linux pool machine is idle, it polls Chopin for base builds that wait. After it accepts a build, it does these steps:
 
-If setup fails or reaches the last 15 minutes of the builder lease, the connector uploads the clean pre-setup clone instead of partial setup changes. If upload doesn't finish before lease expiry, Chopin records no base.
+1. It stops the polls for document work.
+2. It clones the commit with a read-only repository credential.
+3. It runs the blueprint commands of the repository in the sandbox, without added install flags.
 
-## What's next
+Neither the checkout credential nor the upload credential goes into the sandbox.
+
+If the setup fails, or gets to the last 15 minutes of the builder lease, the connector uploads the clean clone from before the setup. It does not upload partial setup changes. If the upload does not finish before the lease expires, Chopin records no base.
+
+<a id="whats-next"></a>
+
+## Next steps
 
 To see how Chopin records a base and what its builder reports, see [Build repository bases on pool builders](pool-image-bases.md).
