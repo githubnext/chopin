@@ -79,7 +79,8 @@ Make sure that you have these items:
 1. Open the settings of your GitHub App at `https://github.com/settings/apps/APP_SLUG`. For an organization App, use `https://github.com/organizations/ORG/settings/apps/APP_SLUG`.
 2. Under **Permissions & events**, make sure of these settings: **Contents** and **Pull requests** are **Read and write**, and **Actions**, **Checks**, and **Commit statuses** are **Read-only**. If you changed a setting, save your changes. Then accept the updated permissions on each account where the App is installed.
 3. Under **General > About**, copy the numeric **App ID**, not the OAuth Client ID.
-4. Under **Credentials > Key pairs**, click **Generate a private key**. GitHub downloads `APP_SLUG.DATE.private-key.pem`, where `APP_SLUG` is the URL slug of your App and `DATE` is the date. Verify its fingerprint:
+4. Under **Credentials > Key pairs**, click **Generate a private key**. GitHub downloads `APP_SLUG.DATE.private-key.pem`, where `APP_SLUG` is the URL slug of your App and `DATE` is the date.
+5. Verify the fingerprint of the key:
 
    ```bash
    openssl rsa -in DOWNLOADED_KEY.pem -pubout -outform DER \
@@ -88,7 +89,7 @@ Make sure that you have these items:
    ```
 
    Replace `DOWNLOADED_KEY.pem` with the path to the downloaded private key file. Make sure that the output matches the fingerprint that GitHub shows.
-5. Install the `.pem` file on your Chopin server with mode `0600`, and remove temporary copies. For the Docker image of Chopin, the owner is UID `1000`.
+6. Install the `.pem` file on your Chopin server with mode `0600`, and remove temporary copies. For the Docker image of Chopin, the owner is UID `1000`.
 
    ```bash
    sudo install -D -m 0600 -o SERVICE_USER UPLOADED_KEY.pem /etc/chopin/github-app.pem
@@ -98,7 +99,7 @@ Make sure that you have these items:
    Replace the following:
    - `SERVICE_USER`: the Linux user that runs Chopin (`1000` for the Docker image).
    - `UPLOADED_KEY.pem`: the temporary path where you copied the key file.
-6. Add `GITHUB_APP_ID` to the environment file of Chopin. Also add either `GITHUB_APP_PRIVATE_KEY_FILE`, or an inline `GITHUB_APP_PRIVATE_KEY` with `\n` line breaks, but never both. Make sure that `GITHUB_APP_SLUG` matches the URL slug of the App.
+7. Add `GITHUB_APP_ID` to the environment file of Chopin. Also add either `GITHUB_APP_PRIVATE_KEY_FILE`, or an inline `GITHUB_APP_PRIVATE_KEY` with `\n` line breaks, but never both. Make sure that `GITHUB_APP_SLUG` matches the URL slug of the App.
 
    ```dotenv
    GITHUB_APP_ID=APP_ID
@@ -106,7 +107,7 @@ Make sure that you have these items:
    ```
 
    Replace `APP_ID` with the numeric App ID from step 3. In Docker, mount `--volume /etc/chopin/github-app.pem:/run/secrets/github-app.pem:ro`, and set `GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/github-app.pem`.
-7. Restart Chopin. At startup, the server validates the key format. It stops immediately in these cases:
+8. Restart Chopin. At startup, the server validates the key format. It stops immediately in these cases:
    - `GITHUB_APP_ID` is not numeric.
    - A key is missing, or the server cannot read it.
    - More than one key variable is set.
@@ -141,7 +142,7 @@ Before you begin, make sure that you have these items:
 
 To keep the key in Key Vault, do these steps:
 
-1. Make a private key on GitHub, and check its fingerprint. For the procedure, see steps 1 to 4 of [Configure the App ID and private key](#configure-the-app-id-and-private-key).
+1. Make a private key on GitHub, and check its fingerprint. For the procedure, see steps 1 to 5 of [Configure the App ID and private key](#configure-the-app-id-and-private-key).
 2. Import the key into the vault as a key that can only sign:
 
    ```bash
@@ -225,7 +226,7 @@ Under `AUTH_MODE=local`, Chopin never makes machine GitHub tokens.
 
 A GitHub App holds up to 25 private keys at the same time. Always install the replacement key before you delete the old key:
 
-1. Make and install the replacement `.pem` file (steps 4 and 5 of [Configure the App ID and private key](#configure-the-app-id-and-private-key)). It replaces `/etc/chopin/github-app.pem`.
+1. Make, verify, and install the replacement `.pem` file (steps 4 to 6 of [Configure the App ID and private key](#configure-the-app-id-and-private-key)). It replaces `/etc/chopin/github-app.pem`.
 2. Restart Chopin. In Docker, create the container again, so that it uses the updated bind mount.
 3. Start a pool launch, and make sure that the token mint log line shows.
 4. Delete the old key under **Credentials > Key pairs** on GitHub.
