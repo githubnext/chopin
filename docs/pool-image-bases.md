@@ -72,7 +72,7 @@ Chopin keeps one current base for each repository, OS, and pool image. It puts a
   - Chopin builds again each base of that repository that a Planner requested in the last 7 days, whatever its age.
   - This needs the **Push** webhook of the GitHub App (see [Build bases again after a push](authentication.md#build-bases-again-after-a-push)).
   - Forced pushes, branch creations, and deliveries with 2,048 or more commits also start new builds, because GitHub can omit the changed files.
-- **Hourly refresh:** Every hour, Chopin looks at the bases that Planners requested in the last 7 days. It puts a new build in the queue for each one whose current base is at least 24 hours old. As a result, the first Planner of the day starts from a new base. Inactive repositories stop new builds after 7 days. Chopin measures the window of 7 days with the database clock, across all server slots.
+- **Hourly refresh:** Every hour, Chopin looks at the bases that Planners requested in the last 7 days. It puts a new build in the queue for each one whose current base is at least 24 hours old. The current base continues to serve while its replacement waits. Inactive repositories stop new builds after 7 days. Chopin measures the window of 7 days with the database clock, across all server slots.
 
 Chopin knows these lockfiles, in any directory: `bun.lock`, `bun.lockb`, `Cargo.lock`, `composer.lock`, `flake.lock`, `Gemfile.lock`, `go.sum`, `npm-shrinkwrap.json`, `package-lock.json`, `packages.lock.json`, `Pipfile.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, and `yarn.lock`.
 
@@ -87,7 +87,7 @@ These rules apply to builds at the same time, to the merge of pushes, and to wai
   - Chopin records each push one time, by its before and after commits and the GitHub push timestamp, across all server slots.
   - It forgets pushes after 7 days.
   - It treats a push back to an earlier commit, or a later push with the same change, as new.
-- **Writer failover:** Only the process that holds the writer lease processes pushes. Wanted builds stay durable in PostgreSQL until a build after the push finishes. If a writer stops, or a builder machine is lost, the next writer or builder tries again immediately.
+- **Writer failover:** Only the process that holds the writer lease processes pushes. Wanted builds stay durable in PostgreSQL until a build after the push finishes. If a builder machine is lost, Chopin puts its build back in the queue, and push pacing still applies to that retry. A new writer that gets the lease also obeys the durable pacing, and the failure wait that applies.
 - **Waits after failures:** These rules apply:
   - After a build ends with no recorded base, Chopin waits one hour before it tries again. It measures the hour from the end of the build, on the database clock. A push that changes the setup ends this wait.
   - A repository that Chopin cannot read also waits one hour, in the memory of the active writer. A new writer that gets the lease can try again sooner.
@@ -199,7 +199,7 @@ This section is for connector implementers. It describes the builder HTTP reques
 
 ### Requests
 
-Poll for base builds only when `GET /api/connector/version` returns `"baseBuilds": true`. Authenticate both requests with the machine bearer token and the standard protocol headers of the connector.
+Poll for base builds only when `GET /api/connector/version` returns both `snapshotImages: true` and `"baseBuilds": true`. With snapshot encryption on, `base-build` also needs the connector to report that it keeps keys only in memory. If not, it returns `409 snapshot-keys-unfit`. Authenticate both requests with the machine bearer token and the standard protocol headers of the connector.
 
 The following table lists the two builder requests in sequence:
 
@@ -265,8 +265,9 @@ Send a build report after you upload the base files under the prefix of the job.
 
 The `200` response is `{ "base": { "id", "kind", "contentId", "rawSha256", "compactSha256" } }`. These rules apply to repeats:
 
-- An identical report sent again after the record returns the same `200` response.
-- A report that is different (including a different `guestBase`) returns `409 run-unknown`.
+- A repeat with a valid attestation that matches the recorded base returns the same `200` response. The signed digest, the kind, the guest base, the content ID, and both hashes must match.
+- An attestation that is not valid, or that expired, still returns `403`.
+- A valid report that does not match the recorded base returns `409 run-unknown`.
 
 To report a build that made no base (for example, when the helper refused to create the image), send `{ "lease", "failed": true }`. When the helper refused the base as too large, add `"reason": "too-large"`. This is the only accepted reason literal. An older server can refuse `reason` with `400 invalid-request`. Then send `{ "lease", "failed": true }` again one time without `reason`, so that the build closes quickly during deploys with mixed versions.
 

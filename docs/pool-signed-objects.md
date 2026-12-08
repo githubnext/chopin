@@ -71,9 +71,9 @@ To verify an envelope against a set of trusted public keys, for one purpose, at 
 3. Decode `payload` and `signature` from base64url (`malformed`). Make sure that each is the canonical unpadded base64url encoding of its bytes, and that `signature` is 64 bytes. Encode the decoded bytes again and compare, so that lenient decoders do not accept trailing characters that are not canonical.
 4. Find the trusted key whose calculated ID is equal to `keyId` (`unknown-key`). Always calculate the ID of each trusted key yourself. Do not take it from the configuration.
 5. Verify the Ed25519 signature over the domain string, followed by the decoded payload bytes (`bad-signature`). Never parse the payload before this step succeeds.
-6. Parse the payload as a JSON object (`malformed`). Verify that it is 32 levels deep at most, and that its exact bytes are equal to its canonical JSON. This refuses whitespace, keys that are out of sequence or repeated, and integers that are not canonical, for example `2e3`. The depth cap keeps implementations with different parser limits in agreement.
+6. Parse the payload as a JSON object (`malformed`). Verify that it is 32 levels deep at most, and that its exact bytes are equal to its canonical JSON. If it is deeper, or its bytes are not canonical, the reason is also `malformed`. This refuses whitespace, keys that are out of sequence or repeated, and integers that are not canonical, for example `2e3`. The depth cap keeps implementations with different parser limits in agreement.
 7. Verify that `purpose` is equal to the expected purpose (`wrong-purpose`).
-8. Verify that `expiresAt` is an integer (`malformed`), and that the current time is strictly before `expiresAt` (`expired`).
+8. Verify that `expiresAt` is a safe integer (`malformed`), and that the current time is strictly before `expiresAt` (`expired`). A current time that is not finite also gives `expired`.
 
 The fields of the operation are the payload fields other than `purpose` and `expiresAt`.
 
@@ -151,7 +151,7 @@ Chopin enforces these rules when it records a checkpoint:
 
 - **Expiry and clock skew:** The helper signs checkpoints to expire 400 days after the signing. Chopin accepts an `expiresAt` up to 400 days and 5 minutes ahead of its own clock. This allows a helper clock that is up to 5 minutes fast. Chopin refuses expired checkpoints, with no grace period.
 - **Lease and manifest verification:** Chopin records a generation only for a turn that it granted to the lease of that machine. Before the record, Chopin reads the manifest of the generation from the snapshot store with a read-only credential, and stores its SHA-256 hash. Later reads, for example for a restore alias, must match that hash.
-- **Scope and restores:** A recorded generation stays available unless Chopin revokes its signer. These rules apply:
+- **Scope and restores:** The expiry of a checkpoint does not expire the stored generation. Chopin can still remove the generation: it revokes its signer, or the cleanup collects old chains and deleted documents. These rules apply:
   - A checkpoint attests a save. It does not authorize the mount of an image.
   - Generations that a restore or a restore alias publishes have no checkpoint, because no helper saved them.
   - Chopin records them only when they match the exact content of an accepted saved point. It keeps the signer of that point.
@@ -164,7 +164,7 @@ This proof is not an envelope, and cannot sign a pool object. The server first v
 
 ## Rotate a key
 
-Verifiers trust a set of public keys. As a result, you can rotate a signing key without downtime:
+This procedure is for verifiers that you can configure with overlapping trust. The pairing endpoints of Chopin check challenges only with the current server signing key, so for them a key rotation is not live. For a verifier that trusts a set of public keys, rotate a signing key without downtime:
 
 1. Add the new public key to the trusted set of each verifier.
 2. Change the signer to the new key.
@@ -177,7 +177,7 @@ Verifiers trust a set of public keys. As a result, you can rotate a signing key 
 - `signingKey` and `otherKey`: Two Ed25519 keys in PKCS#8 PEM format, with their raw public keys and key IDs.
 - `now`: The reference timestamp for verification.
 - `keyProof`: The domain, the public key, the challenge payload, and the detached signature for a helper key proof.
-- `valid`: Objects signed with `signingKey`, each with its fields, its canonical payload, and its deterministic Ed25519 envelope. Three `record` objects with `attachDisk` also tell how attach-disk handles their fields: `accepted` (with or without `guestBase`), or `malformed` (for a `guestBase` that is not 64 lowercase hex characters, with a valid signature).
+- `valid`: Objects signed with `signingKey`, each with its fields, its canonical payload, and its deterministic Ed25519 envelope. Three `record` objects with `attachDisk` also tell how attach-disk handles their fields. The result is `accepted` (with or without `guestBase`), or `malformed`. `malformed` is for a `guestBase` that is not 64 lowercase hex characters, with a valid signature.
 - `refused`: Envelopes that a verifier that trusts only `signingKey` refuses. Each has its reason (`why`), an optional verification time that is different from `now`, and optional notes. `signingKey` signs some of them over JSON that is not canonical, payloads that are not objects, or `expiresAt` values that are not integers. These find verifiers that skip step 6 or step 8.
 
 `apps/server/src/experiments/snapshot-checkpoint.vectors.json` contains `checkpoint` vectors signed with the same test keys: turn checkpoints with only the disk, and sleep checkpoints with memory. Each entry gives the verdict for `expected` at `now`, with trust only in `helperKey`:

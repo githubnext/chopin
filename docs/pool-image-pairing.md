@@ -63,9 +63,9 @@ To make the pool signing key and enable snapshot pairing, do these steps:
 
 4. Put only that public key in the pool image.
 
-5. Deploy pool images whose helper registers a key, and reports its version as an `image:` label (see [Prepare bases](pool-image-bases.md#set-up-bases)).
+5. Deploy pool images whose connector registers the helper key, and reports the configured pool image label (`image:`). See [Prepare bases](pool-image-bases.md#set-up-bases).
 
-6. Set `SNAPSHOT_IMAGES=on`.
+6. Set `SNAPSHOT_IMAGES=on` on each server slot, and restart each slot.
 
 7. Make sure that each server slot returns `snapshotImages: true` and `snapshotImagesOs: ["linux"]` from `GET /api/connector/version`.
 
@@ -156,7 +156,8 @@ The connector enforces these checks when it pairs:
 - **Trusted helper socket:** When Chopin advertises snapshot images for this OS, `--image-helper` must point to a real path. Root owns it, only root and the group of the socket can get to it, and it is in folders that only root can change. `chopin connect` fails closed, and does not read IMDS, pair, or touch the socket, in these cases:
   - The socket is missing or not trusted.
   - The connector cannot check the version endpoint of Chopin.
-- **Snapshot images off:** Chopin can report that snapshot images are off for this OS, while the socket is stopped or absent. Then a prepared pool image pairs without the helper, and records that choice in `machine.json`. These rules apply:
+- **Snapshot images off:** The socket can be stopped or absent. Then a prepared pool image pairs without the helper only when two conditions are true: Chopin confirms that snapshot images are off for this OS, and the connector has no key registration pending. It records that choice in `machine.json`. These rules apply:
+  - A pending key registration stops at the failed socket check, even if the server now reports snapshot images off.
   - Service restarts continue to run without the helper, and without snapshot work, because snapshot leases and base builds need a registered helper key.
   - To enable snapshot images on an existing pool, replace the VMs without a helper. New VMs then pair through the helper.
 - **Helper timeout:** After the socket check passes, the connector waits up to 57 seconds for each response of the helper, or less if the challenge expires sooner. Give the helper service a longer start timeout, for example `TimeoutStartSec=60s`, so that the connector itself reports a helper that does not answer. On a timeout or an unexpected close, `chopin connect` exits with code `1`. It prints the log command of the socket unit (for example `journalctl -u NAME.socket -u 'NAME@*.service'`), or `systemctl list-sockets` to find it.
@@ -164,10 +165,9 @@ The connector enforces these checks when it pairs:
 
 The following table lists the failure exit codes of `chopin connect` during snapshot pairing:
 
-| Exit code | When it occurs                                                                                                                                                                                                   | Next action                                          |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| `1`       | The helper could not read Azure metadata, timed out, or closed early. Or, the pairing proof expired before the confirmation.                                                                                     | Try again at boot.                                   |
-| `3`       | The helper reports a pairing token that was already used. Or, the server returns `409 attestation-in-use` after a lost response or a gateway error. Or, the key registration fails (leased, or a different key). | Stop the retries, and let the scaler replace the VM. |
+| Exit code | When it occurs                                                                                                               | Next action                                                                                                                                       |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `1`       | The helper could not read Azure metadata, timed out, or closed early. Or, the pairing proof expired before the confirmation. | Try again at boot. If the pairing challenge expired after its submission, the error tells that the scaler replaces the VM. Then do not try again. |
 
 A boot retry after an exit `1` can get to the helper, and the helper can report a token that was already used. Then the command stops with code `3`.
 
@@ -229,13 +229,12 @@ The following table lists the protocol requests in sequence:
 
 The following table lists the limits for each slot and for the pool during snapshot pairing:
 
-| Resource                               | Limit                                                                                                           | Behavior above the limit                                                     |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Pair-challenge signing (each slot)     | 1,000 burst, then 20 each second (used only on eligible resources)                                              | `429` with `Retry-After`                                                     |
-| Public eligibility lookups (each slot) | Two lookups at the same time, with a timeout of 2 seconds (this caps the use at 2 of 10 PostgreSQL connections) | `503` with `Retry-After: 1` (requests above the limit do not use PostgreSQL) |
-| Key-challenge signing (each slot)      | 2,000 burst, then 20 each second                                                                                | `429` with `Retry-After`                                                     |
-| Unexpired key reservations (pool)      | 2,000 across slots (consumed entries count until their original expiry), and four for each machine              | `429` with `Retry-After` for the oldest reservation                          |
-| Document verifications (each slot)     | 16 at the same time                                                                                             | `503` with `Retry-After`                                                     |
+| Resource                               | Limit                                                                                                                                                                  | Behavior above the limit                                                                                                                                             |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pair-challenge signing (each slot)     | 1,000 burst, then 20 each second (used only on eligible resources)                                                                                                     | `429` with `Retry-After`                                                                                                                                             |
+| Public eligibility lookups (each slot) | Two lookups at the same time (this caps the use at 2 of 10 PostgreSQL connections). The response has a deadline of 2 seconds, but a lookup in progress keeps its slot. | `503` with `Retry-After: 1` (requests above the limit do not use PostgreSQL)                                                                                         |
+| Key-challenge signing (each slot)      | 2,000 burst, then 20 each second                                                                                                                                       | `429` with `Retry-After`                                                                                                                                             |
+| Unexpired key reservations (pool)      | 2,000 across slots (consumed entries count until their original expiry), and four for each machine                                                                     | `429` with `Retry-After`. It waits for the first expiry under the limit that is full (pool or machine). If both limits are full, it waits for the longer of the two. |
 
 Chopin does not limit the rate by the IP address of the reverse proxy, because that can put unrelated callers in one group. Apply fairness for each client at your ingress. When Chopin consumes a key challenge, a slot becomes free for that machine, but not for the cap of the pool.
 
