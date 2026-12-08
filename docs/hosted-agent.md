@@ -8,7 +8,7 @@ The `HARNESS` environment variable selects where the Planner runs (`@ai-sdk/harn
 | ------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `copilot-sdk` | In the Chopin server, with `@github/copilot-sdk` (default)               | Read-only GitHub and repository tools, and the document tools of Chopin. No shell and no host files.                                           |
 | `remote`      | On the hosted runner pool, or on an external client over `/api/v1/agent` | Runs in isolated pool VMs. Chopin keeps the documents, the Decisions, and the AI proxy keys.                                                   |
-| `atomic`      | In the Chopin server, with the Atomic `0.11.1` headless SDK              | **Host access as the server user:** reads host files, and loads extensions and MCP servers as the server user (`bash`/`edit`/`write` blocked). |
+| `atomic`      | In the Chopin server, with the Atomic `0.12.0` headless SDK              | **Host access as the server user:** reads host files, and loads extensions and MCP servers as the server user (`bash`/`edit`/`write` blocked). |
 
 > [!WARNING]
 > **`HARNESS=atomic` runs each Planner session as the user of the server process, with no OS sandbox.** Direct write tools stay blocked on Planner turns. But local file reads, operator extensions, Model Context Protocol (MCP) servers, and verified checkout packages use the authority of the server user. See [Choose and trust a harness](self-hosting.md#choose-and-trust-a-harness).
@@ -60,7 +60,7 @@ The Planner obeys these rules. An item that names a harness applies only to that
 
 ## Full Atomic Planner
 
-Under `HARNESS=atomic`, Planner sessions run Atomic `0.11.1` in the process, as the server user. `HARNESS_AUTH=auto` works only on loopback, and `ai-gateway` works anywhere (see [Choose and trust a harness](self-hosting.md#choose-and-trust-a-harness)). These rules apply:
+Under `HARNESS=atomic`, Planner sessions run Atomic `0.12.0` in the process, as the server user. `HARNESS_AUTH=auto` works only on loopback, and `ai-gateway` works anywhere (see [Choose and trust a harness](self-hosting.md#choose-and-trust-a-harness)). These rules apply:
 
 - **Tools:** The Planner gets these tools:
   - The Chopin host tools.
