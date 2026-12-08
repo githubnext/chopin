@@ -700,8 +700,8 @@ describe("hosted plan persistence", () => {
 		// 1. Live Edit.replace + Service.publish refusal against an archived channel.
 		let plan = await Service.open(context.channel.id, context.backend, context.server);
 		let seed = Edit.replace(plan, plan.revision, "# Release\n\nOriginal.\n");
-		expect(seed.ok && seed.mutation).toBeTruthy();
-		await Service.publish(plan, context.server, context.channel.id, seed.mutation!);
+		if (!seed.ok || !seed.mutation) throw new Error("expected seed mutation");
+		await Service.publish(plan, context.server, context.channel.id, seed.mutation);
 		await Service.settle(plan);
 		let original = Service.source(plan);
 		let seqBefore = plan.document.seq;
@@ -714,8 +714,8 @@ describe("hosted plan persistence", () => {
 		});
 
 		let edited = Edit.replace(plan, plan.revision, "# Release\n\nUNSAVED ARCHIVED CHANGE\n");
-		expect(edited.ok && edited.mutation).toBeTruthy();
-		await expect(Service.publish(plan, context.server, context.channel.id, edited.mutation!))
+		if (!edited.ok || !edited.mutation) throw new Error("expected archived edit mutation");
+		await expect(Service.publish(plan, context.server, context.channel.id, edited.mutation))
 			.rejects.toBeInstanceOf(ChannelArchived);
 
 		expect(fatalErrors).toEqual([]);
@@ -823,5 +823,40 @@ describe("hosted plan persistence", () => {
 		} finally {
 			peer.doc.destroy();
 		}
+	});
+
+	it("discards the room without unhandled rejections or fatal calls when a timed checkpoint hits a deleted channel", async () => {
+		let context = await hosted();
+		let fatalErrors: unknown[] = [];
+		let discarded: Array<[string, string]> = [];
+		let unhandled: unknown[] = [];
+		let onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		context.backend.fatal = err => fatalErrors.push(err);
+		context.backend.onDiscard = (id, reason) =>
+			discarded.push([id, reason instanceof ChannelMissing ? "missing" : "archived"]);
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		try {
+			// A journal commit arms scheduleCheckpoint's timer (CHECKPOINT_IDLE_MS).
+			let seed = Edit.replace(plan, plan.revision, "# Release\n\nUncheckpointed.\n");
+			if (!seed.ok || !seed.mutation) throw new Error("expected seed mutation");
+			await Service.publish(plan, context.server, context.channel.id, seed.mutation);
+
+			// Delete the channel before the timed checkpoint fires.
+			await context.storage.channels.delete({ id: context.channel.id, lease: context.lease });
+			await Bun.sleep(Service.CHECKPOINT_IDLE_MS + 300);
+
+			expect(unhandled).toEqual([]);
+			expect(fatalErrors).toEqual([]);
+			expect(Service.discarded(plan)).toBe(true);
+			expect(discarded).toEqual([[context.channel.id, "missing"]]);
+		} finally {
+			await Service.close(plan);
+			process.off("unhandledRejection", onUnhandled);
+		}
+		expect(unhandled).toEqual([]);
+		expect(fatalErrors).toEqual([]);
 	});
 });

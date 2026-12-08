@@ -7,9 +7,12 @@ import {
 	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 } from "@chopin/protocol/connector";
+import { SERVICE_RESTART } from "@chopin/protocol/restart";
+import { SQL } from "bun";
 import { $createTextNode, $getRoot, $isParagraphNode } from "lexical";
 import * as Y from "yjs";
 import { Machines } from "../../auth/machines";
+import { Sessions } from "../../auth/session";
 import * as Chat from "../../chat/service";
 import { CONNECTOR_PROTOCOLS } from "../../experiments/routes";
 import { runnerKey } from "../../experiments/runner-key";
@@ -49,6 +52,63 @@ globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeo
 					node_id: process.env.TEST_OPERATOR_USER_ID,
 					login: "mona",
 					avatar_url: "",
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			),
+		);
+	}
+	if (url.startsWith("https://api.github.com/user/installations/123/repositories")) {
+		return Promise.resolve(
+			new Response(
+				JSON.stringify({
+					total_count: 1,
+					repositories: [{
+						id: 1,
+						node_id: "R_pg_arch",
+						full_name: "octo-org/score",
+						name: "score",
+						owner: { login: "octo-org", avatar_url: "" },
+						html_url: "https://github.com/octo-org/score",
+						default_branch: "main",
+						private: false,
+						permissions: { pull: true, push: true, admin: true },
+					}],
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			),
+		);
+	}
+	if (url.startsWith("https://api.github.com/user/installations")) {
+		return Promise.resolve(
+			new Response(
+				JSON.stringify({
+					total_count: 1,
+					installations: [{
+						id: 123,
+						account: { login: "octo-org", avatar_url: "", type: "Organization" },
+						repository_selection: "all",
+						html_url: "https://github.com/organizations/octo-org/settings/installations/123",
+						suspended_at: null,
+						permissions: { contents: "write", pull_requests: "write" },
+					}],
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			),
+		);
+	}
+	if (url === "https://api.github.com/repos/octo-org/score") {
+		return Promise.resolve(
+			new Response(
+				JSON.stringify({
+					id: 1,
+					node_id: "R_pg_arch",
+					full_name: "octo-org/score",
+					name: "score",
+					owner: { login: "octo-org", avatar_url: "" },
+					html_url: "https://github.com/octo-org/score",
+					default_branch: "main",
+					private: false,
+					permissions: { pull: true, push: true, admin: true },
 				}),
 				{ status: 200, headers: { "content-type": "application/json" } },
 			),
@@ -591,16 +651,16 @@ if (database) {
 				});
 				let plan = await Service.open(docId, backend, server);
 				let seed = Edit.replace(plan, plan.revision, "# Release\n\nOriginal on PG17.\n");
-				expect(seed.ok && seed.mutation).toBeTruthy();
-				await Service.publish(plan, server, docId, seed.mutation!);
+				if (!seed.ok || !seed.mutation) throw new Error("expected seed mutation");
+				await Service.publish(plan, server, docId, seed.mutation);
 				await Service.settle(plan);
 				let original = Service.source(plan);
 				let revBefore = plan.revision;
 
 				await storage.channels.archive({ id: docId, now, lease });
 				let edited = Edit.replace(plan, plan.revision, "# Release\n\nREFUSED PG17 EDIT\n");
-				expect(edited.ok && edited.mutation).toBeTruthy();
-				await expect(Service.publish(plan, server, docId, edited.mutation!))
+				if (!edited.ok || !edited.mutation) throw new Error("expected archived edit mutation");
+				await expect(Service.publish(plan, server, docId, edited.mutation))
 					.rejects.toBeInstanceOf(ChannelArchived);
 
 				expect(fatalErrors).toEqual([]);
@@ -702,6 +762,301 @@ if (database) {
 				}
 			} finally {
 				await storage.leases.release(lease);
+				await storage.close();
+			}
+		});
+
+		it("resets and closes connected browser editors on archived refusal so refused edits are never replayed and a restored room reopens cleanly", async () => {
+			let storage = new PostgresStorage(database);
+			let now = new Date();
+			let userId = `U_ws_arch_${crypto.randomUUID().slice(0, 8)}`;
+			let docId = crypto.randomUUID();
+			let cookie: string;
+
+			let setupLease = await storage.leases.acquire(
+				"chopin:writer",
+				`setup-ws-${crypto.randomUUID().slice(0, 8)}`,
+				60_000,
+			);
+			if (!setupLease) throw new Error("could not acquire setup lease");
+			try {
+				await storage.users.put({ id: userId, login: "mona", avatarUrl: "", now });
+				let sessions = new Sessions(storage, false, () => now, {
+					persistence: {
+						key: Buffer.from(SESSION_KEY_HEX, "hex"),
+						origin: APP_ORIGIN,
+						clientId: "client-id",
+					},
+				});
+				let issued = await sessions.issue(userId, {
+					accessToken: "gho_operator",
+					accessExpiresIn: 28_800,
+					refreshToken: "ghr_operator",
+					refreshExpiresIn: 15_897_600,
+				});
+				cookie = issued.cookie.split(";", 1)[0]!;
+
+				await storage.channels.create({
+					id: docId,
+					repositoryId: "R_pg_arch",
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "Connected",
+					createdBy: userId,
+					now,
+				});
+				let seedServer = { publish() {} } as unknown as Server<SocketData>;
+				let seedPlan = await Service.open(
+					docId,
+					{
+						documentTitles: true,
+						storage,
+						lease: () => setupLease,
+						fatal: err => {
+							throw err;
+						},
+					},
+					seedServer,
+				);
+				try {
+					let seed = Edit.replace(seedPlan, seedPlan.revision, "# Connected\n\nOriginal.\n");
+					if (!seed.ok || !seed.mutation) throw new Error("expected seed mutation");
+					await Service.publish(seedPlan, seedServer, docId, seed.mutation);
+					await Service.settle(seedPlan);
+				} finally {
+					await Service.close(seedPlan);
+				}
+			} finally {
+				await storage.leases.release(setupLease);
+			}
+
+			let child = spawnServer({ TEST_OPERATOR_USER_ID: userId });
+			let stdoutSink = { text: "" };
+			let stderrSink = { text: "" };
+			void drainStream(child.stderr as ReadableStream<Uint8Array>, stderrSink);
+
+			let connectEditor = async (wsOrigin: string) => {
+				let frames: Array<Record<string, unknown>> = [];
+				let closed = Promise.withResolvers<{ code: number; reason: string }>();
+				let opened = Promise.withResolvers<void>();
+				let ws = new WebSocket(`${wsOrigin}/ws?channel=${docId}`, {
+					headers: { origin: APP_ORIGIN, cookie },
+				} as unknown as string[]);
+				ws.addEventListener("open", () => opened.resolve());
+				ws.addEventListener("error", async () => {
+					let probe = await fetch(`${wsOrigin.replace("ws:", "http:")}/ws?channel=${docId}`, {
+						headers: { origin: APP_ORIGIN, cookie, "x-chopin-socket-probe": "1" },
+					}).catch(() => undefined);
+					let body = probe ? `${probe.status} ${await probe.text()}` : "no-probe";
+					opened.reject(new Error(`ws open error (${body}) stderr=${stderrSink.text}`));
+				});
+				ws.addEventListener("message", event => {
+					frames.push(JSON.parse(String(event.data)) as Record<string, unknown>);
+				});
+				ws.addEventListener("close", event => {
+					closed.resolve({ code: event.code, reason: event.reason });
+				});
+				await opened.promise;
+				let waitFrame = async (
+					predicate: (frame: Record<string, unknown>) => boolean,
+					timeoutMs = 5_000,
+				) => {
+					let deadline = Date.now() + timeoutMs;
+					while (Date.now() < deadline) {
+						let found = frames.find(predicate);
+						if (found) return found;
+						await Bun.sleep(10);
+					}
+					throw new Error(`timed out waiting for frame; saw ${JSON.stringify(frames)}`);
+				};
+				return { ws, frames, closed: closed.promise, waitFrame };
+			};
+
+			let sockets: WebSocket[] = [];
+			try {
+				await waitForOutput(
+					child.stdout as ReadableStream<Uint8Array>,
+					"test listening on ",
+					stdoutSink,
+				);
+				let port = listenedOn(stdoutSink.text);
+				void drainStream(child.stdout as ReadableStream<Uint8Array>, stdoutSink);
+				let origin = `http://127.0.0.1:${port}`;
+				let wsOrigin = `ws://127.0.0.1:${port}`;
+				await waitReady(port);
+				let leaseBefore = await storage.leases.peek("chopin:writer");
+
+				let sender = await connectEditor(wsOrigin);
+				let peer = await connectEditor(wsOrigin);
+				sockets.push(sender.ws, peer.ws);
+
+				let openSenderRid = crypto.randomUUID();
+				let openPeerRid = crypto.randomUUID();
+				sender.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openSenderRid }));
+				peer.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openPeerRid }));
+				let openSender = await sender.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openSenderRid,
+				);
+				let openPeer = await peer.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openPeerRid,
+				);
+				let epoch = String(openSender.epoch);
+				expect(String(openPeer.epoch)).toBe(epoch);
+
+				// Build a real Yjs update off the opened document state.
+				let initialUpdate = Buffer.from(String(openSender.update), "base64");
+				let localDoc = await Room.restore(epoch, initialUpdate, "# Connected\n\nOriginal.\n", []);
+				let refusedUpdate: Uint8Array;
+				try {
+					let beforeVec = Y.encodeStateVector(localDoc.doc);
+					localDoc.editor.update(() => {
+						let last = $getRoot().getLastChild();
+						if (!$isParagraphNode(last)) throw new Error("expected body paragraph");
+						last.append($createTextNode(" REFUSED BROWSER EDIT"));
+					}, { discrete: true });
+					await Room.settle();
+					refusedUpdate = Y.encodeStateAsUpdate(localDoc.doc, beforeVec);
+				} finally {
+					localDoc.doc.destroy();
+				}
+
+				// Hold a PG FOR UPDATE lock on the channel row so `refreshAccess` (plain SELECT) sees it
+				// unarchived and admits `plan:update`, while `collaboration.commit` (SELECT ... FOR UPDATE)
+				// blocks until our transaction archives the channel and commits.
+				let editArchivedRid = crypto.randomUUID();
+				let sql = new SQL(database);
+				let archived = false;
+				let archiveTx = sql.begin(async tx => {
+					await tx`SELECT 1 FROM channels WHERE id = ${docId} FOR UPDATE`;
+					// Send the optimistic browser edit while the row is still unarchived.
+					sender.ws.send(JSON.stringify({
+						kind: "plan:update",
+						ts: 0,
+						rid: editArchivedRid,
+						id: "upd-archived-1",
+						epoch,
+						update: Buffer.from(refusedUpdate).toString("base64"),
+					}));
+					// Wait for `plan:update` to pass `refreshAccess` + GROUP_MS debounce and block on FOR UPDATE.
+					await Bun.sleep(100);
+					await tx`UPDATE channels SET archived_at = NOW(), updated_at = NOW() WHERE id = ${docId}`;
+					archived = true;
+				});
+				await archiveTx;
+				await sql.close();
+				expect(archived).toBe(true);
+
+				let [senderClose, peerClose] = await Promise.race([
+					Promise.all([sender.closed, peer.closed]),
+					Bun.sleep(3_000).then(() => {
+						throw new Error(
+							`did not close in 3s; sender=${JSON.stringify(sender.frames)} peer=${
+								JSON.stringify(peer.frames)
+							} stderr=${stderrSink.text}`,
+						);
+					}),
+				]);
+				expect(senderClose.code).toBe(SERVICE_RESTART);
+				expect(peerClose.code).toBe(SERVICE_RESTART);
+
+				// Sender received session:error BEFORE plan:reset with a rotated/empty epoch.
+				let errIdx = sender.frames.findIndex(
+					frame => frame.kind === "session:error" && frame.rid === editArchivedRid,
+				);
+				let resetIdx = sender.frames.findIndex(
+					frame => frame.kind === "plan:reset" && frame.epoch !== epoch,
+				);
+				expect(errIdx).toBeGreaterThanOrEqual(0);
+				expect(resetIdx).toBeGreaterThan(errIdx);
+				expect(sender.frames[errIdx]).toMatchObject({ message: "document is archived" });
+
+				// Peer also received plan:reset with a rotated/empty epoch before disconnect.
+				expect(peer.frames.some(frame => frame.kind === "plan:reset" && frame.epoch !== epoch))
+					.toBe(true);
+
+				// Server stays writer and ready with zero fatal persistence failures.
+				expect(child.exitCode).toBeNull();
+				expect((await fetch(`${origin}/api/health/ready`)).status).toBe(200);
+				expect(stderrSink.text).not.toContain("plan persistence failed");
+				let leaseAfter = await storage.leases.peek("chopin:writer");
+				expect(leaseAfter?.lease.owner).toBe(leaseBefore?.lease.owner);
+
+				// Reconnecting reloads authoritative archived content (refused edit absent, canEdit false).
+				let reloaded = await connectEditor(wsOrigin);
+				sockets.push(reloaded.ws);
+				let helloFrame = await reloaded.waitFrame(frame => frame.kind === "session:hello");
+				expect(helloFrame.canEdit).toBe(false);
+				expect(typeof helloFrame.archivedAt).toBe("string");
+				let openReloadedRid = crypto.randomUUID();
+				reloaded.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openReloadedRid }));
+				let openReloaded = await reloaded.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openReloadedRid,
+				);
+				let reloadedDoc = await Room.restore(
+					String(openReloaded.epoch),
+					Buffer.from(String(openReloaded.update), "base64"),
+					"# Connected\n\nOriginal.\n",
+					[],
+				);
+				try {
+					expect(Room.project(reloadedDoc)).toBe("# Connected\n\nOriginal.\n");
+					expect(Room.project(reloadedDoc)).not.toContain("REFUSED BROWSER EDIT");
+				} finally {
+					reloadedDoc.doc.destroy();
+				}
+
+				// Restoring the document allows editing again on the live reopened room (no black hole).
+				let restoreRes = await fetch(`${origin}/api/channels/${docId}/restore`, {
+					method: "POST",
+					headers: { cookie, origin: APP_ORIGIN },
+				});
+				expect(restoreRes.status).toBe(200);
+				await reloaded.waitFrame(frame =>
+					frame.kind === "session:access" && frame.canEdit === true
+				);
+				let afterRestoreDoc = await Room.restore(
+					String(openReloaded.epoch),
+					Buffer.from(String(openReloaded.update), "base64"),
+					"# Connected\n\nOriginal.\n",
+					[],
+				);
+				let restoreEdit: Uint8Array;
+				try {
+					let beforeVec = Y.encodeStateVector(afterRestoreDoc.doc);
+					afterRestoreDoc.editor.update(() => {
+						let last = $getRoot().getLastChild();
+						if (!$isParagraphNode(last)) throw new Error("expected body paragraph");
+						last.append($createTextNode(" AFTER RESTORE"));
+					}, { discrete: true });
+					await Room.settle();
+					restoreEdit = Y.encodeStateAsUpdate(afterRestoreDoc.doc, beforeVec);
+				} finally {
+					afterRestoreDoc.doc.destroy();
+				}
+				let editRestoredRid = crypto.randomUUID();
+				reloaded.ws.send(JSON.stringify({
+					kind: "plan:update",
+					ts: 0,
+					rid: editRestoredRid,
+					id: "upd-restored-1",
+					epoch: String(openReloaded.epoch),
+					update: Buffer.from(restoreEdit).toString("base64"),
+				}));
+				let acked = await reloaded.waitFrame(
+					frame => frame.kind === "plan:ack" && frame.rid === editRestoredRid,
+				);
+				expect(acked.id).toBe("upd-restored-1");
+
+				let storedFinal = (await storage.collaboration.load(docId, new Date()))!;
+				let finalRead = await Service.readStored(storedFinal);
+				expect(finalRead.source).toContain("AFTER RESTORE");
+				expect(finalRead.source).not.toContain("REFUSED BROWSER EDIT");
+			} finally {
+				for (let ws of sockets) {
+					if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+						ws.close();
+					}
+				}
 				await storage.close();
 			}
 		});
