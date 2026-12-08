@@ -7,7 +7,7 @@ Chopin is an experimental collaborative authoring system: several people and a h
 - **New to this repo?** Follow [Run locally](README.md#run-locally) for prerequisites, GitHub App setup, `.env`, PostgreSQL, and starting Chopin locally.
 - **Changing cross-package behavior?** Read [README.md](README.md) for product framing and [Architecture](docs/architecture.md) first.
 - **Changing UI or interface copy?** Read [design guidance](apps/web/DESIGN.md) first. Design jigs are temporary local artifacts—keep them out of commits and pull requests.
-- **Writing or auditing documentation?** Follow [Local style](#local-style) and the [technical-documentation skill](https://github.com/bastani-inc/atomic/tree/main/packages/subagents/skills/technical-documentation) that Atomic 0.11.0 and later bundles (`skill://technical-documentation`, or `/skill:technical-documentation`).
+- **Writing or auditing documentation?** Follow [Local style](#local-style), which adds Simplified Technical English, and the [technical-documentation skill](https://github.com/bastani-inc/atomic/tree/main/packages/subagents/skills/technical-documentation) that Atomic 0.11.0 and later bundles (`skill://technical-documentation`, or `/skill:technical-documentation`).
 - **Opening a PR or fixing CI?** Use the [PR readiness skill](.agents/skills/chopin-pr-readiness/SKILL.md).
 
 Key technical references:
@@ -401,10 +401,17 @@ Chopin splits writing rules by surface:
   - **Terminology:** The terminology list under [Coding conventions](#coding-conventions) (**Planner**, **coding agent**, **GitHub App for Chopin**, **room**, and **document** rather than **plan**) overrides word-list rule W7.
   - **Spelling:** Use American English (W8), except `cancelled`, which is Chopin's house form (W8 deferred for `cancelled` only). Mixed British forms (`colour`, `behaviour`) in prose are findings; code identifiers and CSS stay untouched.
   - **Headings:** Use sentence case (S1 agrees with local style).
+  - **Simplified Technical English:** Write documentation in ASD-STE100 Simplified Technical English (STE) as well as the skill. When STE and the skill do not agree, use the stricter rule. STE overrides V8, so do not use contractions. Obey these STE limits:
+    - Write a maximum of 20 words in a procedure sentence and 25 words in a descriptive sentence.
+    - Give one instruction in each sentence, and write each instruction as a command.
+    - Use the active voice.
+    - Do not use phrasal verbs (`set up`, `fill in`) or contractions (`don't`, `can't`).
+    - Use one term for each concept. Do not use an -ing form as a verb.
+    - Write a maximum of six sentences in a paragraph.
 
 Copy this line into an audit report's `**Local style guide:**` field:
 
-`AGENTS.md#local-style` and `apps/web/DESIGN.md` — interface copy (including `packages/protocol/reasons.ts`) follows `apps/web/DESIGN.md`; Chopin terminology overrides W7; `cancelled` is the house form (W8 deferred for `cancelled` only); S1 agrees.
+`AGENTS.md#local-style` and `apps/web/DESIGN.md` — interface copy (including `packages/protocol/reasons.ts`) follows `apps/web/DESIGN.md`; Chopin terminology overrides W7; `cancelled` is the house form (W8 deferred for `cancelled` only); S1 agrees; ASD-STE100 STE applies on top of the skill, the stricter rule wins, and STE overrides V8 (no contractions).
 
 ## Diagnostics
 

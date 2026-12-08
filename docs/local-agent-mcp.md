@@ -1,23 +1,29 @@
 # Connect a coding agent over MCP
 
-This guide is for developers who want a coding agent to work with Chopin documents. After it, Claude Code, Codex CLI, GitHub Copilot CLI, or Atomic can read, create, edit, decide, and build Chopin documents through Chopin's HTTP MCP server (`/mcp`). You don't need a local Chopin server. To run Chopin itself, see [Self-hosting](self-hosting.md) instead.
+This guide is for developers who want a coding agent to work with Chopin documents. When you complete it, your coding agent can use Chopin documents through the HTTP MCP server of Chopin (`/mcp`). This guide covers Claude Code, Codex CLI, GitHub Copilot CLI, and Atomic. The agent can read, create, and edit documents, answer decisions, and build documents. You do not need a local Chopin server. To run Chopin itself, see [Self-hosting](self-hosting.md).
 
 > [!IMPORTANT]
-> `/mcp` stays active even when `AGENT=off`. An app you connect can edit documents, answer decisions, and, with your approval, start builds. Connect only apps you trust, and always use HTTPS.
+> `/mcp` stays active when `AGENT=off`. An app that you connect can edit documents and answer decisions. With your approval, it can also start builds. Connect only apps that you trust, and always use HTTPS.
 
-## Set up a client
+## Configure a client
 
-Each client signs in to Chopin with OAuth, so no token goes in a file or an environment variable. Your MCP endpoint is your Chopin's address followed by `/mcp`, for example `https://chopin.example.com/mcp`.
+Each client signs in to Chopin with OAuth, so you do not put a token in a file or an environment variable. Your MCP endpoint is the address of your Chopin server followed by `/mcp`, for example `https://chopin.example.com/mcp`.
 
-Set your Chopin's address once in your shell:
+Set the address of your Chopin server one time in your shell:
 
 ```bash
 export CHOPIN_URL="https://CHOPIN_HOST"
 ```
 
-Replace `CHOPIN_HOST` with your Chopin's host name, for example `chopin.example.com`.
+Replace `CHOPIN_HOST` with the host name of your Chopin server, for example `chopin.example.com`.
 
-Then follow the steps for your client. When a client first connects, Chopin opens in your browser: sign in with GitHub, check what the app asks for, and click **Approve**. The client keeps the sign-in and renews it. If the app names itself by a web address instead of registering, the approval page also shows the site its details came from, such as `vscode.dev`: approve only if that's the app's own site.
+Then do the steps for your client. When a client connects for the first time, Chopin opens in your browser. Do these steps:
+
+1. Sign in with GitHub.
+2. Read what the app asks for.
+3. Click **Approve**.
+
+The client keeps the sign-in and renews it. An app can identify itself with a web address and not register. In that case, the approval page also shows the site that its details came from, for example `vscode.dev`. Approve the app only if that site is the site of the app.
 
 ### Claude Code
 
@@ -51,7 +57,7 @@ Then follow the steps for your client. When a client first connects, Chopin open
    copilot mcp add --transport http chopin "${CHOPIN_URL%/}/mcp"
    ```
 
-2. When the server shows as needing authentication, run `/mcp auth chopin` in a Copilot session.
+2. When the server shows that it needs authentication, run `/mcp auth chopin` in a Copilot session.
 
 ### Atomic
 
@@ -69,76 +75,111 @@ Then follow the steps for your client. When a client first connects, Chopin open
 
 ### Verify the connection
 
-To confirm the connection, start your coding agent inside a repository checkout and ask:
+To make sure that the connection works, start your coding agent in a checkout of a repository. Then give it this request:
 
 ```text
 Use the Chopin list_documents tool with repository set to this checkout's owner/name. Return each document's id, title, and optional description.
 ```
 
-An empty list (`{"documents":[]}`) confirms the connection works on a repository with no documents yet.
+On a repository that has no documents yet, an empty list (`{"documents":[]}`) confirms that the connection works.
 
 ### Approval and scopes
 
-Chopin's consent page names the app, the GitHub account it acts as, the address it sends you back to, and what it can do. The following table lists what each scope lets an app do:
+The consent page of Chopin shows these items:
 
-| Scope             | What the app can do                                                                                                                                                                                                                     |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `documents:read`  | List and read documents and their decisions                                                                                                                                                                                             |
-| `documents:write` | Create, edit, rename, archive, and restore documents, upload images, and set the plan state and what a document needs                                                                                                                   |
-| `work:start`      | Instruct a Planner, start builds, and drive a build's implementation lifecycle: work that runs on your AI accounts. Answering a decision and orchestrating need it too, with `documents:write`, because an answer can start the Planner |
+- The name of the app.
+- The GitHub account that the app acts as.
+- The address that the app sends you back to.
+- What the app can do.
 
-The following rules apply to every app you connect:
+The following table lists what each scope lets an app do:
 
-- **Starting work needs its own approval.** A client that names no scope gets `documents:read` and `documents:write`; one that names scopes gets those it names that Chopin knows, plus `documents:read`. The first call that starts work is refused with `insufficient_scope`, and a client that supports it asks you to approve `work:start` with a new sign-in. The scope alone isn't enough: a call that starts work also needs your admission and an AI account to pay for it, as in the browser.
-- **Approving needs a recent GitHub sign-in.** If your Chopin sign-in is older than 10 minutes, Chopin sends you through GitHub first, and the GitHub account must be the one you're signed in to Chopin with. A stolen Chopin cookie alone can't connect an app.
-- **What an app holds.** An app gets a Chopin token for `/mcp` alone, never your GitHub token. It lasts an hour and the app renews it. Chopin's own reads of GitHub for you use your Chopin sign-in. An app that supports DPoP (Demonstrating Proof of Possession) binds its renewals to a key it keeps, so a copy of its refresh token is useless without that key ([DPoP-bound refresh tokens](authentication.md#dpop-bound-refresh-tokens)).
-- **How long a connection lasts.** It ends after 30 days unused, or 90 days after you approved it, and then you approve again.
-- **Disconnecting an app.** You can disconnect an app at any time under **Connected apps** (see [Disconnect an app](#disconnect-an-app)). Signing out of the browser session you approved it from also disconnects every app approved there, and the sign-in page names them. An app can also revoke its own connection.
-- **Losing Chopin sign-ins or revoking the GitHub App.** A connection works only while you have a Chopin sign-in; if all your sign-ins end, calls are refused with the sign-in address and resume after you sign back in. If you revoke Chopin's GitHub App (or GitHub refuses your authorization), Chopin ends every app connection you approved, and you re-approve each app after signing in. While Chopin waits for GitHub to confirm your authorization, calls return `503` with `Retry-After: 60` and work again after GitHub confirms it (see [Pending refusals](authentication.md#pending-refusals)).
-- **A notice in your other browsers.** After you approve an app, every other browser you're signed in to Chopin with shows a notice naming it, such as **atomic was connected to your Chopin account**, until you click **Review** or **Dismiss** in one of them. A Chopin tab you're looking at shows it within a minute, and one in the background shows it when you come back to it. The browser you approved it from shows no notice, because it showed you the consent page. An app chooses its own name, so check when and where it was approved too. If you don't recognize the app, click **Review** and disconnect it.
-- **Access rules.** Your GitHub account must pass the server's allowlist. Chopin asks GitHub for your repository permissions with your own sign-in.
-- **`Origin` header.** CLI clients normally omit `Origin`, which Chopin allows. Any sent `Origin` must match the server's configured origin.
+| Scope             | What the app can do                                                                                                                                                                                                                                                    |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `documents:read`  | List and read documents and their decisions.                                                                                                                                                                                                                           |
+| `documents:write` | Create, edit, rename, archive, and restore documents. Upload images. Set the plan state and what a document needs.                                                                                                                                                     |
+| `work:start`      | Give instructions to a Planner, start builds, and control the implementation lifecycle of a build. This work runs on your AI accounts. To answer a decision or to orchestrate, an app needs this scope and `documents:write`, because an answer can start the Planner. |
+
+The following rules apply to each app that you connect:
+
+- **Work needs its own approval.** These rules apply:
+  - A client that names no scope gets `documents:read` and `documents:write`.
+  - A client that names scopes gets the named scopes that Chopin knows, and `documents:read`.
+  - Chopin refuses the first call that starts work with `insufficient_scope`. A client that supports it then asks you to approve `work:start` with a new sign-in.
+  - The scope alone is not sufficient. A call that starts work also needs your admission and an AI account to pay for the work, as in the browser.
+- **Approval needs a recent GitHub sign-in.** If your Chopin sign-in is older than 10 minutes, Chopin sends you through GitHub first. The GitHub account must be the account that you use for your Chopin sign-in. A stolen Chopin cookie alone cannot connect an app.
+- **What an app keeps.** An app gets a Chopin token only for `/mcp`, and never your GitHub token. The token is valid for one hour, and the app renews it. When Chopin reads GitHub for you, it uses your Chopin sign-in. An app that supports DPoP (Demonstrating Proof of Possession) binds its renewals to a key that it keeps. Thus, a copy of its refresh token is not usable without that key ([DPoP-bound refresh tokens](authentication.md#dpop-bound-refresh-tokens)).
+- **How long a connection lasts.** A connection ends after 30 days without use, or 90 days after you approved it. Then you must approve it again.
+- **Disconnect an app.** You can disconnect an app at any time under **Connected apps** (see [Disconnect an app](#disconnect-an-app)). When you sign out of the browser session where you approved apps, Chopin also disconnects all those apps. The sign-in page shows their names. An app can also revoke its own connection.
+- **Loss of Chopin sign-ins or a revoked GitHub App.** These rules apply:
+  - A connection works only while you have a Chopin sign-in. If all your sign-ins end, Chopin refuses calls and gives the sign-in address. The calls work again after you sign in again.
+  - If you revoke the GitHub App of Chopin, or if GitHub refuses your authorization, Chopin ends each app connection that you approved. After you sign in again, approve each app again.
+  - While Chopin waits for GitHub to confirm your authorization, calls return `503` with `Retry-After: 60`. The calls work again after GitHub confirms it (see [Pending refusals](authentication.md#pending-refusals)).
+- **A notice in your other browsers.** After you approve an app, each of your other signed-in browsers shows a notice with the name of the app. An example is **atomic was connected to your Chopin account**. The notice stays until you click **Review** or **Dismiss** in one of these browsers.
+  - A Chopin tab that you look at shows the notice within one minute. A tab in the background shows it when you go back to that tab.
+  - The browser where you approved the app shows no notice, because it showed you the consent page.
+  - An app chooses its own name, so also check when and where you approved it. If you do not know the app, click **Review** and disconnect it.
+- **Access rules.** Your GitHub account must pass the allowlist of the server. Chopin asks GitHub for your repository permissions with your own sign-in.
+- **`Origin` header.** CLI clients usually do not send `Origin`, and Chopin allows this. If a client sends `Origin`, it must match the configured origin of the server.
 
 ### Disconnect an app
 
-**Connected apps** lists every app that can use Chopin as you: what it can do, when and from which browser you approved it, and when it last renewed its access. An app at work renews its access at least once an hour.
+**Connected apps** lists each app that can use Chopin as you. For each app, it shows what the app can do, when and from which browser you approved it, and when it last renewed its access. An app that works renews its access at least one time each hour.
 
 To disconnect an app:
 
-1. In Chopin, click your GitHub handle at the bottom of the sidebar. If the **Add project** picker is open over the sidebar, close it first. On a phone, tap **Documents**, then tap your handle.
+1. In Chopin, click your GitHub handle at the bottom of the sidebar. If the **Add project** picker is open over the sidebar, close it first. On a phone, tap **Documents**, and then tap your handle.
 2. Click **Connected apps**.
 3. Next to the app, click **Disconnect**.
 4. In the dialog, click **Disconnect** to confirm.
 
-The app disappears from the list. Its next call to `/mcp` is refused, and so is its next attempt to renew its access. To use the app again, connect it again from the app.
+The app goes away from the list. Chopin refuses its next call to `/mcp` and its next try to renew its access. To use the app again, connect it again from the app.
 
 ### Use a GitHub token instead (deprecated)
 
-Chopin still accepts a GitHub token as `/mcp`'s bearer for clients that can't sign in with OAuth, unless the server's operator turned that off with `GITHUB_BEARER=deny`. Chopin logs each person who still uses it. If your client can't sign in with OAuth, pass the token from your environment, never written in a file. For example, with Codex CLI:
+For clients that cannot sign in with OAuth, Chopin still accepts a GitHub token as the bearer for `/mcp`. The operator of the server can disable this with `GITHUB_BEARER=deny`. Chopin logs each person who still uses a token. If your client cannot sign in with OAuth, pass the token from your environment. Never write the token in a file. For example, with Codex CLI:
 
 ```bash
 codex mcp add chopin --url "${CHOPIN_URL%/}/mcp" --bearer-token-env-var GITHUB_TOKEN
 ```
 
-With a token, an organization allowlist needs `read:org` (classic token or `gh auth login`) or **Members: Read-only** (fine-grained), plus SAML SSO approval where the organization uses SSO.
+With a token, an organization allowlist needs one of these permissions:
+
+- `read:org`, for a classic token or `gh auth login`.
+- **Members: Read-only**, for a fine-grained token.
+
+If the organization uses SAML SSO, the token also needs SAML SSO approval.
 
 ## What a connected agent can do
 
-After connecting, a coding agent can list, read, create, and edit documents, upload images, read and answer decisions, hand instructions to a document's Planner, mark a plan ready, and start and drive builds. For every tool, what it takes and how it refuses, see [Chopin MCP tool reference](mcp-tools.md).
+After you connect it, a coding agent can do these tasks:
+
+- List, read, create, and edit documents.
+- Upload images.
+- Read and answer decisions.
+- Give instructions to the Planner of a document.
+- Mark a plan as ready.
+- Start builds and control them.
+
+For the input of each tool and how each tool refuses a call, see [Chopin MCP tool reference](mcp-tools.md).
 
 <a id="troubleshooting"></a>
 
 ## Troubleshoot connection errors
 
-- **HTTP `401` with "Sign in at …":** The app hasn't signed in, or its sign-in ended. Sign in again from the client (`/mcp` in Claude Code, `codex mcp login chopin`, `/mcp auth chopin`, `atomic mcp login chopin`). If the message says the app's sign-in "has ended or expired", all your Chopin sign-ins might have ended: open Chopin in a browser and sign in.
-- **HTTP `403` with `insufficient_scope`:** The call needs a scope the app wasn't given, usually `work:start`. Sign in again from the client and approve it.
-- **HTTP `403` without a challenge:** Your account failed the server allowlist, or the client sent a foreign `Origin` header.
-- **HTTP `503`:** GitHub was unreachable or rate-limited while Chopin checked your identity, membership, or role, or Chopin's database didn't answer while it checked the app's sign-in or ran the call, as during a database failover. Try again after the `Retry-After` seconds. A call that changes something might already have made part or all of its change, so check what it changes before you send it again. A `503` doesn't mean the app's sign-in ended, so keep it rather than signing in again.
-- **The consent page says you signed in to GitHub as someone else:** Your browser's GitHub session belongs to another account than your Chopin sign-in. Sign out of Chopin, then start again from the app.
-- **`repository-forbidden`:** Your account can't reach the repository or lacks the required role (read for `list`, `read`, and decisions; write for changes). `invoke_planner` also needs a Planner owner or a live browser sign-in.
+- **HTTP `401` with "Sign in at …":** The app did not sign in, or its sign-in ended. Sign in again from the client (`/mcp` in Claude Code, `codex mcp login chopin`, `/mcp auth chopin`, `atomic mcp login chopin`). The message can say that the sign-in of the app "has ended or expired". Then all your Chopin sign-ins possibly ended. Open Chopin in a browser and sign in.
+- **HTTP `403` with `insufficient_scope`:** The call needs a scope that the app does not have, usually `work:start`. Sign in again from the client and approve the scope.
+- **HTTP `403` without a challenge:** Your account failed the allowlist of the server, or the client sent an `Origin` header from a different site.
+- **HTTP `503`:** One of these conditions occurred:
+  - GitHub was not available or limited the rate of calls while Chopin checked your identity, membership, or role.
+  - The database of Chopin did not answer while Chopin checked the sign-in of the app or ran the call. This can occur during a database failover.
 
-## What's next
+  Try again after the number of seconds in `Retry-After`. A call that changes something possibly made part or all of its change already. Check what it changes before you send it again. A `503` does not mean that the sign-in of the app ended. Keep the sign-in, and do not sign in again.
+- **The consent page says that you signed in to GitHub as a different person:** The GitHub session in your browser is for a different account than your Chopin sign-in. Sign out of Chopin, and then start again from the app.
+- **`repository-forbidden`:** Your account cannot get to the repository, or it does not have the necessary role. `list`, `read`, and decisions need read access. Changes need write access. `invoke_planner` also needs a Planner owner or a live browser sign-in.
 
-- For each tool's parameters, answers, and refusal codes, see [Chopin MCP tool reference](mcp-tools.md).
-- To turn a conversation into a document, or build from an approved plan, use the [creating-chopin-plans](../skills/creating-chopin-plans/SKILL.md) and [implementing-chopin-plans](../skills/implementing-chopin-plans/SKILL.md) skills.
-- For how each client handles MCP servers and OAuth, see [Claude Code MCP servers](https://docs.anthropic.com/en/docs/claude-code/mcp), [Codex CLI MCP servers](https://developers.openai.com/codex/mcp/), [GitHub Copilot CLI MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers), and the [MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
+## Next steps
+
+- For the parameters, answers, and refusal codes of each tool, see [Chopin MCP tool reference](mcp-tools.md).
+- To make a document from a conversation, or to build from an approved plan, use the [creating-chopin-plans](../skills/creating-chopin-plans/SKILL.md) and [implementing-chopin-plans](../skills/implementing-chopin-plans/SKILL.md) skills.
+- For how each client uses MCP servers and OAuth, see [Claude Code MCP servers](https://docs.anthropic.com/en/docs/claude-code/mcp), [Codex CLI MCP servers](https://developers.openai.com/codex/mcp/), [GitHub Copilot CLI MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers), and the [MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).

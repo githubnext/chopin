@@ -1,96 +1,137 @@
 # Decisions
 
-This guide explains how Decisions work in Chopin — how teams and the Planner open, draft, explore, and settle decisions, how the global Decisions inbox behaves, how external agents answer decisions over Model Context Protocol (MCP), and how operators enable Chat-derived decision cards (`CONVERSATION_PLAN`). It is for Chopin writers, external agent authors, and operators. For Decisions inbox HTTP routes, see [Decisions inbox](channels.md#decisions-inbox); for Chat research offers, see [Chat](chat.md); for internal implementation files, see [Architecture](architecture.md).
+This guide explains how Decisions work in Chopin. It covers these topics:
 
-Decisions store a team's answers to open questions and accepted comments as attributed records separate from document prose. Use a **Decision** for a choice people must make (such as "How should onboarding work?"). Use repository reading or `/research` for factual questions.
+- How teams and the Planner open, draft, explore, and settle decisions.
+- How the global Decisions inbox works.
+- How external agents answer decisions over Model Context Protocol (MCP).
+- How operators enable decision cards from Chat (`CONVERSATION_PLAN`).
 
-When a person or the Planner opens a decision, it appears as an open card in the **Decisions** tab and beside the related document section. Anyone with write access can draft an answer together in real time:
+This guide is for Chopin writers, authors of external agents, and operators. For the HTTP routes of the Decisions inbox, see [Decisions inbox](channels.md#decisions-inbox). For Chat research offers, see [Chat](chat.md). For the internal implementation files, see [Architecture](architecture.md).
 
-- **Choice decisions:** List selectable options (single-choice or multi-choice) and can include a criteria comparison table.
-- **Written decisions:** Provide a shared text field for a free-form answer.
+Decisions keep the answers of a team to open questions and accepted comments. Each record shows who made it, and the records are separate from the document text. Use a **Decision** for a choice that people must make, for example "How should onboarding work?". For factual questions, read the repository or use `/research`.
 
-Click **Save** to settle a decision (on a phone, the shared **Save** bar submits every answer you edited). Chopin records who settled it and when. Drafts, Planner suggestions, and Chat agreement never settle a decision on their own.
+When a person or the Planner opens a decision, an open card shows in the **Decisions** tab. The card also shows next to the related section of the document. Each person with write access can draft an answer with the others in real time. There are two types of decision:
 
-Click **Reopen** to reconsider a settled decision; the prior answer stays in history while the team drafts a new one. Click **Discard** to set a decision aside while keeping its history. Questions keep their original wording so reopening never quietly changes what was asked.
+- **Choice decisions:** List options that people can select, with a single choice or with more than one choice. A choice decision can include a table that compares criteria.
+- **Written decisions:** Give a shared text field for an answer in free form.
+
+To settle a decision, click **Save**. On a phone, the shared **Save** bar submits each answer that you edited. Chopin records who settled the decision and when. Drafts, Planner suggestions, and agreement in Chat never settle a decision alone.
+
+To think again about a settled decision, click **Reopen**. The old answer stays in the history while the team drafts a new answer. To put a decision aside and keep its history, click **Discard**. Questions keep their original words, so a reopened decision never changes the question without a notice.
 
 ## Planner decision tools
 
 The Planner creates decisions with three tools:
 
-- **`open_decisions`:** Opens up to 10 choice or written decisions beside provisional passages and returns immediately. Stable keys reuse cards on retry and reject mismatched reuse. Discarded cards are never recreated under the same key. If a target paragraph changed since the last read, Chopin asks the Planner to re-read before placing cards. Stopping the Planner keeps already-saved cards.
-- **`open_decision`:** Creates one open written decision and returns immediately, anchored at a named heading or paragraph (or the first section).
-- **`ask`:** Pauses the Planner turn until a person submits a choice or written answer (`response: "text"`, empty `options`, `multiple: false`).
+- **`open_decisions`:** Opens up to 10 choice decisions or written decisions next to provisional passages, and returns immediately.
+  - Stable keys use the same cards again on a retry, and refuse a key that does not match its card.
+  - Chopin never creates a discarded card again with the same key.
+  - If a target paragraph changed since the last read, Chopin asks the Planner to read it again before it places the cards.
+  - When you stop the Planner, the cards that Chopin already saved stay.
+- **`open_decision`:** Creates one open written decision and returns immediately. The decision has an anchor at a named heading or paragraph, or at the first section.
+- **`ask`:** Pauses the Planner turn until a person submits a choice or a written answer (`response: "text"`, empty `options`, `multiple: false`).
 
 ### What happens when you save a decision
 
-Saving a decision triggers up to two follow-up actions:
+When you save a decision, Chopin can do up to two follow-up actions:
 
-1. **Document prose update:** For decisions tied to specific passages, Chopin queues a background update to weave the saved answer into those passages while preserving answers from other decisions sharing them. If the passage was deleted or became ambiguous, the update fails cleanly rather than guessing.
-2. **Planner turn:** When you save an answer to a decision the Planner opened, Chopin can start its runner and send the answer to the Planner. Drafting an answer doesn't start a runner. Answers saved within 5 seconds (up to 30 seconds after the first) batch into one turn, and Chat posts a short notice such as `@ana answered 3 decisions`. Answers wait in storage until an authorized Planner is available and never deliver twice.
-   - **Browser Save authority:** Runs under whoever saved the earliest still-standing answer, allowing `create_document` or `orchestrate` under their write access.
-   - **No delegated authority:** Agent-submitted answers (through MCP `answer_decision` or `orchestrate`), answers delivered after a server restart, or answers older than 1 hour run without person authority. Ask the Planner in Chat instead.
+1. **Update the document text:** A decision can be tied to specific passages. Then Chopin queues a background update that puts the saved answer into those passages. The update keeps the answers from other decisions that share the passages. If a person deleted the passage, or if the passage is not clear, the update fails safely. It does not guess.
+2. **Start a Planner turn:** You can save an answer to a decision that the Planner opened. Chopin can then start its runner and send the answer to the Planner. A draft answer does not start a runner. These rules apply:
+   - Chopin puts answers into one turn when they come within 5 seconds of each other. This continues for up to 30 seconds after the first answer.
+   - Chat posts a short notice, for example `@ana answered 3 decisions`.
+   - Answers wait in storage until an authorized Planner is available. Chopin never delivers an answer two times.
+   - **Authority from a browser save:** The turn runs as the person who saved the earliest answer that still stands. Thus, `create_document` and `orchestrate` can run with the write access of that person.
+   - **No delegated authority:** Some turns run without the authority of a person. These are answers from an agent (through MCP `answer_decision` or `orchestrate`), answers that Chopin delivers after a server restart, and answers older than 1 hour. For these, ask the Planner in Chat.
 
-When the Planner rewrites a section directly, `anchor_plan` re-links existing decisions (up to eight blocks per passage). When an external agent replaces the document through MCP `update_document`, cards stay linked to their surviving block (or the nearest preceding heading).
+When the Planner writes a section again directly, `anchor_plan` links the existing decisions again, up to eight blocks for each passage. When an external agent replaces the document through MCP `update_document`, each card stays linked to its block, if the block is still there. If not, the card links to the nearest heading before it.
 
 ## Option previews and criteria
 
-Choice cards support visual previews and structured comparison matrices:
+Choice cards can show visual previews and structured comparison tables:
 
-- **Option previews:** Choice options can include a framed `preview` Markdown block beneath the label and description — uploaded images, Mermaid diagrams, compact tables, or short code snippets (up to 16,000 characters). The Planner uploads images through `upload_plan_image` (up to 1 MiB, alt text required); only document readers can view them. Clicking an image zooms it without selecting the option.
-- **Criteria matrix:** Choice decisions can include up to five named **criteria** (up to 40 characters each) as columns against options as rows. Any writer can add criteria while the decision is open (no duplicates; existing criteria can't be edited or removed) and mark cells **Yes**, **Partly**, or **No**. Cell marks sync live, stay optional for saving, and are never filled in by the Planner. Settling saves the matrix with the answer; reopening archives it in history.
+- **Option previews:** A choice option can include a framed `preview` Markdown block below its label and description. The block can hold uploaded images, Mermaid diagrams, small tables, or short code snippets, up to 16,000 characters. The Planner uploads images through `upload_plan_image`. An image can be up to 1 MiB and must have alt text. Only readers of the document can see the images. When you click an image, it gets larger, and the option stays unselected.
+- **Criteria table:** A choice decision can include up to five named **criteria**, with up to 40 characters for each. The criteria are the columns, and the options are the rows. These rules apply:
+  - Any writer can add criteria while the decision is open. Two criteria cannot have the same name. You cannot edit or remove criteria after you add them.
+  - Writers mark each cell **Yes**, **Partly**, or **No**.
+  - Cell marks update live for all people. You can save the decision without cell marks. The Planner never sets the cell marks.
+  - When a decision is settled, Chopin saves the table with the answer. When a decision is reopened, Chopin moves the table into the history.
 
 ## Explore a decision
 
-Every open decision in a top-level document has a **Research** menu with three ways to gather evidence before settling:
+Each open decision in a top-level document has a **Research** menu. The menu has three ways to get evidence before you settle the decision:
 
 - **Research the web:** Starts background web research from an optional prompt.
-- **Investigate the codebase:** Runs an investigation on the hosted runner pool (disabled with a reason if no runner is available).
-- **Ask someone:** Pings a teammate in Chat to share their take (tagged **Supports** or **Objects** under **Takes**; only the asked person can submit it).
+- **Investigate the codebase:** Runs an investigation on the hosted runner pool. If no runner is available, Chopin disables this item and shows the reason.
+- **Ask someone:** Sends a message in Chat to a teammate and asks for their opinion. The answer has the tag **Supports** or **Objects** under **Takes**. Only the person that you asked can submit it.
 
-While research or an investigation runs, the button switches to a status badge with **Stop** while **Save** stays usable. Only the person who started a finding or asked a teammate can stop it. Decisions keep up to 20 findings (dropping the oldest completed research or investigation first while keeping active work and takes) and feed completed findings into follow-up prose updates.
+While research or an investigation runs, the button changes to a status badge with **Stop**. You can still use **Save**. Only the person who started a finding, or who asked a teammate, can stop it. A decision keeps up to 20 findings. When there are more, Chopin drops the oldest completed research or investigation first, and keeps the active work and the takes. Chopin uses the completed findings in later updates to the document text.
 
-## Decision pages, rationale, and collapsing
+## Decision pages, rationale, and collapsed cards
 
-Use these document views to inspect detail, record rationale, and manage long decision lists:
+Use these views of the document to see details, record the reason for a decision, and manage long lists of decisions:
 
-- **Expand decision:** Click **Expand decision** on any top-level document decision to open it as a full-page child document showing status (**Open**, **Exploring**, **Waiting for**, **Settled**), the question and options, **Findings**, **Takes**, and shared **Notes**. Decisions inside child documents can't expand further.
-- **A settled decision's why:** Every settled decision has a one-sentence **why** (up to 300 characters) that any writer can add, edit, or clear. Chopin drafts one automatically when an authorized Planner is available, never overwriting human edits or clears. Reopening moves the previous **why** into history.
-- **Collapsing cards:** Collapse individual cards in the **Decisions** tab or use **Collapse all** and **Expand all** (saved per browser). Collapsed open cards appear as a compact list; following a direct link expands the target card. Collapsing affects only your browser view.
+- **Expand decision:** Click **Expand decision** on a decision in a top-level document. The decision opens as a full-page child document. The page shows the status (**Open**, **Exploring**, **Waiting for**, **Settled**), the question and options, **Findings**, **Takes**, and shared **Notes**. You cannot expand a decision that is in a child document.
+- **The why of a settled decision:** Each settled decision has a **why** of one sentence, up to 300 characters. Any writer can add, edit, or clear it. When an authorized Planner is available, Chopin drafts a **why** automatically. Chopin never overwrites an edit or a clear by a person. When a decision is reopened, Chopin moves the old **why** into the history.
+- **Collapse cards:** You can collapse single cards in the **Decisions** tab, or use **Collapse all** and **Expand all**. Your browser saves this choice. Collapsed open cards show as a compact list. When you follow a direct link to a card, the card expands. Collapsed cards change only the view in your browser.
 
 ## Collaboration and persistence
 
-Creating a decision commits the record, shared draft, and document link before broadcasting. Saving checks the current draft revision so stale tabs can't overwrite newer edits. Reconnecting restores shared drafts, and reopening or discarding preserves the full answer history.
+When Chopin creates a decision, it first saves the record, the shared draft, and the link to the document. Then it sends the decision to other people. When you save, Chopin checks the revision of the current draft. Thus, an old tab cannot overwrite newer edits. When you connect again, Chopin restores the shared drafts. A reopened or discarded decision keeps its full history of answers.
 
 ## Decisions inbox
 
-The global **Decisions** tab gathers every open decision card across your sidebar projects (including child documents, excluding archived documents), newest asked first. It counts cards rather than questions, rechecks GitHub read access on every request, tracks per-person seen state (reopened cards become unread again), and updates live over `/ws/sidebar`.
+The global **Decisions** tab collects each open decision card from the projects in your sidebar. It includes child documents and excludes archived documents. The newest question is first. The inbox works like this:
 
-The inbox supports these actions:
+- It counts cards, not questions.
+- It checks your GitHub read access again on each request.
+- It keeps track of the cards that each person saw. A reopened card becomes unread again.
+- It updates live over `/ws/sidebar`.
 
-- **Saving from the inbox:** Enforces write access, active document status, and revision checks, and refuses to overwrite an unsaved human draft in the document. If two people save at once, the first wins and the inbox card clears with **Answered elsewhere**. Saving triggers the same Planner turn, prose update, and rationale draft under your sign-in, holding the document loaded briefly (up to 10 minutes) while work runs. Reading a card starts no work. Open the document to discard a card or add an option.
-- **Past decisions:** Listed after open decisions with **Show more past decisions** pagination. Each row shows the chosen answer (or **Discarded**, **Cancelled**, or **Expired**) and opens read-only with **Open in document** (`K` and `J` step through open decisions only).
-- **Search:** **Search decisions** filters open and past decisions live and queries the server for older settled decisions matching every word (up to 10 words, 200 characters) across title, question, answer, project, or document. Press `⌘K` (macOS) or `Ctrl+K` (Linux and Windows) for document search. See [Decisions inbox](channels.md#decisions-inbox).
+The inbox has these actions:
+
+- **Save from the inbox:** These rules apply:
+  - Chopin enforces write access, an active document, and revision checks.
+  - Chopin refuses to overwrite an unsaved draft that a person wrote in the document.
+  - If two people save at the same time, the first save wins. The inbox card then clears and shows **Answered elsewhere**.
+  - A save starts the same Planner turn, text update, and draft of the reason, with your sign-in. Chopin keeps the document loaded for up to 10 minutes while this work runs.
+  - When you only read a card, no work starts. To discard a card or add an option, open the document.
+- **Past decisions:** Past decisions show after the open decisions. To see more, click **Show more past decisions**. Each row shows the chosen answer, or **Discarded**, **Cancelled**, or **Expired**. A row opens as read-only with **Open in document**. `K` and `J` move only through the open decisions.
+- **Search:** **Search decisions** filters open and past decisions live. It also asks the server for older settled decisions that match every word. You can search up to 10 words and 200 characters. The search looks at the title, question, answer, project, and document. To search documents, press `⌘K` (macOS) or `Ctrl+K` (Linux and Windows). See [Decisions inbox](channels.md#decisions-inbox).
 
 ## Read and answer over MCP
 
-External agents on `/mcp` (and `orchestrate` `decisions` and `answer`) follow the same rules as the browser:
+External agents on `/mcp` use the same rules as the browser. This also applies to the `decisions` and `answer` operations of `orchestrate`:
 
-- **`read_document`:** Accepts `includeDecisions`, `decisionStatus` (`"all"`, one status, or a list), and `decisionOrigin` (`"planner"`, `"conversation"`, or `"human"`), returning matching cards, revisions, draft flags, settled answers, and document-wide counts.
-- **`answer_decision`:** Takes a decision or question ID, open revision, `idempotencyKey`, and answer (`optionIds`, `text`, or `answers`). It refuses to overwrite an unsaved human draft (`draft-in-progress`), deduplicates retries, and triggers the same Planner follow-up as **Save**. See [Answer decisions with `answer_decision`](mcp-tools.md#answer-decisions-with-answer_decision).
+- **`read_document`:** Accepts `includeDecisions`, `decisionStatus` (`"all"`, one status, or a list), and `decisionOrigin` (`"planner"`, `"conversation"`, or `"human"`). It returns the cards that match, their revisions, draft flags, settled answers, and the counts for the full document.
+- **`answer_decision`:** Takes a decision ID or question ID, the open revision, an `idempotencyKey`, and an answer (`optionIds`, `text`, or `answers`). These rules apply:
+  - It refuses to overwrite an unsaved draft by a person (`draft-in-progress`).
+  - It ignores repeated retries.
+  - It starts the same Planner follow-up as **Save**.
+
+  See [Answer decisions with `answer_decision`](mcp-tools.md#answer-decisions-with-answer_decision).
 
 ## Decisions raised from Chat (`CONVERSATION_PLAN`)
 
-When an operator sets `CONVERSATION_PLAN=on` (default `off`), Chopin analyzes Chat messages in the background to raise sourced decision cards and attach options, reasons, constraints, support, or objections — without settling anything automatically. Startup requires a helper model (`DECISIONS_MODEL`, or `JEV_API_KEY` / `TYPESAFE_API_KEY` for `typesafe/jev-latest`, or `OPENAI_API_KEY` for `openai-decisions/gpt-6-luna`; `DECISIONS_TIMEOUT_MS` defaults to `30000` ms, range `100`–`60000` ms). `CONVERSATION_PLAN` runs independently of `AGENT=off` and separately from [research offers](chat.md#research-offers-from-chat).
+When an operator sets `CONVERSATION_PLAN=on`, Chopin analyzes Chat messages in the background. The default is `off`. Chopin raises decision cards with sources, and adds options, reasons, constraints, support, or objections. Chopin never settles a decision automatically.
 
-`CONVERSATION_PLAN` enforces these boundaries and limits:
+At startup, `CONVERSATION_PLAN` needs a helper model. Use one of these:
 
-- **Records own decisions:** Classifier suggestions never settle a decision; saving always requires an authorized action, preserving stable option IDs and history across reopen, discard, and retry.
-- **Exact source quotes:** Quoted spans reference exact saved Chat messages; generated labels never masquerade as a person's words.
-- **Safe concurrent updates:** Stale classification results recheck current document state before committing so they never overwrite intervening human edits.
-- **Known limits:** Interrupted multi-step Planner refinements can leave earlier durable edits behind, and useful discussion can remain unapplied until a person acts on it.
+- `DECISIONS_MODEL`.
+- `JEV_API_KEY` or `TYPESAFE_API_KEY`, for `typesafe/jev-latest`.
+- `OPENAI_API_KEY`, for `openai-decisions/gpt-6-luna`.
 
-## What's next
+`DECISIONS_TIMEOUT_MS` has a default of `30000` ms and a range of `100`–`60000` ms. `CONVERSATION_PLAN` runs independently of `AGENT=off`, and separately from [research offers](chat.md#research-offers-from-chat).
 
-- Answer decisions from an external coding agent with [Answer decisions with `answer_decision`](mcp-tools.md#answer-decisions-with-answer_decision).
-- Learn how open decisions interact with builds in [Open decisions never block a build](implementation-lifecycle.md#open-decisions-never-block-a-build).
-- Inspect Decisions inbox HTTP endpoints in [Decisions inbox](channels.md#decisions-inbox).
+`CONVERSATION_PLAN` has these boundaries and limits:
+
+- **Records own decisions:** Classifier suggestions never settle a decision. A save always needs an authorized action. Option IDs and history stay stable after a reopen, a discard, and a retry.
+- **Exact source quotes:** A quoted span refers to the exact saved Chat message. Chopin never shows a generated label as the words of a person.
+- **Safe updates at the same time:** Before Chopin saves an old classification result, it checks the current state of the document again. Thus, a result never overwrites edits that a person made in the meantime.
+- **Known limits:** A multi-step Planner refinement can have an interruption. It can then leave earlier saved edits behind. Useful discussion can also stay unused until a person acts on it.
+
+## Next steps
+
+- To answer decisions from an external coding agent, see [Answer decisions with `answer_decision`](mcp-tools.md#answer-decisions-with-answer_decision).
+- To learn how open decisions and builds work together, see [Open decisions never block a build](implementation-lifecycle.md#open-decisions-never-block-a-build).
+- To see the HTTP endpoints of the Decisions inbox, see [Decisions inbox](channels.md#decisions-inbox).
