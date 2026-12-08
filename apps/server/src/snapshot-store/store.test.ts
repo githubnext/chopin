@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createCipheriv, createHash } from "node:crypto";
 
 import type {
 	CollectionItem,
@@ -918,9 +918,9 @@ describe("the snapshot store's sweep", () => {
 			// A head naming a manifest that isn't there: the engine writes the manifest first, so the chain
 			// and the store disagree.
 			["head naming a manifest that isn't there", head, undefined, []],
-			// The manifest it names: past the 1 MiB a manifest may be, malformed, of another shape, and one
+			// The manifest it names: past the 16 MiB a manifest may be, malformed, of another shape, and one
 			// that names no data at all, which is a manifest all the same.
-			["manifest too large", head, "x".repeat(1024 * 1024 + 65_536), []],
+			["manifest too large", head, "x".repeat(16 * 1024 * 1024 + 65_536), []],
 			["malformed manifest", head, "not a manifest", []],
 			["empty object", head, "{}", []],
 			[
@@ -930,6 +930,52 @@ describe("the snapshot store's sweep", () => {
 				[],
 			],
 			["manifest without its chunks", head, JSON.stringify({ version: 3, blobs: [] }), []],
+			[
+				"unknown manifest version 5",
+				head,
+				JSON.stringify({ version: 5, blobs: [], diff: { chunks: [] } }),
+				[],
+			],
+			[
+				"v3 manifest carrying layers",
+				head,
+				JSON.stringify({ version: 3, blobs: [], diff: { chunks: [] }, layers: [] }),
+				[],
+			],
+			[
+				"v4 manifest without layers",
+				head,
+				JSON.stringify({ version: 4, blobs: [], diff: { chunks: [] } }),
+				[],
+			],
+			[
+				"v4 manifest with only 1 layer",
+				head,
+				JSON.stringify({ version: 4, blobs: [], diff: { chunks: [] }, layers: [{ chunks: [] }] }),
+				[],
+			],
+			[
+				"v4 manifest with malformed layer chunk",
+				head,
+				JSON.stringify({
+					version: 4,
+					blobs: [],
+					diff: { chunks: [] },
+					layers: [{ chunks: [{ dataKey: 123 }] }, { chunks: [] }],
+				}),
+				[],
+			],
+			[
+				"v4 manifest with unsafe layer chunk path",
+				head,
+				JSON.stringify({
+					version: 4,
+					blobs: [],
+					diff: { chunks: [] },
+					layers: [{ chunks: [{ dataKey: "../other/doc" }] }, { chunks: [] }],
+				}),
+				[],
+			],
 			["manifest naming nothing", head, manifest("snap-head", []).body, [`repo/doc/${named}`]],
 		];
 		for (let [kind, headBody, manifestBody, deleted] of cases) {
@@ -1051,8 +1097,8 @@ describe("the snapshot store's sweep", () => {
 				at: now,
 				body: JSON.stringify({ manifestKey: "manifests/snap-big.json" }),
 			},
-			// Past the 1 MiB a manifest may be, and past its envelope too: it can't be read whole.
-			"repo/doc/manifests/snap-big.json": { at: now, body: "x".repeat(1024 * 1024 + 65_536) },
+			// Past the 16 MiB a manifest may be, and past its envelope too: it can't be read whole.
+			"repo/doc/manifests/snap-big.json": { at: now, body: "x".repeat(16 * 1024 * 1024 + 65_536) },
 			[`repo/doc/${named}`]: now,
 		});
 		let store = new SnapshotStore(config, {
@@ -1064,6 +1110,143 @@ describe("the snapshot store's sweep", () => {
 			...collections({ documents: { "repo/doc": { chain: "planner-5", generations: [] } } }).args,
 		);
 		expect(azure.deleted).toEqual([]);
+	});
+
+	test("keeps every layer's chunks of a stacked v4 manifest (including manifests over 1 MiB) and deletes unreferenced blobs", async () => {
+		let layer0Chunk = data("1");
+		let layer1Chunk = data("2");
+		let orphan = data("9");
+		let v4Body = JSON.stringify({
+			version: 4,
+			snapshotId: "snap-v4",
+			blobs: [layer0Chunk, layer1Chunk],
+			diff: { chunks: [{ dataKey: layer1Chunk }] },
+			layers: [
+				{ chunks: [{ dataKey: layer0Chunk }] },
+				{ chunks: [{ dataKey: layer1Chunk }] },
+			],
+			// Pad past 1 MiB (within 16 MiB) with harmless history entries to prove large v4 manifests sweep cleanly.
+			history: Array.from({ length: 30_000 }, (_, i) => ({ generation: i + 1, baseId: "base-1" })),
+		});
+		expect(Buffer.byteLength(v4Body, "utf8")).toBeGreaterThan(1024 * 1024);
+		let v4Sha = createHash("sha256").update(v4Body).digest("hex");
+		let azure = container({
+			"repo/doc/heads/planner-5.json": {
+				at: now,
+				body: JSON.stringify({ manifestKey: "manifests/snap-v4.json" }),
+			},
+			"repo/doc/manifests/snap-v4.json": { at: now, body: v4Body },
+			[`repo/doc/${layer0Chunk}`]: now,
+			[`repo/doc/${layer1Chunk}`]: now,
+			[`repo/doc/${orphan}`]: now,
+		});
+		let store = new SnapshotStore(config, { fetch: azure.fetch, now: () => now });
+		await store.sweep(
+			...collections({
+				documents: {
+					"repo/doc": {
+						chain: "planner-5",
+						generations: [{
+							chain: "planner-5",
+							generation: 2,
+							snapshotId: "snap-v4",
+							manifestSha256: v4Sha,
+						}],
+					},
+				},
+			}).args,
+		);
+		expect(azure.deleted).toEqual([`repo/doc/${orphan}`]);
+
+		// Even if blobs omitted a lower layer's chunk, manifestNames still retains every layer's chunk dataKey.
+		let layerOnlyBody = JSON.stringify({
+			version: 4,
+			snapshotId: "snap-v4-lo",
+			blobs: [layer1Chunk],
+			diff: { chunks: [{ dataKey: layer1Chunk }] },
+			layers: [
+				{ chunks: [{ dataKey: layer0Chunk }] },
+				{ chunks: [{ dataKey: layer1Chunk }] },
+			],
+		});
+		let azure2 = container({
+			"repo/doc/heads/planner-5.json": {
+				at: now,
+				body: JSON.stringify({ manifestKey: "manifests/snap-v4-lo.json" }),
+			},
+			"repo/doc/manifests/snap-v4-lo.json": { at: now, body: layerOnlyBody },
+			[`repo/doc/${layer0Chunk}`]: now,
+			[`repo/doc/${layer1Chunk}`]: now,
+			[`repo/doc/${orphan}`]: now,
+		});
+		let store2 = new SnapshotStore(config, { fetch: azure2.fetch, now: () => now });
+		await store2.sweep(
+			...collections({ documents: { "repo/doc": { chain: "planner-5", generations: [] } } }).args,
+		);
+		expect(azure2.deleted).toEqual([`repo/doc/${orphan}`]);
+
+		// Sealed (ATENC2 encrypted) v4 manifest: sweep opens it with the document's key, retains all
+		// layer chunks by their keyed names, and deletes unreferenced keyed blobs.
+		let keyBytes = Buffer.from(ENGINE.key, "hex");
+		let keys = objectKeys(keyBytes);
+		let sealedKey = "manifests/snap-v4-sealed.json";
+		let plain = JSON.stringify({
+			version: 4,
+			snapshotId: "snap-v4-sealed",
+			blobs: [layer0Chunk, layer1Chunk],
+			diff: { chunks: [{ dataKey: layer1Chunk }] },
+			layers: [
+				{ chunks: [{ dataKey: layer0Chunk }] },
+				{ chunks: [{ dataKey: layer1Chunk }] },
+			],
+		});
+		let iv = Buffer.alloc(12, 7);
+		let cipher = createCipheriv("aes-256-gcm", keys.contentKey, iv);
+		cipher.setAAD(
+			Buffer.from(`atomic-snapshot-object/v2\0${keys.keyId.toString("hex")}\0${sealedKey}\0`),
+		);
+		let encrypted = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+		let envelope = Buffer.concat([
+			Buffer.from("ATENC2\0\0", "latin1"),
+			keys.keyId,
+			iv,
+			cipher.getAuthTag(),
+			encrypted,
+		]);
+		let keyed0 = storedName(layer0Chunk, keys);
+		let keyed1 = storedName(layer1Chunk, keys);
+		let keyedOrphan = storedName(orphan, keys);
+		let azureSealed = container({
+			"repo/doc/heads/planner-5.json": {
+				at: now,
+				body: JSON.stringify({ manifestKey: sealedKey }),
+			},
+			[`repo/doc/${sealedKey}`]: { at: now, body: new Uint8Array(envelope) },
+			[`repo/doc/${keyed0}`]: now,
+			[`repo/doc/${keyed1}`]: now,
+			[`repo/doc/${keyedOrphan}`]: now,
+		});
+		let storeSealed = new SnapshotStore(config, {
+			fetch: azureSealed.fetch,
+			now: () => now,
+			documentKey: async () => keyBytes,
+		});
+		await storeSealed.sweep(
+			...collections({
+				documents: {
+					"repo/doc": {
+						chain: "planner-5",
+						generations: [{
+							chain: "planner-5",
+							generation: 2,
+							snapshotId: "snap-v4-sealed",
+							manifestSha256: createHash("sha256").update(plain).digest("hex"),
+						}],
+					},
+				},
+			}).args,
+		);
+		expect(azureSealed.deleted).toEqual([`repo/doc/${keyedOrphan}`]);
 	});
 
 	test("deletes chains a reset left and saves never recorded, keeps the current chain's recorded generations and head, and deletes day-old probes", async () => {
