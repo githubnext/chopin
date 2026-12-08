@@ -655,6 +655,9 @@ async function readManifest(id: string, get: SnapshotObjectReader, sha?: string)
 const imageBase = z.object({
 	base: z.object({ baseId, rawSha256: digest, compactSha256: digest }),
 });
+// Matches the pre-v4 `z.record(z.string(), z.unknown())` projection semantics on v3 `base`/`diff`
+// (dropping own `__proto__` without recursing into nested arrays).
+const plainRecord = z.record(z.string(), z.unknown());
 function matches(
 	manifest: { data: ParsedManifest; raw: unknown },
 	chain: string,
@@ -705,7 +708,19 @@ function contentHash(manifest: { data: ParsedManifest; raw: unknown }): string |
 		for (let blob of blobs) {
 			if (typeof blob !== "string") return undefined;
 		}
-		projection = { os, arch, imageFormat, imageBytes, base, diff, engine, blobs };
+		let parsedBase = plainRecord.safeParse(base);
+		let parsedDiff = plainRecord.safeParse(diff);
+		if (!parsedBase.success || !parsedDiff.success) return undefined;
+		projection = {
+			os,
+			arch,
+			imageFormat,
+			imageBytes,
+			base: parsedBase.data,
+			diff: parsedDiff.data,
+			engine,
+			blobs,
+		};
 	}
 	try {
 		return createHash("sha256").update(canonicalJson(projection as CanonicalValue)).digest("hex");
