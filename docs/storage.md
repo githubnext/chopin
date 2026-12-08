@@ -1,40 +1,51 @@
 # Storage and persistence
 
-This guide explains Chopin's PostgreSQL storage model, schema tables, browser cache, writer lease, and migration rollback procedures. It is for contributors modifying persistence logic and operators managing Chopin's PostgreSQL database. For server setup and environment variables, see [Self-hosting](self-hosting.md).
+This guide explains the PostgreSQL storage model of Chopin, the schema tables, the browser cache, the writer lease, and the migration rollback procedures. It is for contributors who change persistence logic, and for operators who manage the PostgreSQL database of Chopin. For server setup and environment variables, see [Self-hosting](self-hosting.md).
 
-Chopin stores all durable state in PostgreSQL behind one internal interface (`StorageAdapter` in `apps/server/src/storage/port.ts`). PostgreSQL 17 is the only production storage driver; `MemoryStorage` exists solely for unit and contract tests.
+Chopin stores all durable state in PostgreSQL, behind one internal interface (`StorageAdapter` in `apps/server/src/storage/port.ts`). PostgreSQL 17 is the only production storage driver. `MemoryStorage` exists only for unit tests and contract tests.
 
-Plaintext GitHub tokens, raw browser cookie secrets, open rooms, live cursors, and Copilot SDK sessions are never written to PostgreSQL. Stored credentials encrypt with `SESSION_ENCRYPTION_KEY`, kept outside the database (see [Session boundary](authentication.md#session-boundary)). Browsers keep a read-only cache in IndexedDB (see [Documents kept in the browser](#documents-kept-in-the-browser)); PostgreSQL remains the single source of truth.
+Chopin never writes these items to PostgreSQL: plaintext GitHub tokens, raw browser cookie secrets, open rooms, live cursors, and Copilot SDK sessions. Stored credentials are encrypted with `SESSION_ENCRYPTION_KEY`, which stays outside the database (see [Session boundary](authentication.md#session-boundary)). Browsers keep a read-only cache in IndexedDB (see [Documents kept in the browser](#documents-kept-in-the-browser)). PostgreSQL stays the single source of truth.
 
 ## State model and adapter guarantees
 
-Each document ("channel") stores a versioned JSON **sidecar** beside its Yjs document. The sidecar holds revisions, questions, shared drafts, comments, parent and child links, Model Context Protocol (MCP) replay records, task graphs, and active builds. PostgreSQL stores top-level Chat messages in `chat_entries` and strips them from `sidecar`, reassembling them on load (`loadStored` in `apps/server/src/plan/service.ts`). It also keeps each comment thread as a row of `channel_threads`, and the sidecar's `revision` and `documentSeq` in `channel_state`, so that typing writes only the threads it moves and those two values (see **Typing** under [PostgreSQL schema](#postgresql-schema)).
+Each document ("channel") stores a versioned JSON **sidecar** next to its Yjs document. The sidecar holds revisions, questions, shared drafts, comments, parent and child links, Model Context Protocol (MCP) replay records, task graphs, and active builds. These rules apply:
+
+- PostgreSQL stores top-level Chat messages in `chat_entries`, and removes them from `sidecar`. It puts them together again at load time (`loadStored` in `apps/server/src/plan/service.ts`).
+- It keeps each comment thread as a row of `channel_threads`.
+- It keeps the `revision` and the `documentSeq` of the sidecar in `channel_state`. As a result, typing writes only the threads that it moves, and those two values (see **Typing** under [PostgreSQL schema](#postgresql-schema)).
 
 The storage adapter enforces these invariants:
 
-- **Atomic fenced commits:** Every write checks the expected revision and the active server's writer lease fence. `collaboration.commit` saves Yjs updates, sidecars, and events in one transaction.
-- **Monotonic Chat sequence numbers:** `transcriptSeq` (in the sidecar) and `chat_threads.last_seq` (migration `043_chat_thread_seq`) prevent reusing sequence numbers after retries or restarts.
-- **Queued Planner messages:** `chat_queue` (migration `059_chat_queue`) stores server-only turn context for waiting messages. An `invoke_planner` instruction waiting for its Planner's machine keeps its row in `chat_queue_kept` instead (migration `113_chat_queue_caller`), storing the call time, sign-out generation, and OAuth grant for recheck before running; releases before migration `113` never read it. At startup, the lease holder opens unarchived documents with queued rows and starts them.
-- **Kept Build plan clicks:** `build_holds` (migration `095_build_holds`) stores one **Build plan** click per document while its Planner sleeps (caller, repository, and 1-hour expiry). At startup, the lease holder rechecks each live click on an unarchived top-level document and re-requests its runner after reading the clicker's access. Each click ends once (built or with a reason) and stays until replaced by the next click.
-- **Queued automatic instructions:** `planner_system_instructions` (migration `086_planner_system_instructions`) keeps automatic follow-ups separate from member messages. Each expires after one hour and can't request a runner. Rows track delivery eligibility (`eligible`), active prompt sends (`sending`), and unsent turn retries (`unsent_tries`, migration `093_planner_system_instruction_tries`) under the writer lease so server handovers neither lose, duplicate, nor retry an instruction more than three times.
-- **Plan state:** `planState` in the sidecar tracks `draft` and `ready` marks plus the last 256 idempotency keys.
+- **Atomic fenced commits:** Each write checks the expected revision, and the writer lease fence of the active server. `collaboration.commit` saves Yjs updates, sidecars, and events in one transaction.
+- **Monotonic Chat sequence numbers:** `transcriptSeq` (in the sidecar) and `chat_threads.last_seq` (migration `043_chat_thread_seq`) prevent the use of a sequence number again after retries or restarts.
+- **Queued Planner messages:** `chat_queue` (migration `059_chat_queue`) stores the turn context, which only the server reads, for messages that wait. These rules apply:
+  - An `invoke_planner` instruction that waits for the machine of its Planner keeps its row in `chat_queue_kept` instead (migration `113_chat_queue_caller`). The row stores the call time, the sign-out generation, and the OAuth grant, which Chopin checks again before it runs. Releases before migration `113` never read it.
+  - At startup, the lease holder opens the unarchived documents that have queued rows, and starts them.
+- **Kept Build plan clicks:** `build_holds` (migration `095_build_holds`) stores one **Build plan** click for each document while its Planner sleeps. The row has the caller, the repository, and an expiry of 1 hour. These rules apply:
+  - At startup, the lease holder checks again each live click on an unarchived top-level document. After it reads the access of the person who clicked, it requests the runner again.
+  - Each click ends one time, as built or with a reason. It stays until the next click replaces it.
+- **Queued automatic instructions:** `planner_system_instructions` (migration `086_planner_system_instructions`) keeps automatic follow-ups separate from the messages of members. These rules apply:
+  - Each expires after one hour, and cannot request a runner.
+  - Rows track the delivery eligibility (`eligible`), the prompt sends in progress (`sending`), and the retries of turns that were not sent (`unsent_tries`, migration `093_planner_system_instruction_tries`).
+  - Chopin writes these rows under the writer lease. As a result, server handovers never lose or duplicate an instruction, and never try it again more than three times.
+- **Plan state:** `planState` in the sidecar tracks the `draft` and `ready` marks, and the last 256 idempotency keys.
 - **Conversation analysis (v2):** Separate durable queues in the sidecar track decision cards and [research offers](chat.md#research-offers-from-chat).
-- **Non-blocking lease checks:** `leases.peek` reads `chopin:writer` without locks so standby handover servers never stall active traffic.
+- **Non-blocking lease checks:** `leases.peek` reads `chopin:writer` without locks. As a result, standby handover servers never stop active traffic.
 
 ## Counters
 
 Storage keeps these counters for each document:
 
-- **Storage revision:** Increments on every durable channel commit.
-- **Storage sequence:** Strictly orders all channel commits. Sidecar-only commits advance it without adding a `channel_updates` row.
-- **Checkpoint `through_sequence` and Yjs epoch:** Tracks updates folded into the checkpoint and isolates incompatible collaborative histories.
-- **Generated-description revision:** Tracks `document-summary@1` updates without bumping document revision or `updated_at`.
+- **Storage revision:** Increases at each durable channel commit.
+- **Storage sequence:** Strictly orders all channel commits. Commits of the sidecar only increase it without a `channel_updates` row.
+- **Checkpoint `through_sequence` and Yjs epoch:** Track the updates that the checkpoint contains, and isolate collaborative histories that are not compatible.
+- **Generated-description revision:** Tracks `document-summary@1` updates, without an increase of the document revision or `updated_at`.
 
-Archiving or restoring a document changes only `archived_at` and `updated_at`, not any counter. For the complete counter table, see [Architecture](architecture.md); for job generations, see [Background jobs](background-jobs.md).
+An archive or a restore of a document changes only `archived_at` and `updated_at`, and no counter. For the complete counter table, see [Architecture](architecture.md). For job generations, see [Background jobs](background-jobs.md).
 
 ## PostgreSQL schema
 
-The migration runner records content checksums in `chopin_migrations`; editing an already-applied migration fails startup. The two tables that follow name every table the migrations keep. The first lists the core tables:
+The migration runner records content checksums in `chopin_migrations`. If someone edits a migration that already ran, startup fails. The two tables that follow name each table that the migrations keep. The first lists the core tables:
 
 | Table                                                                                                 | What it stores                                                                                                                                                                                                 |
 | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -100,53 +111,106 @@ The second table lists the other tables:
 | `oauth_device_requests`                                                                           | Device sign-ins waiting for a person's decision (`088`): device codes as SHA-256 digests, user codes as keyed digests, removed an hour after they expire.                                                                                 |
 | `workflow_run_stages` / `planner_deferred_turns`                                                  | Legacy compatibility tables (no longer written; old deferred turns retire at startup).                                                                                                                                                    |
 
-Keep these additional schema details in mind:
+These additional schema details apply:
 
-- **Pool runner columns on `machines`:** Migrations `064`, `066`, `068`, `069`, `070`, `071`, `074`, and `076` track pool kind, capabilities, attestation resource ID, drain state, token rotation, one-pool cleanup (`071` dropped `machine_choices`, `machine_favorites`, and `machines.shared`), runner lease, spend, and save state (`074`), and revocation of legacy user machines (`076_person_machines_revoked`). Migration `080` adds the paired VM's UUID, its image helper's public key, and `superseded_resource_id`, the resource ID a revoked machine gave up to a new VM at that resource.
-- **Inbox and Chat performance:** JavaScript maintains `channel_state.unanswered_decisions`, `open_cards` (`058`), and `decision_history` (`061`) (sanitizing NULs and lone surrogates for `JSONB`) so the Decisions inbox never reads sidecars. `chat_entries` (`062`) updates only changed transcript rows and keeps `sidecar_core` without the transcript; document edits preserve existing Chat (`transcriptKept`) and move `transcript_revision` forward without rewriting rows unless behind. Unrepresentable transcripts stay in the sidecar. To roll back past migration `062`, see [Rolling back past migration 062](#rolling-back-past-migration-062).
-- **Typing:** Each comment thread is a row in `channel_threads` (`117`), and `channel_state` stores `plan_revision`, `document_seq`, and `threads_revision`. Whole-sidecar saves write changed threads and both counters while leaving the sidecar's `threads` list empty (unrepresentable threads remain in the sidecar). Typing batches that move only threads and advance those two counters commit alone (`CommitChannel.anchors`) if `threads_revision` matches the prior revision; loads use the rows when current and fall back to the sidecar otherwise.
-- **Hierarchy and resets:** `channels.parent_channel_id` enforces one-level, same-repository nesting; `channels.archive_generation` fences AI launches on archive; `channels.planner_reset_at` (`052`) discards stale Planner workspaces; `channels.os_fixed` (`077`) marks a document whose runner OS can no longer change.
-- **Image thumbnails:** Originals store once and resize on demand in memory (`?w=WIDTH`, widths `64`–`1024`; animated GIFs remain untouched).
-- **AI connections (`126`):** Each `ai_credentials` row carries the account id a launch's grants name it by (`account`), bound to the row's person, provider and sealed values by an HMAC under a key derived from `SESSION_ENCRYPTION_KEY` (`account_mac`). Where the binding doesn't verify, as on a row written before `126`, the account id comes from the sealed bytes, as before. A trigger gives `lineage` a new value on every write that changes the sealed values, except a move to another credential form, so a renewal stores its tokens only over the row it read, and a move in between doesn't stop it.
+- **Pool runner columns on `machines`:** These rules apply:
+  - Migrations `064`, `066`, `068`, `069`, `070`, `071`, `074`, and `076` track the pool kind and the capabilities. They also track the attestation resource ID, the drain state, and the token rotation.
+  - They also track the one-pool cleanup (`071` dropped `machine_choices`, `machine_favorites`, and `machines.shared`), and the runner lease, spend, and save state (`074`).
+  - `076_person_machines_revoked` revokes legacy user machines.
+  - Migration `080` adds the UUID of the paired VM, the public key of its image helper, and `superseded_resource_id`. This is the resource ID that a revoked machine gave to a new VM at that resource.
+- **Inbox and Chat performance:** These rules apply:
+  - JavaScript keeps `channel_state.unanswered_decisions`, `open_cards` (`058`), and `decision_history` (`061`) current. It removes NULs and lone surrogates for `JSONB`. As a result, the Decisions inbox never reads sidecars.
+  - `chat_entries` (`062`) updates only the transcript rows that changed, and keeps `sidecar_core` without the transcript.
+  - Document edits keep the existing Chat (`transcriptKept`). They move `transcript_revision` forward, and do not write the rows again unless they are behind.
+  - Transcripts that Chopin cannot represent stay in the sidecar.
+  - To roll back past migration `062`, see [Rolling back past migration 062](#rolling-back-past-migration-062).
+- **Typing:** These rules apply:
+  - Each comment thread is a row in `channel_threads` (`117`). `channel_state` stores `plan_revision`, `document_seq`, and `threads_revision`.
+  - Saves of the full sidecar write the changed threads and both counters, and leave the `threads` list of the sidecar empty. Threads that Chopin cannot represent stay in the sidecar.
+  - Typing batches that move only threads and increase those two counters commit alone (`CommitChannel.anchors`), if `threads_revision` matches the earlier revision.
+  - Loads use the rows when they are current, and use the sidecar if not.
+- **Hierarchy and resets:** These columns apply:
+  - `channels.parent_channel_id` enforces nesting of one level, in the same repository.
+  - `channels.archive_generation` fences AI launches at an archive.
+  - `channels.planner_reset_at` (`052`) discards stale Planner workspaces.
+  - `channels.os_fixed` (`077`) marks a document whose runner OS can no longer change.
+- **Image thumbnails:** Chopin stores originals one time, and resizes them in memory when they are requested (`?w=WIDTH`, widths `64`–`1024`). Animated GIFs stay as they are.
+- **AI connections (`126`):** These rules apply:
+  - Each `ai_credentials` row has the account ID that the grants of a launch use to name it (`account`).
+  - An HMAC binds this ID to the person, the provider, and the sealed values of the row (`account_mac`). The HMAC uses a key derived from `SESSION_ENCRYPTION_KEY`.
+  - Where the binding does not verify, as on a row written before `126`, the account ID comes from the sealed bytes, as before.
+  - A trigger gives `lineage` a new value at each write that changes the sealed values, except a move to a different credential form. As a result, a renewal stores its tokens only over the row that it read, and a move during that time does not stop it.
 
 ## Checkpoints, recovery, archival, and deletion
 
-- **Checkpointing and tail retention:** Checkpoints atomically replace the prior checkpoint and prune `channel_updates` at or below `through_sequence - 200` (retaining up to 200 sequence positions without pruning `channel_operations`, `channel_events`, or MCP replay records). That tail lets a standby takeover apply only incremental `delta` updates when checkpoints ran after its pre-read, falling back to full checkpoint recovery if its cursor is older; cold loads still read only updates strictly after `through_sequence`.
-- **Checkpoint triggers:** Because every acknowledged update is already durable in `channel_updates`, open documents checkpoint after 2 seconds without edits, after 30 seconds of uncheckpointed updates (counted from the first commit or open), or after 100 updates; no-op commits never delay a checkpoint. Closing a document also checkpoints it unless a graceful handover's pre-cut `settle` pass already checkpointed it with fewer than 100 updates since.
-- **Editing history (`document_versions`):** Records editing bursts outside the commit critical path (human edits grouped together, Chopin edits separate; a session ends after 10 minutes idle or 10 minutes max, and restores start a new session). Chopin writes a session row on first change and at most every 30 seconds while edits continue, never writing an older revision over a newer session; `version-summary@1` writes summaries lazily when someone opens **History**.
-- **Recovery:** Opening a document reads metadata, sidecar, checkpoint, updates, events, and Planner state in one `REPEATABLE READ` snapshot, loading `chat_entries` in parallel while restoring Yjs and MDX so `plan:open` responds quickly.
-- **Archival and deletion:** Archiving is reversible and idempotent. Deleting a top-level document permanently removes it and all child documents in one fenced transaction (clearing `ON DELETE RESTRICT` research and investigation links first, then cascading all rows). Deleted IDs stay cached in memory for 10 minutes for idempotency.
+- **Checkpointing and tail retention:** A checkpoint replaces the earlier checkpoint in one step. It removes `channel_updates` at or below `through_sequence - 200`. These rules apply:
+  - Up to 200 sequence positions stay. `channel_operations`, `channel_events`, and MCP replay records are not removed.
+  - With that tail, a standby takeover can apply only incremental `delta` updates when checkpoints ran after its first read. If its cursor is older, it recovers from the full checkpoint.
+  - Cold loads still read only the updates strictly after `through_sequence`.
+- **Checkpoint triggers:** Each acknowledged update is already durable in `channel_updates`. As a result, open documents checkpoint in these cases:
+  - After 2 seconds without edits.
+  - After 30 seconds of updates that are not in a checkpoint, counted from the first commit or the open.
+  - After 100 updates.
+
+  Commits that change nothing never delay a checkpoint. A close of a document also checkpoints it. The exception is when the `settle` pass of a graceful handover, before the cut, already checkpointed it with fewer than 100 updates since then.
+- **Editing history (`document_versions`):** Records bursts of edits outside the critical path of the commit. These rules apply:
+  - Human edits are grouped together, and Chopin edits are separate.
+  - A session ends after 10 minutes idle, or after 10 minutes at most. Restores start a new session.
+  - Chopin writes a session row at the first change, and at most every 30 seconds while edits continue. It never writes an older revision over a newer session.
+  - `version-summary@1` writes summaries only when a person opens **History**.
+- **Recovery:** When a document opens, Chopin reads the metadata, the sidecar, the checkpoint, the updates, the events, and the Planner state in one `REPEATABLE READ` snapshot. It loads `chat_entries` in parallel while it restores Yjs and MDX, so that `plan:open` responds quickly.
+- **Archival and deletion:** These rules apply:
+  - An archive can be undone, and you can repeat it safely.
+  - A deletion of a top-level document permanently removes it and all its child documents, in one fenced transaction. It first clears the `ON DELETE RESTRICT` research and investigation links, and then cascades to all rows.
+  - Deleted IDs stay cached in memory for 10 minutes, for idempotency.
 
 ## Documents kept in the browser
 
-Browsers cache opened documents in IndexedDB (`chopin-documents` in `apps/web/src/document-cache.ts`). Each cache entry stores Yjs state, epoch, and a static top-screen snapshot (`apps/web/src/first-screen.ts`, stripped of scripts, handlers, and inputs and rendered in a closed shadow root for matching app build, theme, and viewport) so reopens paint immediately while `plan:open` fetches diffs.
+Browsers cache opened documents in IndexedDB (`chopin-documents` in `apps/web/src/document-cache.ts`). Each cache entry stores the Yjs state, the epoch, and a static snapshot of the top of the screen (`apps/web/src/first-screen.ts`). These rules apply to the snapshot:
 
-The browser cache enforces these bounds and safety rules:
+- It has no scripts, handlers, or inputs.
+- It shows in a closed shadow root, for a matching app build, theme, and viewport.
+- As a result, reopens show the document immediately, while `plan:open` fetches the differences.
 
-- **Never an authority:** Writes occur only after 2 seconds quiet with zero unacknowledged edits. Epoch mismatches discard the cache and load fresh from the server.
-- **Per-account isolation and refusals:** Entries are keyed by account. Sign-out, account switch, or any `403`, `404`, or room refusal deletes cached copies immediately and writes a refusal marker across tabs (covering renamed slugs as well).
-- **Size bounds:** Skips documents whose Yjs state exceeds 4 MiB, evicts least-recently-used (LRU) entries when the cache exceeds 64 MiB total or 100 documents, and degrades cleanly when browser storage is blocked or full.
+The browser cache enforces these limits and safety rules:
+
+- **Never an authority:** Writes occur only after 2 seconds of quiet, with zero edits that are not acknowledged. An epoch that does not match discards the cache, and the document loads again from the server.
+- **Isolation for each account, and refusals:** Entries are keyed by account. A sign-out, a change of account, and any `403`, `404`, or room refusal delete the cached copies immediately. They also write a refusal marker across tabs. The marker also covers renamed slugs.
+- **Size limits:** The cache skips documents whose Yjs state is larger than 4 MiB. It removes the least-recently-used (LRU) entries when the cache is larger than 64 MiB in total, or holds more than 100 documents. It continues to work in a reduced way when browser storage is blocked or full.
 
 ## Writer lease and migrations
 
-Only one Chopin server process writes to PostgreSQL at a time, enforced by the `chopin:writer` lease (30-second time to live (TTL), renewed every 10 seconds on a dedicated connection). Each write holds the lease row `FOR KEY SHARE`, so a takeover waits for in-flight writes while renewals don't stall behind them.
+Only one Chopin server process writes to PostgreSQL at a time. The `chopin:writer` lease enforces this, with a time to live (TTL) of 30 seconds, renewed every 10 seconds on a dedicated connection. Each write holds the lease row `FOR KEY SHARE`. As a result, a takeover waits for writes in progress, and renewals do not wait behind them.
 
-Standby `HANDOVER=wait` processes listen on PostgreSQL `NOTIFY` (`chopin_writer_lease`) for immediate wakeups when the active writer releases the lease, while continuing to poll lock-free with `leases.peek` every 100 ms as a backstop for expiry or a dropped listener. A server started without `HANDOVER=wait` while the lease is held waits up to the remaining TTL (at most 30 seconds) for a stopped holder and exits only if a running server still renews it.
+Standby `HANDOVER=wait` processes listen on PostgreSQL `NOTIFY` (`chopin_writer_lease`). As a result, they wake immediately when the active writer releases the lease. They also poll without a lock with `leases.peek` every 100 ms, as a backstop for an expiry or a listener that stopped. A server started without `HANDOVER=wait` while the lease is held waits up to the remaining TTL (30 seconds at most) for a stopped holder. It exits only if a running server still renews the lease.
 
-Writes also take the lease's advisory lock:
+Writes also take the advisory lock of the lease:
 
-- **Shared:** a document's commit, its checkpoint, a pool machine's lease, spend, or Planner record, the write or removal of a document's Planner link hold, a Copilot token answer's write or removal (`copilot_answers`, serialized per key), and a document's system-instruction delivery steps (`allow`, `claim`, `sending`, and `settle`, serialized per document; `keep` and `expire` stay exclusive). A commit that changes the document's title finds so under its channel's lock and starts again exclusive, as it reserves a slug among the repository's documents. These lock every row or key they decide on, so writes to different documents, machines, and token keys run at the same time.
-- **Exclusive:** every other write. It waits for the shared writes already in progress, and shared writes that start after it wait for it.
+- **Shared:** These writes take the shared lock:
+  - The commit of a document, and its checkpoint.
+  - The lease, spend, or Planner record of a pool machine.
+  - The write or removal of the Planner link hold of a document.
+  - The write or removal of a Copilot token answer (`copilot_answers`, serialized for each key).
+  - The system-instruction delivery steps of a document (`allow`, `claim`, `sending`, and `settle`, serialized for each document). `keep` and `expire` stay exclusive.
 
-The server checks the lease in the same transaction that marks a runner spent, saves its Planner's record, or creates, changes, or deletes a repository login record. An outgoing server can't make these changes after another server takes the lease. This check protects the records in Chopin's database, not the roles on a separate repository database server.
+  A commit that changes the title of the document finds this under the lock of its channel. It then starts again as exclusive, because it reserves a slug among the documents of the repository. Shared writes lock each row or key that they decide on. As a result, writes to different documents, machines, and token keys run at the same time.
+- **Exclusive:** Each other write. It waits for the shared writes already in progress. Shared writes that start after it wait for it.
 
-Migrations read only `STORAGE_DRIVER` and `DATABASE_URL`, so they run before you configure GitHub or an AI model. To run them manually from source, run:
+The server checks the lease in the same transaction as these writes:
+
+- It marks a runner spent.
+- It saves the record of the Planner of a runner.
+- It creates, changes, or deletes a repository login record.
+
+An outgoing server cannot make these changes after a different server takes the lease. This check protects the records in the database of Chopin, not the roles on a separate repository database server.
+
+Migrations read only `STORAGE_DRIVER` and `DATABASE_URL`. As a result, they run before you configure GitHub or an AI model. To run them manually from source, run this command:
 
 ```bash
 bun run migrate
 ```
 
-The Docker image runs migrations automatically at startup unless its command is overridden. To run the PostgreSQL storage contract test suite, run:
+The Docker image runs migrations automatically at startup, unless its command is changed. To run the PostgreSQL storage contract test suite, run this command:
 
 ```bash
 bun run test:postgres
@@ -154,9 +218,13 @@ bun run test:postgres
 
 ## Rolling back past migration 062
 
-A Chopin release older than migration `062_chat_entries` refuses to start on a database where migration `062` ran and can't read documents whose sidecars omit the transcript.
+A Chopin release older than migration `062_chat_entries` does not start on a database where migration `062` ran. It cannot read documents whose sidecars do not have the transcript.
 
-To roll back to a pre-062 release, stop every Chopin server and run the following single transaction. It copies each transcript from `chat_entries` back into `sidecar` only where rows match the document's revision (leaving any sidecar written since by an earlier release untouched), builds the JSON as raw text to preserve NULs and lone surrogates, and removes migration `062`:
+To roll back to a release from before 062, stop each Chopin server, and run the following single transaction. The transaction does these things:
+
+- It copies each transcript from `chat_entries` back into `sidecar`, but only where the rows match the revision of the document. It does not touch a sidecar that an earlier release wrote since then.
+- It builds the JSON as raw text, to keep NULs and lone surrogates.
+- It removes migration `062`.
 
 ```sql
 BEGIN;
@@ -182,17 +250,24 @@ DELETE FROM chopin_migrations WHERE id = '062_chat_entries';
 COMMIT;
 ```
 
-Checkpoints need no changes, and upgrading again later re-applies migration `062` cleanly.
+Checkpoints need no changes. A later upgrade applies migration `062` again cleanly.
 
 ## Rolling back past migration 117
 
-Migration `117_channel_threads` only adds a table and columns. A document's comment threads are kept in their rows, and its sidecar keeps none of them: the sidecar's `threads` is an empty list, its last field. Typing moves threads in their rows and leaves the sidecar's `revision` and `documentSeq` as of the last whole save. A whole save happens on every Chat save, comment, and Planner change, and a server that stops cleanly saves every open document whole.
+Migration `117_channel_threads` only adds a table and columns. These rules apply to the threads:
 
-Rolling back to a release whose own code includes migration `117` needs nothing: it reads every thread from its row. A release that only carries the migration file, as a fallback built from an older release does, reads threads from the sidecar: run the following two transactions, putting the threads back and then raising revisions, before it starts.
+- The comment threads of a document are kept in their rows. Its sidecar keeps none of them: the `threads` of the sidecar is an empty list, its last field.
+- Typing moves threads in their rows. It leaves the `revision` and the `documentSeq` of the sidecar as they were at the last full save.
+- A full save occurs at each Chat save, comment, and Planner change. A server that stops cleanly saves each open document in full.
 
-A release without 117's code opens every document from its sidecar. Before such a release starts, stop every Chopin server and run these transactions in order.
+The procedure depends on the release that you roll back to:
 
-First, put every document's threads back in its sidecar from its rows, where the rows are true at the document's revision. It replaces the empty list that ends the sidecar, and the copy of the sidecar beside its Chat's rows (`sidecar_core`), with the rows in order, as text, so a thread that a `jsonb` value can't hold is put back as written:
+- **A release whose own code includes migration `117`:** Nothing is necessary. It reads each thread from its row.
+- **A release that only carries the migration file:** An example is a fallback built from an older release. It reads threads from the sidecar. Before it starts, run the following two transactions: put the threads back, and then increase the revisions.
+
+A release without the code of 117 opens each document from its sidecar. Before such a release starts, stop each Chopin server, and run these transactions in sequence.
+
+First, put the threads of each document back in its sidecar from its rows, where the rows are correct at the revision of the document. The transaction replaces the empty list at the end of the sidecar with the rows in sequence, as text. It does the same for the copy of the sidecar next to the rows of its Chat (`sidecar_core`). As a result, a thread that a `jsonb` value cannot hold goes back as written:
 
 ```sql
 BEGIN;
@@ -227,7 +302,16 @@ WHERE channel_state.channel_id = held.channel_id;
 COMMIT;
 ```
 
-Then raise revisions. A release without `117`'s code reads thread positions as of the last whole save and re-anchors threads on open; after a crash, the sidecar's `revision` might lag behind `plan_revision` that agents already read. This transaction sets `revision` one past the newer of the sidecar and `plan_revision`, sets `documentSeq` to the newer of the two, and clears `threads_revision` so later releases read the raised sidecar:
+Then increase the revisions. These facts make this step necessary:
+
+- A release without the code of `117` reads thread positions as they were at the last full save. It anchors threads again when a document opens.
+- After a crash, the `revision` of the sidecar can be behind the `plan_revision` that agents already read.
+
+This transaction does these things:
+
+- It sets `revision` to one more than the newer of the sidecar and `plan_revision`.
+- It sets `documentSeq` to the newer of the two.
+- It clears `threads_revision`, so that later releases read the increased sidecar.
 
 ```sql
 BEGIN;
@@ -263,9 +347,9 @@ WHERE plan_revision IS NOT NULL
 COMMIT;
 ```
 
-An earlier release that lists migration `117` (a fallback branch that carries the migration file) can start after that. Its first save of a document writes the sidecar whole and moves the document's revision past the rows', so a later release reads the sidecar again.
+After that, an earlier release that lists migration `117` can start. An example is a fallback branch that carries the migration file. Its first save of a document writes the full sidecar, and moves the revision of the document past the revision of the rows. As a result, a later release reads the sidecar again.
 
-A release older than migration `117` refuses to start on a database where `117` ran. To roll back to one, also run this transaction after the preceding transaction:
+A release older than migration `117` does not start on a database where `117` ran. To roll back to such a release, also run this transaction after the preceding transaction:
 
 ```sql
 BEGIN;
@@ -278,8 +362,8 @@ DELETE FROM chopin_migrations WHERE id = '117_channel_threads';
 COMMIT;
 ```
 
-Upgrading again later re-applies migration `117` cleanly, and each document reads its threads from its sidecar until its next save.
+A later upgrade applies migration `117` again cleanly. Each document reads its threads from its sidecar until its next save.
 
 ## A live database from an earlier release
 
-Earlier Chopin releases stored queued Planner turns in `planner_deferred_turns`. At startup under the writer lease, `deferredTurns.retire` closes open `waiting` rows as `cancelled` and `started` rows as `interrupted` without dropping the table, leaving old Chat messages readable and keeping rollback safe.
+Earlier Chopin releases stored queued Planner turns in `planner_deferred_turns`. At startup, under the writer lease, `deferredTurns.retire` closes open `waiting` rows as `cancelled`, and `started` rows as `interrupted`. It does not drop the table. As a result, old Chat messages stay readable, and a rollback stays safe.
