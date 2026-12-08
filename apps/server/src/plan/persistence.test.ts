@@ -1350,5 +1350,108 @@ describe("hosted plan persistence", () => {
 				createdAt: new Date(context.now.getTime() + 6_000),
 			}),
 		).rejects.toBeInstanceOf(ChannelEpochChanged);
+
+		// 4. Idempotent no-op retry (changed: false) returns authoritative stored epoch on both
+		//    snapshot-backed and pre-checkpoint channels, and post-commit reply loss reconciles
+		//    the live room's epoch under Service.exclusive so the first fresh edit succeeds.
+		let preRetryRestore = await context.storage.channels.restore({
+			id: preSnap.id,
+			now: new Date(context.now.getTime() + 6_500),
+		});
+		expect(preRetryRestore.changed).toBe(false);
+		expect(preRetryRestore.epoch).toBe(restoredPre.epoch);
+
+		let replyLossChannel = await context.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "ReplyLoss",
+			createdBy: "U_octocat",
+			now: context.now,
+		});
+		let replyLossPlan = await Service.open(replyLossChannel.id, context.backend, context.server);
+		let rlSeed = Edit.replace(replyLossPlan, replyLossPlan.revision, "# ReplyLoss\n\nStart.\n");
+		if (!rlSeed.ok || !rlSeed.mutation) throw new Error("expected seed mutation");
+		await Service.publish(replyLossPlan, context.server, replyLossChannel.id, rlSeed.mutation);
+		await Service.settle(replyLossPlan);
+
+		let rlArchived = await context.storage.channels.archive({
+			id: replyLossChannel.id,
+			now: context.now,
+			lease: context.lease,
+		});
+		let rlArchiveRetry = await context.storage.channels.archive({
+			id: replyLossChannel.id,
+			now: new Date(context.now.getTime() + 6_800),
+			lease: context.lease,
+		});
+		expect(rlArchiveRetry.changed).toBe(false);
+		expect(rlArchiveRetry.epoch).toBe(rlArchived.epoch);
+		await Service.syncEpoch(replyLossPlan, context.now, rlArchived.epoch);
+		let epochBeforeRestore = replyLossPlan.document.epoch;
+
+		// Simulate storage committing restore (rotating epoch) while the reply is lost before return.
+		let origRestore = context.storage.channels.restore.bind(context.storage.channels);
+		let dropOnce = true;
+		(context.storage.channels as { restore: typeof origRestore }).restore = async input => {
+			let result = await origRestore(input);
+			if (dropOnce && input.id === replyLossChannel.id) {
+				dropOnce = false;
+				throw new Error("connection lost after commit");
+			}
+			return result;
+		};
+		await expect(
+			Service.exclusive(replyLossPlan, async () => {
+				try {
+					let r = await context.storage.channels.restore({
+						id: replyLossChannel.id,
+						now: new Date(context.now.getTime() + 7_000),
+					});
+					await Service.syncEpoch(replyLossPlan, context.now, r.epoch);
+					return r;
+				} catch (err) {
+					await Service.syncEpoch(replyLossPlan, context.now);
+					throw err;
+				}
+			}),
+		).rejects.toThrow("connection lost after commit");
+		expect(replyLossPlan.document.epoch).not.toBe(epochBeforeRestore);
+
+		// Also verify a no-op retry (changed: false) returns the authoritative stored epoch and
+		// reconciles a lagging live room (as when the catch-path read also failed during an outage).
+		let laggingPlan = await Service.open(replyLossChannel.id, context.backend, context.server);
+		laggingPlan.document.epoch = epochBeforeRestore;
+		laggingPlan.persistence.committedEpoch = epochBeforeRestore;
+		let retryResult = await context.storage.channels.restore({
+			id: replyLossChannel.id,
+			now: new Date(context.now.getTime() + 8_000),
+		});
+		expect(retryResult.changed).toBe(false);
+		expect(retryResult.epoch).toBe(replyLossPlan.document.epoch);
+		await Service.syncEpoch(laggingPlan, context.now, retryResult.epoch);
+		expect(laggingPlan.document.epoch).toBe(replyLossPlan.document.epoch);
+		await Service.close(laggingPlan);
+
+		// First genuinely fresh edit on the reconciled live room succeeds cleanly (zero discard/fatal).
+		let freshAfterLoss = Edit.replace(
+			replyLossPlan,
+			replyLossPlan.revision,
+			"# ReplyLoss\n\nFresh after lost reply.\n",
+		);
+		if (!freshAfterLoss.ok || !freshAfterLoss.mutation) {
+			throw new Error("expected fresh mutation");
+		}
+		await Service.publish(
+			replyLossPlan,
+			context.server,
+			replyLossChannel.id,
+			freshAfterLoss.mutation,
+		);
+		expect(Service.discarded(replyLossPlan)).toBe(false);
+		expect(Service.source(replyLossPlan)).toBe("# ReplyLoss\n\nFresh after lost reply.\n");
+		await Service.close(replyLossPlan);
+		expect(fatalErrors).toEqual([]);
 	});
 });

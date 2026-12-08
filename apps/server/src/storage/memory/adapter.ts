@@ -1583,7 +1583,9 @@ export class MemoryStorage implements StorageAdapter {
 		let found = this.#channels.get(input.id);
 		if (!found) throw missing(`channel ${input.id} does not exist`);
 		if ((found.archivedAt !== undefined) === archived) {
-			return { channel: channel(found), changed: false };
+			let epoch = this.#snapshots.get(input.id)?.epoch
+				?? this.#updates.get(input.id)?.at(-1)?.epoch;
+			return { channel: channel(found), changed: false, ...(epoch ? { epoch } : {}) };
 		}
 		let updatedAt = input.now > found.updatedAt
 			? new Date(input.now)

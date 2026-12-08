@@ -1161,7 +1161,7 @@ describe("delivering local edits", () => {
 		sender2.disconnect();
 
 		// 2. Non-sender peer with an unsent edit closes via SERVICE_RESTART WITHOUT plan:reset ->
-		//    keeps outbox and replays + saves cleanly after restore.
+		//    keeps outbox and replays + saves cleanly after an ordinary same-epoch restart.
 		let peerWire = makeHarness();
 		let peerResets: Array<[Plan.Reset["reason"], boolean]> = [];
 		let peerDoc = new Y.Doc();
@@ -1176,7 +1176,7 @@ describe("delivering local edits", () => {
 		expect(peer.unsaved).toBe(true);
 		let sentBeforeRestart = peerWire.sent.filter(item => item.kind === "plan:update").length;
 
-		// Socket closes with SERVICE_RESTART without plan:reset, then reconnects after restore.
+		// Socket closes with SERVICE_RESTART without plan:reset, then reconnects on the same epoch.
 		peerWire.reconnect();
 		await peer.resume();
 		jest.advanceTimersByTime(20);

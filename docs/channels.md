@@ -94,7 +94,7 @@ The inbox endpoints enforce these access, concurrency, and search rules:
 
 ## Archive, restore, and delete
 
-Archiving and restoring are reversible and idempotent. Archiving sets `archived_at` without changing content or revision numbers. Archived documents hide from default lists and search unless requested, remain openable by direct link, and switch to read-only while letting active builds or jobs finish reporting.
+Archiving and restoring are reversible and idempotent. Archiving sets `archived_at` without changing content or revision numbers. Archived documents hide from default lists and search unless requested, remain openable by direct link, and switch to read-only while letting active builds or jobs finish reporting. Edits that weren't saved when a document was archived are discarded when it's restored; the editor shows a warning.
 
 **Delete…** permanently removes a top-level document and all of its child documents (child documents can't be deleted alone). Only repository administrators and the creator (with write access) see **Delete…**, which always asks for confirmation. Confirming deletion runs five steps:
 

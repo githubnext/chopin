@@ -11,6 +11,7 @@ import { SERVICE_RESTART } from "@chopin/protocol/restart";
 import { SQL } from "bun";
 import { $createTextNode, $getRoot, $isParagraphNode } from "lexical";
 import * as Y from "yjs";
+import { PlanProvider } from "../../../../../packages/editor/src/provider";
 import { Machines } from "../../auth/machines";
 import { Sessions } from "../../auth/session";
 import * as Chat from "../../chat/service";
@@ -23,8 +24,10 @@ import { MICROVMS } from "../../testing/microvms";
 import { ChannelArchived, ChannelEpochChanged, StorageError, WriterLeaseLost } from "../errors";
 import { PostgresStorage } from "./adapter";
 
+import type { Plan } from "@chopin/protocol";
 import type { Subprocess } from "bun";
 import type { Server } from "bun";
+import type { Transport, Unsubscribe } from "../../../../../packages/editor/src/transport";
 import type { Socket, SocketData } from "../../wire";
 
 let database = process.env.TEST_DATABASE_URL;
@@ -766,12 +769,13 @@ if (database) {
 			}
 		});
 
-		it("resets only the refused sender while preserving non-sender unsent edits across restart and saving fresh post-reset edits", async () => {
+		it("resets the refused sender immediately, drops a retained peer's pre-archive outbox on restore with warning, reconciles lost restore replies on retry, and saves fresh post-restore edits", async () => {
 			let storage = new PostgresStorage(database);
 			let now = new Date();
 			let userId = `U_ws_arch_${crypto.randomUUID().slice(0, 8)}`;
 			let docId = crypto.randomUUID();
 			let sidecarDocId = crypto.randomUUID();
+			let replyLossDocId = crypto.randomUUID();
 			let cookie: string;
 
 			let setupLease = await storage.leases.acquire(
@@ -802,6 +806,7 @@ if (database) {
 					let [id, title, body] of [
 						[docId, "Connected", "# Connected\n\nOriginal.\n"],
 						[sidecarDocId, "SidecarPeer", "# SidecarPeer\n\nInitial.\n"],
+						[replyLossDocId, "ReplyLossLive", "# ReplyLossLive\n\nBefore.\n"],
 					] as const
 				) {
 					await storage.channels.create({
@@ -1074,36 +1079,158 @@ if (database) {
 				expect(finalRead.source).toContain("AFTER RESTORE");
 				expect(finalRead.source).not.toContain("REFUSED BROWSER EDIT");
 
-				// Subtest B: A non-sender's unsent edit survives a sidecar-only archived refusal
-				// (no plan:reset sent to peer; closes via SERVICE_RESTART, reconnects after restore,
-				// and commits cleanly).
-				let sidecarPeer = await connectEditor(wsOrigin, sidecarDocId);
-				sockets.push(sidecarPeer.ws);
-				let openSidecarRid = crypto.randomUUID();
-				sidecarPeer.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openSidecarRid }));
-				let openedSidecar = await sidecarPeer.waitFrame(
-					frame => frame.kind === "plan:open" && frame.rid === openSidecarRid,
-				);
-				let sidecarEpoch = String(openedSidecar.epoch);
-				let peerDoc = await Room.restore(
+				// Subtest B: Real retained PlanProvider across sidecar-only archived refusal + restore:
+				// - Sidecar refusal closes the socket via SERVICE_RESTART without plan:reset (outbox
+				//   remains intact while disconnected, preserving ordinary restart behavior).
+				// - Restore rotates the epoch atomically, so reconnecting the SAME PlanProvider
+				//   instance triggers onReset("replaced", true) (loss warning shown), drops the
+				//   pre-archive outbox without replaying it, and a remounted provider saves a
+				//   genuinely fresh post-restore edit cleanly.
+				let connectProviderTransport = async (channelId: string) => {
+					let listeners = new Map<string, Set<(frame: unknown) => void>>();
+					let pending = new Map<
+						string,
+						{ kind: string; resolve: (value: unknown) => void; reject: (err: Error) => void }
+					>();
+					let frames: Array<Record<string, unknown>> = [];
+					let sent: Array<{ generation: number; kind: string; payload: Record<string, unknown> }> =
+						[];
+					let connected = false;
+					let generation = 0;
+					let holdUpdates = false;
+					let ws: WebSocket | undefined;
+					let closed = Promise.withResolvers<{ code: number; reason: string }>();
+
+					let attach = async () => {
+						let opened = Promise.withResolvers<void>();
+						closed = Promise.withResolvers<{ code: number; reason: string }>();
+						let next = new WebSocket(`${wsOrigin}/ws?channel=${channelId}`, {
+							headers: { origin: APP_ORIGIN, cookie },
+						} as unknown as string[]);
+						sockets.push(next);
+						next.addEventListener("open", () => {
+							ws = next;
+							connected = true;
+							generation++;
+							opened.resolve();
+						});
+						next.addEventListener(
+							"error",
+							() => opened.reject(new Error(`ws error for ${channelId}`)),
+						);
+						next.addEventListener("message", event => {
+							let frame = JSON.parse(String(event.data)) as Record<string, unknown>;
+							frames.push(frame);
+							let rid = typeof frame.rid === "string" ? frame.rid : undefined;
+							if (rid && pending.has(rid)) {
+								let waiter = pending.get(rid)!;
+								if (frame.kind === waiter.kind) {
+									pending.delete(rid);
+									waiter.resolve(frame);
+								} else if (frame.kind === "session:error") {
+									pending.delete(rid);
+									waiter.reject(new Error(String(frame.message ?? "session:error")));
+								}
+							}
+							for (let handler of listeners.get(String(frame.kind)) ?? []) handler(frame);
+						});
+						next.addEventListener("close", event => {
+							if (ws === next) connected = false;
+							for (let [rid, waiter] of pending) {
+								pending.delete(rid);
+								waiter.reject(new Error(`socket closed (${event.code})`));
+							}
+							closed.resolve({ code: event.code, reason: event.reason });
+						});
+						await opened.promise;
+					};
+					await attach();
+
+					let transport: Transport = {
+						get connected() {
+							return connected;
+						},
+						get generation() {
+							return generation;
+						},
+						on<T>(kind: string, handler: (frame: T) => void): Unsubscribe {
+							let set = listeners.get(kind) ?? new Set();
+							set.add(handler as (frame: unknown) => void);
+							listeners.set(kind, set);
+							return () => set.delete(handler as (frame: unknown) => void);
+						},
+						send(kind: string, payload: Record<string, unknown> = {}) {
+							if (!connected || !ws || ws.readyState !== WebSocket.OPEN) return;
+							if (holdUpdates && kind === "plan:update") return;
+							sent.push({ generation, kind, payload });
+							ws.send(JSON.stringify({ kind, ts: 0, ...payload }));
+						},
+						ask<T>(kind: string, payload: Record<string, unknown> = {}): Promise<T> {
+							if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
+								return Promise.reject(new Error("socket not open"));
+							}
+							let rid = crypto.randomUUID();
+							let waiter = Promise.withResolvers<unknown>();
+							pending.set(rid, { kind, resolve: waiter.resolve, reject: waiter.reject });
+							sent.push({ generation, kind, payload: { rid, ...payload } });
+							ws.send(JSON.stringify({ kind, ts: 0, rid, ...payload }));
+							return waiter.promise as Promise<T>;
+						},
+					};
+					return {
+						transport,
+						frames,
+						sent,
+						set holdUpdates(value: boolean) {
+							holdUpdates = value;
+						},
+						get generation() {
+							return generation;
+						},
+						get closed() {
+							return closed.promise;
+						},
+						reconnect: attach,
+					};
+				};
+
+				let peerTransport = await connectProviderTransport(sidecarDocId);
+				let peerResets: Array<[Plan.Reset["reason"], boolean]> = [];
+				let peerDoc = new Y.Doc();
+				let peerProvider = new PlanProvider({
+					wire: peerTransport.transport,
+					doc: peerDoc,
+					onReset: (reason, lost) => peerResets.push([reason, lost]),
+				});
+				await peerProvider.connect();
+				expect(peerProvider.synced).toBe(true);
+				let firstOpen = peerTransport.frames.find(frame => frame.kind === "plan:open")!;
+				let sidecarEpoch = String(firstOpen.epoch);
+
+				// Build a real local Lexical edit on top of the opened state and hold it in
+				// PlanProvider's unacknowledged outbox (never sent or refused by storage).
+				let stagedPeerDoc = await Room.restore(
 					sidecarEpoch,
-					Buffer.from(String(openedSidecar.update), "base64"),
+					Y.encodeStateAsUpdate(peerDoc),
 					"# SidecarPeer\n\nInitial.\n",
 					[],
 				);
 				let peerUnsentUpdate: Uint8Array;
 				try {
-					let beforeVec = Y.encodeStateVector(peerDoc.doc);
-					peerDoc.editor.update(() => {
+					let beforeVec = Y.encodeStateVector(stagedPeerDoc.doc);
+					stagedPeerDoc.editor.update(() => {
 						let last = $getRoot().getLastChild();
 						if (!$isParagraphNode(last)) throw new Error("expected body paragraph");
 						last.append($createTextNode(" PEER UNSENT EDIT"));
 					}, { discrete: true });
 					await Room.settle();
-					peerUnsentUpdate = Y.encodeStateAsUpdate(peerDoc.doc, beforeVec);
+					peerUnsentUpdate = Y.encodeStateAsUpdate(stagedPeerDoc.doc, beforeVec);
 				} finally {
-					peerDoc.doc.destroy();
+					stagedPeerDoc.doc.destroy();
 				}
+				peerTransport.holdUpdates = true;
+				Y.applyUpdate(peerDoc, peerUnsentUpdate, "local-editor");
+				expect(peerProvider.unsaved).toBe(true);
 
 				// Trigger a sidecar-only archived refusal via POST /api/pool/notices racing archive.
 				let sqlSidecar = new SQL(database);
@@ -1132,55 +1259,196 @@ if (database) {
 				expect(await noticeRes.json()).toEqual({ documents: { [sidecarDocId]: "skipped" } });
 
 				let sidecarPeerClose = await Promise.race([
-					sidecarPeer.closed,
+					peerTransport.closed,
 					Bun.sleep(3_000).then(() => {
 						throw new Error(
-							`sidecarPeer did not close; frames=${JSON.stringify(sidecarPeer.frames)}`,
+							`sidecarPeer did not close; frames=${JSON.stringify(peerTransport.frames)}`,
 						);
 					}),
 				]);
 				expect(sidecarPeerClose.code).toBe(SERVICE_RESTART);
-				// Unaffected peer receives NO plan:reset and NO session:error -> outbox survives!
-				expect(sidecarPeer.frames.some(frame => frame.kind === "plan:reset")).toBe(false);
-				expect(sidecarPeer.frames.some(frame => frame.kind === "session:error")).toBe(false);
+				// Unaffected peer receives NO plan:reset and NO session:error at discard time,
+				// keeping its outbox intact while disconnected (as for ordinary restarts).
+				expect(peerTransport.frames.some(frame => frame.kind === "plan:reset")).toBe(false);
+				expect(peerTransport.frames.some(frame => frame.kind === "session:error")).toBe(false);
+				expect(peerProvider.unsaved).toBe(true);
+				expect(peerResets).toEqual([]);
 
-				// Restore the channel -> atomically rotates epoch so any pre-archive client reopening
-				// on sidecarEpoch receives a strictly different persisted epoch (triggering PlanProvider reset).
+				// Restore rotates the persisted epoch atomically. Reconnecting the SAME retained
+				// PlanProvider triggers onReset("replaced", true) (standard loss warning), discards
+				// the pre-archive outbox, and replays nothing on the new connection.
+				peerTransport.holdUpdates = false;
 				let restoreSidecarRes = await fetch(`${origin}/api/channels/${sidecarDocId}/restore`, {
 					method: "POST",
 					headers: { cookie, origin: APP_ORIGIN },
 				});
 				expect(restoreSidecarRes.status).toBe(200);
-				let sidecarReconnected = await connectEditor(wsOrigin, sidecarDocId);
-				sockets.push(sidecarReconnected.ws);
-				let openReconnRid = crypto.randomUUID();
-				sidecarReconnected.ws.send(JSON.stringify({
-					kind: "plan:open",
-					ts: 0,
-					rid: openReconnRid,
-					epoch: sidecarEpoch,
-				}));
-				let openedReconn = await sidecarReconnected.waitFrame(
-					frame => frame.kind === "plan:open" && frame.rid === openReconnRid,
-				);
-				let rotatedSidecarEpoch = String(openedReconn.epoch);
+				await peerTransport.reconnect();
+				let reconnectGen = peerTransport.generation;
+				await peerProvider.resume();
+				expect(peerResets).toEqual([["replaced", true]]);
+				expect(peerProvider.unsaved).toBe(false);
+				expect(peerProvider.synced).toBe(false);
+				expect(
+					peerTransport.sent.filter(
+						item => item.generation === reconnectGen && item.kind === "plan:update",
+					),
+				).toEqual([]);
+				peerProvider.disconnect();
+				peerDoc.destroy();
+
+				// Remount a fresh PlanProvider after reset (matching editor reload), make a genuinely
+				// fresh edit on the rotated epoch, and verify PG17 persists only the fresh edit.
+				let rebuiltDoc = new Y.Doc();
+				let rebuiltProvider = new PlanProvider({
+					wire: peerTransport.transport,
+					doc: rebuiltDoc,
+				});
+				await rebuiltProvider.connect();
+				expect(rebuiltProvider.synced).toBe(true);
+				let openRebuilt = peerTransport.frames.findLast(frame => frame.kind === "plan:open")!;
+				let rotatedSidecarEpoch = String(openRebuilt.epoch);
 				expect(rotatedSidecarEpoch).not.toBe(sidecarEpoch);
-				// Fresh edit submitted on the rotated epoch saves cleanly.
-				let replayPeerRid = crypto.randomUUID();
-				sidecarReconnected.ws.send(JSON.stringify({
+
+				let freshStage = await Room.restore(
+					rotatedSidecarEpoch,
+					Y.encodeStateAsUpdate(rebuiltDoc),
+					"# SidecarPeer\n\nInitial.\n",
+					[],
+				);
+				let freshPostRestoreUpdate: Uint8Array;
+				try {
+					let beforeVec = Y.encodeStateVector(freshStage.doc);
+					freshStage.editor.update(() => {
+						let last = $getRoot().getLastChild();
+						if (!$isParagraphNode(last)) throw new Error("expected body paragraph");
+						last.append($createTextNode(" FRESH POST-RESTORE EDIT"));
+					}, { discrete: true });
+					await Room.settle();
+					freshPostRestoreUpdate = Y.encodeStateAsUpdate(freshStage.doc, beforeVec);
+				} finally {
+					freshStage.doc.destroy();
+				}
+				Y.applyUpdate(rebuiltDoc, freshPostRestoreUpdate, "local-editor");
+				expect(rebuiltProvider.unsaved).toBe(true);
+				for (let deadline = Date.now() + 5_000; rebuiltProvider.unsaved && Date.now() < deadline;) {
+					await Bun.sleep(15);
+				}
+				expect(rebuiltProvider.unsaved).toBe(false);
+				rebuiltProvider.disconnect();
+				rebuiltDoc.destroy();
+
+				let storedSidecar = (await storage.collaboration.load(sidecarDocId, new Date()))!;
+				let sidecarFinalSource = (await Service.readStored(storedSidecar)).source;
+				expect(sidecarFinalSource).toContain("FRESH POST-RESTORE EDIT");
+				expect(sidecarFinalSource).not.toContain("PEER UNSENT EDIT");
+
+				// Subtest C: Live server restore retry after a post-commit reply loss:
+				// Storage already committed the restore and rotated the epoch while the server's
+				// open room still holds the pre-restore epoch; the idempotent HTTP restore retry
+				// returns changed:false with the authoritative epoch, reconciles the live room,
+				// and the first genuinely fresh edit commits cleanly without hitting ChannelEpochChanged.
+				let rlEditor = await connectEditor(wsOrigin, replyLossDocId);
+				sockets.push(rlEditor.ws);
+				let openRlRid = crypto.randomUUID();
+				rlEditor.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openRlRid }));
+				let openedRl = await rlEditor.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openRlRid,
+				);
+				let rlArchRes = await fetch(`${origin}/api/channels/${replyLossDocId}/archive`, {
+					method: "POST",
+					headers: { cookie, origin: APP_ORIGIN },
+				});
+				expect(rlArchRes.status).toBe(200);
+				let rlArchReset = await rlEditor.waitFrame(
+					frame => frame.kind === "plan:reset" && frame.epoch !== openedRl.epoch,
+				);
+				let rlArchivedEpoch = String(rlArchReset.epoch);
+
+				// Commit restore + epoch rotation directly in PG17 without notifying the running server,
+				// matching a restore transaction that committed before its reply (and catch read) failed.
+				let lostReplyEpoch = `lost-${crypto.randomUUID()}`;
+				let sqlLost = new SQL(database);
+				await sqlLost.begin(async tx => {
+					await tx`
+						UPDATE channels
+						SET archived_at = NULL, updated_at = updated_at + interval '1 millisecond'
+						WHERE id = ${replyLossDocId}
+					`;
+					await tx`
+						UPDATE channel_snapshots
+						SET epoch = ${lostReplyEpoch}
+						WHERE channel_id = ${replyLossDocId}
+					`;
+					await tx`
+						UPDATE channel_updates
+						SET epoch = ${lostReplyEpoch}
+						WHERE channel_id = ${replyLossDocId}
+					`;
+				});
+				await sqlLost.close();
+
+				// Idempotent HTTP retry takes the changed:false no-op branch (preserving lostReplyEpoch
+				// in PG17) and must reconcile the live room to lostReplyEpoch before announcing writable.
+				let rlRetryRes = await fetch(`${origin}/api/channels/${replyLossDocId}/restore`, {
+					method: "POST",
+					headers: { cookie, origin: APP_ORIGIN },
+				});
+				expect(rlRetryRes.status).toBe(200);
+				let rlReconciledReset = await rlEditor.waitFrame(
+					frame => frame.kind === "plan:reset" && frame.epoch === lostReplyEpoch,
+				);
+				expect(String(rlReconciledReset.epoch)).toBe(lostReplyEpoch);
+				expect(rlArchivedEpoch).not.toBe(lostReplyEpoch);
+				await rlEditor.waitFrame(frame =>
+					frame.kind === "session:access" && frame.canEdit === true
+				);
+
+				let openRlReconciledRid = crypto.randomUUID();
+				rlEditor.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openRlReconciledRid }));
+				let openedRlReconciled = await rlEditor.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openRlReconciledRid,
+				);
+				expect(String(openedRlReconciled.epoch)).toBe(lostReplyEpoch);
+
+				let rlFreshDoc = await Room.restore(
+					lostReplyEpoch,
+					Buffer.from(String(openedRlReconciled.update), "base64"),
+					"# ReplyLossLive\n\nBefore.\n",
+					[],
+				);
+				let rlFreshEdit: Uint8Array;
+				try {
+					let beforeVec = Y.encodeStateVector(rlFreshDoc.doc);
+					rlFreshDoc.editor.update(() => {
+						let last = $getRoot().getLastChild();
+						if (!$isParagraphNode(last)) throw new Error("expected body paragraph");
+						last.append($createTextNode(" FRESH AFTER LOST RESTORE REPLY"));
+					}, { discrete: true });
+					await Room.settle();
+					rlFreshEdit = Y.encodeStateAsUpdate(rlFreshDoc.doc, beforeVec);
+				} finally {
+					rlFreshDoc.doc.destroy();
+				}
+				let rlFreshRid = crypto.randomUUID();
+				rlEditor.ws.send(JSON.stringify({
 					kind: "plan:update",
 					ts: 0,
-					rid: replayPeerRid,
-					id: "upd-peer-preserved",
-					epoch: rotatedSidecarEpoch,
-					update: Buffer.from(peerUnsentUpdate).toString("base64"),
+					rid: rlFreshRid,
+					id: "upd-rl-fresh-1",
+					epoch: lostReplyEpoch,
+					update: Buffer.from(rlFreshEdit).toString("base64"),
 				}));
-				let peerAcked = await sidecarReconnected.waitFrame(
-					frame => frame.kind === "plan:ack" && frame.rid === replayPeerRid,
+				let rlAck = await rlEditor.waitFrame(
+					frame => frame.kind === "plan:ack" && frame.rid === rlFreshRid,
 				);
-				expect(peerAcked.id).toBe("upd-peer-preserved");
-				let storedSidecar = (await storage.collaboration.load(sidecarDocId, new Date()))!;
-				expect((await Service.readStored(storedSidecar)).source).toContain("PEER UNSENT EDIT");
+				expect(rlAck.id).toBe("upd-rl-fresh-1");
+				expect(rlEditor.frames.some(frame => frame.kind === "session:error")).toBe(false);
+				let storedRl = (await storage.collaboration.load(replyLossDocId, new Date()))!;
+				expect(storedRl.snapshot?.epoch).toBe(lostReplyEpoch);
+				expect((await Service.readStored(storedRl)).source).toContain(
+					"FRESH AFTER LOST RESTORE REPLY",
+				);
 			} finally {
 				for (let ws of sockets) {
 					if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -1400,6 +1668,65 @@ if (database) {
 						createdAt: new Date(now.getTime() + 6_000),
 					}),
 				).rejects.toBeInstanceOf(ChannelEpochChanged);
+
+				// 3b. PG17 idempotent no-op retry (changed: false) returns authoritative stored epoch
+				//     on both pre-checkpoint and snapshot-backed channels, reconciling a lagging live
+				//     room so its first fresh edit commits cleanly.
+				let preRetryPg = await storage.channels.restore({
+					id: preSnapId,
+					now: new Date(now.getTime() + 6_500),
+				});
+				expect(preRetryPg.changed).toBe(false);
+				expect(preRetryPg.epoch).toBeDefined();
+				expect(preRetryPg.epoch).not.toBe(preEpoch);
+
+				let rlDocId = crypto.randomUUID();
+				await storage.channels.create({
+					id: rlDocId,
+					repositoryId: "R_pg_arch",
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "PgReplyLoss",
+					createdBy: userId,
+					now,
+				});
+				let rlPlan = await Service.open(rlDocId, backend, seedServer);
+				let rlArchived = await storage.channels.archive({
+					id: rlDocId,
+					now: new Date(now.getTime() + 7_000),
+					lease: setupLease,
+				});
+				let rlArchiveRetry = await storage.channels.archive({
+					id: rlDocId,
+					now: new Date(now.getTime() + 7_500),
+					lease: setupLease,
+				});
+				expect(rlArchiveRetry.changed).toBe(false);
+				expect(rlArchiveRetry.epoch).toBe(rlArchived.epoch);
+				await Service.syncEpoch(rlPlan, now, rlArchived.epoch);
+				let rlEpochBefore = rlPlan.document.epoch;
+				// Commit restore in PG17, then run an idempotent retry (changed: false -> returns stored epoch).
+				let rlRestoredFirst = await storage.channels.restore({
+					id: rlDocId,
+					now: new Date(now.getTime() + 8_000),
+				});
+				expect(rlRestoredFirst.changed).toBe(true);
+				expect(rlRestoredFirst.epoch).toBeDefined();
+				let rlRetry = await storage.channels.restore({
+					id: rlDocId,
+					now: new Date(now.getTime() + 9_000),
+				});
+				expect(rlRetry.changed).toBe(false);
+				expect(rlRetry.epoch).toBe(rlRestoredFirst.epoch);
+				await Service.syncEpoch(rlPlan, now, rlRetry.epoch);
+				expect(rlPlan.document.epoch).toBe(rlRestoredFirst.epoch!);
+				expect(rlPlan.document.epoch).not.toBe(rlEpochBefore);
+				let rlFresh = Edit.replace(rlPlan, rlPlan.revision, "# PgReplyLoss\n\nFresh on PG17.\n");
+				if (!rlFresh.ok || !rlFresh.mutation) throw new Error("expected PG fresh mutation");
+				await Service.publish(rlPlan, seedServer, rlDocId, rlFresh.mutation);
+				expect(Service.discarded(rlPlan)).toBe(false);
+				expect(Service.source(rlPlan)).toBe("# PgReplyLoss\n\nFresh on PG17.\n");
+				await Service.close(rlPlan);
 
 				// Restore canonical text for part 4.
 				let resetPlan = await Service.open(docId, backend, seedServer);
