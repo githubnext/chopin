@@ -755,7 +755,7 @@ function documentBackend(): Service.Backend {
 			wake: opened => conversationRuntime.wake(opened),
 			onError: (message, err) => console.error(message, err),
 		}),
-		onDiscard: (channelId, reason) => {
+		onDiscard: (channelId, reason, refusedSockets) => {
 			let room = Rooms.get(channelId);
 			if (!room) return;
 			let held = room.plan;
@@ -772,7 +772,12 @@ function documentBackend(): Service.Backend {
 			for (let ws of room.members.values()) {
 				ws.data.canEdit = false;
 				if (ws.data.closed) continue;
-				tell(ws, { kind: "plan:reset", ts: 0, epoch: "", reason: "rebuilt" });
+				// Reset only the sender(s) whose committing batch storage refused so their refused Yjs
+				// ops and outbox are discarded; close every other socket via the standard reload/deleted
+				// path without a reset so unaffected editors keep their unsent outboxes across reconnect.
+				if (refusedSockets?.has(ws)) {
+					tell(ws, { kind: "plan:reset", ts: 0, epoch: "", reason: "rebuilt" });
+				}
 				ws.close(
 					missing ? 4404 : SERVICE_RESTART,
 					missing ? "document deleted" : "document reload required",
@@ -2313,7 +2318,9 @@ function modelKnownSoon(channelId: string, waited = false): boolean {
 	if (waited || !plannerFirstOfferPending(config.harness, channelId)) return true;
 	if (!awaitingOffers.has(channelId)) {
 		awaitingOffers.add(channelId);
-		void plannerOffered(config.harness, channelId).catch(() => {}).finally(() => {
+		void plannerOffered(config.harness, channelId).catch(err =>
+			console.warn(`chopin: could not wait for Planner model offer for ${channelId} -`, err)
+		).finally(() => {
 			awaitingOffers.delete(channelId);
 			if (plannerFirstOfferPending(config.harness, channelId)) announceModel(channelId, true);
 		});

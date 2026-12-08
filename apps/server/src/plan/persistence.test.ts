@@ -859,4 +859,171 @@ describe("hosted plan persistence", () => {
 		expect(unhandled).toEqual([]);
 		expect(fatalErrors).toEqual([]);
 	});
+
+	it("scopes refusedSockets on discard to committing senders while leaving queued edits from other editors unreset", async () => {
+		let context = await hosted();
+		let fatalErrors: unknown[] = [];
+		let discards: Array<{ id: string; refused: Set<Socket> }> = [];
+		context.backend.fatal = err => fatalErrors.push(err);
+		context.backend.onDiscard = (id, _reason, refused) => {
+			discards.push({ id, refused: new Set(refused ?? []) });
+		};
+
+		let makeSocket = (client: string) => {
+			let frames: Array<Record<string, unknown>> = [];
+			let ws = {
+				data: { room: context.channel.id, handle: "octocat", client, canEdit: true },
+				send(value: string) {
+					frames.push(JSON.parse(value) as Record<string, unknown>);
+				},
+				publish() {},
+				close() {},
+			} as unknown as Socket;
+			return { ws, frames };
+		};
+
+		// Case A: Sidecar-only archived refusal while a peer has an edit queued in plan.queue
+		//         (not yet sent to storage) -> refusedSockets is empty and peer gets no session:error.
+		let planA = await Service.open(context.channel.id, context.backend, context.server);
+		let peerDocA = await Room.restore(
+			planA.document.epoch,
+			Y.encodeStateAsUpdate(planA.document.doc),
+			Service.source(planA),
+			[],
+		);
+		let queuedUpdateA: Uint8Array;
+		try {
+			let beforeVec = Y.encodeStateVector(peerDocA.doc);
+			peerDocA.editor.update(() => {
+				let paragraph = $getRoot().getFirstChild();
+				if (!$isParagraphNode(paragraph)) throw new Error("seed paragraph missing");
+				paragraph.append($createTextNode(" PEER QUEUED A"));
+			}, { discrete: true });
+			await Room.settle();
+			queuedUpdateA = Y.encodeStateAsUpdate(peerDocA.doc, beforeVec);
+		} finally {
+			peerDocA.doc.destroy();
+		}
+
+		await context.storage.channels.archive({
+			id: context.channel.id,
+			now: context.now,
+			lease: context.lease,
+		});
+		let peerA = makeSocket("peer-a");
+		// Queue peer's update without letting it hit storage yet, then run a sidecar-only refusal.
+		Service.submit(planA, peerA.ws, {
+			kind: "plan:update",
+			ts: 0,
+			rid: "peer-a-req",
+			id: "peer-a-upd",
+			epoch: planA.document.epoch,
+			update: Buffer.from(queuedUpdateA).toString("base64"),
+		});
+		await expect(
+			Chat.noticeOnce(
+				{ chat: planA.chat, plan: planA, server: context.server, room: context.channel.id },
+				"sidecar-refusal",
+				"Archived notice",
+			),
+		).rejects.toBeInstanceOf(ChannelArchived);
+		expect(fatalErrors).toEqual([]);
+		expect(discards).toHaveLength(1);
+		expect(discards[0]!.refused.size).toBe(0);
+		expect(peerA.frames).toEqual([]);
+		await Service.close(planA);
+
+		// Case B: Sender's batch is committing to storage when a second editor queues an edit in
+		//         plan.queue -> only the committing sender is in refusedSockets and gets session:error.
+		let channelB = await context.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Two Editors",
+			createdBy: "U_octocat",
+			now: context.now,
+		});
+		let planB = await Service.open(channelB.id, context.backend, context.server);
+		let makeDelta = async (text: string) => {
+			let d = await Room.restore(
+				planB.document.epoch,
+				Y.encodeStateAsUpdate(planB.document.doc),
+				Service.source(planB),
+				[],
+			);
+			try {
+				let beforeVec = Y.encodeStateVector(d.doc);
+				d.editor.update(() => {
+					let paragraph = $getRoot().getFirstChild();
+					if (!$isParagraphNode(paragraph)) throw new Error("seed paragraph missing");
+					paragraph.append($createTextNode(text));
+				}, { discrete: true });
+				await Room.settle();
+				return Y.encodeStateAsUpdate(d.doc, beforeVec);
+			} finally {
+				d.doc.destroy();
+			}
+		};
+		let senderDelta = await makeDelta(" SENDER REFUSED");
+		let peerDelta = await makeDelta(" PEER QUEUED B");
+
+		let origCommit = context.storage.collaboration.commit.bind(context.storage.collaboration);
+		let commitStarted = Promise.withResolvers<void>();
+		let releaseCommit = Promise.withResolvers<void>();
+		let gateOnce = true;
+		(context.storage.collaboration as { commit: typeof origCommit }).commit = async input => {
+			if (gateOnce && input.channelId === channelB.id) {
+				gateOnce = false;
+				commitStarted.resolve();
+				await releaseCommit.promise;
+			}
+			return origCommit(input);
+		};
+
+		let senderB = makeSocket("sender-b");
+		let peerB = makeSocket("peer-b");
+		Service.submit(planB, senderB.ws, {
+			kind: "plan:update",
+			ts: 0,
+			rid: "sender-b-req",
+			id: "sender-b-upd",
+			epoch: planB.document.epoch,
+			update: Buffer.from(senderDelta).toString("base64"),
+		});
+		let draining = Service.drain(planB);
+		await commitStarted.promise;
+
+		// While senderB's batch is in storage, peerB queues an edit and the channel archives.
+		Service.submit(planB, peerB.ws, {
+			kind: "plan:update",
+			ts: 0,
+			rid: "peer-b-req",
+			id: "peer-b-upd",
+			epoch: planB.document.epoch,
+			update: Buffer.from(peerDelta).toString("base64"),
+		});
+		await context.storage.channels.archive({
+			id: channelB.id,
+			now: context.now,
+			lease: context.lease,
+		});
+		releaseCommit.resolve();
+		await draining;
+
+		expect(fatalErrors).toEqual([]);
+		expect(discards).toHaveLength(2);
+		expect(discards[1]!.id).toBe(channelB.id);
+		expect(discards[1]!.refused.has(senderB.ws)).toBe(true);
+		expect(discards[1]!.refused.has(peerB.ws)).toBe(false);
+		expect(senderB.frames).toContainEqual(
+			expect.objectContaining({
+				kind: "session:error",
+				rid: "sender-b-req",
+				message: "document is archived",
+			}),
+		);
+		expect(peerB.frames).toEqual([]);
+		await Service.close(planB);
+	});
 });

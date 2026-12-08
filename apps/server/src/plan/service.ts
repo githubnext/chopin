@@ -185,10 +185,14 @@ export type Backend = {
 	onBuildNotice?: (channelId: string, notice: BuildNotice) => void;
 	/**
 	 * A document's in-memory plan was discarded after storage refused a write as archived or missing:
-	 * detach it from the active rooms map and reset/close connected sockets so the next open reloads
-	 * cleanly from storage.
+	 * detach it from the active rooms map, reset only sockets in `refusedSockets` whose batch was
+	 * refused, and close every connected socket so the next open reloads cleanly from storage.
 	 */
-	onDiscard?: (channelId: string, reason: ChannelArchived | ChannelMissing) => void;
+	onDiscard?: (
+		channelId: string,
+		reason: ChannelArchived | ChannelMissing,
+		refusedSockets?: ReadonlySet<Socket>,
+	) => void;
 };
 
 export type DocumentTarget = {
@@ -1502,17 +1506,23 @@ function discardPlan(plan: Plan, reason: ChannelArchived | ChannelMissing): void
 	if (persistence.checkpointTimer) clearTimeout(persistence.checkpointTimer);
 	persistence.checkpointTimer = undefined;
 	persistence.changes?.stop();
-	let pending = [...(plan.committing ?? []), ...plan.queue];
-	if (pending.length > 0) {
-		plan.committing = undefined;
-		plan.queue = [];
+	let committing = plan.committing;
+	plan.committing = undefined;
+	// Queued updates never reached storage: drop them without failing or resetting their senders
+	// so unaffected editors keep their unacknowledged outbox across reconnect.
+	plan.queue = [];
+	let refusedSockets = new Set<Socket>();
+	if (committing && committing.length > 0) {
 		let message = reason instanceof ChannelArchived
 			? "document is archived"
 			: "document is unavailable";
-		for (let item of pending) fail(item.ws, item.rid, message);
+		for (let item of committing) {
+			refusedSockets.add(item.ws);
+			fail(item.ws, item.rid, message);
+		}
 	}
 	try {
-		persistence.onDiscard?.(plan.id, reason);
+		persistence.onDiscard?.(plan.id, reason, refusedSockets);
 	} finally {
 		destroyResources(plan);
 	}
