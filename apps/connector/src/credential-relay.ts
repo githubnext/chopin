@@ -178,8 +178,8 @@ function sha256(text: string): Buffer {
 	return createHash("sha256").update(text, "utf8").digest();
 }
 
-export function formatRelayCredentialFile(url: string, token: string): string {
-	return `${JSON.stringify({ url, token })}\n`;
+export function formatRelayCredentialFile(url: string, token: string, proxy?: string): string {
+	return `${JSON.stringify(proxy ? { url, token, proxy } : { url, token })}\n`;
 }
 
 export function mintStandIn(prefix: string): string {

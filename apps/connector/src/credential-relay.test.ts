@@ -253,6 +253,12 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 			expect(l1.standIn).not.toBe(l2.standIn);
 			let encoded = formatRelayCredentialFile(l1.url, l1.standIn);
 			expect(JSON.parse(encoded)).toEqual({ url: l1.url, token: l1.standIn });
+			let withProxy = formatRelayCredentialFile(l1.url, l1.standIn, "http://10.0.2.2:41343");
+			expect(JSON.parse(withProxy)).toEqual({
+				url: l1.url,
+				token: l1.standIn,
+				proxy: "http://10.0.2.2:41343",
+			});
 
 			// Missing or wrong bearer, or cross-launch stand-in -> 401 with zero upstream calls
 			expect((await fetch(l1.hostUrl, { method: "POST", body: "{}" })).status).toBe(401);

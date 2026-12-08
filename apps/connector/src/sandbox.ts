@@ -79,6 +79,12 @@ export type Sandbox = {
 	spawn(launch: Launch): Spawned;
 	/** The loopback relay through which its launches reach Chopin's credential proxy. */
 	aiRelay?: AiRelay;
+	/**
+	 * The exact HTTP proxy URL launches inside this sandbox use to reach `host.chopin.internal`
+	 * (such as `http://10.0.2.2:<port>` in Linux MXC bubblewrap), written into `0600` launch
+	 * credential-relay files so launches send plaintext relay credentials only through that proxy.
+	 */
+	relayProxy?: string;
 	/** What a process its guest starts needs to reach out: the proxy's variables. */
 	guestEnvironment?: Record<string, string>;
 	/**

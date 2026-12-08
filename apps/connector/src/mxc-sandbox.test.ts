@@ -1326,6 +1326,28 @@ describe.skipIf(process.platform === "win32")("an MXC sandbox", () => {
 			await made.close();
 		}
 	});
+
+	test("exposes relayProxy matching the slirp4netns 10.0.2.2 endpoint for its networkProxy port", async () => {
+		let base = mkdtempSync(join(scratch, "relay-proxy-"));
+		let seen: Array<{ request: MxcRequest }> = [];
+		let { made } = await sandbox(base, seen);
+		try {
+			expect(made.relayProxy).toMatch(/^http:\/\/10\.0\.2\.2:\d+$/);
+			made.spawn({
+				command: ["sh", "-c", "true"],
+				cwd: `${GUEST_WORK}/app`,
+				env: {},
+				stdin: "ignore",
+				kind: "planner",
+				repository: { source: "/usr/share", path: `${GUEST_WORK}/app` },
+			});
+			expect(seen).toHaveLength(1);
+			let hostProxy = new URL(seen[0]!.request.runtimeConfig.networkProxy);
+			expect(made.relayProxy).toBe(`http://10.0.2.2:${hostProxy.port}`);
+		} finally {
+			await made.close();
+		}
+	});
 });
 
 test("an image's own lxc-exec is used only where it is the pinned one", () => {

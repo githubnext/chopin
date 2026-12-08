@@ -964,3 +964,107 @@ setInterval(() => {}, 1000);
 	stop.abort();
 	await planners.stop();
 });
+
+test("when a sandbox sets relayProxy, Planner and Run write that exact proxy into their 0600 stand-in files", async () => {
+	let repo = await seedRepo();
+	let chopin = fakeChopin();
+	let state = await scratch("chopin-p6-relay-proxy-");
+	let plannerReport = join(state, "planner-report.json");
+	let plannerScript = join(state, "probe-planner-proxy.ts");
+	await writeFile(
+		plannerScript,
+		`import { readFileSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(plannerReport)}, JSON.stringify({
+	mcp: JSON.parse(readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8")),
+	planner: JSON.parse(readFileSync(process.env.CHOPIN_PLANNER_TOKEN_FILE!, "utf8")),
+}));
+process.exit(0);
+`,
+	);
+	let aiRelay = startAiRelay();
+	stops.push(() => aiRelay.close());
+	let expectedProxy = "http://10.0.2.2:41343";
+	let stop = new AbortController();
+	let planners = dispatchedPlanners({
+		url: chopin.url,
+		machine: MACHINE,
+		command: [process.execPath, plannerScript],
+		plannerUses: [RELAY_CREDENTIALS],
+		checkouts: testCheckouts(repo),
+		directory: state,
+		output: createOutput({ write: () => {} }, { write: () => {} }),
+		signal: stop.signal,
+		sandbox: { ...hostSandbox({ aiRelay }), relayProxy: expectedProxy },
+	});
+	planners.assign([{ id: "doc-p6-proxy", url: `${chopin.url}/documents/doc-p6-proxy` }]);
+	for (let i = 0; i < 300; i++) {
+		try {
+			await readFile(plannerReport, "utf8");
+			break;
+		} catch {
+			await Bun.sleep(25);
+		}
+	}
+	stop.abort();
+	await planners.stop();
+	let plannerFiles = JSON.parse(await readFile(plannerReport, "utf8")) as {
+		mcp: { url: string; token: string; proxy?: string };
+		planner: { url: string; token: string; proxy?: string };
+	};
+	expect(plannerFiles.mcp.proxy).toBe(expectedProxy);
+	expect(plannerFiles.planner.proxy).toBe(expectedProxy);
+
+	let runDump = join(state, "run-proxy-dump.json");
+	let fakeAgent = join(state, "fake-acp-proxy.ts");
+	await writeFile(
+		fakeAgent,
+		`import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { readFileSync, writeFileSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+let app = new AgentApp()
+	.onRequest("initialize", async () => ({
+		protocolVersion: PROTOCOL_VERSION,
+		agentInfo: { name: "p6-proxy-test", version: "1.0.0" },
+		_meta: { "chopin/uses": ["relay-credentials"] },
+	}))
+	.onRequest("session/new", async () => {
+		writeFileSync(${
+			JSON.stringify(runDump)
+		}, readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8"));
+		return { sessionId: "s1" };
+	})
+	.onRequest("session/prompt", async () => ({ stopReason: "end_turn" as const }));
+app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as unknown as ReadableStream<Uint8Array>));
+`,
+	);
+	let api = { call: async () => ({}) } as unknown as Awaited<ReturnType<typeof remote>>;
+	await runWork(api, "implementation", {
+		documentId: "doc-p6-proxy",
+		build: {
+			id: "build-p6-proxy123",
+			repositoryId: "R_1",
+			checkout: { repository: "org/repo", commit: git(repo, "rev-parse", "HEAD") },
+		},
+		title: "Phase 6 proxy pin",
+		runToken: REAL_RUN_TOKEN,
+		modelChoice: {},
+	}, {
+		sandbox: { ...hostSandbox({ aiRelay }), relayProxy: expectedProxy },
+		checkouts: testCheckouts(repo),
+		directory: state,
+		command: [process.execPath, fakeAgent],
+		url: chopin.url,
+		machine: MACHINE,
+		uses: [RELAY_CREDENTIALS],
+		signal: new AbortController().signal,
+		output: createOutput({ write: () => {} }, { write: () => {} }),
+		heartbeatMs: 60_000,
+		ai: RUN_AI,
+	});
+	let runMcp = JSON.parse(await readFile(runDump, "utf8")) as {
+		url: string;
+		token: string;
+		proxy?: string;
+	};
+	expect(runMcp.proxy).toBe(expectedProxy);
+});

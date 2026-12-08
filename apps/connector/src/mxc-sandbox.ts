@@ -621,6 +621,7 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			});
 		},
 		aiRelay,
+		relayProxy: `http://10.0.2.2:${proxy.port}`,
 		staged: { mxc: options.mxc, tools: options.tools.keys },
 		bridge: { command: "node", args: [bridge] },
 		work: GUEST_WORK,

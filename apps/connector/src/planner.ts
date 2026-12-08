@@ -1375,7 +1375,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
  * tools take, renewed with it, never a GitHub token.
  */
 async function relayedCredentialFiles(
-	options: { url: string; machine: string },
+	options: { url: string; machine: string; sandbox: Pick<Sandbox, "relayProxy"> },
 	document: string,
 	folder: string,
 	credential: Awaited<ReturnType<typeof plannerCredential>>,
@@ -1385,6 +1385,7 @@ async function relayedCredentialFiles(
 	onGitEnded?: () => void,
 ) {
 	let relay = getRelay();
+	let relayProxy = options.sandbox.relayProxy;
 	let mcpFile = join(folder, "mcp");
 	let plannerFile = join(folder, "planner");
 	let memoryMcp: MemoryMcpToken | undefined;
@@ -1407,7 +1408,7 @@ async function relayedCredentialFiles(
 			scheduled: false,
 			standIn: {
 				file: mcpFile,
-				contents: formatRelayCredentialFile(relayedMcp.url, relayedMcp.standIn),
+				contents: formatRelayCredentialFile(relayedMcp.url, relayedMcp.standIn, relayProxy),
 			},
 		});
 		memoryTokens = await memoryPlannerToken({
@@ -1417,7 +1418,7 @@ async function relayedCredentialFiles(
 			first: credential,
 			standIn: {
 				file: plannerFile,
-				contents: formatRelayCredentialFile(relayedPlanner.url, relayedPlanner.standIn),
+				contents: formatRelayCredentialFile(relayedPlanner.url, relayedPlanner.standIn, relayProxy),
 			},
 			onEnded: () => {
 				relayedPlanner.close();
