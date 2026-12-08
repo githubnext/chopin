@@ -152,6 +152,45 @@ export function icaclsFolders(systemRoot = process.env.SystemRoot || "C:\\Window
 /** A folder a launch's command and environment name, and the folder the launch has in its place. */
 export type Move = [from: string, to: string];
 
+const IMAGE_PLACEHOLDER = "{image}";
+
+/**
+ * `value` with each `{image}` placeholder at a token boundary expanded to `imageRoot`, normalizing
+ * slashes in any path tail under it. Leaves occurrences preceded by a path or identifier character,
+ * followed by a non-boundary character (such as `{images}`), or traversing outside `imageRoot`
+ * unchanged.
+ */
+export function expandImage(value: string, imageRoot: string): string {
+	if (!imageRoot) return value;
+	let out = "";
+	let index = 0;
+	while (index < value.length) {
+		let at = value.indexOf(IMAGE_PLACEHOLDER, index);
+		if (at < 0) return out + value.slice(index);
+		let beforeOk = at === 0 || /[=\s"';,]/.test(value[at - 1]!);
+		let afterStart = at + IMAGE_PLACEHOLDER.length;
+		let after = value.slice(afterStart);
+		let afterOk = /^($|[\\/\s"';,])/.test(after);
+		if (!beforeOk || !afterOk) {
+			out += value.slice(index, afterStart);
+			index = afterStart;
+			continue;
+		}
+		let tail = /^[\\/][^\s"';,]*/.exec(after)?.[0] ?? "";
+		let span = /^[\\/][^"';,]*/.exec(after)?.[0] ?? "";
+		let joined = tail ? win32.join(imageRoot, tail.replaceAll("/", "\\")) : imageRoot;
+		let checked = span ? win32.join(imageRoot, span.replaceAll("/", "\\")) : imageRoot;
+		if (!under(joined, imageRoot) || !under(checked, imageRoot)) {
+			out += value.slice(index, afterStart + tail.length);
+			index = afterStart + tail.length;
+			continue;
+		}
+		out += value.slice(index, at) + joined;
+		index = afterStart + tail.length;
+	}
+	return out;
+}
+
 /**
  * `value` with each folder `moves` names (any case, with either slash) named as the launch has it,
  * and a path under it as under the new one; a longer name that only starts the same is left alone.
@@ -947,7 +986,9 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		// The program by the name its session finds it by on the tools' PATH, never the host's path to it.
 		let child = execIn(held, {
 			command: launch.command.map((word, index) =>
-				index === at ? guestProgram(word, "win32") : relocate(word, moves)
+				index === at
+					? guestProgram(word, "win32")
+					: expandImage(relocate(word, moves), made.root)
 			),
 			cwd: runsIn(launch) === "work" ? held.work : relocate(launch.cwd, moves),
 			env: launchEnvironment(launch, made, {
