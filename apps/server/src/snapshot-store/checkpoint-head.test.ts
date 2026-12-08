@@ -442,3 +442,617 @@ test("a restored saved point is itself one a later alias or restore starts from"
 	// A record that names another source than its manifest does is refused.
 	expect(await rollback({ ...recorded, aliasedFrom: 2 })).toEqual({ kind: "skipped" });
 });
+
+type V4Chunk = {
+	bucket: number;
+	ranges: Array<{ offset: number; length: number }>;
+	dataKey: string;
+	dataSha256: string;
+	dataBytes: number;
+	encoding: "zstd" | "none";
+	rawSha256: string;
+	rawBytes: number;
+};
+
+type V4Diff = {
+	chunkSizeBytes: number;
+	chunks: V4Chunk[];
+	rangeCount: number;
+	diffDataBytes: number;
+	storedBytes: number;
+	rawBdiffSha256: string;
+	targetRawSha256?: string;
+};
+
+type V4Layer = V4Diff & {
+	generation: number;
+	snapshotId: string;
+	against: "base" | { generation: number; snapshotId: string };
+	imageBytes: number;
+};
+
+function v4Chunk(hexByte: string, bucket: number, offset: number, length = 4096): V4Chunk {
+	let dataSha256 = hexByte.repeat(64);
+	let rawSha256 = (hexByte === "a" ? "b" : "a").repeat(64);
+	return {
+		bucket,
+		ranges: [{ offset, length }],
+		dataKey: `data/sha256/${dataSha256.slice(0, 2)}/${dataSha256}`,
+		dataSha256,
+		dataBytes: length,
+		encoding: "none",
+		rawSha256,
+		rawBytes: length,
+	};
+}
+
+function v4Layer(
+	opts: {
+		generation: number;
+		snapshotId: string;
+		against: "base" | { generation: number; snapshotId: string };
+		imageBytes?: number;
+		chunkSizeBytes?: number;
+		chunks: V4Chunk[];
+		rawBdiffSha256?: string;
+		targetRawSha256?: string;
+	},
+): V4Layer {
+	let rangeCount = opts.chunks.reduce((sum, c) => sum + c.ranges.length, 0);
+	let diffDataBytes = opts.chunks.reduce((sum, c) => sum + c.rawBytes, 0);
+	let storedBytes = opts.chunks.reduce((sum, c) => sum + c.dataBytes, 0);
+	return {
+		generation: opts.generation,
+		snapshotId: opts.snapshotId,
+		against: opts.against,
+		imageBytes: opts.imageBytes ?? 16_777_216,
+		chunkSizeBytes: opts.chunkSizeBytes ?? 65_536,
+		chunks: opts.chunks,
+		rangeCount,
+		diffDataBytes,
+		storedBytes,
+		rawBdiffSha256: opts.rawBdiffSha256 ?? "c".repeat(64),
+		...(opts.targetRawSha256 !== undefined ? { targetRawSha256: opts.targetRawSha256 } : {}),
+	};
+}
+
+function v4Manifest(opts: {
+	chain?: string;
+	snapshotId?: string;
+	generation?: number;
+	baseId?: string;
+	imageFormat?: string;
+	imageBytes?: number;
+	layers?: V4Layer[];
+	includeBaseBlob?: boolean;
+	attestation?: unknown;
+	rolledBackFromGeneration?: number;
+	history?: Array<{ generation: number; baseId: string }>;
+} = {}) {
+	let imageBytes = opts.imageBytes ?? 16_777_216;
+	let id1 = "snap-" + "1".repeat(32);
+	let id2 = opts.snapshotId ?? ("snap-" + "2".repeat(32));
+	let baseCompactSha = "9".repeat(64);
+	let baseCompactKey = `data/sha256/${baseCompactSha.slice(0, 2)}/${baseCompactSha}`;
+	let layers = opts.layers ?? [
+		v4Layer({
+			generation: 1,
+			snapshotId: id1,
+			against: "base",
+			imageBytes,
+			chunks: [v4Chunk("1", 0, 4096, 4096)],
+			rawBdiffSha256: "d".repeat(64),
+		}),
+		v4Layer({
+			generation: opts.generation ?? 2,
+			snapshotId: id2,
+			against: { generation: 1, snapshotId: id1 },
+			imageBytes,
+			chunks: [v4Chunk("2", 1, 65_536, 4096)],
+			rawBdiffSha256: "e".repeat(64),
+		}),
+	];
+	let last = layers[layers.length - 1]!;
+	let diff: V4Diff = {
+		chunkSizeBytes: last.chunkSizeBytes,
+		chunks: structuredClone(last.chunks),
+		rangeCount: last.rangeCount,
+		diffDataBytes: last.diffDataBytes,
+		storedBytes: last.storedBytes,
+		rawBdiffSha256: last.rawBdiffSha256,
+		...(last.targetRawSha256 !== undefined ? { targetRawSha256: last.targetRawSha256 } : {}),
+	};
+	let blobs = [
+		...new Set([
+			...(opts.includeBaseBlob ? [baseCompactKey] : []),
+			...layers.flatMap(layer => layer.chunks.map(c => c.dataKey)),
+		]),
+	].sort();
+	let base = {
+		baseId: opts.baseId ?? "base-1",
+		rawSha256: "7".repeat(64),
+		compactSha256: baseCompactSha,
+		compactKey: baseCompactKey,
+		imageBytes,
+	};
+	return {
+		version: 4 as const,
+		chain: opts.chain ?? chain,
+		snapshotId: id2,
+		generation: opts.generation ?? 2,
+		baseId: opts.baseId ?? "base-1",
+		createdAt: "2026-12-08T00:00:00.000Z",
+		os: "linux",
+		arch: "x64",
+		imageFormat: opts.imageFormat ?? "xfs-raw",
+		imageBytes,
+		...(opts.attestation !== undefined ? { attestation: opts.attestation } : {}),
+		...(opts.rolledBackFromGeneration !== undefined
+			? { rolledBackFromGeneration: opts.rolledBackFromGeneration }
+			: {}),
+		...(opts.history !== undefined ? { history: opts.history } : {}),
+		base,
+		diff,
+		layers,
+		engine: "metadata-only",
+		blobs,
+	};
+}
+
+function v4Head(body: string, manifestObj: { generation: number; snapshotId: string }) {
+	return {
+		version: 1,
+		generation: manifestObj.generation,
+		snapshotId: manifestObj.snapshotId,
+		manifestKey: `manifests/${manifestObj.snapshotId}.json`,
+		manifestSha256: sha(body),
+	};
+}
+
+test("accepts valid stacked v4 manifests (2-layer, 4-layer with 64 MiB chunks, and forked non-monotonic layer generations)", async () => {
+	// 2-layer v4 manifest on base with base compact key included in blobs.
+	let two = v4Manifest({ attestation, includeBaseBlob: true, generation: 2 });
+	let twoBody = JSON.stringify(two);
+	let twoHead = v4Head(twoBody, two);
+	let expectedBase = {
+		baseId: two.baseId,
+		baseContent: {
+			id: two.base.baseId,
+			rawSha256: two.base.rawSha256,
+			compactSha256: two.base.compactSha256,
+		},
+	};
+	expect(
+		await readCheckpointHead(
+			chain,
+			{ ...expectedBase, generation: 2 },
+			async key => new Response(key.startsWith("heads/") ? JSON.stringify(twoHead) : twoBody),
+		),
+	).toEqual({
+		kind: "candidate",
+		attestation,
+		snapshotId: two.snapshotId,
+		manifestSha256: twoHead.manifestSha256,
+	});
+	expect(
+		await readAcceptedManifest(
+			chain,
+			{
+				...expectedBase,
+				generation: 2,
+				snapshotId: two.snapshotId,
+				attestationFingerprint: checkpointFingerprint(attestation)!,
+			},
+			async () => new Response(twoBody),
+		),
+	).toEqual({
+		kind: "candidate",
+		manifestSha256: twoHead.manifestSha256,
+	});
+
+	// 4-layer stacked v4 manifest with 64 MiB chunkSizeBytes and non-monotonic forked layer generations [9, 3, 7, 2].
+	let chunkSize = 64 * 1024 * 1024;
+	let imageBytes = 128 * 1024 * 1024;
+	let id1 = "snap-" + "a".repeat(32);
+	let id2 = "snap-" + "b".repeat(32);
+	let id3 = "snap-" + "c".repeat(32);
+	let id4 = "snap-" + "d".repeat(32);
+	let four = v4Manifest({
+		snapshotId: id4,
+		generation: 2,
+		imageBytes,
+		attestation,
+		layers: [
+			v4Layer({
+				generation: 9,
+				snapshotId: id1,
+				against: "base",
+				imageBytes,
+				chunkSizeBytes: chunkSize,
+				chunks: [v4Chunk("1", 0, 0, 4096)],
+			}),
+			v4Layer({
+				generation: 3,
+				snapshotId: id2,
+				against: { generation: 9, snapshotId: id1 },
+				imageBytes,
+				chunkSizeBytes: chunkSize,
+				chunks: [v4Chunk("2", 0, 4096, 4096)],
+			}),
+			v4Layer({
+				generation: 7,
+				snapshotId: id3,
+				against: { generation: 3, snapshotId: id2 },
+				imageBytes,
+				chunkSizeBytes: chunkSize,
+				chunks: [v4Chunk("3", 1, chunkSize, 4096)],
+			}),
+			v4Layer({
+				generation: 2,
+				snapshotId: id4,
+				against: { generation: 7, snapshotId: id3 },
+				imageBytes,
+				chunkSizeBytes: chunkSize,
+				chunks: [v4Chunk("4", 1, chunkSize + 4096, 4096)],
+			}),
+		],
+	});
+	let fourBody = JSON.stringify(four);
+	let fourHead = v4Head(fourBody, four);
+	expect(
+		await readCheckpointHead(
+			chain,
+			{ ...expectedBase, generation: 2 },
+			async key => new Response(key.startsWith("heads/") ? JSON.stringify(fourHead) : fourBody),
+		),
+	).toEqual({
+		kind: "candidate",
+		attestation,
+		snapshotId: four.snapshotId,
+		manifestSha256: fourHead.manifestSha256,
+	});
+});
+
+test("reads a valid v4 manifest over 1 MiB (within 16 MiB cap) and skips one past 16 MiB", async () => {
+	// Many history entries pad a valid v4 manifest past 1 MiB while staying strictly valid and well under 16 MiB.
+	let history = Array.from({ length: 30_000 }, (_, i) => ({
+		generation: i + 1,
+		baseId: "base-1",
+	}));
+	let big = v4Manifest({ generation: 30_001, attestation, history });
+	let bigBody = JSON.stringify(big);
+	expect(Buffer.byteLength(bigBody, "utf8")).toBeGreaterThan(1024 * 1024);
+	let bigHead = v4Head(bigBody, big);
+	expect(
+		await readCheckpointHead(
+			chain,
+			{ generation: 30_001, baseId: "base-1" },
+			async key => new Response(key.startsWith("heads/") ? JSON.stringify(bigHead) : bigBody),
+		),
+	).toEqual({
+		kind: "candidate",
+		attestation,
+		snapshotId: big.snapshotId,
+		manifestSha256: bigHead.manifestSha256,
+	});
+
+	let overCap = "x".repeat(16 * 1024 * 1024 + 64);
+	let overHead = {
+		...bigHead,
+		manifestSha256: sha(overCap),
+	};
+	expect(
+		await readCheckpointHead(
+			chain,
+			{ generation: 30_001, baseId: "base-1" },
+			async key => new Response(key.startsWith("heads/") ? JSON.stringify(overHead) : overCap),
+		),
+	).toEqual({ kind: "skipped" });
+});
+
+test("refuses unknown manifest versions, v3 carrying layers, and malformed or extra-field v4 manifests", async () => {
+	let baseV4 = v4Manifest({ attestation, generation: 2 });
+	let mutateV4 = (fn: (m: Record<string, unknown>) => void) => {
+		let copy = structuredClone(baseV4) as Record<string, unknown>;
+		fn(copy);
+		return JSON.stringify(copy);
+	};
+	let cases: Array<[string, string, number]> = [
+		[
+			"unknown version 5",
+			mutateV4(m => {
+				m.version = 5;
+			}),
+			2,
+		],
+		[
+			"unknown version 2",
+			mutateV4(m => {
+				m.version = 2;
+			}),
+			2,
+		],
+		[
+			"v3 carrying layers",
+			JSON.stringify({ ...JSON.parse(manifest), layers: baseV4.layers }),
+			7,
+		],
+		[
+			"v4 missing layers",
+			mutateV4(m => {
+				delete m.layers;
+			}),
+			2,
+		],
+		[
+			"v4 with only 1 layer",
+			mutateV4(m => {
+				m.layers = [baseV4.layers[1]];
+			}),
+			2,
+		],
+		[
+			"v4 with 17 layers (over MAX_STACK_LAYERS)",
+			mutateV4(m => {
+				let layers: V4Layer[] = [];
+				for (let i = 0; i < 17; i++) {
+					let id = `snap-${String(i + 1).padStart(32, "0")}`;
+					layers.push(
+						v4Layer({
+							generation: i + 1,
+							snapshotId: id,
+							against: i === 0
+								? "base"
+								: { generation: i, snapshotId: `snap-${String(i).padStart(32, "0")}` },
+							chunks: [v4Chunk("1", 0, 4096, 4096)],
+						}),
+					);
+				}
+				m.layers = layers;
+				m.diff = { ...baseV4.diff, chunks: structuredClone(layers[16]!.chunks) };
+				m.blobs = [layers[0]!.chunks[0]!.dataKey];
+			}),
+			2,
+		],
+		[
+			"v4 duplicate layer snapshotId",
+			mutateV4(m => {
+				let layers = m.layers as V4Layer[];
+				layers[1]!.snapshotId = layers[0]!.snapshotId;
+			}),
+			2,
+		],
+		[
+			"v4 first layer against not base",
+			mutateV4(m => {
+				let layers = m.layers as V4Layer[];
+				layers[0]!.against = { generation: 0, snapshotId: "snap-" + "0".repeat(32) };
+			}),
+			2,
+		],
+		[
+			"v4 broken against link on second layer",
+			mutateV4(m => {
+				let layers = m.layers as V4Layer[];
+				layers[1]!.against = { generation: 99, snapshotId: layers[0]!.snapshotId };
+			}),
+			2,
+		],
+		[
+			"v4 extra key on against",
+			mutateV4(m => {
+				let layers = m.layers as Array<Record<string, unknown>>;
+				layers[1]!.against = {
+					generation: baseV4.layers[0]!.generation,
+					snapshotId: baseV4.layers[0]!.snapshotId,
+					extra: true,
+				};
+			}),
+			2,
+		],
+		[
+			"v4 last layer differs from diff",
+			mutateV4(m => {
+				(m.diff as V4Diff).rawBdiffSha256 = "f".repeat(64);
+			}),
+			2,
+		],
+		[
+			"v4 unexpected top-level key",
+			mutateV4(m => {
+				m.extraField = "nope";
+			}),
+			2,
+		],
+		[
+			"v4 unexpected diff key",
+			mutateV4(m => {
+				(m.diff as Record<string, unknown>).extra = 1;
+			}),
+			2,
+		],
+		[
+			"v4 unexpected layer key",
+			mutateV4(m => {
+				(m.layers as Array<Record<string, unknown>>)[0]!.extra = 1;
+			}),
+			2,
+		],
+		[
+			"v4 unexpected chunk key",
+			mutateV4(m => {
+				((m.layers as V4Layer[])[0]!.chunks[0] as Record<string, unknown>).extra = 1;
+			}),
+			2,
+		],
+		[
+			"v4 unexpected range key",
+			mutateV4(m => {
+				((m.layers as V4Layer[])[0]!.chunks[0]!.ranges[0] as Record<string, unknown>).extra = 1;
+			}),
+			2,
+		],
+		[
+			"v4 xfs-raw layer imageBytes differs from base.imageBytes",
+			mutateV4(m => {
+				(m.layers as V4Layer[])[0]!.imageBytes = 8_388_608;
+			}),
+			2,
+		],
+		[
+			"v4 chunkSizeBytes over 64 MiB",
+			mutateV4(m => {
+				let layers = m.layers as V4Layer[];
+				layers[0]!.chunkSizeBytes = 128 * 1024 * 1024;
+			}),
+			2,
+		],
+		[
+			"v4 blobs missing lower layer chunk",
+			mutateV4(m => {
+				m.blobs = [baseV4.layers[1]!.chunks[0]!.dataKey];
+			}),
+			2,
+		],
+		[
+			"v4 blobs with extra unreferenced key",
+			mutateV4(m => {
+				let extraSha = "f".repeat(64);
+				m.blobs = [...baseV4.blobs, `data/sha256/ff/${extraSha}`];
+			}),
+			2,
+		],
+		[
+			"v4 blobs with duplicate key",
+			mutateV4(m => {
+				m.blobs = [baseV4.blobs[0], ...baseV4.blobs];
+			}),
+			2,
+		],
+	];
+	for (let [label, body, gen] of cases) {
+		let parsed = JSON.parse(body) as { snapshotId: string; generation: number };
+		let h = v4Head(body, { generation: gen, snapshotId: parsed.snapshotId });
+		expect(
+			await readCheckpointHead(
+				chain,
+				{ generation: gen, baseId: "base-1" },
+				async key => new Response(key.startsWith("heads/") ? JSON.stringify(h) : body),
+			),
+			label,
+		).toEqual({ kind: "skipped" });
+	}
+});
+
+test("v4 rollback and alias bind every layer and manifest version in contentHash", async () => {
+	let srcId = "snap-" + "2".repeat(32);
+	let srcObj = v4Manifest({ snapshotId: srcId, generation: 2, attestation });
+	let srcBody = JSON.stringify(srcObj);
+	let srcRecord = {
+		generation: 2,
+		baseId: srcObj.baseId,
+		baseContent: {
+			id: srcObj.base.baseId,
+			rawSha256: srcObj.base.rawSha256,
+			compactSha256: srcObj.base.compactSha256,
+		},
+		snapshotId: srcId,
+		manifestSha256: sha(srcBody),
+		attestationFingerprint: checkpointFingerprint(attestation)!,
+	};
+
+	let rbId = "snap-" + "4".repeat(32);
+	let rbObj = {
+		...structuredClone(srcObj),
+		snapshotId: rbId,
+		generation: 4,
+		rolledBackFromGeneration: 2,
+	};
+	delete (rbObj as Record<string, unknown>).attestation;
+	let rbBody = JSON.stringify(rbObj);
+
+	let unacceptedId = "snap-" + "3".repeat(32);
+	let unacceptedObj = v4Manifest({ snapshotId: unacceptedId, generation: 3, attestation });
+	let unacceptedBody = JSON.stringify(unacceptedObj);
+
+	let storeFor = (candBody: string, headGen: number, candId: string): SnapshotObjectReader => {
+		let h = JSON.stringify({
+			version: 1,
+			generation: headGen,
+			snapshotId: candId,
+			manifestKey: `manifests/${candId}.json`,
+			manifestSha256: sha(candBody),
+		});
+		let objects = new Map([
+			[`manifests/${srcId}.json`, srcBody],
+			[`manifests/${candId}.json`, candBody],
+			[`heads/${chain}.json`, h],
+		]);
+		return async key => {
+			let value = objects.get(key);
+			return new Response(value ?? null, { status: value === undefined ? 404 : 200 });
+		};
+	};
+
+	// Authentic v4 rollback and alias succeed.
+	expect(
+		await readRollbackCandidate(
+			chain,
+			{ source: srcRecord, head: 3, generation: 4 },
+			storeFor(rbBody, 4, rbId),
+		),
+	).toEqual({
+		kind: "candidate",
+		generation: 4,
+		snapshotId: rbId,
+		manifestSha256: sha(rbBody),
+	});
+	let prepared = await readAliasPreparation(
+		chain,
+		srcRecord,
+		storeFor(unacceptedBody, 3, unacceptedId),
+	);
+	expect(prepared.kind).toBe("ready");
+	expect(
+		await readAliasCandidate(
+			chain,
+			{ ...srcRecord, contentHash: (prepared as { contentHash: string }).contentHash },
+			storeFor(rbBody, 4, rbId),
+		),
+	).toEqual({
+		kind: "candidate",
+		snapshotId: rbId,
+		manifestSha256: sha(rbBody),
+	});
+
+	// Tampering ONLY with lower layer (layers[0]) while keeping diff (layers[1]) identical is refused!
+	let tamperedLower = structuredClone(rbObj);
+	tamperedLower.layers[0]!.rawBdiffSha256 = "f".repeat(64);
+	let tamperedLowerBody = JSON.stringify(tamperedLower);
+	expect(
+		await readRollbackCandidate(
+			chain,
+			{ source: srcRecord, head: 3, generation: 4 },
+			storeFor(tamperedLowerBody, 4, rbId),
+		),
+	).toEqual({ kind: "skipped" });
+	expect(
+		await readAliasCandidate(
+			chain,
+			{ ...srcRecord, contentHash: (prepared as { contentHash: string }).contentHash },
+			storeFor(tamperedLowerBody, 4, rbId),
+		),
+	).toEqual({ kind: "skipped" });
+
+	// Cross-version downgrade (v4 source -> v3 candidate with same diff/blobs) is refused!
+	let downgradedV3 = { ...structuredClone(rbObj), version: 3 };
+	delete (downgradedV3 as Record<string, unknown>).layers;
+	let downgradedV3Body = JSON.stringify(downgradedV3);
+	expect(
+		await readRollbackCandidate(
+			chain,
+			{ source: srcRecord, head: 3, generation: 4 },
+			storeFor(downgradedV3Body, 4, rbId),
+		),
+	).toEqual({ kind: "skipped" });
+});

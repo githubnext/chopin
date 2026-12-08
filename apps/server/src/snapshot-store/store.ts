@@ -132,7 +132,8 @@ const ENGINE_NAME =
 const MEMORY_NAME = /^memory\/(mem-[0-9a-f]{32})\/(?:manifest\.json|chunks\/[0-9]{6})$/;
 /** The longest head and manifest a collection reads, as Chopin reads them elsewhere. */
 const HEAD_BYTES = 4 * 1024;
-const MANIFEST_BYTES = 1024 * 1024;
+const MANIFEST_BYTES = 16 * 1024 * 1024;
+const MAX_STACK_LAYERS = 16;
 /** A blob that is there, but longer than a read of it may take: never taken for one that isn't. */
 const TOO_LARGE = Symbol("too large");
 /** How many times a planned delete is asked before a sweep leaves its collection for the next. */
@@ -1374,8 +1375,9 @@ async function managedIdentityToken(fetch: Fetch, clientId?: string): Promise<st
 }
 
 /**
- * Every object a manifest names, by name under its document's prefix (`blobs`, and each diff chunk's
- * `dataKey`), or none for a manifest that isn't JSON naming them as strings.
+ * Every object a manifest names, by name under its document's prefix (`blobs`, each diff chunk's
+ * `dataKey`, and for stacked v4 manifests each layer chunk's `dataKey`), or none for a manifest
+ * that isn't a supported shape naming them as strings.
  */
 function manifestNames(text: string): string[] | undefined {
 	let manifest: unknown;
@@ -1384,10 +1386,19 @@ function manifestNames(text: string): string[] | undefined {
 	} catch {
 		return undefined;
 	}
-	if (typeof manifest !== "object" || manifest === null) return undefined;
+	if (typeof manifest !== "object" || manifest === null || Array.isArray(manifest)) {
+		return undefined;
+	}
+	let { version, blobs, diff, layers } = manifest as {
+		version?: unknown;
+		blobs?: unknown;
+		diff?: { chunks?: unknown } | null;
+		layers?: unknown;
+	};
+	if (version !== undefined && version !== 3 && version !== 4) return undefined;
+	if (version !== 4 && "layers" in manifest) return undefined;
 	// The engine's manifest always lists `blobs` and `diff.chunks`, empty or not: one without them isn't
 	// a manifest of no names, but one this can't read.
-	let { blobs, diff } = manifest as { blobs?: unknown; diff?: { chunks?: unknown } | null };
 	if (typeof diff !== "object" || diff === null) return undefined;
 	let chunks = diff.chunks;
 	if (
@@ -1399,6 +1410,21 @@ function manifestNames(text: string): string[] | undefined {
 		let dataKey = (chunk as { dataKey?: unknown } | null)?.dataKey;
 		if (typeof dataKey !== "string") return undefined;
 		names.push(dataKey);
+	}
+	if (version === 4) {
+		if (!Array.isArray(layers) || layers.length < 2 || layers.length > MAX_STACK_LAYERS) {
+			return undefined;
+		}
+		for (let layer of layers as unknown[]) {
+			if (typeof layer !== "object" || layer === null || Array.isArray(layer)) return undefined;
+			let layerChunks = (layer as { chunks?: unknown }).chunks;
+			if (!Array.isArray(layerChunks)) return undefined;
+			for (let chunk of layerChunks as unknown[]) {
+				let dataKey = (chunk as { dataKey?: unknown } | null)?.dataKey;
+				if (typeof dataKey !== "string") return undefined;
+				names.push(dataKey);
+			}
+		}
 	}
 	// A name that isn't a plain path under the document's own prefix, as another document's would
 	// be, can't be judged here: the collection keeps everything.
