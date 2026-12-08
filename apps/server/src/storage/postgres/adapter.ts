@@ -2337,7 +2337,23 @@ export class PostgresStorage implements StorageAdapter {
 					if (!current) throw missing(`channel ${input.id} does not exist`);
 					let existing = channel(current);
 					if ((existing.archivedAt !== undefined) === archived) {
-						return { channel: existing, changed: false };
+						let [snapshotRow] = await transaction<{ epoch: string }[]>`
+							SELECT epoch
+							FROM channel_snapshots
+							WHERE channel_id = ${input.id}
+						`;
+						let epoch = snapshotRow?.epoch;
+						if (epoch === undefined) {
+							let [latestUpdate] = await transaction<{ epoch: string }[]>`
+								SELECT epoch
+								FROM channel_updates
+								WHERE channel_id = ${input.id}
+								ORDER BY sequence DESC
+								LIMIT 1
+							`;
+							epoch = latestUpdate?.epoch;
+						}
+						return { channel: existing, changed: false, ...(epoch ? { epoch } : {}) };
 					}
 					let updatedAt = input.now > existing.updatedAt
 						? input.now

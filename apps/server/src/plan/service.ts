@@ -190,7 +190,6 @@ export type Backend = {
 	 */
 	onBuildNotice?: (channelId: string, notice: BuildNotice) => void;
 	/**
-	/**
 	 * A document's in-memory plan was discarded after storage refused a write as archived, missing, or
 	 * stale-epoch: detach it from the active rooms map, reset only sockets in `refusedSockets` whose
 	 * batch was refused, and close every connected socket so the next open reloads cleanly from storage.
@@ -1565,6 +1564,20 @@ export function adoptEpoch(plan: Plan, epoch: string): void {
 		epoch,
 		reason: "rebuilt",
 	});
+}
+
+/**
+ * Reconcile an open plan's collaboration epoch against storage after an archive or restore
+ * transition, including a no-op retry (`changed: false`) or a post-commit reply loss.
+ */
+export async function syncEpoch(plan: Plan, now: Date, rotated?: string): Promise<void> {
+	if (plan.persistence.discarded) return;
+	let epoch = rotated;
+	if (!epoch) {
+		let stored = await plan.persistence.storage.collaboration.load(plan.id, now, true);
+		epoch = stored?.snapshot?.epoch ?? stored?.updates.at(-1)?.epoch;
+	}
+	if (epoch) adoptEpoch(plan, epoch);
 }
 
 async function commitHosted(

@@ -4495,11 +4495,21 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 				await Service.persist(active);
 			}
 			let runArchive = async () => {
-				let archived = await storage.channels.archive({ id: channelId, now, lease: heldLease() });
-				if (archived.changed && archived.epoch && active && !Service.discarded(active)) {
-					Service.adoptEpoch(active, archived.epoch);
+				try {
+					let archived = await storage.channels.archive({ id: channelId, now, lease: heldLease() });
+					if (active) await Service.syncEpoch(active, now, archived.epoch);
+					return archived;
+				} catch (err) {
+					if (active) {
+						await Service.syncEpoch(active, now).catch(syncErr =>
+							console.warn(
+								`chopin: could not reconcile epoch after archive failure for ${channelId} -`,
+								syncErr,
+							)
+						);
+					}
+					throw err;
 				}
-				return archived;
 			};
 			return active && !Service.discarded(active)
 				? await Service.exclusive(active, runArchive)
@@ -4553,11 +4563,21 @@ async function restoreChannelLocked(channelId: string, now: Date) {
 	let result = await withDocumentLock(channelId, async () => {
 		let active = Rooms.get(channelId)?.plan;
 		let runRestore = async () => {
-			let restored = await storage.channels.restore({ id: channelId, now });
-			if (restored.changed && restored.epoch && active && !Service.discarded(active)) {
-				Service.adoptEpoch(active, restored.epoch);
+			try {
+				let restored = await storage.channels.restore({ id: channelId, now });
+				if (active) await Service.syncEpoch(active, now, restored.epoch);
+				return restored;
+			} catch (err) {
+				if (active) {
+					await Service.syncEpoch(active, now).catch(syncErr =>
+						console.warn(
+							`chopin: could not reconcile epoch after restore failure for ${channelId} -`,
+							syncErr,
+						)
+					);
+				}
+				throw err;
 			}
-			return restored;
 		};
 		return active && !Service.discarded(active)
 			? await Service.exclusive(active, runRestore)
