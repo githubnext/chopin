@@ -38,7 +38,7 @@ const moves: Array<[string, string]> = [
 	["C:\\Users\\ada\\src\\shop", "C:\\ProgramData\\chopin-1\\launches\\ab\\reads\\0"],
 ];
 
-test("expandImage replaces only token-boundary {image} placeholders inside imageRoot", () => {
+test("expandImage replaces whole-path and flag-value {image} arguments inside imageRoot", () => {
 	let root = "C:\\ProgramData\\chopin-939bbdde\\tools\\ready\\fd6605285ed2c1a0";
 	expect(expandImage("{image}", root)).toBe(root);
 	expect(expandImage("{image}\\node_modules\\@scope\\pkg", root)).toBe(
@@ -48,14 +48,13 @@ test("expandImage replaces only token-boundary {image} placeholders inside image
 		`${root}\\node_modules\\@scope\\pkg`,
 	);
 	expect(expandImage("--ext={image}/pkg", root)).toBe(`--ext=${root}\\pkg`);
-	expect(expandImage("{image}\\a;{image}/b", root)).toBe(`${root}\\a;${root}\\b`);
+	expect(expandImage("--ext={image}/plugins/. cache/extension.mjs", root)).toBe(
+		`--ext=${root}\\plugins\\. cache\\extension.mjs`,
+	);
 	expect(expandImage("{image}/plugins/. cache/extension.mjs", root)).toBe(
 		`${root}\\plugins\\. cache\\extension.mjs`,
 	);
 	expect(expandImage("{image}\\. hidden\\file", root)).toBe(`${root}\\. hidden\\file`);
-	expect(expandImage('"{image}/plugins/. cache/ext.mjs" "{image}/other.mjs"', root)).toBe(
-		`"${root}\\plugins\\. cache\\ext.mjs" "${root}\\other.mjs"`,
-	);
 	expect(expandImage("{image}\\..\\escape", root)).toBe("{image}\\..\\escape");
 	expect(expandImage("{image}/../escape", root)).toBe("{image}/../escape");
 	expect(expandImage("{image}\\My Folder\\..\\..\\escape", root)).toBe(
@@ -65,10 +64,11 @@ test("expandImage replaces only token-boundary {image} placeholders inside image
 		"{image}\\. ..\\..\\..\\escape",
 	);
 	expect(expandImage("{image}\\. \\..\\..\\escape", root)).toBe("{image}\\. \\..\\..\\escape");
-	expect(expandImage("{image}/.. --flag", root)).toBe("{image}/.. --flag");
-	expect(expandImage("{image}\\a\\..\\.. hidden", root)).toBe("{image}\\a\\..\\.. hidden");
-	expect(expandImage("{image}\\..\\escape;{image}\\ok", root)).toBe(
-		`{image}\\..\\escape;${root}\\ok`,
+	expect(expandImage("node {image}/a.js https://example.com", root)).toBe(
+		"node {image}/a.js https://example.com",
+	);
+	expect(expandImage("{image}/first.js {image}/second.js", root)).toBe(
+		"{image}/first.js {image}/second.js",
 	);
 	expect(expandImage("{images}\\pkg", root)).toBe("{images}\\pkg");
 	expect(expandImage("foo\\{image}", root)).toBe("foo\\{image}");
