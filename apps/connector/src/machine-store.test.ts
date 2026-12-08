@@ -356,6 +356,26 @@ describe("the database for agent sessions on the connector", () => {
 		).toBe(root);
 		expect(installs).toBe(0);
 		expect(readdirSync(storeFolder(directory))).toEqual(["npm"]);
+		// Another release in ^0.12.0 that differs from the exact install pin is reused without reinstalling.
+		let retained = folder();
+		let retainedRoot = join(storeFolder(retained), "npm");
+		await installing("0.12.1")(retainedRoot);
+		let retainedInstalls = 0;
+		expect(
+			await storeAdapter(retained, async staging => {
+				retainedInstalls++;
+				await installing("0.12.0")(staging);
+			}),
+		).toBe(retainedRoot);
+		expect(retainedInstalls).toBe(0);
+		expect(
+			JSON.parse(
+				readFileSync(
+					join(retainedRoot, "node_modules", ...MACHINE_STORE_ADAPTER.split("/"), "package.json"),
+					"utf8",
+				),
+			).version,
+		).toBe("0.12.1");
 	});
 
 	test("writes each agent's Atomic settings to read the database, keeping what was there", async () => {
