@@ -65,7 +65,7 @@ These rules apply to network access and host services:
 
 - x64 Node.js `24.22.3` (`NODE_WINDOWS_RELEASE`), verified by SHA-256.
 - x64 Git for Windows `2.56.1.2` (`GIT_WINDOWS_RELEASE`).
-- The pinned agent: `@github/copilot@1.0.114`, `@bastani/atomic@0.11.1` with `@bastani/atomic-acp@0.0.32`, or PowerShell 5.1 `--install` commands.
+- The pinned agent: `@github/copilot@1.0.114`, `@bastani/atomic@0.12.0` with `@bastani/atomic-acp@0.0.33`, or PowerShell 5.1 `--install` commands.
 
 Only verified regular files go into `ready\KEY`: no symlinks, no reparse points, and no external hard links. Large recipes with many toolchains (about 80,000 files) take about 9 minutes at their first publish under Windows Defender. If you add a Defender exclusion, apply it only to `tools\ready\`, never to `tools\stage\` or `launches\`.
 

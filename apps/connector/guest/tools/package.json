@@ -2,6 +2,6 @@
 	"private": true,
 	"type": "module",
 	"dependencies": {
-		"@bastani/atomic": "0.11.1"
+		"@bastani/atomic": "0.12.0"
 	}
 }
