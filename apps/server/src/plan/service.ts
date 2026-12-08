@@ -80,7 +80,12 @@ import {
 	ResearchProjectionConflict,
 	StandingEnded,
 } from "../storage/model";
-import { ChannelArchived, ChannelMissing, StorageUnreachable } from "../storage/errors";
+import {
+	ChannelArchived,
+	ChannelEpochChanged,
+	ChannelMissing,
+	StorageUnreachable,
+} from "../storage/errors";
 import { finalizeTitleReceipt } from "../storage/title";
 import type {
 	AgentState,
@@ -136,6 +141,7 @@ type Queued = {
 	ws: Socket;
 	rid: string;
 	id: string;
+	epoch: string;
 	update: Uint8Array;
 };
 
@@ -184,13 +190,14 @@ export type Backend = {
 	 */
 	onBuildNotice?: (channelId: string, notice: BuildNotice) => void;
 	/**
-	 * A document's in-memory plan was discarded after storage refused a write as archived or missing:
-	 * detach it from the active rooms map, reset only sockets in `refusedSockets` whose batch was
-	 * refused, and close every connected socket so the next open reloads cleanly from storage.
+	/**
+	 * A document's in-memory plan was discarded after storage refused a write as archived, missing, or
+	 * stale-epoch: detach it from the active rooms map, reset only sockets in `refusedSockets` whose
+	 * batch was refused, and close every connected socket so the next open reloads cleanly from storage.
 	 */
 	onDiscard?: (
 		channelId: string,
-		reason: ChannelArchived | ChannelMissing,
+		reason: DiscardReason,
 		refusedSockets?: ReadonlySet<Socket>,
 	) => void;
 };
@@ -292,8 +299,8 @@ type Persistence = Backend & {
 	committedSidecar: JsonValue;
 	/** The revision and sequence this process last wrote a checkpoint for. */
 	checkpointed?: { revision: number; sequence: number };
-	/** Set once a per-document archived/missing refusal discards this plan's live state. */
-	discarded?: ChannelArchived | ChannelMissing;
+	/** Set once a per-document archived/missing/epoch-changed refusal discards this plan's live state. */
+	discarded?: DiscardReason;
 	/** Ensures live document/presence/question resources are torn down at most once. */
 	destroyed?: boolean;
 	/** The last sequence the stored checkpoint covers: the journal holds what follows it. */
@@ -1439,7 +1446,7 @@ function scheduleCheckpoint(plan: Plan, changed = true): void {
 		durable.checkpointTimer = undefined;
 		let checkpoint = () =>
 			checkpointIfStale(plan).catch(err => {
-				if (err instanceof ChannelMissing) return;
+				if (err instanceof ChannelMissing || err instanceof ChannelEpochChanged) return;
 				throw err;
 			});
 		plan.flushing = plan.flushing.then(checkpoint, checkpoint);
@@ -1463,6 +1470,14 @@ function anchoredSidecar(
 	};
 }
 
+type DiscardReason = ChannelArchived | ChannelMissing | ChannelEpochChanged;
+
+function isDiscardReason(err: unknown): err is DiscardReason {
+	return err instanceof ChannelArchived
+		|| err instanceof ChannelMissing
+		|| err instanceof ChannelEpochChanged;
+}
+
 /**
  * Refusals scoped to one document's state where storage wrote nothing and the writer lease and
  * other documents remain healthy: never escalate into a writer-wide fatal step-down.
@@ -1470,8 +1485,7 @@ function anchoredSidecar(
 function isPerDocumentRefusal(err: unknown): boolean {
 	return err instanceof ResearchProjectionConflict
 		|| err instanceof StandingEnded
-		|| err instanceof ChannelArchived
-		|| err instanceof ChannelMissing;
+		|| isDiscardReason(err);
 }
 
 /** Release live Yjs, presence, and question resources at most once. */
@@ -1491,10 +1505,11 @@ function destroyResources(plan: Plan): void {
 }
 
 /**
- * Drop a document's live in-memory state after storage refused a write as archived or missing,
- * without saving, flushing, or checkpointing it, and mark it so later save/close paths skip it.
+ * Drop a document's live in-memory state after storage refused a write as archived, missing, or
+ * stale-epoch, without saving, flushing, or checkpointing it, and mark it so later save/close paths
+ * skip it.
  */
-function discardPlan(plan: Plan, reason: ChannelArchived | ChannelMissing): void {
+function discardPlan(plan: Plan, reason: DiscardReason): void {
 	let persistence = plan.persistence;
 	if (persistence.discarded) return;
 	persistence.discarded = reason;
@@ -1528,9 +1543,28 @@ function discardPlan(plan: Plan, reason: ChannelArchived | ChannelMissing): void
 	}
 }
 
-/** Whether this plan's live state was discarded after an archived or missing channel refusal. */
+/** Whether this plan's live state was discarded after a per-document refusal. */
 export function discarded(plan: Plan): boolean {
 	return plan.persistence.discarded !== undefined;
+}
+
+/**
+ * Adopt a collaboration epoch rotated atomically in storage (such as across archive or restore)
+ * onto an open plan and reset connected clients so stale optimistic outboxes are dropped.
+ */
+export function adoptEpoch(plan: Plan, epoch: string): void {
+	if (plan.persistence.discarded || plan.document.epoch === epoch) return;
+	if (plan.queue.length > 0) {
+		plan.queue = plan.queue.filter(item => item.epoch === epoch);
+	}
+	plan.document.epoch = epoch;
+	plan.persistence.committedEpoch = epoch;
+	broadcast(plan.server, plan.id, {
+		kind: "plan:reset",
+		ts: 0,
+		epoch,
+		reason: "rebuilt",
+	});
 }
 
 async function commitHosted(
@@ -1679,9 +1713,9 @@ async function commitHosted(
 		}
 		scheduleCheckpoint(plan);
 	} catch (err) {
-		// Refused for this document alone, nothing written: drop its live state on archived/missing
+		// Refused for this document alone, nothing written: drop its live state on archived/missing/epoch-changed
 		// so refused edits never linger or reach a later checkpoint, while keeping the writer up.
-		if (err instanceof ChannelArchived || err instanceof ChannelMissing) {
+		if (isDiscardReason(err)) {
 			discardPlan(plan, err);
 		} else if (!isPerDocumentRefusal(err)) {
 			durable.fatal(err);
@@ -1902,7 +1936,7 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 		if (durable.sequence === written.sequence) durable.uncheckpointedSince = undefined;
 		plan.document.checkpoint = new Uint8Array(committedDocument(durable));
 	} catch (err) {
-		if (err instanceof ChannelMissing) {
+		if (err instanceof ChannelMissing || err instanceof ChannelEpochChanged) {
 			discardPlan(plan, err);
 		} else {
 			durable.fatal(err);
@@ -1970,7 +2004,7 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 		if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 		durable.checkpointTimer = undefined;
 	} catch (err) {
-		if (err instanceof ChannelArchived || err instanceof ChannelMissing) {
+		if (isDiscardReason(err)) {
 			discardPlan(plan, err);
 		} else {
 			durable.fatal(err);
@@ -3161,7 +3195,7 @@ export function submit(plan: Plan, ws: Socket, msg: Request<Wire.Submit>): void 
 	if (gauge.recent.length >= RATE_LIMIT) return limited(plan, ws, msg.rid, gauge);
 	gauge.recent.push(Date.now());
 
-	plan.queue.push({ ws, rid: msg.rid, id: msg.id, update });
+	plan.queue.push({ ws, rid: msg.rid, id: msg.id, epoch: msg.epoch, update });
 	schedule(plan);
 }
 
@@ -3188,7 +3222,7 @@ function schedule(plan: Plan): void {
 		plan.timer = undefined;
 		let flush = () =>
 			commit(plan).catch(err => {
-				if (err instanceof ChannelArchived || err instanceof ChannelMissing) return;
+				if (isDiscardReason(err)) return;
 				throw err;
 			});
 		plan.flushing = plan.flushing.then(flush, flush);
@@ -3242,7 +3276,7 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
 			capture(plan, undefined, undefined, false, undefined, true),
 		);
 	} catch (err) {
-		if (err instanceof ChannelArchived || err instanceof ChannelMissing) return;
+		if (isDiscardReason(err)) return;
 		throw err;
 	}
 
@@ -3263,16 +3297,19 @@ async function rejectBatch(plan: Plan, batch: Queued[], issues: string[]): Promi
  * remedy — which is why the senders in the batch are the ones charged for it.
  */
 async function commit(plan: Plan): Promise<void> {
-	let batch = plan.queue;
-	if (batch.length === 0) return;
+	let queued = plan.queue;
+	if (queued.length === 0) return;
 	plan.queue = [];
 	if (plan.persistence.discarded) {
 		let reason = plan.persistence.discarded instanceof ChannelArchived
 			? "document is archived"
 			: "document is unavailable";
-		for (let item of batch) fail(item.ws, item.rid, reason);
+		for (let item of queued) fail(item.ws, item.rid, reason);
 		return;
 	}
+	let currentEpoch = plan.document.epoch;
+	let batch = queued.filter(item => item.epoch === currentEpoch);
+	if (batch.length === 0) return;
 
 	// The blocks as they were, so a thread whose block the batch rewrites can follow its words.
 	let digestsBefore = room.digests(plan.document);
@@ -3369,7 +3406,7 @@ async function commit(plan: Plan): Promise<void> {
 			outcome.researchProjections,
 		);
 	} catch (err) {
-		if (err instanceof ChannelArchived || err instanceof ChannelMissing) {
+		if (isDiscardReason(err)) {
 			plan.revision = previousRevision;
 			plan.titleChosen = previousChosen;
 			plan.records = previousRecords;
@@ -3977,7 +4014,7 @@ export async function close(
 		if (persistence.discarded) return;
 		await commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan), true)
 			.catch(err => {
-				if (!(err instanceof ChannelMissing)) throw err;
+				if (!(err instanceof ChannelMissing) && !(err instanceof ChannelEpochChanged)) throw err;
 			});
 		if (persistence.discarded) return;
 		// Keep the closing checkpoint on every close except a graceful handover cut whose pre-cut
@@ -3988,7 +4025,7 @@ export async function close(
 			&& persistence.sequence - persistence.journalFrom < CHECKPOINT_MAX_UPDATES;
 		if (!skipCheckpoint) {
 			await checkpointIfStale(plan).catch(err => {
-				if (!(err instanceof ChannelMissing)) throw err;
+				if (!(err instanceof ChannelMissing) && !(err instanceof ChannelEpochChanged)) throw err;
 			});
 		}
 	} finally {

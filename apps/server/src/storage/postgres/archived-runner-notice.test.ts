@@ -20,7 +20,7 @@ import * as Edit from "../../plan/edit";
 import * as Room from "../../plan/room";
 import * as Service from "../../plan/service";
 import { MICROVMS } from "../../testing/microvms";
-import { ChannelArchived, StorageError, WriterLeaseLost } from "../errors";
+import { ChannelArchived, ChannelEpochChanged, StorageError, WriterLeaseLost } from "../errors";
 import { PostgresStorage } from "./adapter";
 
 import type { Subprocess } from "bun";
@@ -1016,18 +1016,29 @@ if (database) {
 					reloadedDoc.doc.destroy();
 				}
 
-				// Restoring the document allows editing again on the live reopened room (no black hole).
+				// Restoring the document rotates the epoch cleanly and allows editing on the reopened room.
 				let restoreRes = await fetch(`${origin}/api/channels/${docId}/restore`, {
 					method: "POST",
 					headers: { cookie, origin: APP_ORIGIN },
 				});
 				expect(restoreRes.status).toBe(200);
+				let restoreReset = await reloaded.waitFrame(
+					frame => frame.kind === "plan:reset" && frame.epoch !== openReloaded.epoch,
+				);
 				await reloaded.waitFrame(frame =>
 					frame.kind === "session:access" && frame.canEdit === true
 				);
+				let openRestoredRid = crypto.randomUUID();
+				reloaded.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openRestoredRid }));
+				let openRestored = await reloaded.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openRestoredRid,
+				);
+				let restoredEpoch = String(openRestored.epoch);
+				expect(restoredEpoch).toBe(String(restoreReset.epoch));
+				expect(restoredEpoch).not.toBe(epoch);
 				let afterRestoreDoc = await Room.restore(
-					String(openReloaded.epoch),
-					Buffer.from(String(openReloaded.update), "base64"),
+					restoredEpoch,
+					Buffer.from(String(openRestored.update), "base64"),
 					"# Connected\n\nOriginal.\n",
 					[],
 				);
@@ -1050,7 +1061,7 @@ if (database) {
 					ts: 0,
 					rid: editRestoredRid,
 					id: "upd-restored-1",
-					epoch: String(openReloaded.epoch),
+					epoch: restoredEpoch,
 					update: Buffer.from(restoreEdit).toString("base64"),
 				}));
 				let acked = await reloaded.waitFrame(
@@ -1133,7 +1144,8 @@ if (database) {
 				expect(sidecarPeer.frames.some(frame => frame.kind === "plan:reset")).toBe(false);
 				expect(sidecarPeer.frames.some(frame => frame.kind === "session:error")).toBe(false);
 
-				// Restore the channel -> peer reconnects on the same epoch and commits its preserved edit.
+				// Restore the channel -> atomically rotates epoch so any pre-archive client reopening
+				// on sidecarEpoch receives a strictly different persisted epoch (triggering PlanProvider reset).
 				let restoreSidecarRes = await fetch(`${origin}/api/channels/${sidecarDocId}/restore`, {
 					method: "POST",
 					headers: { cookie, origin: APP_ORIGIN },
@@ -1151,14 +1163,16 @@ if (database) {
 				let openedReconn = await sidecarReconnected.waitFrame(
 					frame => frame.kind === "plan:open" && frame.rid === openReconnRid,
 				);
-				expect(String(openedReconn.epoch)).toBe(sidecarEpoch);
+				let rotatedSidecarEpoch = String(openedReconn.epoch);
+				expect(rotatedSidecarEpoch).not.toBe(sidecarEpoch);
+				// Fresh edit submitted on the rotated epoch saves cleanly.
 				let replayPeerRid = crypto.randomUUID();
 				sidecarReconnected.ws.send(JSON.stringify({
 					kind: "plan:update",
 					ts: 0,
 					rid: replayPeerRid,
 					id: "upd-peer-preserved",
-					epoch: sidecarEpoch,
+					epoch: rotatedSidecarEpoch,
 					update: Buffer.from(peerUnsentUpdate).toString("base64"),
 				}));
 				let peerAcked = await sidecarReconnected.waitFrame(
@@ -1167,6 +1181,382 @@ if (database) {
 				expect(peerAcked.id).toBe("upd-peer-preserved");
 				let storedSidecar = (await storage.collaboration.load(sidecarDocId, new Date()))!;
 				expect((await Service.readStored(storedSidecar)).source).toContain("PEER UNSENT EDIT");
+			} finally {
+				for (let ws of sockets) {
+					if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+						ws.close();
+					}
+				}
+				await storage.close();
+			}
+		});
+
+		it("fences stale PG17 checkpoints, pre-checkpoint updates, and stale-epoch-plus-newer-revision writes across rotation and writer restart", async () => {
+			let storage = new PostgresStorage(database);
+			let now = new Date();
+			let userId = `U_pg_rot_${crypto.randomUUID().slice(0, 8)}`;
+			let docId = crypto.randomUUID();
+			let preSnapId = crypto.randomUUID();
+			let cookie: string;
+
+			let setupLease = await storage.leases.acquire(
+				"chopin:writer",
+				`setup-rot-${crypto.randomUUID().slice(0, 8)}`,
+				60_000,
+			);
+			if (!setupLease) throw new Error("could not acquire setup lease");
+			let fatalErrors: unknown[] = [];
+			let seedServer = { publish() {} } as unknown as Server<SocketData>;
+			let backend: Service.Backend = {
+				documentTitles: true,
+				storage,
+				lease: () => setupLease,
+				fatal: err => fatalErrors.push(err),
+			};
+			try {
+				await storage.users.put({ id: userId, login: "mona", avatarUrl: "", now });
+				let sessions = new Sessions(storage, false, () => now, {
+					persistence: {
+						key: Buffer.from(SESSION_KEY_HEX, "hex"),
+						origin: APP_ORIGIN,
+						clientId: "client-id",
+					},
+				});
+				let issued = await sessions.issue(userId, {
+					accessToken: "gho_operator",
+					accessExpiresIn: 28_800,
+					refreshToken: "ghr_operator",
+					refreshExpiresIn: 15_897_600,
+				});
+				cookie = issued.cookie.split(";", 1)[0]!;
+
+				await storage.channels.create({
+					id: docId,
+					repositoryId: "R_pg_arch",
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "Authoritative",
+					createdBy: userId,
+					now,
+				});
+
+				// 1. Held stale PG17 checkpoint across archive + restore -> ChannelEpochChanged, zero fatals.
+				let plan = await Service.open(docId, backend, seedServer);
+				let first = Edit.replace(plan, plan.revision, "# Authoritative\n\nOriginal.\n");
+				if (!first.ok || !first.mutation) throw new Error("expected first mutation");
+				await Service.publish(plan, seedServer, docId, first.mutation);
+				await Service.settle(plan);
+				let oldEpoch = plan.document.epoch;
+
+				let second = Edit.replace(plan, plan.revision, "# Authoritative\n\nCommitted.\n");
+				if (!second.ok || !second.mutation) throw new Error("expected second mutation");
+				await Service.publish(plan, seedServer, docId, second.mutation);
+
+				let origCheckpoint = storage.collaboration.checkpoint.bind(storage.collaboration);
+				let entered = Promise.withResolvers<void>();
+				let release = Promise.withResolvers<void>();
+				let gate = true;
+				(storage.collaboration as { checkpoint: typeof origCheckpoint }).checkpoint =
+					async input => {
+						if (gate && input.channelId === docId) {
+							gate = false;
+							entered.resolve();
+							await release.promise;
+						}
+						return origCheckpoint(input);
+					};
+				let settling = Service.settle(plan);
+				await entered.promise;
+
+				let archived = await storage.channels.archive({ id: docId, now, lease: setupLease });
+				let restored = await storage.channels.restore({
+					id: docId,
+					now: new Date(now.getTime() + 1_000),
+				});
+				expect(archived.epoch).not.toBe(oldEpoch);
+				expect(restored.epoch).not.toBe(oldEpoch);
+				expect(restored.epoch).not.toBe(archived.epoch);
+
+				release.resolve();
+				await expect(settling).rejects.toBeInstanceOf(ChannelEpochChanged);
+				expect(fatalErrors).toEqual([]);
+				expect(Service.discarded(plan)).toBe(true);
+				await Service.close(plan);
+				(storage.collaboration as { checkpoint: typeof origCheckpoint }).checkpoint =
+					origCheckpoint;
+
+				let afterHeld = (await storage.collaboration.load(docId, new Date()))!;
+				expect(afterHeld.snapshot?.epoch).toBe(restored.epoch);
+				expect((await Service.readStored(afterHeld)).source).toBe(
+					"# Authoritative\n\nCommitted.\n",
+				);
+
+				// 2. Stale old epoch PLUS newer revision on PG17 stays document-local (ChannelEpochChanged).
+				let staleUpdatePlan = await Service.open(docId, backend, seedServer);
+				let staleCheckpointPlan = await Service.open(docId, backend, seedServer);
+				staleCheckpointPlan.persistence.checkpointed = undefined;
+
+				await storage.channels.archive({
+					id: docId,
+					now: new Date(now.getTime() + 2_000),
+					lease: setupLease,
+				});
+				let restoredAdv = await storage.channels.restore({
+					id: docId,
+					now: new Date(now.getTime() + 3_000),
+				});
+				let freshPlan = await Service.open(docId, backend, seedServer);
+				let advBump = Edit.replace(
+					freshPlan,
+					freshPlan.revision,
+					"# Authoritative\n\nAdvanced PG.\n",
+				);
+				if (!advBump.ok || !advBump.mutation) throw new Error("expected advanced PG mutation");
+				await Service.publish(freshPlan, seedServer, docId, advBump.mutation);
+				await Service.settle(freshPlan);
+				await Service.close(freshPlan);
+
+				let staleEdit = Edit.replace(
+					staleUpdatePlan,
+					staleUpdatePlan.revision,
+					"# Authoritative\n\nSTALE PG EPOCH\n",
+				);
+				if (!staleEdit.ok || !staleEdit.mutation) throw new Error("expected stale PG mutation");
+				await expect(Service.publish(staleUpdatePlan, seedServer, docId, staleEdit.mutation))
+					.rejects.toBeInstanceOf(ChannelEpochChanged);
+				expect(fatalErrors).toEqual([]);
+				expect(Service.discarded(staleUpdatePlan)).toBe(true);
+				await Service.close(staleUpdatePlan);
+
+				await expect(Service.settle(staleCheckpointPlan)).rejects.toBeInstanceOf(
+					ChannelEpochChanged,
+				);
+				expect(fatalErrors).toEqual([]);
+				expect(Service.discarded(staleCheckpointPlan)).toBe(true);
+				await Service.close(staleCheckpointPlan);
+
+				let afterAdv = (await storage.collaboration.load(docId, new Date()))!;
+				expect(afterAdv.snapshot?.epoch).toBe(restoredAdv.epoch);
+				expect((await Service.readStored(afterAdv)).source).toBe(
+					"# Authoritative\n\nAdvanced PG.\n",
+				);
+
+				// 3. Pre-checkpoint PG17 channel (update row exists, no snapshot row yet): archive + restore
+				//    rotates update epoch and fences stale old-epoch commits and checkpoints.
+				await storage.channels.create({
+					id: preSnapId,
+					repositoryId: "R_pg_arch",
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "PreCheckpointPG",
+					createdBy: userId,
+					now,
+				});
+				let preEpoch = `pre-${crypto.randomUUID()}`;
+				await storage.collaboration.commit({
+					channelId: preSnapId,
+					lease: setupLease,
+					expectedRevision: 0,
+					operationId: "pg-pre-1",
+					epoch: preEpoch,
+					update: new Uint8Array([1, 2, 3]),
+					events: [],
+					now,
+				});
+				await storage.channels.archive({
+					id: preSnapId,
+					now: new Date(now.getTime() + 4_000),
+					lease: setupLease,
+				});
+				await storage.channels.restore({
+					id: preSnapId,
+					now: new Date(now.getTime() + 5_000),
+				});
+				await expect(
+					storage.collaboration.commit({
+						channelId: preSnapId,
+						lease: setupLease,
+						expectedRevision: 1,
+						operationId: "pg-pre-stale",
+						epoch: preEpoch,
+						update: new Uint8Array([4, 5, 6]),
+						events: [],
+						now: new Date(now.getTime() + 6_000),
+					}),
+				).rejects.toBeInstanceOf(ChannelEpochChanged);
+				await expect(
+					storage.collaboration.checkpoint({
+						channelId: preSnapId,
+						lease: setupLease,
+						expectedRevision: 1,
+						generation: crypto.randomUUID(),
+						revision: 1,
+						throughSequence: 1,
+						epoch: preEpoch,
+						source: "",
+						sourceHash: Service.sourceHash(""),
+						document: new Uint8Array([1, 2, 3]),
+						sidecar: {},
+						createdAt: new Date(now.getTime() + 6_000),
+					}),
+				).rejects.toBeInstanceOf(ChannelEpochChanged);
+
+				// Restore canonical text for part 4.
+				let resetPlan = await Service.open(docId, backend, seedServer);
+				let resetEdit = Edit.replace(
+					resetPlan,
+					resetPlan.revision,
+					"# Authoritative\n\nCommitted.\n",
+				);
+				if (!resetEdit.ok || !resetEdit.mutation) throw new Error("expected reset mutation");
+				await Service.publish(resetPlan, seedServer, docId, resetEdit.mutation);
+				await Service.settle(resetPlan);
+				await Service.close(resetPlan);
+			} finally {
+				await storage.leases.release(setupLease);
+			}
+
+			// 4. Writer 1 -> origin socket drops mid-batch before refusal -> archive -> Writer 1 killed ->
+			//    Writer 2 starts & restores -> retained client reconnecting on old epoch gets rotated epoch.
+			let connectWs = async (wsOrigin: string) => {
+				let frames: Array<Record<string, unknown>> = [];
+				let opened = Promise.withResolvers<void>();
+				let ws = new WebSocket(`${wsOrigin}/ws?channel=${docId}`, {
+					headers: { origin: APP_ORIGIN, cookie },
+				} as unknown as string[]);
+				ws.addEventListener("open", () => opened.resolve());
+				ws.addEventListener("error", () => opened.reject(new Error("ws open error")));
+				ws.addEventListener("message", event => {
+					frames.push(JSON.parse(String(event.data)) as Record<string, unknown>);
+				});
+				await opened.promise;
+				let waitFrame = async (predicate: (frame: Record<string, unknown>) => boolean) => {
+					for (let deadline = Date.now() + 5_000; Date.now() < deadline;) {
+						let found = frames.find(predicate);
+						if (found) return found;
+						await Bun.sleep(10);
+					}
+					throw new Error(`timed out waiting for frame; saw ${JSON.stringify(frames)}`);
+				};
+				return { ws, frames, waitFrame };
+			};
+
+			let sockets: WebSocket[] = [];
+			try {
+				let writer1 = spawnServer({ TEST_OPERATOR_USER_ID: userId });
+				let out1 = { text: "" };
+				let err1 = { text: "" };
+				void drainStream(writer1.stderr as ReadableStream<Uint8Array>, err1);
+				await waitForOutput(
+					writer1.stdout as ReadableStream<Uint8Array>,
+					"test listening on ",
+					out1,
+				);
+				let port1 = listenedOn(out1.text);
+				void drainStream(writer1.stdout as ReadableStream<Uint8Array>, out1);
+				await waitReady(port1);
+
+				let originClient = await connectWs(`ws://127.0.0.1:${port1}`);
+				sockets.push(originClient.ws);
+				let openRid1 = crypto.randomUUID();
+				originClient.ws.send(JSON.stringify({ kind: "plan:open", ts: 0, rid: openRid1 }));
+				let opened1 = await originClient.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openRid1,
+				);
+				let epoch1 = String(opened1.epoch);
+
+				let localDoc = await Room.restore(
+					epoch1,
+					Buffer.from(String(opened1.update), "base64"),
+					"# Authoritative\n\nCommitted.\n",
+					[],
+				);
+				let refusedUpdate: Uint8Array;
+				try {
+					let beforeVec = Y.encodeStateVector(localDoc.doc);
+					localDoc.editor.update(() => {
+						let last = $getRoot().getLastChild();
+						if (!$isParagraphNode(last)) throw new Error("expected body paragraph");
+						last.append($createTextNode(" REFUSED OFFLINE OUTBOX"));
+					}, { discrete: true });
+					await Room.settle();
+					refusedUpdate = Y.encodeStateAsUpdate(localDoc.doc, beforeVec);
+				} finally {
+					localDoc.doc.destroy();
+				}
+
+				let sql = new SQL(database);
+				await sql.begin(async tx => {
+					await tx`SELECT 1 FROM channels WHERE id = ${docId} FOR UPDATE`;
+					originClient.ws.send(JSON.stringify({
+						kind: "plan:update",
+						ts: 0,
+						rid: crypto.randomUUID(),
+						id: "upd-offline-1",
+						epoch: epoch1,
+						update: Buffer.from(refusedUpdate).toString("base64"),
+					}));
+					await Bun.sleep(80);
+					originClient.ws.close();
+					await tx`UPDATE channels SET archived_at = NOW(), updated_at = NOW() WHERE id = ${docId}`;
+				});
+				await sql.close();
+				expect(originClient.frames.some(frame => frame.kind === "plan:reset")).toBe(false);
+
+				let writer1Lease = (await storage.leases.peek("chopin:writer"))!.lease;
+				writer1.kill();
+				await writer1.exited;
+				await storage.leases.release(writer1Lease);
+
+				let writer2 = spawnServer({ TEST_OPERATOR_USER_ID: userId });
+				let out2 = { text: "" };
+				let err2 = { text: "" };
+				void drainStream(writer2.stderr as ReadableStream<Uint8Array>, err2);
+				await waitForOutput(
+					writer2.stdout as ReadableStream<Uint8Array>,
+					"test listening on ",
+					out2,
+				);
+				let port2 = listenedOn(out2.text);
+				void drainStream(writer2.stdout as ReadableStream<Uint8Array>, out2);
+				await waitReady(port2);
+
+				let restoreRes = await fetch(`http://127.0.0.1:${port2}/api/channels/${docId}/restore`, {
+					method: "POST",
+					headers: { cookie, origin: APP_ORIGIN },
+				});
+				expect(restoreRes.status).toBe(200);
+
+				let reconnected = await connectWs(`ws://127.0.0.1:${port2}`);
+				sockets.push(reconnected.ws);
+				let openRid2 = crypto.randomUUID();
+				reconnected.ws.send(JSON.stringify({
+					kind: "plan:open",
+					ts: 0,
+					rid: openRid2,
+					epoch: epoch1,
+				}));
+				let opened2 = await reconnected.waitFrame(
+					frame => frame.kind === "plan:open" && frame.rid === openRid2,
+				);
+				let epoch2 = String(opened2.epoch);
+				expect(epoch2).not.toBe(epoch1);
+
+				reconnected.ws.send(JSON.stringify({
+					kind: "plan:update",
+					ts: 0,
+					rid: crypto.randomUUID(),
+					id: "upd-stale-replay",
+					epoch: epoch1,
+					update: Buffer.from(refusedUpdate).toString("base64"),
+				}));
+				await Bun.sleep(50);
+
+				let storedFinal = (await storage.collaboration.load(docId, new Date()))!;
+				let finalRead = await Service.readStored(storedFinal);
+				expect(finalRead.source).toBe("# Authoritative\n\nCommitted.\n");
+				expect(finalRead.source).not.toContain("REFUSED OFFLINE OUTBOX");
+				expect(err2.text).not.toContain("plan persistence failed");
 			} finally {
 				for (let ws of sockets) {
 					if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {

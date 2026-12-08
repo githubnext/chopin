@@ -9,7 +9,13 @@ import * as Room from "./room";
 import * as Service from "./service";
 import { appendEntries, snapshotSeq, takeOut } from "../chat/chronology";
 import * as Chat from "../chat/service";
-import { ChannelArchived, ChannelMissing, StorageError, WriterLeaseLost } from "../storage/errors";
+import {
+	ChannelArchived,
+	ChannelEpochChanged,
+	ChannelMissing,
+	StorageError,
+	WriterLeaseLost,
+} from "../storage/errors";
 import { MemoryStorage } from "../storage/memory/adapter";
 
 import type { Server } from "bun";
@@ -1025,5 +1031,324 @@ describe("hosted plan persistence", () => {
 		);
 		expect(peerB.frames).toEqual([]);
 		await Service.close(planB);
+	});
+
+	it("fences stale checkpoints and old-epoch commits across atomic archive and restore epoch rotation", async () => {
+		let context = await hosted();
+		let fatalErrors: unknown[] = [];
+		let discarded: Array<[string, string]> = [];
+		context.backend.fatal = err => fatalErrors.push(err);
+		context.backend.onDiscard = (id, reason) =>
+			discarded.push([
+				id,
+				reason instanceof ChannelMissing
+					? "missing"
+					: reason instanceof ChannelEpochChanged
+					? "epoch"
+					: "archived",
+			]);
+
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		let first = Edit.replace(plan, plan.revision, "# Release\n\nOriginal.\n");
+		if (!first.ok || !first.mutation) throw new Error("expected first mutation");
+		await Service.publish(plan, context.server, context.channel.id, first.mutation);
+		await Service.settle(plan);
+		let epochBefore = plan.document.epoch;
+
+		let second = Edit.replace(plan, plan.revision, "# Release\n\nSecond.\n");
+		if (!second.ok || !second.mutation) throw new Error("expected second mutation");
+		await Service.publish(plan, context.server, context.channel.id, second.mutation);
+
+		// Gate the stale old-epoch checkpoint in flight across archive + restore rotation.
+		let origCheckpoint = context.storage.collaboration.checkpoint.bind(
+			context.storage.collaboration,
+		);
+		let entered = Promise.withResolvers<void>();
+		let release = Promise.withResolvers<void>();
+		let gatedOnce = true;
+		(context.storage.collaboration as { checkpoint: typeof origCheckpoint }).checkpoint =
+			async input => {
+				if (gatedOnce && input.channelId === context.channel.id) {
+					gatedOnce = false;
+					entered.resolve();
+					await release.promise;
+				}
+				return origCheckpoint(input);
+			};
+
+		let settling = Service.settle(plan);
+		await entered.promise;
+
+		let archived = await context.storage.channels.archive({
+			id: context.channel.id,
+			now: context.now,
+			lease: context.lease,
+		});
+		expect(archived.changed).toBe(true);
+		expect(archived.epoch).toBeDefined();
+		expect(archived.epoch).not.toBe(epochBefore);
+
+		let restored = await context.storage.channels.restore({
+			id: context.channel.id,
+			now: new Date(context.now.getTime() + 1_000),
+		});
+		expect(restored.changed).toBe(true);
+		if (!restored.epoch) throw new Error("expected rotated epoch on restore");
+		expect(restored.epoch).not.toBe(epochBefore);
+		expect(restored.epoch).not.toBe(archived.epoch);
+
+		// Release the held stale checkpoint: storage must reject it and keep the rotated epoch.
+		release.resolve();
+		await expect(settling).rejects.toBeInstanceOf(ChannelEpochChanged);
+		expect(fatalErrors).toEqual([]);
+		expect(Service.discarded(plan)).toBe(true);
+		expect(discarded).toContainEqual([context.channel.id, "epoch"]);
+		await Service.close(plan);
+
+		let afterHeld = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		expect(afterHeld.snapshot?.epoch).toBe(restored.epoch);
+		expect((await Service.readStored(afterHeld)).source).toBe("# Release\n\nSecond.\n");
+
+		// A stale old-epoch plan attempting a document update after archive + restore is fenced.
+		let stalePlan = await Service.open(context.channel.id, context.backend, context.server);
+		expect(stalePlan.document.epoch).toBe(restored.epoch);
+		let archived2 = await context.storage.channels.archive({
+			id: context.channel.id,
+			now: new Date(context.now.getTime() + 2_000),
+			lease: context.lease,
+		});
+		let restored2 = await context.storage.channels.restore({
+			id: context.channel.id,
+			now: new Date(context.now.getTime() + 3_000),
+		});
+		expect(restored2.epoch).not.toBe(archived2.epoch);
+		expect(restored2.epoch).not.toBe(restored.epoch);
+
+		let staleEdit = Edit.replace(stalePlan, stalePlan.revision, "# Release\n\nREFUSED STALE\n");
+		if (!staleEdit.ok || !staleEdit.mutation) throw new Error("expected stale edit mutation");
+		await expect(
+			Service.publish(stalePlan, context.server, context.channel.id, staleEdit.mutation),
+		).rejects.toBeInstanceOf(ChannelEpochChanged);
+		expect(fatalErrors).toEqual([]);
+		expect(Service.discarded(stalePlan)).toBe(true);
+		await Service.close(stalePlan);
+
+		let afterStale = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		expect(afterStale.snapshot?.epoch).toBe(restored2.epoch);
+		expect((await Service.readStored(afterStale)).source).toBe("# Release\n\nSecond.\n");
+		expect(fatalErrors).toEqual([]);
+	});
+
+	it("drops old-epoch queued edits across a delayed restore reply and keeps stale-epoch-plus-newer-revision document-local", async () => {
+		let context = await hosted();
+		let fatalErrors: unknown[] = [];
+		context.backend.fatal = err => fatalErrors.push(err);
+
+		// 1. Delayed restore reply: storage commits restore (new epoch, writable) before adoptEpoch
+		//    runs, and a client queues an old-epoch update during that exact gap.
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		let seed = Edit.replace(plan, plan.revision, "# Release\n\nOriginal.\n");
+		if (!seed.ok || !seed.mutation) throw new Error("expected seed mutation");
+		await Service.publish(plan, context.server, context.channel.id, seed.mutation);
+		await Service.settle(plan);
+
+		let archived = await context.storage.channels.archive({
+			id: context.channel.id,
+			now: context.now,
+			lease: context.lease,
+		});
+		if (!archived.epoch) throw new Error("expected archived epoch");
+		Service.adoptEpoch(plan, archived.epoch);
+		let archivedEpoch = plan.document.epoch;
+
+		let peer = await Room.restore(
+			archivedEpoch,
+			Y.encodeStateAsUpdate(plan.document.doc),
+			Service.source(plan),
+			[],
+		);
+		let staleUpdate: Uint8Array;
+		try {
+			let beforeVec = Y.encodeStateVector(peer.doc);
+			peer.editor.update(() => {
+				let last = $getRoot().getLastChild();
+				if (!$isParagraphNode(last)) throw new Error("expected body paragraph");
+				last.append($createTextNode(" STALE DURING RESTORE REPLY"));
+			}, { discrete: true });
+			await Room.settle();
+			staleUpdate = Y.encodeStateAsUpdate(peer.doc, beforeVec);
+		} finally {
+			peer.doc.destroy();
+		}
+
+		let restoreCommitted = Promise.withResolvers<void>();
+		let releaseReply = Promise.withResolvers<void>();
+		let restoring = Service.exclusive(plan, async () => {
+			let restored = await context.storage.channels.restore({
+				id: context.channel.id,
+				now: new Date(context.now.getTime() + 1_000),
+			});
+			restoreCommitted.resolve();
+			await releaseReply.promise;
+			if (restored.changed && restored.epoch) Service.adoptEpoch(plan, restored.epoch);
+			return restored;
+		});
+		await restoreCommitted.promise;
+
+		// Storage is already writable under the new epoch, while the live plan still holds archivedEpoch.
+		let wsFrames: Array<Record<string, unknown>> = [];
+		let ws = {
+			data: { room: context.channel.id, handle: "octocat", client: "c-gap", canEdit: true },
+			send(value: string) {
+				wsFrames.push(JSON.parse(value) as Record<string, unknown>);
+			},
+			publish() {},
+			close() {},
+		} as unknown as Socket;
+		Service.submit(plan, ws, {
+			kind: "plan:update",
+			ts: 0,
+			rid: "gap-req-1",
+			id: "gap-upd-1",
+			epoch: archivedEpoch,
+			update: Buffer.from(staleUpdate).toString("base64"),
+		});
+		// Let GROUP_MS debounce fire while restore's reply is still delayed.
+		await Bun.sleep(20);
+		releaseReply.resolve();
+		let restored = await restoring;
+		await Service.drain(plan);
+
+		expect(wsFrames.some(frame => frame.kind === "plan:ack")).toBe(false);
+		expect(context.frames).toContainEqual(
+			expect.objectContaining({
+				kind: "plan:reset",
+				epoch: restored.epoch,
+				reason: "rebuilt",
+			}),
+		);
+		expect(Service.source(plan)).toBe("# Release\n\nOriginal.\n");
+		expect(Service.source(plan)).not.toContain("STALE DURING RESTORE REPLY");
+		await Service.close(plan);
+
+		let storedAfterGap = (await context.storage.collaboration.load(
+			context.channel.id,
+			context.now,
+		))!;
+		expect(storedAfterGap.snapshot?.epoch).toBe(restored.epoch);
+		expect((await Service.readStored(storedAfterGap)).source).toBe("# Release\n\nOriginal.\n");
+		expect(fatalErrors).toEqual([]);
+
+		// 2. Stale old epoch PLUS a newer revision stays document-local (ChannelEpochChanged, zero fatals)
+		//    for both update commits and checkpoints.
+		let staleUpdatePlan = await Service.open(context.channel.id, context.backend, context.server);
+		let staleCheckpointPlan = await Service.open(
+			context.channel.id,
+			context.backend,
+			context.server,
+		);
+		// Dirty staleCheckpointPlan's checkpointed tracking so settle() actually calls checkpoint().
+		staleCheckpointPlan.persistence.checkpointed = undefined;
+
+		await context.storage.channels.archive({
+			id: context.channel.id,
+			now: new Date(context.now.getTime() + 2_000),
+			lease: context.lease,
+		});
+		let restoredNext = await context.storage.channels.restore({
+			id: context.channel.id,
+			now: new Date(context.now.getTime() + 3_000),
+		});
+		let freshPlan = await Service.open(context.channel.id, context.backend, context.server);
+		let advanced = Edit.replace(freshPlan, freshPlan.revision, "# Release\n\nAdvanced.\n");
+		if (!advanced.ok || !advanced.mutation) throw new Error("expected advanced mutation");
+		await Service.publish(freshPlan, context.server, context.channel.id, advanced.mutation);
+		await Service.settle(freshPlan);
+		await Service.close(freshPlan);
+
+		let oldEdit = Edit.replace(
+			staleUpdatePlan,
+			staleUpdatePlan.revision,
+			"# Release\n\nOLD EPOCH OLD REV\n",
+		);
+		if (!oldEdit.ok || !oldEdit.mutation) throw new Error("expected old edit mutation");
+		await expect(
+			Service.publish(staleUpdatePlan, context.server, context.channel.id, oldEdit.mutation),
+		).rejects.toBeInstanceOf(ChannelEpochChanged);
+		expect(fatalErrors).toEqual([]);
+		expect(Service.discarded(staleUpdatePlan)).toBe(true);
+		await Service.close(staleUpdatePlan);
+
+		await expect(Service.settle(staleCheckpointPlan)).rejects.toBeInstanceOf(ChannelEpochChanged);
+		expect(fatalErrors).toEqual([]);
+		expect(Service.discarded(staleCheckpointPlan)).toBe(true);
+		await Service.close(staleCheckpointPlan);
+
+		let storedFinal = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		expect(storedFinal.snapshot?.epoch).toBe(restoredNext.epoch);
+		expect((await Service.readStored(storedFinal)).source).toBe("# Release\n\nAdvanced.\n");
+		expect(fatalErrors).toEqual([]);
+
+		// 3. Pre-checkpoint channel (update row exists, no snapshot row yet): archive + restore rotates
+		//    the update's epoch and fences stale old-epoch commits and checkpoints.
+		let preSnap = await context.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "PreCheckpoint",
+			createdBy: "U_octocat",
+			now: context.now,
+		});
+		let preEpoch = ulid();
+		await context.storage.collaboration.commit({
+			channelId: preSnap.id,
+			lease: context.lease,
+			expectedRevision: 0,
+			operationId: "pre-snap-1",
+			epoch: preEpoch,
+			update: new Uint8Array([1, 2, 3]),
+			events: [],
+			now: context.now,
+		});
+		await context.storage.channels.archive({
+			id: preSnap.id,
+			now: new Date(context.now.getTime() + 4_000),
+			lease: context.lease,
+		});
+		let restoredPre = await context.storage.channels.restore({
+			id: preSnap.id,
+			now: new Date(context.now.getTime() + 5_000),
+		});
+		expect(restoredPre.epoch).toBeDefined();
+		expect(restoredPre.epoch).not.toBe(preEpoch);
+		await expect(
+			context.storage.collaboration.commit({
+				channelId: preSnap.id,
+				lease: context.lease,
+				expectedRevision: 1,
+				operationId: "pre-snap-stale",
+				epoch: preEpoch,
+				update: new Uint8Array([4, 5, 6]),
+				events: [],
+				now: new Date(context.now.getTime() + 6_000),
+			}),
+		).rejects.toBeInstanceOf(ChannelEpochChanged);
+		await expect(
+			context.storage.collaboration.checkpoint({
+				channelId: preSnap.id,
+				lease: context.lease,
+				expectedRevision: 1,
+				generation: crypto.randomUUID(),
+				revision: 1,
+				throughSequence: 1,
+				epoch: preEpoch,
+				source: "",
+				sourceHash: Service.sourceHash(""),
+				document: new Uint8Array([1, 2, 3]),
+				sidecar: {},
+				createdAt: new Date(context.now.getTime() + 6_000),
+			}),
+		).rejects.toBeInstanceOf(ChannelEpochChanged);
 	});
 });

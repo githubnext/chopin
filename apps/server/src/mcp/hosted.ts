@@ -33,7 +33,12 @@ import {
 	reportImplementationLifecycle,
 } from "../tasks/plan-graphs";
 import { createdPlanState, planStateView, storedPlanState } from "../tasks/plan-state";
-import { ChannelArchived, ChannelMissing, StorageError } from "../storage/errors";
+import {
+	ChannelArchived,
+	ChannelEpochChanged,
+	ChannelMissing,
+	StorageError,
+} from "../storage/errors";
 import { implementationLifecycle } from "../tasks/lifecycle";
 import { unapprovedContext } from "../tasks/open-decisions";
 import { planSourceFor, withPlanSource } from "../tasks/plan-source";
@@ -1671,6 +1676,13 @@ export function hosted(
 										state: "refused",
 										reason: "document-unavailable",
 										message: "This document is archived, deleted or closing.",
+									};
+								}
+								if (err instanceof ChannelEpochChanged) {
+									return {
+										state: "refused",
+										reason: "stale",
+										message: "The document changed. Read it again.",
 									};
 								}
 								throw err;

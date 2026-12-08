@@ -1,3 +1,4 @@
+import { ulid } from "@chopin/dialect";
 import { finalizeTitleReceipt } from "../title";
 import { SQL } from "bun";
 
@@ -7,6 +8,7 @@ import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { childSidecarWithoutConversation } from "../child-conversation";
 import {
 	ChannelArchived,
+	ChannelEpochChanged,
 	ChannelMissing,
 	conflict,
 	corrupt,
@@ -2309,7 +2311,20 @@ export class PostgresStorage implements StorageAdapter {
 							WHERE channel_id = ${input.id} OR focus_id = ${input.id}
 						`;
 					}
-					return { channel: channel({ ...saved, slug: existing.slug }), changed: true };
+					// Atomically rotate the persisted collaboration epoch on archive/restore so any
+					// disconnected client holding an earlier epoch resets its outbox on reopen.
+					let epoch = ulid();
+					await transaction`
+						UPDATE channel_snapshots
+						SET epoch = ${epoch}
+						WHERE channel_id = ${input.id}
+					`;
+					await transaction`
+						UPDATE channel_updates
+						SET epoch = ${epoch}
+						WHERE channel_id = ${input.id}
+					`;
+					return { channel: channel({ ...saved, slug: existing.slug }), changed: true, epoch };
 				}),
 		);
 	}
@@ -3163,6 +3178,29 @@ export class PostgresStorage implements StorageAdapter {
 			if (input.allowArchived && (input.update || input.events.length > 0)) {
 				throw conflict("archived channel maintenance must be sidecar-only");
 			}
+			// Check epoch mismatch before generic revision mismatch so a stale old-epoch write
+			// against a restored-and-advanced document stays a document-local refusal.
+			if (input.update) {
+				let [snapshotRow] = await transaction<{ epoch: string }[]>`
+					SELECT epoch
+					FROM channel_snapshots
+					WHERE channel_id = ${input.channelId}
+				`;
+				let storedEpoch = snapshotRow?.epoch;
+				if (storedEpoch === undefined) {
+					let [latestUpdate] = await transaction<{ epoch: string }[]>`
+						SELECT epoch
+						FROM channel_updates
+						WHERE channel_id = ${input.channelId}
+						ORDER BY sequence DESC
+						LIMIT 1
+					`;
+					storedEpoch = latestUpdate?.epoch;
+				}
+				if (storedEpoch !== undefined && storedEpoch !== input.epoch) {
+					throw new ChannelEpochChanged(input.channelId);
+				}
+			}
 			let current = integer(locked.revision, "channel revision");
 			if (current !== input.expectedRevision) {
 				throw conflict(
@@ -3417,6 +3455,27 @@ export class PostgresStorage implements StorageAdapter {
 				FOR UPDATE
 			`;
 				if (!locked) throw new ChannelMissing(input.channelId);
+				let [previous] = await transaction<{ throughSequence: Integer; epoch: string }[]>`
+				SELECT through_sequence AS "throughSequence", epoch
+				FROM channel_snapshots
+				WHERE channel_id = ${input.channelId}
+			`;
+				// Check epoch before revision/sequence so a stale old-epoch checkpoint stays
+				// document-local even if the restored document has since advanced its revision.
+				let storedEpoch = previous?.epoch;
+				if (storedEpoch === undefined) {
+					let [latestUpdate] = await transaction<{ epoch: string }[]>`
+						SELECT epoch
+						FROM channel_updates
+						WHERE channel_id = ${input.channelId}
+						ORDER BY sequence DESC
+						LIMIT 1
+					`;
+					storedEpoch = latestUpdate?.epoch;
+				}
+				if (storedEpoch !== undefined && storedEpoch !== input.epoch) {
+					throw new ChannelEpochChanged(input.channelId);
+				}
 				let revision = integer(locked.revision, "channel revision");
 				let lastSequence = integer(locked.nextSequence, "channel sequence") - 1;
 				if (revision !== input.expectedRevision || input.revision !== input.expectedRevision) {
@@ -3425,11 +3484,6 @@ export class PostgresStorage implements StorageAdapter {
 				if (input.throughSequence > lastSequence) {
 					throw conflict(`checkpoint for channel ${input.channelId} is ahead of its journal`);
 				}
-				let [previous] = await transaction<{ throughSequence: Integer }[]>`
-				SELECT through_sequence AS "throughSequence"
-				FROM channel_snapshots
-				WHERE channel_id = ${input.channelId}
-			`;
 				if (
 					previous
 					&& integer(previous.throughSequence, "snapshot sequence") > input.throughSequence

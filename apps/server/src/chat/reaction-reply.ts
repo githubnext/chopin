@@ -2,7 +2,7 @@
 import { PLANNER_NAME } from "@chopin/protocol/planner-name";
 import type { Chat as Wire } from "@chopin/protocol";
 
-import { ChannelArchived, ChannelMissing } from "../storage/errors";
+import { ChannelArchived, ChannelEpochChanged, ChannelMissing } from "../storage/errors";
 import { actor as actorOf } from "./initiative";
 
 import type { Payer } from "../ai/payer";
@@ -178,7 +178,10 @@ export function createResponder(
 		timer = clock.set(() => {
 			timer = undefined;
 			void settle().catch(err => {
-				if (err instanceof ChannelArchived || err instanceof ChannelMissing) return;
+				if (
+					err instanceof ChannelArchived || err instanceof ChannelMissing
+					|| err instanceof ChannelEpochChanged
+				) return;
 				console.error("[chat] reaction reply settle failed:", err);
 			});
 		}, Math.max(1, soonest - clock.now()));
@@ -247,7 +250,10 @@ export function createResponder(
 			if (backlog.get(guard)?.length === 0) backlog.delete(guard);
 			if (next && !closed) {
 				void dispatch(next.candidate, next.reading).catch(err => {
-					if (err instanceof ChannelArchived || err instanceof ChannelMissing) return;
+					if (
+						err instanceof ChannelArchived || err instanceof ChannelMissing
+						|| err instanceof ChannelEpochChanged
+					) return;
 					console.error("[chat] reaction reply dispatch failed:", err);
 				});
 			}

@@ -4494,7 +4494,16 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 				await Service.drain(active);
 				await Service.persist(active);
 			}
-			return storage.channels.archive({ id: channelId, now, lease: heldLease() });
+			let runArchive = async () => {
+				let archived = await storage.channels.archive({ id: channelId, now, lease: heldLease() });
+				if (archived.changed && archived.epoch && active && !Service.discarded(active)) {
+					Service.adoptEpoch(active, archived.epoch);
+				}
+				return archived;
+			};
+			return active && !Service.discarded(active)
+				? await Service.exclusive(active, runArchive)
+				: await runArchive();
 		});
 		experiments?.documentArchived(channelId);
 		// An archived document keeps no Planner, not even one whose connection dropped.
@@ -4541,10 +4550,19 @@ async function restoreChannelLocked(channelId: string, now: Date) {
 		throw new StorageError("missing", `channel ${channelId} is being deleted`);
 	}
 	channelEpochs.mark(channelId);
-	let result = await withDocumentLock(
-		channelId,
-		() => storage.channels.restore({ id: channelId, now }),
-	);
+	let result = await withDocumentLock(channelId, async () => {
+		let active = Rooms.get(channelId)?.plan;
+		let runRestore = async () => {
+			let restored = await storage.channels.restore({ id: channelId, now });
+			if (restored.changed && restored.epoch && active && !Service.discarded(active)) {
+				Service.adoptEpoch(active, restored.epoch);
+			}
+			return restored;
+		};
+		return active && !Service.discarded(active)
+			? await Service.exclusive(active, runRestore)
+			: await runRestore();
+	});
 	// Messages may wait in line for the Planner again.
 	let reopened = Rooms.get(channelId)?.plan;
 	if (reopened) Chat.reopenLine(reopened.chat);
