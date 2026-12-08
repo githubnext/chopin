@@ -358,7 +358,9 @@ Replace the following:
 
 To connect with stand-in files, do these steps:
 
-1. Parse the JSON object from `CHOPIN_MCP_TOKEN_FILE` or `CHOPIN_PLANNER_TOKEN_FILE`. A file starts with a plain token in two cases. The launch does not declare `relay-credentials`, or the connector does not support it. A connector that supports it still gives raw token files to a launch that does not declare it. In that case, send the token to `CHOPIN_URL` as before.
+1. Read `CHOPIN_MCP_TOKEN_FILE` or `CHOPIN_PLANNER_TOKEN_FILE`. Then do one of these steps:
+   - If the file starts with a plain token, send that token to `CHOPIN_URL` as before. Do not parse it, and do not do the relay steps that follow. A file starts with a plain token when the launch does not declare `relay-credentials`, or when the connector does not support it. A connector that supports it still gives raw token files to a launch that does not declare it.
+   - If the file holds the JSON form, parse the JSON object, and continue with the next steps.
 2. For `/mcp` tool calls, send HTTP `POST`, `GET`, or `DELETE` requests to `url`, with `Authorization: Bearer RELAY_TOKEN`. `RELAY_TOKEN` is the parsed `token` field. On `turn-launches` clients, also send `x-chopin-launch`. Never send a `chopin_relay_` stand-in directly to `CHOPIN_URL`.
 3. For the Planner link, change the `http:` scheme of `url` to `ws:`. Open a WebSocket with the subprotocol `chopin.agent.v1`, the header `Chopin-Agent-Features` (see [Features (`Chopin-Agent-Features`)](#features-chopin-agent-features)), and the header `Authorization: Bearer RELAY_TOKEN`.
 4. Keep the `url` and the `token` of the stand-in stable for the life of the launch. The connector renews the real credentials in memory behind them. These rules apply on the disk:
