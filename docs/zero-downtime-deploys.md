@@ -8,9 +8,9 @@ For zero downtime, run two container slots (`chopin-a` and `chopin-b`) behind a 
 
 When you start the new slot with `HANDOVER=wait` while the active slot holds `chopin:writer`, the new slot goes into **standby**. These rules apply in standby:
 
-- **Health endpoints:** `GET /api/health/live` returns `200 standby`, and `GET /api/health/ready` returns `503`. `GET /api/health/handover` returns `200 standby`. It stays `200` through startup and for 2 seconds after readiness. Then it returns `503 steady`, so that steady-state deploys send handover pre-connects to the incoming standby. If a second deploy starts within that grace window of 2 seconds, clients use `/ws` instead, with no error.
-- **Held requests:** Static assets load immediately. Other requests wait up to `HANDOVER_HOLD_MS`, and then return `503` with `Retry-After: 1`. These requests include pre-connected `/ws/handover` upgrades, with a cap of 512 held requests at the same time. The slot runs authentication and admission only after it holds `chopin:writer` and is ready. For a call to `/mcp`, the body of the `503` is a JSON-RPC error. This error tells that Chopin restarts, that nothing in the request ran, and to send it again.
-- **Release at readiness:** At readiness, ordinary held requests continue immediately. Parked `/ws/handover` upgrades continue after random delays, spread across a window of up to 150 ms, to decrease the burst of reconnects. The window size comes from the held count at a target of 840 each second, with a cap of 150 ms.
+- **Health endpoints:** `GET /api/health/live` returns `200 standby` while the slot waits, and `200 live` after that. `GET /api/health/ready` returns `503`. `GET /api/health/handover` returns `200 standby`. It stays `200` through startup and for 2 seconds after readiness. Then it returns `503 steady`, so that steady-state deploys send handover pre-connects to the incoming standby. If a second deploy starts within that grace window of 2 seconds, clients use `/ws` instead, with no error.
+- **Held requests:** Static assets load immediately. Other requests wait up to `HANDOVER_HOLD_MS`, and then return `503` with `Retry-After: 1`. These requests include pre-connected `/ws/handover` upgrades. Standby holds 512 requests at the same time at most, of all kinds. At that limit, it returns `503` immediately for new requests. The slot runs authentication and admission only after it holds `chopin:writer` and is ready. For a call to `/mcp`, the body of the `503` is a JSON-RPC error. This error tells that Chopin restarts, that nothing in the request ran, and to send it again.
+- **Release at readiness:** At readiness, ordinary held requests continue immediately. Parked `/ws/handover` upgrades continue after random delays, spread across a window of up to 150 ms, to decrease the burst of reconnects. The window size comes from the count of parked `/ws/handover` upgrades, at a target of 840 each second, with a cap of 150 ms. Other held requests do not count.
 - **Lease watch:** Standby listens on PostgreSQL `NOTIFY` (`chopin_writer_lease`), so that it wakes immediately when the active slot releases the lease. It also checks without a lock (`leases.peek`) every 100 ms. This check is a backstop for a lease that expires after a crash, or for a listener that stopped.
 - **Key Vault:** Stored credentials can be sealed under Key Vault. Then, while standby waits, Key Vault unwraps the keys of the stored sign-ins, and of the AI credentials of their people. As a result, the takeover makes fewer requests to Key Vault. This is best effort, within limits ([Seal stored credentials under a Key Vault key](self-hosting.md#seal-stored-credentials-under-a-key-vault-key)).
 
@@ -32,14 +32,17 @@ When you send `SIGTERM` to the active slot, it drains in four phases:
    2. It stops new TCP connections, and keeps open sockets alive.
    3. It waits up to `HANDOVER_REQUEST_WAIT_MS` for HTTP calls in progress, and cancels the calls that remain. A call of a machine connector that waits for work gets an answer immediately, with no work. As a result, the connector asks the new slot.
    4. It stops document edits, commits the final state, and saves remote Planner holds to `planner_link_holds`.
-   5. It waits up to 20 seconds (from phase 1) for GitHub token refreshes in progress to save their answers. Then it releases `chopin:writer`. If a refresh took more than 20 seconds, it logs a warning. Without this wait, used refresh tokens would fail at reload (see [When GitHub refuses a token refresh](authentication.md#when-github-refuses-a-token-refresh)).
+   5. It waits up to 20 seconds (from phase 1) for GitHub token refreshes in progress to save their answers. Then it releases `chopin:writer`. It logs a warning for each refresh that still ran after 20 seconds. It also logs one for each refresh that could not store its answer. Without this wait, used refresh tokens would fail at reload (see [When GitHub refuses a token refresh](authentication.md#when-github-refuses-a-token-refresh)).
 
-      During a Key Vault outage under a credential retirement, the slot can hold renewals in memory ([`/api/health/credentials`](self-hosting.md#health-endpoints-and-smoke-test)). Before it releases the lease, the slot tries one more time to store them. These rules apply:
-      - Chopin revokes at GitHub each renewed sign-in token that it did not store, and only that renewed token. It then clears its custody record. After 20 seconds, it marks the record unknown, for an operator to acknowledge. Users sign in again after their current token expires.
+      During a Key Vault outage under a credential retirement, the slot can hold renewals in memory ([`/api/health/credentials`](self-hosting.md#health-endpoints-and-smoke-test)). Before it releases the lease, the slot tries one more time to store them. It waits 20 seconds at most for these renewals. These rules apply to each renewed sign-in token that it did not store:
+      - First, Chopin marks the custody record of the token as unknown. If it cannot mark the record, or the renewal was already stored, it revokes nothing.
+      - Then it revokes at GitHub that renewed token, and only that token.
+      - It clears the custody record only when GitHub confirms the revocation. If not, the record stays for an operator to acknowledge.
+      - Users sign in again after their current token expires.
       - AI sign-in renewals that Chopin did not store, and renewals lost in a crash, stay in custody records for an operator.
    6. It sends restart notices, closes WebSockets with code `1012`, and exits with `0`.
 
-The new slot wakes when the lease is released. It claims the lease, returns `200` from `/api/health/ready`, and serves the held requests, within a worst-case budget of 750 ms. These rules apply to browsers:
+The new slot wakes when the lease is released. It claims the lease, returns `200` from `/api/health/ready`, and serves the held requests. The worst-case budget is 750 ms, from the release of the lease to the first proxy response that succeeds. These rules apply to browsers:
 
 - Browsers stay silent for 5 seconds after an announced restart.
 - Editor updates without an acknowledgement are sent again, with no error.
@@ -56,7 +59,7 @@ Your reverse proxy must do these things:
 - Leave open WebSockets alone.
 - Never make `4xx` errors itself during failover.
 
-No slot can become ready before the hold timeout of the proxy. Then return `503` with `Retry-After`, but only when the proxy never sent the request to a slot. These rules apply:
+If no slot becomes ready before the hold timeout of the proxy, return `503` with `Retry-After`. Do this only when the proxy never sent the request to a slot. These rules apply:
 
 - On `/oauth/token` and `/oauth/revoke`, return the JSON error `temporarily_unavailable`.
 - On `/mcp`, return a JSON-RPC error that tells that nothing ran, and when to try again.
@@ -152,7 +155,7 @@ Never run only `docker compose up --detach`, because it creates both slots again
    ```
 
    Replace `IDLE_SLOT` with `a` or `b`.
-4. Poll `GET /api/health/live` on the new slot until it returns `200 standby` (or `200 ready`).
+4. Poll `GET /api/health/live` on the new slot until it returns `200 standby` (or `200 live`).
 5. Wait at least `health_timeout + health_interval`, so that the DNS of the proxy finds the new slot. This is 1.1 seconds in the Caddy reference. The reference script waits 1.5 seconds.
 6. Stop the active slot gracefully (`SIGTERM`):
 
