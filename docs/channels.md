@@ -65,7 +65,7 @@ Each group of endpoints obeys these rules:
 - **Version history and restore (`.../versions`, `.../version-summaries`):** These rules apply:
   - `GET .../versions` lists up to 200 editing sessions. Each has each person who edited in it, in the sequence of their first edit (`authors`; `author` is the first).
   - `GET .../versions/:versionId` reads the Markdown source of one saved version.
-  - `POST .../version-summaries` requests summaries for up to 20 recent sessions that have no summary. It needs a matching browser `Origin`.
+  - `POST .../version-summaries` requests summaries for the newest 20 sessions, and skips the sessions that already have summaries. It needs a matching browser `Origin`.
   - `POST .../versions/:versionId/restore` restores a saved version. It needs write access, a matching browser `Origin`, and a document that is not archived or locked.
 - **Research requests:** Creates, inspects, cancels, or tries again `/research` tasks. It needs write access and a matching browser `Origin`.
 
@@ -127,7 +127,7 @@ Archive and restore can be undone, and you can repeat them safely. These rules a
 4. **It deletes in one transaction:** It permanently removes all database rows of the document and its children.
 5. **It tells everyone:** Connected browsers show who deleted the document, and go back to the project list (with no undo). Sidebars drop the document. Pool runners stop its Planner, and clean up its workspace.
 
-If the deletion fails, for example during a database outage, Chopin announces nothing, and the document stays as it was. Deletion is intentionally not available over `/mcp`, so that a person always confirms it in the browser.
+The deletion can fail before its commit, for example during a database outage. Then the documents are not deleted, and Chopin sends no deletion notice. But work can already be stopped, because Chopin stops it before the database transaction. Chopin serves the documents again, but does not start the stopped sessions or investigations again. Deletion is intentionally not available over `/mcp`, so that a person always confirms it in the browser.
 
 ## Identity, URLs, and creation paths
 

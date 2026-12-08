@@ -59,7 +59,7 @@ Each boundary enforces a different authentication and writer model:
   - The client signs in with OAuth, with Chopin as the authorization server. It presents a Chopin token that Chopin issued only for `/mcp`.
   - Chopin reads GitHub for the person with the GitHub App user access token of their own sign-in. This token gets only to repositories that both the person and the App can access.
   - Older clients can still send a GitHub bearer token, and Chopin reads GitHub with it, unless `GITHUB_BEARER=deny` (see [MCP clients and OAuth](authentication.md#mcp-clients-and-oauth)).
-- **Hosted runner pool:** Authenticates VMs through Azure managed-identity attestation, or through pairing keys from operators. It makes 1-hour GitHub App tokens for each launch, and AI stand-ins through the proxy. As a result, raw keys never leave the server.
+- **Hosted runner pool:** Authenticates VMs through Azure managed-identity attestation, or through pairing keys from operators. Each launch gets 1-hour GitHub App tokens, and AI stand-ins. The proxy of the server uses the real credentials with the upstream. As a result, raw AI keys never go to a pool runner.
 - **GitHub App webhook (`/api/github/webhook`):** Exists only when `GITHUB_APP_WEBHOOK_SECRET` is set, on a hosted deployment. These rules apply:
   - Chopin checks the signature of each delivery before it reads it.
   - It acts on App revocations (`github_app_authorization`). It ends the sign-ins and connected app grants of the person (see [End sign-ins when someone revokes the App](authentication.md#end-sign-ins-when-someone-revokes-the-app)).
@@ -167,7 +167,7 @@ Edits and the opening of a room work as follows:
   2. It checks them against the MDX dialect.
   3. It sends them through Lexical and back. This keeps unchanged nodes, selections, and undo history.
   4. It commits them to PostgreSQL, and broadcasts them with change highlights.
-- **Opening a room:** Chopin sends the document state (`plan:open`) first, and waits one turn of the event loop. Then it sends Decisions, comments, and Chat. As a result, long Chat histories never block documents.
+- **Opening a room:** Chopin sends the document state (`plan:open`) first. Then it sends Decisions, comments, and Chat. As a result, long Chat histories never block documents.
 
 ## Chat, Decisions, and research
 

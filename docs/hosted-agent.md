@@ -1,6 +1,6 @@
 # Hosted agent (Planner)
 
-This guide explains how the hosted AI collaborator of Chopin (the **Planner**) works. It tells how the Planner selects a harness, chooses models, isolates tools, sends AI credentials through a proxy, and bills model calls to each payer. It is for contributors who work on Planner orchestration or AI credentials, and for operators who choose a harness. For the wire protocol that `HARNESS=remote` uses, see [Agent connection](agent-connection.md). For the environment variables of operators, see [Self-hosting](self-hosting.md).
+This guide explains how the hosted AI collaborator of Chopin (the **Planner**) works. It tells how the Planner selects a harness, chooses models, and isolates tools. It also tells how the proxy handles AI credentials, and how model calls are billed to each payer. It is for contributors who work on Planner orchestration or AI credentials, and for operators who choose a harness. For the wire protocol that `HARNESS=remote` uses, see [Agent connection](agent-connection.md). For the environment variables of operators, see [Self-hosting](self-hosting.md).
 
 The `HARNESS` environment variable selects where the Planner runs (`@ai-sdk/harness`). The following table compares the three supported harnesses:
 
@@ -103,8 +103,9 @@ Under `HARNESS=remote`, a pool runner (or an external client) connects over `/ap
   For details, see _Machine light_ in [the design record of the web app](../apps/web/DESIGN.md).
 - **Start failure lines:** `POST /api/connector/planner/failure` sends up to five scrubbed output lines when Chopin accepts them (`takesLines`). These are `stdout` and `stderr` lines, with the sandbox launcher lines first, as `chopin status` shows them.
 - **Runner requests:** To open a document never starts a runner. These rules apply:
-  - Explicit work requests one (see [Hosted runner pool](chopin-cli.md#the-pool)). Examples are a Chat message or a comment to the Planner, and a saved answer to a Planner decision. The start of a build, and typing in the Chat composer while the Planner sleeps, are also examples.
-  - A focused open document keeps its existing runner awake, without a request for a new one.
+  - Explicit work requests one (see [Hosted runner pool](chopin-cli.md#the-pool)). Examples are a Chat message or a comment to the Planner, a saved answer to a Planner decision, and the start of a build.
+  - Typing in the Chat composer while the Planner sleeps can start a wake. It does not try a failed start again. A typing request that still waits for a runner expires after 5 minutes without a message.
+  - A focused open document keeps an awake runner from sleeping, but only within 30 minutes of the last real work. Focus does not renew that window, does not keep a pending wake alive, and never requests a new runner.
   - Automatic follow-ups never request a runner. They wait for the next work request (see [Hand an instruction to the Planner](mcp-tools.md#hand-an-instruction-to-the-planner)).
 - **Waiting while a runner starts:** While a runner starts or reconnects after a restart, Chopin waits up to 20 seconds before it returns `planner-not-attached`. This fits in the MCP client timeout of 30 seconds. Three requests wait up to an hour instead:
   - A Chat message to the Planner (see [Chat](chat.md#talk-with-the-planner)).
@@ -123,7 +124,11 @@ Users connect AI accounts one time on `/ai-accounts`. These are the account type
 - `chatgpt` or `claude`: subscriptions with Proof Key for Code Exchange (PKCE) OAuth.
 - `openai` or `anthropic`: API keys.
 
-Chopin stores the credentials in `ai_credentials`, encrypted with AES-256-GCM under `SESSION_ENCRYPTION_KEY`. Chopin sends each model call through its proxy, so raw keys never leave the server.
+Chopin stores the credentials in `ai_credentials`, encrypted with AES-256-GCM. These rules apply:
+
+- With local sealing, a key derived from `SESSION_ENCRYPTION_KEY` encrypts them. The server also supports Key Vault sealing (see [Seal stored credentials under a Key Vault key](self-hosting.md#seal-stored-credentials-under-a-key-vault-key)).
+- Pool runners and remote clients get only stand-ins. The proxy uses the real credential with the upstream, so raw keys never go to a runner.
+- Under `HARNESS=copilot-sdk`, Chopin uses the GitHub token of the payer. Under `HARNESS=atomic`, it uses `HARNESS_AUTH`.
 
 The following endpoints manage the AI credentials and the usage of each user:
 
@@ -140,7 +145,7 @@ GET    /api/ai/usage                              7-day per-provider and per-mod
 Each credential type validates and refreshes in a different way:
 
 - **API keys:** Chopin validates them against `/models` before it saves them. These rules apply:
-  - `401` or `403` returns `422`. An upstream that is not available returns `502`. Chopin never writes over an existing valid key.
+  - `401` or `403` returns `422`. An upstream that is not available returns `502`. If the check fails, the existing key stays unchanged. A key that validates replaces the saved key.
   - Later `401` responses set `rejectedAt`, until the user connects again.
 - **Subscriptions:** They refresh automatically under the writer lease, before their expiry or on `401`. The margin is 3 minutes for ChatGPT and 5 minutes for Claude. Permanent refusals set `rejectedAt`. Claude stand-ins use `chopin_ai_sk-ant-oat01-`, plus 30 base64url characters.
 - **GitHub Copilot:** Chopin calls `https://api.githubcopilot.com/models` directly, with the GitHub token of the user (`Copilot-Integration-Id: copilot-developer-cli`). It caches the answer for 30 minutes in `copilot_answers`. Transient errors keep the last confirmed access for up to 1 day.
@@ -195,7 +200,7 @@ Each request through the proxy gets these security and accounting checks:
 
 ### Whose account each model call runs on
 
-Each model call runs on the AI accounts of the person who caused it, never on the account of a different person. The following table shows the payer of each type of call:
+A call that uses the AI accounts of a person uses the accounts of the person who caused it, never those of a different person. The following table shows the payer of each type of call. The rules after the table tell how `copilot-sdk` and `atomic` are different:
 
 | Call                                                                                                | AI accounts of the payer                                                           |
 | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
