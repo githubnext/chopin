@@ -47,13 +47,23 @@ async function connectAtomic(page: Page, baseURL: string): Promise<string> {
 			state: "atomic-state",
 		})
 	) authorize.searchParams.set(name, value);
-	// The approval's answer goes to Atomic's loopback listener, which isn't running here: the
-	// request is enough to read the code from.
-	let answered = page.waitForRequest(request => request.url().startsWith(`${CALLBACK}?`));
+	// The approval sends the browser on to Atomic's loopback listener, which isn't running here. A
+	// refused request there would end on an error page late enough to cut off the next page the test
+	// opens, so the approval's answer is read and shown in place, and the browser goes no further.
+	let redirect = Promise.withResolvers<string>();
+	await page.route(url => url.pathname === "/oauth/authorize", async route => {
+		if (route.request().method() !== "POST") return route.continue();
+		let answer = await route.fetch({ maxRedirects: 0 });
+		redirect.resolve(answer.headers().location ?? "");
+		await route.fulfill({ contentType: "text/plain", body: "Approved" });
+	});
 	await page.goto(authorize.href);
 	await expect(page.getByRole("heading", { name: "Connect Atomic to Chopin?" })).toBeVisible();
 	await page.getByRole("button", { name: "Approve" }).click();
-	let code = new URL((await answered).url()).searchParams.get("code")!;
+	let location = await redirect.promise;
+	expect(location.startsWith(`${CALLBACK}?`), location).toBe(true);
+	let code = new URL(location).searchParams.get("code")!;
+	await expect(page.locator("body")).toHaveText("Approved");
 	let token = await fetch(new URL("/oauth/token", baseURL), {
 		method: "POST",
 		headers: { "content-type": "application/x-www-form-urlencoded" },
