@@ -408,6 +408,7 @@ Chopin splits writing rules by surface:
     - Do not use phrasal verbs (`set up`, `fill in`) or contractions (`don't`, `can't`).
     - Use one term for each concept. Do not use an -ing form as a verb.
     - Write a maximum of six sentences in a paragraph.
+    - Design records, such as `docs/hosted-endpoints-design.md`, keep their original wording, as published changelog history does. STE applies only to the status note at their top.
 
 Copy this line into an audit report's `**Local style guide:**` field:
 
