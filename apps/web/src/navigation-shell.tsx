@@ -14,6 +14,7 @@ import {
 	useSyncExternalStore,
 } from "react";
 import type { Dispatch, SetStateAction } from "react";
+import { flushSync } from "react-dom";
 import { safeLocalStorage } from "@chopin/editor/browser-storage";
 import { usePhone } from "@chopin/editor/pointer";
 import { useTransitionPresence } from "@chopin/editor/transition-presence";
@@ -819,16 +820,33 @@ export function NavigationShell(
 						label: "Undo",
 						onAction: () => {
 							void Api.restoreChannel(detail.channel.id).then(restored => {
-								acceptChannel(restored.channel);
-								requestAnimationFrame(() =>
-									(document.querySelector<HTMLElement>(
-										`[data-project-sidebar] [data-document-id="${restored.channel.id}"] .project-sidebar-document-link`,
-									)
-										?? document.querySelector<HTMLElement>(
-											"[aria-label^='Document:'] button[aria-label^='Actions for ']",
-										))
-										?.focus({ preventScroll: true })
-								);
+								flushSync(() => acceptChannel(restored.channel));
+								let documentId = CSS.escape(restored.channel.id);
+								let focusRestored = (tries = 0) => {
+									if (
+										tries > 0 && document.activeElement && document.activeElement !== document.body
+									) return;
+									let link = document.querySelector<HTMLElement>(
+										`[data-project-sidebar] [data-document-id="${documentId}"] .project-sidebar-document-link`,
+									);
+									if (link) {
+										link.focus({ preventScroll: true });
+										return;
+									}
+									// An entering DocumentRow arms its disclosure on an animation frame before
+									// mounting the link; wait for that row to open instead of falling back early.
+									let enteringRow = document.querySelector<HTMLElement>(
+										`[data-project-sidebar] [data-document-id="${documentId}"]`,
+									);
+									if (enteringRow && tries < 6) {
+										requestAnimationFrame(() => focusRestored(tries + 1));
+										return;
+									}
+									document.querySelector<HTMLElement>(
+										"[aria-label^='Document:'] button[aria-label^='Actions for ']",
+									)?.focus({ preventScroll: true });
+								};
+								focusRestored();
 							}, reason => setError({ reason }));
 						},
 					},
