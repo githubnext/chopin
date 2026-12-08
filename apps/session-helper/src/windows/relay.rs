@@ -886,9 +886,11 @@ mod tests {
 		let mut batch2_at: Option<Instant> = None;
 		let deadline = Instant::now() + Duration::from_secs(10);
 		loop {
+			// Read `accepted` before `total` so `acc == 4 && cur == 0` can never combine a
+			// between-batches `total == 0` with a later `accepted == 4`.
+			let acc = accepted.load(Ordering::SeqCst);
 			let cur = total.load(Ordering::SeqCst);
 			assert!(cur <= 2, "relay exceeded concurrency cap: total={cur}");
-			let acc = accepted.load(Ordering::SeqCst);
 			if acc >= 3 {
 				batch2_at.get_or_insert_with(Instant::now);
 			}
@@ -1299,6 +1301,7 @@ mod tests {
 	fn dropping_a_relay_stops_its_thread_and_releases_active_slots() {
 		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
 		let upstream_port = upstream.local_addr().unwrap().port();
+		upstream.set_nonblocking(true).unwrap();
 		let total = Arc::new(AtomicUsize::new(0));
 		let (relay_port, relay) = start_loop(
 			None,
@@ -1313,7 +1316,16 @@ mod tests {
 		.unwrap();
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
-		let (_upstream_conn, _) = upstream.accept().unwrap();
+		let accept_deadline = Instant::now() + Duration::from_secs(5);
+		let _upstream_conn = loop {
+			match upstream.accept() {
+				Ok((conn, _)) => break conn,
+				Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < accept_deadline => {
+					std::thread::sleep(Duration::from_millis(10));
+				}
+				Err(e) => panic!("relay never opened upstream connection within 5 s: {e}"),
+			}
+		};
 		wait_until(Duration::from_secs(5), || total.load(Ordering::SeqCst) == 1, "active relay slot");
 
 		drop(relay);
