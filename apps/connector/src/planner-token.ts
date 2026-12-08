@@ -74,9 +74,14 @@ export async function memoryPlannerToken(options: {
 	let saveStandIn = async () => {
 		if (proxy) {
 			let proxyTmp = `${proxyFile}.${process.pid}.tmp`;
-			await rm(proxyTmp, { force: true });
-			await writeFile(proxyTmp, formatRelayProxySidecar(proxy), { mode: 0o600, flag: "wx" });
-			await rename(proxyTmp, proxyFile);
+			try {
+				await rm(proxyTmp, { force: true });
+				await writeFile(proxyTmp, formatRelayProxySidecar(proxy), { mode: 0o600, flag: "wx" });
+				await rename(proxyTmp, proxyFile);
+			} catch (error) {
+				await removeQuietly(proxyTmp);
+				throw error;
+			}
 		} else {
 			await removeQuietly(proxyFile);
 		}

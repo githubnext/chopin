@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { forgetExchanges } from "./machine";
@@ -299,5 +299,69 @@ test("memoryMcpToken keeps real MCP tokens only in memory, writes only the stand
 	} finally {
 		server.stop();
 		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("memoryMcpToken cleans up sidecar temp files on rename failure and preserves an already-published proxy sidecar when a renewal write fails", async () => {
+	// 1. Initial sidecar rename failure (EISDIR at <file>.proxy): startup rejects, no temp file or stand-in left behind.
+	let failServer = chopin(() => minted(1, 3_600_000));
+	let failFolder = await mkdtemp(join(tmpdir(), "chopin-mcp-sidecar-err-"));
+	let failFile = join(failFolder, "mcp");
+	let standInBody =
+		'{"url":"http://host.chopin.internal:9/abcdefghijklmnop/mcp","token":"chopin_relay_mcp_standin"}\n';
+	try {
+		await mkdir(`${failFile}.proxy`);
+		await expect(
+			memoryMcpToken({
+				url: failServer.url,
+				machine: "machine",
+				credential: { run: "run" },
+				scheduled: false,
+				standIn: { file: failFile, contents: standInBody, proxy: "http://10.0.2.2:41343" },
+			}),
+		).rejects.toThrow();
+		expect(existsSync(failFile)).toBe(false);
+		let leftover = (await readdir(failFolder)).filter(name => name.endsWith(".tmp"));
+		expect(leftover).toEqual([]);
+	} finally {
+		failServer.stop();
+		await rm(failFolder, { recursive: true, force: true });
+	}
+
+	// 2. Scheduled renewal write failure after initial MXC pair is already published:
+	//    keeps BOTH stand-in and .proxy sidecar intact while ask() schedules a retry!
+	let renewServer = chopin(n => minted(n, 3_600_000));
+	let renewFolder = await mkdtemp(join(tmpdir(), "chopin-mcp-renew-err-"));
+	let renewFile = join(renewFolder, "mcp");
+	let obstacle = `${renewFile}.${process.pid}.tmp`;
+	try {
+		let tokens = await memoryMcpToken({
+			url: renewServer.url,
+			machine: "machine",
+			credential: { run: "run" },
+			scheduled: true,
+			retryMs: 60_000,
+			refusedRetryMs: 60_000,
+			standIn: { file: renewFile, contents: standInBody, proxy: "http://10.0.2.2:41343" },
+		});
+		expect(await readFile(renewFile, "utf8")).toBe(standInBody);
+		expect(await readFile(`${renewFile}.proxy`, "utf8")).toBe("http://10.0.2.2:41343\n");
+
+		// Block the stand-in temp path with a directory so renewal's stand-in write throws after updating proxyFile.
+		await mkdir(obstacle);
+		await tokens.refresh();
+		// Both the published stand-in file AND its .proxy sidecar MUST still be present and unchanged.
+		expect(await readFile(renewFile, "utf8")).toBe(standInBody);
+		expect(await readFile(`${renewFile}.proxy`, "utf8")).toBe("http://10.0.2.2:41343\n");
+		let proxyTemps = (await readdir(renewFolder)).filter(name => name.includes(".proxy."));
+		expect(proxyTemps).toEqual([]);
+
+		await rm(obstacle, { recursive: true, force: true });
+		await tokens.stop();
+		expect(existsSync(renewFile)).toBe(false);
+		expect(existsSync(`${renewFile}.proxy`)).toBe(false);
+	} finally {
+		renewServer.stop();
+		await rm(renewFolder, { recursive: true, force: true });
 	}
 });

@@ -208,9 +208,11 @@ test("a Planner declaring relay-credentials keeps CHOPIN_PLANNER_TOKEN out of en
 	let script = join(state, "probe-planner.ts");
 	await writeFile(
 		script,
-		`import { readFileSync, writeFileSync } from "node:fs";
-let mcpRaw = readFileSync(process.env.CHOPIN_MCP_TOKEN_FILE!, "utf8");
-let plannerRaw = readFileSync(process.env.CHOPIN_PLANNER_TOKEN_FILE!, "utf8");
+		`import { existsSync, readFileSync, writeFileSync } from "node:fs";
+let mcpFile = process.env.CHOPIN_MCP_TOKEN_FILE!;
+let plannerFile = process.env.CHOPIN_PLANNER_TOKEN_FILE!;
+let mcpRaw = readFileSync(mcpFile, "utf8");
+let plannerRaw = readFileSync(plannerFile, "utf8");
 let mcp = JSON.parse(mcpRaw) as { url: string; token: string };
 let planner = JSON.parse(plannerRaw) as { url: string; token: string };
 let mcpRes = await fetch(mcp.url, {
@@ -233,6 +235,8 @@ writeFileSync(${JSON.stringify(reportPath)}, JSON.stringify({
 	envBlob: JSON.stringify(process.env),
 	mcpRaw,
 	plannerRaw,
+	mcpHasProxySidecar: existsSync(mcpFile + ".proxy"),
+	plannerHasProxySidecar: existsSync(plannerFile + ".proxy"),
 	mcpStatus: mcpRes.status,
 	mcpJson,
 	wsMsg,
@@ -272,6 +276,8 @@ process.exit(0);
 		envBlob: string;
 		mcpRaw: string;
 		plannerRaw: string;
+		mcpHasProxySidecar: boolean;
+		plannerHasProxySidecar: boolean;
 		mcpStatus: number;
 		wsMsg: string;
 	};
@@ -288,6 +294,8 @@ process.exit(0);
 	// Non-MXC sandbox (no relayProxy) writes byte-identical 2-key {url, token} and no .proxy sidecar.
 	expect(Object.keys(JSON.parse(report.mcpRaw))).toEqual(["url", "token"]);
 	expect(Object.keys(JSON.parse(report.plannerRaw))).toEqual(["url", "token"]);
+	expect(report.mcpHasProxySidecar).toBe(false);
+	expect(report.plannerHasProxySidecar).toBe(false);
 
 	// After the launch closes, the stand-ins no longer work
 	let mcpStandIn = JSON.parse(report.mcpRaw) as { url: string; token: string };
