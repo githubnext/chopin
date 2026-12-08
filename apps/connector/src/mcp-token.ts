@@ -92,6 +92,7 @@ export async function memoryMcpToken(options: {
 	let retryMs = options.retryMs ?? RETRY_MS;
 	let writing: Promise<void> = Promise.resolve();
 	let generation = 0;
+	let published = false;
 	let serially = (action: () => Promise<void>) => writing = writing.then(action, action);
 	let writeStandIn = () =>
 		options.standIn
@@ -100,9 +101,14 @@ export async function memoryMcpToken(options: {
 				let proxyFile = relayProxySidecarPath(file);
 				if (proxy) {
 					let proxyTmp = `${proxyFile}.${process.pid}.tmp`;
-					await rm(proxyTmp, { force: true });
-					await writeFile(proxyTmp, formatRelayProxySidecar(proxy), { mode: 0o600, flag: "wx" });
-					await rename(proxyTmp, proxyFile);
+					try {
+						await rm(proxyTmp, { force: true });
+						await writeFile(proxyTmp, formatRelayProxySidecar(proxy), { mode: 0o600, flag: "wx" });
+						await rename(proxyTmp, proxyFile);
+					} catch (error) {
+						await removeQuietly(proxyTmp);
+						throw error;
+					}
 				} else {
 					await removeQuietly(proxyFile);
 				}
@@ -111,9 +117,10 @@ export async function memoryMcpToken(options: {
 					await rm(temporary, { force: true });
 					await writeFile(temporary, contents, { mode: 0o600, flag: "wx" });
 					await rename(temporary, file);
+					published = true;
 				} catch (error) {
 					await removeQuietly(temporary);
-					await removeQuietly(proxyFile);
+					if (!published) await removeQuietly(proxyFile);
 					throw error;
 				}
 			})
@@ -122,6 +129,7 @@ export async function memoryMcpToken(options: {
 		options.standIn
 			? serially(async () => {
 				if (which === undefined || generation === which) {
+					published = false;
 					await removeQuietly(options.standIn!.file);
 					await removeQuietly(relayProxySidecarPath(options.standIn!.file));
 				}

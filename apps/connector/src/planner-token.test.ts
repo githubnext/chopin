@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -382,4 +382,28 @@ test("memoryPlannerToken keeps real Planner credentials only in memory, writes o
 	expect(endedCallbacks).toBeGreaterThanOrEqual(1);
 	expect(await Bun.file(remote.file).exists()).toBe(false);
 	await tokens.stop();
+});
+
+test("memoryPlannerToken cleans up sidecar temp file when sidecar rename fails", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-planner-sidecar-err-"));
+	cleanups.push(() => rm(folder, { recursive: true, force: true }));
+	let file = join(folder, "planner");
+	await mkdir(`${file}.proxy`);
+	await expect(
+		memoryPlannerToken({
+			url: "http://127.0.0.1:9",
+			machine: "chopin_m_1",
+			document: "D_1",
+			first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE },
+			standIn: {
+				file,
+				contents:
+					'{"url":"http://host.chopin.internal:9/abcdefghijklmnop/planner","token":"chopin_relay_planner_standin"}\n',
+				proxy: "http://10.0.2.2:41343",
+			},
+		}),
+	).rejects.toThrow();
+	expect(await Bun.file(file).exists()).toBe(false);
+	let leftover = (await readdir(folder)).filter(name => name.endsWith(".tmp"));
+	expect(leftover).toEqual([]);
 });
