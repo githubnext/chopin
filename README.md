@@ -89,18 +89,18 @@ Configure these settings on the App:
 3. Disable webhooks.
 4. Grant these repository permissions:
 
-   ```text
-   Contents:        Read and write
-   Pull requests:   Read and write
-   Workflows:       Read and write
-   Actions:         Read-only
-   Checks:          Read-only
-   Commit statuses: Read-only
-   Issues:          Read-only
-   Metadata:        Read-only (automatic)
-   ```
+```text
+Contents:        Read and write
+Pull requests:   Read and write
+Workflows:       Read and write
+Actions:         Read-only
+Checks:          Read-only
+Commit statuses: Read-only
+Issues:          Read-only
+Metadata:        Read-only (automatic)
+```
 
-   To learn why Chopin needs each permission, see [Repository permissions](docs/authentication.md#repository-permissions).
+To learn why Chopin needs each permission, see [Repository permissions](docs/authentication.md#repository-permissions).
 
 If you limit sign-in with `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS`, also grant this permission:
 
