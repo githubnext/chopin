@@ -306,6 +306,8 @@ import type { BuildRequest, PlanSource, WaitingForPlanner } from "@chopin/protoc
 import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
 import {
+	ChannelArchived,
+	ChannelMissing,
 	PoolImageProofRequired,
 	PoolVmMappingMissing,
 	StorageError,
@@ -406,7 +408,10 @@ type Options = {
 	 * Posts an operator's line in a document's Chat, once for `id` however often it is asked
 	 * (`POST /api/pool/notices`); resolves once it is there.
 	 */
-	operatorNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<void>;
+	operatorNotice?: (
+		documentId: string,
+		notice: { id: string; text: string },
+	) => Promise<"posted" | "skipped" | void>;
 	snapshotNotice?: (documentId: string, notice: { id: string; text: string }) => Promise<boolean>;
 	/**
 	 * Keep an automatic instruction for the document's Planner, once per `id`, for work the person
@@ -5120,6 +5125,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						message:
 							"Azure used a certificate issuer this server doesn't trust. Ask the server operator to compare the issuer in its log with Microsoft's Azure CA list.",
 					}, 403);
+				}
+				if (error instanceof ChannelArchived) {
+					console.warn(
+						`chopin: refused ${method} ${path} for archived document ${error.channelId}`,
+					);
+					return json({ error: "document-archived", message: error.message }, 409);
+				}
+				if (error instanceof ChannelMissing) {
+					console.warn(
+						`chopin: refused ${method} ${path} for missing document ${error.channelId}`,
+					);
+					return json({ error: "not-found", message: error.message }, 404);
 				}
 				let code = error instanceof ExperimentError || error instanceof AttestationRefused
 					? error.code
@@ -10251,8 +10268,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				told[documentId] = "skipped";
 				continue;
 			}
-			await post(documentId, { id: `operator:${id}:${documentId}`, text });
-			told[documentId] = "posted";
+			let outcome = await post(documentId, { id: `operator:${id}:${documentId}`, text });
+			told[documentId] = outcome === "skipped" ? "skipped" : "posted";
 		}
 		console.info(
 			`chopin: ${who.login} posted notice ${id} in ${
@@ -12443,6 +12460,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			return respond({ content: [{ type: "text", text: JSON.stringify(value) }] });
 		} catch (error) {
+			if (error instanceof ChannelArchived) {
+				let tool = String(call.params?.name ?? "unknown");
+				console.warn(
+					`chopin: refused /connector/mcp ${tool} for archived document ${error.channelId} from machine ${connection.machineId}`,
+				);
+				let code = tool === "claim_implementation_build" ? "invalid-state" : "document-archived";
+				return respond({
+					isError: true,
+					content: [{ type: "text", text: `${code}: ${error.message}` }],
+				});
+			}
+			if (error instanceof ChannelMissing) {
+				let tool = String(call.params?.name ?? "unknown");
+				console.warn(
+					`chopin: refused /connector/mcp ${tool} for missing document ${error.channelId} from machine ${connection.machineId}`,
+				);
+				let code = tool === "claim_implementation_build" ? "invalid-state" : "not-found";
+				return respond({
+					isError: true,
+					content: [{ type: "text", text: `${code}: ${error.message}` }],
+				});
+			}
 			return respond({
 				isError: true,
 				content: [{

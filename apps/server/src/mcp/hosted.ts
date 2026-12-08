@@ -33,7 +33,7 @@ import {
 	reportImplementationLifecycle,
 } from "../tasks/plan-graphs";
 import { createdPlanState, planStateView, storedPlanState } from "../tasks/plan-state";
-import { StorageError } from "../storage/errors";
+import { ChannelArchived, ChannelMissing, StorageError } from "../storage/errors";
 import { implementationLifecycle } from "../tasks/lifecycle";
 import { unapprovedContext } from "../tasks/open-decisions";
 import { planSourceFor, withPlanSource } from "../tasks/plan-source";
@@ -895,6 +895,9 @@ export function hosted(
 					if (err instanceof Error && err.message === "document is unavailable") {
 						return { kind: "refused", refusal: { code: "document-unavailable" } };
 					}
+					if (err instanceof ChannelArchived) {
+						return { kind: "refused", refusal: { code: "document-archived" } };
+					}
 					if (err instanceof StorageError && err.failure === "missing") {
 						return { kind: "refused", refusal: { code: "document-unavailable" } };
 					}
@@ -1443,6 +1446,9 @@ export function hosted(
 					if (err instanceof Error && err.message === "document is unavailable") {
 						return { kind: "unavailable" as const };
 					}
+					if (err instanceof ChannelArchived) {
+						return { kind: "archived" as const };
+					}
 					if (err instanceof StorageError && err.failure === "missing") {
 						return { kind: "unavailable" as const };
 					}
@@ -1885,25 +1891,34 @@ export function hosted(
 							? await caller.launch.hasCommit(owner, name, commit)
 							: await auth.github.hasCommit?.(caller.oauthToken, owner, name, commit);
 						if (!present) return { kind: "unavailable-commit" as const };
-						return serializeDocument(channel.id, () =>
-							withPlan(channel.id, async plan => {
-								if (revision > plan.revision) {
-									return { kind: "revision-conflict" as const, revision: plan.revision };
-								}
-								let source = { revision, branch, commit };
-								let next = withPlanSource(plan.planSources, source);
-								if (next.changed) {
-									let previous = plan.planSources;
-									plan.planSources = next.sources;
-									try {
-										await Plan.persistExclusive(plan);
-									} catch (err) {
-										plan.planSources = previous;
-										throw err;
+						try {
+							return await serializeDocument(channel.id, () =>
+								withPlan(channel.id, async plan => {
+									if (revision > plan.revision) {
+										return { kind: "revision-conflict" as const, revision: plan.revision };
 									}
-								}
-								return { kind: "recorded" as const, source };
-							}));
+									let source = { revision, branch, commit };
+									let next = withPlanSource(plan.planSources, source);
+									if (next.changed) {
+										let previous = plan.planSources;
+										plan.planSources = next.sources;
+										try {
+											await Plan.persistExclusive(plan);
+										} catch (err) {
+											plan.planSources = previous;
+											throw err;
+										}
+									}
+									return { kind: "recorded" as const, source };
+								}));
+						} catch (err) {
+							if (err instanceof ChannelArchived) return { kind: "archived" as const };
+							if (
+								err instanceof ChannelMissing
+								|| (err instanceof Error && err.message === "document is unavailable")
+							) return { kind: "unavailable" as const };
+							throw err;
+						}
 					},
 				},
 				documentNeeds: {
@@ -1941,41 +1956,50 @@ export function hosted(
 						if (access.kind !== "allowed") return access;
 						let { channel } = access;
 						if (channel.archivedAt) return { kind: "archived" as const };
-						return serializeDocument(channel.id, () =>
-							withPlan(channel.id, async plan => {
-								let previous = plan.planState;
-								let outcome = await applyPlanState(plan, {
-									state: input.state,
-									...(input.revision !== undefined ? { revision: input.revision } : {}),
-									reason: input.reason,
-									by: agent
-										? { kind: "planner" }
-										: { kind: "member", id: caller.user.id, login: caller.user.login },
-									key: input.idempotencyKey ?? `member:${crypto.randomUUID()}`,
-									...(input.basedOn !== undefined ? { basedOn: input.basedOn } : {}),
-									// Which turn an agent's call comes from is unknown here, so it never lifts a
-									// member's draft: the Planner does that with its own tool, in a turn a member
-									// asked for.
-								});
-								if (outcome.kind === "recorded") {
-									if (outcome.changed && !agent) {
-										callbacks.planStateMarked?.(channel.id, outcome.state, {
-											...(previous ? { previous } : {}),
-											typed: true,
-										});
+						try {
+							return await serializeDocument(channel.id, () =>
+								withPlan(channel.id, async plan => {
+									let previous = plan.planState;
+									let outcome = await applyPlanState(plan, {
+										state: input.state,
+										...(input.revision !== undefined ? { revision: input.revision } : {}),
+										reason: input.reason,
+										by: agent
+											? { kind: "planner" }
+											: { kind: "member", id: caller.user.id, login: caller.user.login },
+										key: input.idempotencyKey ?? `member:${crypto.randomUUID()}`,
+										...(input.basedOn !== undefined ? { basedOn: input.basedOn } : {}),
+										// Which turn an agent's call comes from is unknown here, so it never lifts a
+										// member's draft: the Planner does that with its own tool, in a turn a member
+										// asked for.
+									});
+									if (outcome.kind === "recorded") {
+										if (outcome.changed && !agent) {
+											callbacks.planStateMarked?.(channel.id, outcome.state, {
+												...(previous ? { previous } : {}),
+												typed: true,
+											});
+										}
+										return {
+											kind: "recorded" as const,
+											changed: outcome.changed,
+											planState: planStateView(outcome.state, plan.revision, false)!,
+										};
 									}
-									return {
-										kind: "recorded" as const,
-										changed: outcome.changed,
-										planState: planStateView(outcome.state, plan.revision, false)!,
-									};
-								}
-								if (outcome.kind === "conflict" || outcome.kind === "member-draft") {
-									let held = planStateView(outcome.state, plan.revision, false);
-									return { kind: outcome.kind, ...(held ? { planState: held } : {}) };
-								}
-								return outcome;
-							}));
+									if (outcome.kind === "conflict" || outcome.kind === "member-draft") {
+										let held = planStateView(outcome.state, plan.revision, false);
+										return { kind: outcome.kind, ...(held ? { planState: held } : {}) };
+									}
+									return outcome;
+								}));
+						} catch (err) {
+							if (err instanceof ChannelArchived) return { kind: "archived" as const };
+							if (
+								err instanceof ChannelMissing
+								|| (err instanceof Error && err.message === "document is unavailable")
+							) return { kind: "unavailable" as const };
+							throw err;
+						}
 					},
 				},
 				implementations: {

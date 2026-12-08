@@ -283,7 +283,12 @@ import {
 import { OpenSockets } from "./socket/open-sockets";
 import { guardedUpgrade } from "./socket/upgrade-guard";
 import { SessionSockets } from "./socket/session-sockets";
-import { StorageError, StorageUnreachable } from "./storage/errors";
+import {
+	ChannelArchived,
+	ChannelMissing,
+	StorageError,
+	StorageUnreachable,
+} from "./storage/errors";
 import { machineUser } from "./storage/model";
 import { createStorage } from "./storage/registry";
 import { databaseHost, untilReachable } from "./storage/reachable";
@@ -735,8 +740,8 @@ function documentBackend(): Service.Backend {
 		onBuildNotice: (id, notice) => {
 			announceBuildNotice(id, notice)
 				.then(
-					() =>
-						notice.handoff && !cutting
+					outcome =>
+						outcome === "posted" && notice.handoff && !cutting
 						&& handBuildToPlanner(buildHandoffDeps(), id, notice.handoff),
 					err => console.error(`[build] could not post ${notice.id} in ${id}'s Chat:`, err),
 				)
@@ -4707,40 +4712,71 @@ function announceResearchChanged(channelId: string, workspaceId: string, revisio
 
 function announceResearchTerminal(channelId: string, id: string, text: string): Promise<void> {
 	return withDocumentLock(channelId, async () => {
-		let active = Rooms.get(channelId)?.plan;
-		if (active) {
-			let existing = active.chat.entries.find(entry => entry.id === id);
-			await Chat.noticeOnce(
-				{ chat: active.chat, plan: active, server, room: channelId },
-				id,
-				existing?.text ?? text,
-			);
+		let channel = await storage.channels.get(channelId);
+		if (!channel) {
+			console.info(`chopin: dropped research notice ${id} for missing document ${channelId}`);
 			return;
 		}
-		let detached = await Service.open(channelId, documentBackend(), server);
-		try {
-			let existing = detached.chat.entries.find(entry => entry.id === id);
+		if (channel.archivedAt) {
+			console.info(`chopin: dropped research notice ${id} for archived document ${channelId}`);
+			return;
+		}
+		let post = async (plan: Service.Plan) => {
+			let existing = plan.chat.entries.find(entry => entry.id === id);
 			await Chat.noticeOnce(
-				{ chat: detached.chat, plan: detached, server, room: channelId },
+				{ chat: plan.chat, plan, server, room: channelId },
 				id,
 				existing?.text ?? text,
 			);
-		} finally {
-			await Service.close(detached);
+		};
+		try {
+			let active = Rooms.get(channelId)?.plan;
+			if (active) {
+				await post(active);
+				return;
+			}
+			let detached = await Service.open(channelId, documentBackend(), server);
+			try {
+				await post(detached);
+			} finally {
+				await Service.close(detached);
+			}
+		} catch (err) {
+			if (err instanceof ChannelArchived) {
+				console.info(`chopin: dropped research notice ${id} for archived document ${channelId}`);
+				return;
+			}
+			if (err instanceof ChannelMissing) {
+				console.info(`chopin: dropped research notice ${id} for missing document ${channelId}`);
+				return;
+			}
+			throw err;
 		}
 	});
 }
 
+type NoticeOutcome = "posted" | "archived" | "missing" | "cutting";
+
 /**
  * A build's line in Chat, after the change it reports was persisted. It waits for the document lock
  * the report may still hold, then posts on the open room, or on the document opened for it.
+ * Archived or missing documents drop the notice cleanly with a log line instead of persisting.
  */
 function announceBuildNotice(
 	channelId: string,
 	notice: { id: string; text: string; retryAt?: number },
-): Promise<void> {
-	if (cutting) return Promise.resolve();
-	return withDocumentLock(channelId, async () => {
+): Promise<NoticeOutcome> {
+	if (cutting) return Promise.resolve("cutting");
+	return withDocumentLock(channelId, async (): Promise<NoticeOutcome> => {
+		let channel = await storage.channels.get(channelId);
+		if (!channel) {
+			console.info(`chopin: dropped notice ${notice.id} for missing document ${channelId}`);
+			return "missing";
+		}
+		if (channel.archivedAt) {
+			console.info(`chopin: dropped notice ${notice.id} for archived document ${channelId}`);
+			return "archived";
+		}
 		let post = (plan: Service.Plan) =>
 			Chat.noticeOnce(
 				{ chat: plan.chat, plan, server, room: channelId },
@@ -4749,16 +4785,29 @@ function announceBuildNotice(
 					? notice.text
 					: { text: notice.text, retryAt: notice.retryAt },
 			);
-		let active = Rooms.get(channelId)?.plan;
-		if (active) {
-			await post(active);
-			return;
-		}
-		let detached = await Service.open(channelId, documentBackend(), server);
 		try {
-			await post(detached);
-		} finally {
-			await Service.close(detached);
+			let active = Rooms.get(channelId)?.plan;
+			if (active) {
+				await post(active);
+				return "posted";
+			}
+			let detached = await Service.open(channelId, documentBackend(), server);
+			try {
+				await post(detached);
+			} finally {
+				await Service.close(detached);
+			}
+			return "posted";
+		} catch (err) {
+			if (err instanceof ChannelArchived) {
+				console.info(`chopin: dropped notice ${notice.id} for archived document ${channelId}`);
+				return "archived";
+			}
+			if (err instanceof ChannelMissing) {
+				console.info(`chopin: dropped notice ${notice.id} for missing document ${channelId}`);
+				return "missing";
+			}
+			throw err;
 		}
 	});
 }
@@ -5200,11 +5249,12 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		),
 	plannerStatus: announcePlanner,
 	runnerChanged: announceRunner,
-	operatorNotice: (id, notice) => announceBuildNotice(id, notice),
+	operatorNotice: (id, notice) =>
+		announceBuildNotice(id, notice).then(outcome => outcome === "posted" ? "posted" : "skipped"),
 	snapshotNotice: async (id, notice) => {
 		if (cutting) return false;
-		await announceBuildNotice(id, notice);
-		return !cutting;
+		let outcome = await announceBuildNotice(id, notice);
+		return outcome === "archived" || outcome === "missing" || !cutting;
 	},
 	plannerInstruction: async (channelId, { id, userId, handle, text }) => {
 		await pendingSystemInstructions.keep(
@@ -5222,10 +5272,12 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 			: announceBuildNotice(id, {
 				id: noticeId ?? `planner-lost:${id}:${crypto.randomUUID()}`,
 				text,
-			}).then(() => !cutting).catch(error => {
-				console.error("chopin: could not say what a lost machine took with a Planner -", error);
-				return false;
-			}),
+			}).then(outcome => outcome === "archived" || outcome === "missing" || !cutting).catch(
+				error => {
+					console.error("chopin: could not say what a lost machine took with a Planner -", error);
+					return false;
+				},
+			),
 	implementations: () => implementations,
 	connectorVersion: config.connectorVersion,
 	caps: config.caps,
@@ -5619,7 +5671,7 @@ buildHoldService = plannerAttachments && config.agent
 			announceBuildNotice(channelId, {
 				id: `build-held:${channelId}:${crypto.randomUUID()}`,
 				text,
-			}),
+			}).then(() => {}),
 		changed: channelId => {
 			let opened = Rooms.get(channelId)?.plan;
 			if (opened) announceImplementation(opened);
@@ -5642,7 +5694,9 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 		),
 	withPlan: withImplementationPlan,
 	refusedNotice: (id, text) =>
-		announceBuildNotice(id, { id: `build-refused:${id}:${crypto.randomUUID()}`, text }),
+		announceBuildNotice(id, { id: `build-refused:${id}:${crypto.randomUUID()}`, text }).then(
+			() => {},
+		),
 	planStateChecking: (id, revision) => !!planStateWake?.checking(id, revision),
 	planStateMarked: announcePlanStateMark,
 	draftBuild: async ({ channel, repository, user, session, planRevision }) => {
