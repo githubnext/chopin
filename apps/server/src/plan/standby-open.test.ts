@@ -5,6 +5,7 @@ import * as Y from "yjs";
 
 import * as Service from "./service";
 import * as room from "./room";
+import { ChannelMissing } from "../storage/errors";
 import { openPlan } from "../testing/plan";
 import { running } from "./planner-jobs.test-fixtures";
 
@@ -265,7 +266,7 @@ describe("standby pre-read and takeover catch-up", () => {
 				undefined,
 				preReadDeleted,
 			),
-		).rejects.toThrow("does not exist");
+		).rejects.toBeInstanceOf(ChannelMissing);
 	});
 
 	it("reads waiting Chat queue rows written after standby pre-read even when revision is unchanged", async () => {

@@ -183,6 +183,11 @@ export type Backend = {
 	 * plan; the notice's ID keeps a repeat to one line.
 	 */
 	onBuildNotice?: (channelId: string, notice: BuildNotice) => void;
+	/**
+	 * A document's in-memory plan was discarded after storage refused a write as archived or missing:
+	 * detach it from the active rooms map so the next open reloads cleanly from storage.
+	 */
+	onDiscard?: (channelId: string) => void;
 };
 
 export type DocumentTarget = {
@@ -282,6 +287,10 @@ type Persistence = Backend & {
 	committedSidecar: JsonValue;
 	/** The revision and sequence this process last wrote a checkpoint for. */
 	checkpointed?: { revision: number; sequence: number };
+	/** Set once a per-document archived/missing refusal discards this plan's live state. */
+	discarded?: ChannelArchived | ChannelMissing;
+	/** Ensures live document/presence/question resources are torn down at most once. */
+	destroyed?: boolean;
 	/** The last sequence the stored checkpoint covers: the journal holds what follows it. */
 	journalFrom: number;
 	/** When the first commit the stored checkpoint doesn't cover was made (`performance.now()`). */
@@ -1415,7 +1424,7 @@ export function checkpointDelay(journal: number, age: number): number {
 /** `changed`: the commit added to the journal; one that didn't never puts off a checkpoint. */
 function scheduleCheckpoint(plan: Plan, changed = true): void {
 	let durable = plan.persistence;
-	if (durable.closing || !changed && durable.checkpointTimer) return;
+	if (durable.discarded || durable.closing || !changed && durable.checkpointTimer) return;
 	let now = performance.now();
 	durable.uncheckpointedSince ??= now;
 	if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
@@ -1454,6 +1463,58 @@ function isPerDocumentRefusal(err: unknown): boolean {
 		|| err instanceof ChannelMissing;
 }
 
+/** Release live Yjs, presence, and question resources at most once. */
+function destroyResources(plan: Plan): void {
+	let persistence = plan.persistence;
+	if (persistence?.destroyed) return;
+	if (persistence) persistence.destroyed = true;
+	try {
+		Questions.shutdown(plan.questions);
+	} finally {
+		try {
+			presence.destroy(plan.presence);
+		} finally {
+			plan.document.doc.destroy();
+		}
+	}
+}
+
+/**
+ * Drop a document's live in-memory state after storage refused a write as archived or missing,
+ * without saving, flushing, or checkpointing it, and mark it so later save/close paths skip it.
+ */
+function discardPlan(plan: Plan, reason: ChannelArchived | ChannelMissing): void {
+	let persistence = plan.persistence;
+	if (persistence.discarded) return;
+	persistence.discarded = reason;
+	persistence.closing = true;
+	if (plan.timer) clearTimeout(plan.timer);
+	plan.timer = undefined;
+	clearInterval(plan.attention);
+	plan.attention = undefined;
+	if (persistence.checkpointTimer) clearTimeout(persistence.checkpointTimer);
+	persistence.checkpointTimer = undefined;
+	persistence.changes?.stop();
+	let queued = plan.queue;
+	if (queued.length > 0) {
+		plan.queue = [];
+		let message = reason instanceof ChannelArchived
+			? "document is archived"
+			: "document is unavailable";
+		for (let item of queued) fail(item.ws, item.rid, message);
+	}
+	try {
+		persistence.onDiscard?.(plan.id);
+	} finally {
+		destroyResources(plan);
+	}
+}
+
+/** Whether this plan's live state was discarded after an archived or missing channel refusal. */
+export function discarded(plan: Plan): boolean {
+	return plan.persistence.discarded !== undefined;
+}
+
 async function commitHosted(
 	plan: Plan,
 	update: Uint8Array | undefined,
@@ -1466,6 +1527,7 @@ async function commitHosted(
 	standing?: CommitStanding,
 ): Promise<void> {
 	let durable = plan.persistence;
+	if (durable.discarded) throw durable.discarded;
 	if (
 		!update && captured.sidecarText === durable.lastSidecar
 		&& (captured.title === undefined || captured.title === durable.committedTitle)
@@ -1551,18 +1613,22 @@ async function commitHosted(
 		}
 		// Only where storage says the threads it keeps beside the sidecar are true may typing write them alone.
 		durable.anchored = result.threadsCurrent ? captured.anchored : undefined;
-		durable.committedEpoch = captured.epoch;
-		durable.committedSource = captured.source;
-		if (captured.document) {
-			durable.committed = { base: captured.document, since: [], vector: captured.vector };
-		} else {
-			if (captured.changed) durable.committed.since.push(captured.changed);
-			// As it was sent, too: what of it waits in the document for an earlier change it builds on
-			// is in no change the document reports until that change comes.
-			if (update) durable.committed.since.push(update);
-			durable.committed.vector = captured.vector;
+		// Sidecar-only commits (update === undefined) write no document update to storage, so they
+		// must never advance durable.committed or durable.committedSource from uncommitted live edits.
+		if (update) {
+			durable.committedEpoch = captured.epoch;
+			durable.committedSource = captured.source;
+			if (captured.document) {
+				durable.committed = { base: captured.document, since: [], vector: captured.vector };
+			} else {
+				if (captured.changed) durable.committed.since.push(captured.changed);
+				// As it was sent, too: what of it waits in the document for an earlier change it builds on
+				// is in no change the document reports until that change comes.
+				durable.committed.since.push(update);
+				durable.committed.vector = captured.vector;
+			}
+			dropTaken(durable, captured.taken);
 		}
-		dropTaken(durable, captured.taken);
 		if (!anchors) durable.committedSidecar = captured.sidecar;
 		if (result.channel) durable.channel = result.channel;
 		if (result.channel && result.channel.title !== durable.committedTitle) {
@@ -1595,8 +1661,11 @@ async function commitHosted(
 		}
 		scheduleCheckpoint(plan);
 	} catch (err) {
-		// Refused for this document alone, nothing written: the writer stays up and the caller handles it.
-		if (!isPerDocumentRefusal(err)) {
+		// Refused for this document alone, nothing written: drop its live state on archived/missing
+		// so refused edits never linger or reach a later checkpoint, while keeping the writer up.
+		if (err instanceof ChannelArchived || err instanceof ChannelMissing) {
+			discardPlan(plan, err);
+		} else if (!isPerDocumentRefusal(err)) {
 			durable.fatal(err);
 		}
 		throw err;
@@ -1789,6 +1858,7 @@ async function checkpointIfStale(plan: Plan): Promise<void> {
 
 async function checkpointHosted(plan: Plan): Promise<void> {
 	let durable = plan.persistence;
+	if (durable.discarded) return;
 	let written = { revision: durable.revision, sequence: durable.sequence };
 	// Each attempt writes the same checkpoint.
 	let generation = crypto.randomUUID();
@@ -1814,7 +1884,9 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 		if (durable.sequence === written.sequence) durable.uncheckpointedSince = undefined;
 		plan.document.checkpoint = new Uint8Array(committedDocument(durable));
 	} catch (err) {
-		if (!(err instanceof ChannelMissing)) {
+		if (err instanceof ChannelMissing) {
+			discardPlan(plan, err);
+		} else {
 			durable.fatal(err);
 		}
 		throw err;
@@ -1823,6 +1895,7 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 
 async function replaceHosted(plan: Plan, operationId: string, captured: Captured): Promise<void> {
 	let durable = plan.persistence;
+	if (durable.discarded) throw durable.discarded;
 	let document = captured.document;
 	if (!document) throw new Error("a replacement stores the whole document: capture it whole");
 	try {
@@ -1879,7 +1952,9 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 		if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 		durable.checkpointTimer = undefined;
 	} catch (err) {
-		if (!(err instanceof ChannelArchived) && !(err instanceof ChannelMissing)) {
+		if (err instanceof ChannelArchived || err instanceof ChannelMissing) {
+			discardPlan(plan, err);
+		} else {
 			durable.fatal(err);
 		}
 		throw err;
@@ -1892,8 +1967,10 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
  * saved before it becomes visible in shared chat state.
  */
 export function persist(plan: Plan, chat?: () => ChatView): Promise<void> {
-	let commit = () =>
-		commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan, chat?.()));
+	let commit = () => {
+		if (plan.persistence.discarded) return Promise.reject(plan.persistence.discarded);
+		return commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan, chat?.()));
+	};
 	// Not mapped to void: a second step here would move every save a tick later.
 	let pending = plan.flushing.then(commit, commit) as Promise<unknown> as Promise<void>;
 	plan.flushing = pending;
@@ -1910,12 +1987,12 @@ export function exclusive<T>(plan: Plan, action: () => Promise<T>): Promise<T> {
 /** Read one canonical document target in the same queue as live mutations. */
 export function readCurrentDocument(plan: Plan): Promise<DocumentTarget> {
 	return exclusive(plan, async () => {
-		let source = room.project(plan.document);
+		let current = source(plan);
 		return {
 			channelId: plan.id,
 			revision: plan.revision,
-			source,
-			sourceHash: sourceHash(source),
+			source: current,
+			sourceHash: sourceHash(current),
 		};
 	});
 }
@@ -1956,6 +2033,7 @@ export function persistExclusive(
 	allowArchived = false,
 	standing?: CommitStanding,
 ): Promise<void> {
+	if (plan.persistence.discarded) return Promise.reject(plan.persistence.discarded);
 	return commitHosted(
 		plan,
 		undefined,
@@ -2691,7 +2769,7 @@ export async function open(
 		}
 		if (caught.kind === "missing") {
 			destroyStandby(preRead);
-			throw new Error(`channel ${id} does not exist`);
+			throw new ChannelMissing(id);
 		}
 		if (caught.kind === "full") {
 			destroyStandby(preRead);
@@ -2824,9 +2902,7 @@ export async function open(
 		// An opener answered with this document is then refused, not sent what is destroyed here.
 		if (plan.persistence) plan.persistence.closing = true;
 		if (plan.persistence?.checkpointTimer) clearTimeout(plan.persistence.checkpointTimer);
-		Questions.shutdown(plan.questions);
-		presence.destroy(plan.presence);
-		plan.document.doc.destroy();
+		destroyResources(plan);
 	};
 	// The transcript from its rows and the waiting Chat line, checked with the sidecar as a whole as
 	// an open always checks it, and Chat restored with them. Rows written past since the load are not
@@ -3036,6 +3112,15 @@ function meter(plan: Plan, ws: Socket): Meter {
 
 /** Accept an update for the next batch, or say why not. */
 export function submit(plan: Plan, ws: Socket, msg: Request<Wire.Submit>): void {
+	if (plan.persistence.discarded) {
+		return fail(
+			ws,
+			msg.rid,
+			plan.persistence.discarded instanceof ChannelArchived
+				? "document is archived"
+				: "document is unavailable",
+		);
+	}
 	if (implementationActive(plan)) return fail(ws, msg.rid, "implementation is active");
 	if (msg.epoch !== plan.document.epoch) {
 		// Nothing to correct: the client is describing a history that no longer
@@ -3153,6 +3238,13 @@ async function commit(plan: Plan): Promise<void> {
 	let batch = plan.queue;
 	if (batch.length === 0) return;
 	plan.queue = [];
+	if (plan.persistence.discarded) {
+		let reason = plan.persistence.discarded instanceof ChannelArchived
+			? "document is archived"
+			: "document is unavailable";
+		for (let item of batch) fail(item.ws, item.rid, reason);
+		return;
+	}
 
 	// The blocks as they were, so a thread whose block the batch rewrites can follow its words.
 	let digestsBefore = room.digests(plan.document);
@@ -3248,6 +3340,17 @@ async function commit(plan: Plan): Promise<void> {
 			outcome.researchProjections,
 		);
 	} catch (err) {
+		if (err instanceof ChannelArchived || err instanceof ChannelMissing) {
+			plan.revision = previousRevision;
+			plan.titleChosen = previousChosen;
+			plan.records = previousRecords;
+			plan.threads = previousThreads;
+			let reason = err instanceof ChannelArchived
+				? "document is archived"
+				: "document is unavailable";
+			for (let item of batch) fail(item.ws, item.rid, reason);
+			return;
+		}
 		if (!(err instanceof ResearchProjectionConflict)) throw err;
 		plan.revision = previousRevision;
 		plan.titleChosen = previousChosen;
@@ -3309,6 +3412,7 @@ export async function publish(
 	 */
 	options?: { agent?: boolean; cause?: string | null },
 ): Promise<void> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (implementationActive(plan)) throw new Error("implementation is active");
 	if (plan.persistence.documentTitles && plan.document.titleKey === undefined) {
 		let normalized = room.enableTitle(plan.document, plan.persistence.committedTitle);
@@ -3368,6 +3472,7 @@ export async function publishStaged(
 	mutation?: room.Mutation,
 	options?: { notifyDocumentPersisted?: boolean; agent?: boolean; cause?: string | null },
 ): Promise<void> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (implementationActive(plan)) throw new ImplementationActiveError();
 	if (
 		(plan.document.titleKey !== undefined || plan.persistence.documentTitles)
@@ -3459,6 +3564,7 @@ export async function rewrite(
 	 */
 	author?: string | null,
 ): Promise<edit.Result> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (implementationActive(plan)) throw new Error("implementation is active");
 	let before = room.project(plan.document);
 	let document = await room.restore(
@@ -3816,15 +3922,7 @@ export async function abortOpening(plan: Plan): Promise<void> {
 			throw new AggregateError(failed.map(result => result.reason), "document cleanup failed");
 		}
 	} finally {
-		try {
-			Questions.shutdown(plan.questions);
-		} finally {
-			try {
-				presence.destroy(plan.presence);
-			} finally {
-				plan.document.doc.destroy();
-			}
-		}
+		destroyResources(plan);
 	}
 }
 
@@ -3844,10 +3942,12 @@ export async function close(
 		await plan.flushing.catch(err => {
 			if (!isPerDocumentRefusal(err)) throw err;
 		});
+		if (persistence.discarded) return;
 		await commitHosted(plan, undefined, `state:${crypto.randomUUID()}`, capture(plan), true)
 			.catch(err => {
 				if (!(err instanceof ChannelMissing)) throw err;
 			});
+		if (persistence.discarded) return;
 		// Keep the closing checkpoint on every close except a graceful handover cut whose pre-cut
 		// `settle` already checkpointed this process and left fewer than `CHECKPOINT_MAX_UPDATES`
 		// trailing updates, so the next process catches up by tiny journal delta instead of snapshot.
@@ -3860,14 +3960,13 @@ export async function close(
 			});
 		}
 	} finally {
-		Questions.shutdown(plan.questions);
-		presence.destroy(plan.presence);
-		plan.document.doc.destroy();
+		destroyResources(plan);
 	}
 }
 
 /** Current canonical source. */
 export function source(plan: Plan): string {
+	if (plan.persistence.discarded) return plan.persistence.committedSource;
 	return room.project(plan.document);
 }
 
@@ -3908,11 +4007,13 @@ export async function documentIdentity(
 
 /** Size of the Yjs history, for the idle compaction check. */
 export function size(plan: Plan): number {
+	if (plan.persistence.discarded) return 0;
 	return Y.encodeStateAsUpdate(plan.document.doc).byteLength;
 }
 
 export function placeResearchReference(plan: Plan, id: string): Promise<"placed" | "deferred"> {
 	return exclusive(plan, async () => {
+		if (plan.persistence.discarded) throw plan.persistence.discarded;
 		if (implementationActive(plan)) return "deferred";
 		let document = await room.restore(
 			plan.document.epoch,
@@ -3948,6 +4049,7 @@ export function placeInvestigationReference(
 	after?: { index: number; digest: string },
 ): Promise<room.InvestigationPlacement> {
 	return exclusive(plan, async () => {
+		if (plan.persistence.discarded) throw plan.persistence.discarded;
 		if (implementationActive(plan)) throw new ImplementationActiveError();
 		let document = await room.restore(
 			plan.document.epoch,
@@ -3991,6 +4093,7 @@ export function placeExperimentReference(
 	remove = false,
 ): Promise<void> {
 	return exclusive(plan, async () => {
+		if (plan.persistence.discarded) throw plan.persistence.discarded;
 		if (implementationActive(plan)) throw new ImplementationActiveError();
 		let document = await room.restore(
 			plan.document.epoch,
@@ -4019,6 +4122,7 @@ export async function rename(
 	plan: Plan,
 	title: string,
 ): Promise<{ channel: ChannelRecord; changed: boolean }> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (implementationActive(plan)) throw new ImplementationActiveError();
 	let before = room.project(plan.document);
 	let next = withDocumentTitle(before, title);
@@ -4054,6 +4158,7 @@ export async function rename(
 
 /** Caller holds the queue; unlock and restore activate a deferred legacy title without eviction. */
 export async function activateTitles(plan: Plan): Promise<void> {
+	if (plan.persistence.discarded) throw plan.persistence.discarded;
 	if (
 		!plan.persistence.documentTitles || plan.document.titleKey !== undefined
 		|| implementationActive(plan)

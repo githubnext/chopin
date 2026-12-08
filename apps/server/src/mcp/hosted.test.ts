@@ -2845,4 +2845,124 @@ describe("the hosted MCP adapter", () => {
 		});
 		expect(await code(stateRes)).toBe("document-archived");
 	});
+
+	it("keeps live and reopened documents unchanged when a source document is archived during MCP orchestrate index", async () => {
+		let context = setup();
+		context.github.repositoryValue.permissions.push = true;
+		let opened = await plan(context);
+		let originalSource = Service.source(opened.plan);
+		let childId = crypto.randomUUID();
+		await context.storage.channels.create({
+			id: childId,
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Follow-on doc",
+			createdBy: "U_allowed",
+			createdFrom: opened.channel.id,
+			now: context.now,
+		});
+
+		let live = Rooms.hold(opened.channel.id);
+		live.room.plan = opened.plan;
+		let origCreatedFrom = context.storage.channels.createdFrom.bind(context.storage.channels);
+		let origCommit = context.storage.collaboration.commit.bind(context.storage.collaboration);
+		let archiveOnCreatedFrom = false;
+		let archiveOnCommit = false;
+		(context.storage.channels as { createdFrom: typeof origCreatedFrom }).createdFrom = async (
+			id,
+			limit,
+		) => {
+			let rows = await origCreatedFrom(id, limit);
+			if (archiveOnCreatedFrom && id === opened.channel.id) {
+				archiveOnCreatedFrom = false;
+				await context.storage.channels.archive({
+					id: opened.channel.id,
+					now: context.now,
+					lease: opened.lease,
+				});
+			}
+			return rows;
+		};
+		(context.storage.collaboration as { commit: typeof origCommit }).commit = async input => {
+			if (archiveOnCommit && input.channelId === opened.channel.id) {
+				archiveOnCommit = false;
+				await context.storage.channels.archive({
+					id: opened.channel.id,
+					now: context.now,
+					lease: opened.lease,
+				});
+			}
+			return origCommit(input);
+		};
+
+		let adapter = hosted(context.auth, { lease: () => opened.lease });
+		let caller = await adapter.caller(request("Bearer allowed"));
+		if (!caller || !adapter.documents) throw new Error("document adapter unavailable");
+		let mcp = handler(adapter);
+		let runIndex = (id: number) =>
+			call(mcp, {
+				jsonrpc: "2.0",
+				id,
+				method: "tools/call",
+				params: {
+					name: "orchestrate",
+					arguments: { id: opened.channel.id, operation: "index" },
+				},
+			});
+
+		try {
+			// Case A: archived after outer lifecycle check, before serializeDocument's re-check.
+			archiveOnCreatedFrom = true;
+			let lockedRes = (await (await runIndex(1)).json()).result;
+			expect(lockedRes.isError).toBeUndefined();
+			expect(lockedRes.structuredContent.index).toMatchObject({
+				state: "refused",
+				reason: "document-unavailable",
+			});
+			expect(Service.source(opened.plan)).toBe(originalSource);
+			expect(Service.source(opened.plan)).not.toContain("Documents created from this one");
+			let readA = await adapter.documents.read(caller, opened.channel.id);
+			expect(readA?.source).toBe(originalSource);
+
+			// Case B: restored, then archived concurrently right as commit runs after live Yjs edit.
+			await context.storage.channels.restore({ id: opened.channel.id, now: context.now });
+			archiveOnCommit = true;
+			let raceRes = (await (await runIndex(3)).json()).result;
+			expect(raceRes.isError).toBeUndefined();
+			expect(raceRes.structuredContent.index).toMatchObject({
+				state: "refused",
+				reason: "document-unavailable",
+			});
+			// Dirty live room is evicted immediately and subsequent live/MCP reads see original text.
+			expect(Service.discarded(opened.plan)).toBe(true);
+			expect(Rooms.get(opened.channel.id)?.plan).toBeUndefined();
+			expect(Service.source(opened.plan)).toBe(originalSource);
+			let readB = await adapter.documents.read(caller, opened.channel.id);
+			expect(readB?.source).toBe(originalSource);
+			expect(readB?.source).not.toContain("Documents created from this one");
+
+			// Sidecar maintenance + close checkpoint must never persist the refused index table.
+			opened.plan.chat.initiativePaused = true;
+			await Service.close(opened.plan);
+			let reopened = await Service.open(opened.channel.id, {
+				documentTitles: true,
+				storage: context.storage,
+				lease: () => opened.lease,
+				fatal: err => {
+					throw err;
+				},
+			}, opened.plan.server);
+			try {
+				expect(Service.source(reopened)).toBe(originalSource);
+				expect(Service.source(reopened)).not.toContain("Documents created from this one");
+			} finally {
+				await Service.close(reopened);
+			}
+		} finally {
+			live.release();
+			Rooms.forget(live.room);
+			await Service.close(opened.plan);
+		}
+	});
 });

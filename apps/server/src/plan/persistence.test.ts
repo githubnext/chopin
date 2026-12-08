@@ -616,34 +616,34 @@ describe("hosted plan persistence", () => {
 		}
 		expect(archivedErr).toBeInstanceOf(ChannelArchived);
 		expect(fatalErrors).toEqual([]);
+		expect(Service.discarded(plan)).toBe(true);
 		expect(plan.chat.entries.find(entry => entry.id === "archived-notice")).toBeUndefined();
+		await Service.close(plan);
 
-		// Service.publish against an archived channel also restores seq/revision and skips fatal.
-		let seqBefore = plan.document.seq;
-		let revBefore = plan.revision;
-		let edited = Edit.replace(plan, plan.revision, "# Release\n\nUpdated.\n");
-		expect(edited.ok).toBe(true);
-		if (edited.ok && edited.mutation) {
-			await expect(Service.publish(plan, context.server, context.channel.id, edited.mutation))
-				.rejects.toBeInstanceOf(ChannelArchived);
-		}
-		expect(plan.document.seq).toBe(seqBefore);
-		expect(plan.revision).toBe(revBefore);
-		expect(fatalErrors).toEqual([]);
-
-		// Deleting the channel turns commit + close into ChannelMissing with zero fatal calls and clean resource teardown.
-		await context.storage.channels.delete({ id: context.channel.id, lease: context.lease });
+		// Deleting a channel turns commit + close into ChannelMissing with zero fatal calls and clean resource teardown.
+		let deleted = await context.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Deleted",
+			createdBy: "U_octocat",
+			now: context.now,
+		});
+		let deletedPlan = await Service.open(deleted.id, context.backend, context.server);
+		await context.storage.channels.delete({ id: deleted.id, lease: context.lease });
 		await expect(
 			Chat.noticeOnce(
-				{ chat: plan.chat, plan, server: context.server, room: context.channel.id },
+				{ chat: deletedPlan.chat, plan: deletedPlan, server: context.server, room: deleted.id },
 				"deleted-notice",
 				"Must not step down",
 			),
 		).rejects.toBeInstanceOf(ChannelMissing);
 		expect(fatalErrors).toEqual([]);
-		await Service.close(plan);
+		expect(Service.discarded(deletedPlan)).toBe(true);
+		await Service.close(deletedPlan);
 		expect(fatalErrors).toEqual([]);
-		await expect(Service.open(context.channel.id, context.backend, context.server))
+		await expect(Service.open(deleted.id, context.backend, context.server))
 			.rejects.toBeInstanceOf(ChannelMissing);
 
 		// A fresh channel hitting a real revision mismatch or WriterLeaseLost MUST still invoke backend.fatal.
@@ -688,5 +688,140 @@ describe("hosted plan persistence", () => {
 			),
 		).rejects.toBeInstanceOf(WriterLeaseLost);
 		expect(fatalErrors).toHaveLength(1);
+	});
+
+	it("discards live state on ChannelArchived so refused edits and browser batches are never retained, checkpointed, or reopened", async () => {
+		let context = await hosted();
+		let fatalErrors: unknown[] = [];
+		let discardedIds: string[] = [];
+		context.backend.fatal = err => fatalErrors.push(err);
+		context.backend.onDiscard = id => discardedIds.push(id);
+
+		// 1. Live Edit.replace + Service.publish refusal against an archived channel.
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		let seed = Edit.replace(plan, plan.revision, "# Release\n\nOriginal.\n");
+		expect(seed.ok && seed.mutation).toBeTruthy();
+		await Service.publish(plan, context.server, context.channel.id, seed.mutation!);
+		await Service.settle(plan);
+		let original = Service.source(plan);
+		let seqBefore = plan.document.seq;
+		let revBefore = plan.revision;
+
+		await context.storage.channels.archive({
+			id: context.channel.id,
+			now: context.now,
+			lease: context.lease,
+		});
+
+		let edited = Edit.replace(plan, plan.revision, "# Release\n\nUNSAVED ARCHIVED CHANGE\n");
+		expect(edited.ok && edited.mutation).toBeTruthy();
+		await expect(Service.publish(plan, context.server, context.channel.id, edited.mutation!))
+			.rejects.toBeInstanceOf(ChannelArchived);
+
+		expect(fatalErrors).toEqual([]);
+		expect(discardedIds).toEqual([context.channel.id]);
+		expect(Service.discarded(plan)).toBe(true);
+		expect(plan.document.seq).toBe(seqBefore);
+		expect(plan.revision).toBe(revBefore);
+		expect(Service.source(plan)).toBe(original);
+
+		// Unrelated sidecar maintenance + close/checkpoint must never persist the refused text.
+		plan.chat.initiativePaused = true;
+		await expect(Service.persist(plan)).rejects.toBeInstanceOf(ChannelArchived);
+		await expect(Service.persistExclusive(plan, true)).rejects.toBeInstanceOf(ChannelArchived);
+		await Service.close(plan);
+
+		let storedAfter = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+		expect(storedAfter.channel.archivedAt).toBeInstanceOf(Date);
+		expect(storedAfter.channel.revision).toBe(revBefore);
+		expect(storedAfter.snapshot?.source).toBe(original);
+
+		let reopened = await Service.open(context.channel.id, context.backend, context.server);
+		try {
+			expect(Service.source(reopened)).toBe(original);
+			expect(Service.source(reopened)).not.toContain("UNSAVED ARCHIVED CHANGE");
+		} finally {
+			await Service.close(reopened);
+		}
+		expect(fatalErrors).toEqual([]);
+
+		// 2. Live browser batch (Service.submit + Service.drain) against an archived channel.
+		let browserChannel = await context.storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Browser",
+			createdBy: "U_octocat",
+			now: context.now,
+		});
+		let browserPlan = await Service.open(browserChannel.id, context.backend, context.server);
+		let browserOriginal = Service.source(browserPlan);
+		let peer = await Room.restore(
+			browserPlan.document.epoch,
+			Y.encodeStateAsUpdate(browserPlan.document.doc),
+			browserOriginal,
+			[],
+		);
+		try {
+			let beforeVec = Y.encodeStateVector(peer.doc);
+			peer.editor.update(() => {
+				let paragraph = $getRoot().getFirstChild();
+				if (!$isParagraphNode(paragraph)) throw new Error("seed paragraph is missing");
+				paragraph.append($createTextNode(" REFUSED BROWSER EDIT"));
+			}, { discrete: true });
+			await Room.settle();
+			let update = Y.encodeStateAsUpdate(peer.doc, beforeVec);
+
+			await context.storage.channels.archive({
+				id: browserChannel.id,
+				now: context.now,
+				lease: context.lease,
+			});
+
+			let clientFrames: Array<Record<string, unknown>> = [];
+			let ws = {
+				data: { room: browserChannel.id, handle: "octocat", client: "c1", canEdit: true },
+				send(value: string) {
+					clientFrames.push(JSON.parse(value) as Record<string, unknown>);
+				},
+				publish() {},
+				close() {},
+			} as unknown as Socket;
+			Service.submit(browserPlan, ws, {
+				kind: "plan:update",
+				ts: 0,
+				rid: "req-archived-1",
+				id: "upd-archived-1",
+				epoch: browserPlan.document.epoch,
+				update: Buffer.from(update).toString("base64"),
+			});
+			await Service.drain(browserPlan);
+
+			expect(fatalErrors).toEqual([]);
+			expect(discardedIds).toContain(browserChannel.id);
+			expect(Service.discarded(browserPlan)).toBe(true);
+			expect(Service.source(browserPlan)).toBe(browserOriginal);
+			expect(clientFrames).toContainEqual(
+				expect.objectContaining({
+					kind: "session:error",
+					rid: "req-archived-1",
+					message: "document is archived",
+				}),
+			);
+
+			browserPlan.chat.initiativePaused = true;
+			await Service.close(browserPlan);
+			let reopenedBrowser = await Service.open(browserChannel.id, context.backend, context.server);
+			try {
+				expect(Service.source(reopenedBrowser)).toBe(browserOriginal);
+				expect(Service.source(reopenedBrowser)).not.toContain("REFUSED BROWSER EDIT");
+			} finally {
+				await Service.close(reopenedBrowser);
+			}
+			expect(fatalErrors).toEqual([]);
+		} finally {
+			peer.doc.destroy();
+		}
 	});
 });

@@ -7,18 +7,22 @@ import {
 	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 } from "@chopin/protocol/connector";
+import { $createTextNode, $getRoot, $isParagraphNode } from "lexical";
+import * as Y from "yjs";
 import { Machines } from "../../auth/machines";
 import * as Chat from "../../chat/service";
 import { CONNECTOR_PROTOCOLS } from "../../experiments/routes";
 import { runnerKey } from "../../experiments/runner-key";
+import * as Edit from "../../plan/edit";
+import * as Room from "../../plan/room";
 import * as Service from "../../plan/service";
 import { MICROVMS } from "../../testing/microvms";
-import { StorageError, WriterLeaseLost } from "../errors";
+import { ChannelArchived, StorageError, WriterLeaseLost } from "../errors";
 import { PostgresStorage } from "./adapter";
 
 import type { Subprocess } from "bun";
 import type { Server } from "bun";
-import type { SocketData } from "../../wire";
+import type { Socket, SocketData } from "../../wire";
 
 let database = process.env.TEST_DATABASE_URL;
 let running: Subprocess[] = [];
@@ -552,6 +556,152 @@ if (database) {
 				expect(fatalErrors).toHaveLength(1);
 			} finally {
 				await storage.leases.release(otherLease);
+				await storage.close();
+			}
+		});
+
+		it("discards refused live edits and browser batches on PG17 so maintenance saves and close checkpoints never persist them", async () => {
+			let storage = new PostgresStorage(database);
+			let now = new Date();
+			let lease = await storage.leases.acquire("chopin:writer", crypto.randomUUID(), 60_000);
+			if (!lease) throw new Error("could not acquire writer lease");
+			let server = { publish() {} } as unknown as Server<SocketData>;
+			let fatalErrors: unknown[] = [];
+			let discardedIds: string[] = [];
+			let backend: Service.Backend = {
+				storage,
+				lease: () => lease,
+				fatal: err => fatalErrors.push(err),
+				onDiscard: id => discardedIds.push(id),
+			};
+			try {
+				let userId = `U_pg_refuse_${crypto.randomUUID().slice(0, 8)}`;
+				await storage.users.put({ id: userId, login: "octocat", avatarUrl: "", now });
+
+				// 1. Live Edit.replace + Service.publish refusal against an archived channel on PG17.
+				let docId = crypto.randomUUID();
+				await storage.channels.create({
+					id: docId,
+					repositoryId: "R_pg_refuse",
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "Release",
+					createdBy: userId,
+					now,
+				});
+				let plan = await Service.open(docId, backend, server);
+				let seed = Edit.replace(plan, plan.revision, "# Release\n\nOriginal on PG17.\n");
+				expect(seed.ok && seed.mutation).toBeTruthy();
+				await Service.publish(plan, server, docId, seed.mutation!);
+				await Service.settle(plan);
+				let original = Service.source(plan);
+				let revBefore = plan.revision;
+
+				await storage.channels.archive({ id: docId, now, lease });
+				let edited = Edit.replace(plan, plan.revision, "# Release\n\nREFUSED PG17 EDIT\n");
+				expect(edited.ok && edited.mutation).toBeTruthy();
+				await expect(Service.publish(plan, server, docId, edited.mutation!))
+					.rejects.toBeInstanceOf(ChannelArchived);
+
+				expect(fatalErrors).toEqual([]);
+				expect(discardedIds).toContain(docId);
+				expect(Service.discarded(plan)).toBe(true);
+				expect(Service.source(plan)).toBe(original);
+
+				// Sidecar maintenance + close/checkpoint must never write refused prose to PG17.
+				plan.chat.initiativePaused = true;
+				await expect(Service.persistExclusive(plan, true)).rejects.toBeInstanceOf(ChannelArchived);
+				await Service.close(plan);
+
+				let storedAfter = (await storage.collaboration.load(docId, now))!;
+				expect(storedAfter.channel.archivedAt).toBeInstanceOf(Date);
+				expect(storedAfter.channel.revision).toBe(revBefore);
+				expect(storedAfter.snapshot?.source).toBe(original);
+
+				let reopened = await Service.open(docId, backend, server);
+				try {
+					expect(Service.source(reopened)).toBe(original);
+					expect(Service.source(reopened)).not.toContain("REFUSED PG17 EDIT");
+				} finally {
+					await Service.close(reopened);
+				}
+
+				// 2. Live browser batch (Service.submit + Service.drain) against an archived channel on PG17.
+				let browserDocId = crypto.randomUUID();
+				await storage.channels.create({
+					id: browserDocId,
+					repositoryId: "R_pg_refuse",
+					repositoryOwner: "octo-org",
+					repositoryName: "score",
+					title: "Browser PG17",
+					createdBy: userId,
+					now,
+				});
+				let browserPlan = await Service.open(browserDocId, backend, server);
+				let browserOriginal = Service.source(browserPlan);
+				let peer = await Room.restore(
+					browserPlan.document.epoch,
+					Y.encodeStateAsUpdate(browserPlan.document.doc),
+					browserOriginal,
+					[],
+				);
+				try {
+					let beforeVec = Y.encodeStateVector(peer.doc);
+					peer.editor.update(() => {
+						let paragraph = $getRoot().getFirstChild();
+						if (!$isParagraphNode(paragraph)) throw new Error("seed paragraph is missing");
+						paragraph.append($createTextNode(" REFUSED PG17 BROWSER"));
+					}, { discrete: true });
+					await Room.settle();
+					let update = Y.encodeStateAsUpdate(peer.doc, beforeVec);
+
+					await storage.channels.archive({ id: browserDocId, now, lease });
+					let clientFrames: Array<Record<string, unknown>> = [];
+					let ws = {
+						data: { room: browserDocId, handle: "octocat", client: "pg-c1", canEdit: true },
+						send(value: string) {
+							clientFrames.push(JSON.parse(value) as Record<string, unknown>);
+						},
+						publish() {},
+						close() {},
+					} as unknown as Socket;
+					Service.submit(browserPlan, ws, {
+						kind: "plan:update",
+						ts: 0,
+						rid: "pg-req-1",
+						id: "pg-upd-1",
+						epoch: browserPlan.document.epoch,
+						update: Buffer.from(update).toString("base64"),
+					});
+					await Service.drain(browserPlan);
+
+					expect(fatalErrors).toEqual([]);
+					expect(discardedIds).toContain(browserDocId);
+					expect(Service.discarded(browserPlan)).toBe(true);
+					expect(Service.source(browserPlan)).toBe(browserOriginal);
+					expect(clientFrames).toContainEqual(
+						expect.objectContaining({
+							kind: "session:error",
+							rid: "pg-req-1",
+							message: "document is archived",
+						}),
+					);
+
+					browserPlan.chat.initiativePaused = true;
+					await Service.close(browserPlan);
+					let reopenedBrowser = await Service.open(browserDocId, backend, server);
+					try {
+						expect(Service.source(reopenedBrowser)).toBe(browserOriginal);
+						expect(Service.source(reopenedBrowser)).not.toContain("REFUSED PG17 BROWSER");
+					} finally {
+						await Service.close(reopenedBrowser);
+					}
+					expect(fatalErrors).toEqual([]);
+				} finally {
+					peer.doc.destroy();
+				}
+			} finally {
+				await storage.leases.release(lease);
 				await storage.close();
 			}
 		});
