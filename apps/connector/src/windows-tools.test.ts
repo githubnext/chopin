@@ -121,7 +121,7 @@ describe("builtInRecipe on Windows", () => {
 	test("installs a built-in agent with its Windows PowerShell commands, or npm with PowerShell's quoting", () => {
 		expect(builtInRecipe("atomic-acp", "win32")).toEqual({
 			name: "Atomic",
-			install: ["npm install -g '@bastani/atomic@0.11.0' '@bastani/atomic-acp@0.0.31'"],
+			install: ["npm install -g '@bastani/atomic@0.11.1' '@bastani/atomic-acp@0.0.32'"],
 			programs: ["atomic-acp", "atomic"],
 		});
 		expect(builtInRecipe("copilot", "win32")?.install).toEqual([

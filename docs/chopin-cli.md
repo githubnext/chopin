@@ -145,7 +145,7 @@ An already-in-flight build request placed after the revoke commits is stopped by
 | Agent                                                                                               | In its sandboxes                              | Connect with      | Runs                               | Tested with Chopin |
 | --------------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------- | ---------------------------------- | ------------------ |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                     | `--agent copilot` | `copilot --acp --allow-all`        | Yes                |
-| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.11.0`, `@bastani/atomic-acp@0.0.31` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
+| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.11.1`, `@bastani/atomic-acp@0.0.32` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
 
 Extra arguments after `--` pass through to the agent (for example, `chopin connect --agent atomic -- --model openai/gpt-5.5`). Builds use the document's Chat model choice wherever offered (see [Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs)).
 
