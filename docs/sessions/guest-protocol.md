@@ -10,7 +10,7 @@ Each guest has one virtio-vsock device at context identifier (CID) `3`. The host
 2. It writes `CONNECT PORT`, for example `CONNECT 1002`.
 3. It reads a line that starts with `OK`, and then streams.
 
-The guest listens on two privileged ports below `1024`, bound to CID `3`:
+A Linux guest listens on two privileged ports below `1024`, bound to CID `3`. A Windows guest uses COM1 for its guest agent, and vsock `1002` for the launcher (see [Windows guests](#windows-guests)):
 
 | Port   | Service                            | What the host uses it for                                                                                       |
 | ------ | ---------------------------------- | --------------------------------------------------------------------------------------------------------------- |
@@ -29,7 +29,7 @@ Both ports are below `1024`, so only `root` can bind them in Linux guests. The g
 
 ## What the guest image prepares
 
-Run `apps/connector/guest/linux/prepare-guest.sh` one time as `root` in an Ubuntu 24.04 guest, while you build its base disk. For example, run it as cloud-init user data at the first boot. You can run the script again safely. It then changes nothing.
+Run `apps/connector/guest/linux/prepare-guest.sh` one time as `root` in an Ubuntu 24.04 guest, while you build its base disk. For example, run it as cloud-init user data at the first boot. You can run the script again safely. It then refreshes packages, and writes the configuration again.
 
 ### Isolation, network, and disk settings
 
@@ -51,8 +51,8 @@ The script configures the Linux guest environment as follows:
 - **Memory and credential hygiene:** These settings apply:
   - Swap is disabled (`swap.target` masked).
   - Crash dumps are disabled: `apport` is off, `kernel.core_pattern` pipes to `/bin/false`, and `systemd-coredump` stores nothing.
-  - `init_on_free=1` in `/etc/default/grub.d/90-chopin.cfg` sets freed credential pages to zero.
-- **Scratch root with no flushes (`barrier=0`):** It mounts root with `barrier=0`, to prevent an `fsync` at each write on the ephemeral scratch disks of pool VMs. Writes become durable only after the host clones, uploads, and records a generation in Chopin. Never use this script where the local disk image is the durable copy.
+  - `init_on_free=1` in `/etc/default/grub.d/90-chopin.cfg` sets freed credential pages to zero, from the next boot.
+- **Scratch root with no write barriers (`barrier=0`):** For an ext4 root, it adds `barrier=0` in `/etc/fstab`. This disables the write barriers of the filesystem on the ephemeral scratch disks of pool VMs. It does not disable the `fsync` calls of applications. Writes become durable only after the host clones, uploads, and records a generation in Chopin. Never use this script where the local disk image is the durable copy.
 - **Boot stability:** These settings apply:
   - The fsck pass of `/boot` and `/boot/efi` is `0` in `/etc/fstab`. This prevents a race of udev that causes emergency mode.
   - The guest host name maps to `127.0.1.1` in `/etc/hosts`. `identity` updates it.
@@ -77,7 +77,7 @@ The command prints `active` three times.
 
 ## Guest agent commands
 
-The guest agent allows only the following commands, and refuses all others, for example with `Command guest-exec has been disabled`:
+The Linux guest agent allows only the following commands, and refuses all others, for example with `Command guest-exec has been disabled`. The allowlist of the Windows guest agent is different: it also allows `guest-exec` and `guest-exec-status` for identity, and a command that freezes only selected volumes.
 
 | Command                                                                 | Purpose                                                                   |
 | ----------------------------------------------------------------------- | ------------------------------------------------------------------------- |
@@ -163,7 +163,7 @@ The launcher handles each request as follows:
 
 - **One use of each ID in each boot:** While the launcher runs, a `start` again on a finished ID returns the ended state. After `forget` (even if it was refused with `running`), `put` returns `ended`, and `start` returns `ended`, unless the launch is still held.
 - **Crash and restart semantics:** If the launcher stops, `systemd` stops all child launches, and starts a new launcher. Then `list` returns empty, and `attach` returns `unknown-launch`. The `boot` of `hello` stays the same.
-- **Persistent ledger for each boot:** Before the launcher starts a process, it records the ID of the process under `/run/chopin-launcher/BOOT_ID/` (or `SOCKET.accepted/BOOT_ID/` for custom socket paths). This is outside the `systemd` runtime directory, which a restart clears. These rules apply:
+- **Persistent ledger for each boot:** Before the launcher starts a process, it records the launch ID under `/run/chopin-launcher/BOOT_ID/` (or `SOCKET.accepted/BOOT_ID/` for custom socket paths). This is outside the `systemd` runtime directory, which a restart clears. These rules apply:
   - The ledger folder and the boot folder must be real directories that the launcher owns, and that other accounts cannot change. Manual sockets must also be in safe parent directories.
   - Later launchers on the same boot refuse recorded IDs with `ended`. `spawn-failed` IDs are not recorded, so they can try again.
   - Reboots clear `/run`. Memory restores keep it.
@@ -185,8 +185,8 @@ After `attach`, the launcher streams these events without a request:
 
 A dropped connection never stops a running launch. After a memory restore or a connector restart, these steps occur:
 
-1. The host connects again, and checks the `boot` ID of `hello`. An unchanged ID means that the processes are still alive.
-2. It calls `attach` with `GuestLauncher.offsets(launch)`.
+1. The host connects again, and checks the `boot` ID of `hello`. An unchanged ID shows the same guest boot. It does not show that a process is alive, or that the launcher still knows it.
+2. It calls `attach` with `GuestLauncher.offsets(launch)`. The result of `attach` tells whether the launch is still known.
 3. Kept bytes continue without loss or duplication. Removed bytes come as one `skipped` event.
 
 ## Guest identity
@@ -233,7 +233,7 @@ The Windows launcher (`windowsPlatform` in `apps/connector/src/guest-launcher-wi
   - An in-memory 32-byte secret authenticates each launch (`chopin-launch SECRET\n`). The helper keeps it under SYSTEM and Administrators ACLs.
   - The forwarder drops a connection in these cases:
     - It has no valid header within 5 seconds.
-    - It is larger than 128 bytes.
+    - Its first line, with its terminator, is larger than 128 bytes.
     - 64 handshakes already wait.
   - It then relays raw bytes, including the own proxy authentication of the launch, to the `proxy` of `start`. Launches without `proxy` get to nothing.
 - **Teardown and startup sweep:** These rules apply:
@@ -268,13 +268,13 @@ Windows guests serve credentials in memory, over a named pipe for each credentia
 
 The following limits apply to both ends:
 
-| Limit                                          | Value                                                                       | Where                                                                    |
-| ---------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Longest line that either side reads            | 1 MiB (`MAX_LINE`); 64 KiB from the guest agent                             | Longer lines close the connection with `protocol`.                       |
-| Output for each `output` event                 | 64 KiB (`MAX_CHUNK`)                                                        | Launcher.                                                                |
-| Output that the launcher keeps for each stream | 256 KiB (`TAIL_BYTES`)                                                      | Launcher. Older bytes are reported with `skipped`.                       |
-| Credential file                                | 64 KiB (`MAX_FILE`)                                                         | Launcher.                                                                |
-| Request deadline                               | 10 seconds by default (`REQUEST_MS`); 60 seconds for `identity` and `input` | Host. A request after the deadline closes the connection with `timeout`. |
+| Limit                                          | Value                                                                       | Where                                                                               |
+| ---------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Longest line that either side reads            | 1 MiB (`MAX_LINE`); 64 KiB from the guest agent                             | Longer lines close the connection with `protocol`.                                  |
+| Output for each `output` event                 | 64 KiB (`MAX_CHUNK`)                                                        | Launcher.                                                                           |
+| Output that the launcher keeps for each stream | 256 KiB (`TAIL_BYTES`)                                                      | Launcher. Older bytes are reported with `skipped`.                                  |
+| Credential file                                | 64 KiB (`MAX_FILE`)                                                         | Launcher.                                                                           |
+| Request deadline                               | 10 seconds by default (`REQUEST_MS`); 60 seconds for `identity` and `input` | Host. If no answer comes before the deadline, the connection closes with `timeout`. |
 
 The host never buffers launch output. It sends each event directly to the handlers as it comes.
 
