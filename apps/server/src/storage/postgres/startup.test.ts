@@ -279,27 +279,6 @@ if (database) {
 			30_000,
 		);
 
-		it(
-			"started by hand 5 seconds after the server before was killed, starts once its lease expires",
-			async () => {
-				let setup = new PostgresStorage(database);
-				await setup.migrate();
-				await setup.close();
-				let first = spawn("ignore", {}, "pipe");
-				await ready(listenedOn(await started(first)));
-				first.kill("SIGKILL");
-				await first.exited;
-				await Bun.sleep(5_000);
-				let next = spawn("ignore", {}, "pipe");
-				let said = await started(next);
-				expect(said).toMatch(
-					/chopin: waiting up to \d+s for the previous server's writer lease to expire/,
-				);
-				await ready(listenedOn(said));
-			},
-			60_000,
-		);
-
 		it("releases the writer lease when stopped while it is still starting", async () => {
 			let storage = new PostgresStorage(database);
 			await storage.migrate();

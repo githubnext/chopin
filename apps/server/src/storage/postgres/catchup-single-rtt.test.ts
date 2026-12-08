@@ -724,7 +724,7 @@ run("PostgresStorage.collaboration.catchUp single-round-trip collapse", () => {
 	});
 
 	it(
-		"matches the multi-query REPEATABLE READ reference path field-by-field across 300 seeded randomized histories (incl. invalid markers, oversized histories, and bad cursor keys)",
+		"matches the multi-query REPEATABLE READ reference path field-by-field across 31 seeded randomized histories (incl. invalid markers, oversized histories, and bad cursor keys)",
 		async () => {
 			let { storage, direct, dbUrl } = await freshStorage();
 			// Tight-budget instance exercising the oversized row-wise fallback on real randomized documents.
@@ -765,7 +765,43 @@ run("PostgresStorage.collaboration.catchUp single-round-trip collapse", () => {
 				"emoji🚀✨",
 			];
 
-			for (let seed = 1; seed <= 300; seed++) {
+			// Of seeds 1 to 300, these 31 reach each branch below (every injected fault, deletion, archive, queue and
+			// agent state, each step count, a document with no snapshot, both storages and both check times) at least
+			// 4 times, or as often as all 300 do.
+			let seeds = [
+				6,
+				8,
+				10,
+				13,
+				15,
+				20,
+				26,
+				30,
+				35,
+				40,
+				75,
+				87,
+				90,
+				101,
+				104,
+				120,
+				125,
+				130,
+				135,
+				150,
+				160,
+				180,
+				190,
+				200,
+				205,
+				215,
+				230,
+				240,
+				260,
+				270,
+				280,
+			];
+			for (let seed of seeds) {
 				let rng = mulberry32(seed);
 				let pick = <T>(arr: readonly T[]): T => arr[Math.floor(rng() * arr.length)]!;
 				let chance = (p: number) => rng() < p;
