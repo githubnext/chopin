@@ -14,8 +14,10 @@ import { guestBridge } from "./bridge";
 import {
 	AGENT_FEATURES_HEADER,
 	formatRelayCredentialFile,
+	formatRelayProxySidecar,
 	MCP_STANDIN_PREFIX,
 	PLANNER_STANDIN_PREFIX,
+	relayProxySidecarPath,
 } from "./credential-relay";
 import { bridgeEndpointUrl } from "./mcp";
 import { CONNECTOR_PROTOCOL_HEADER, CONNECTOR_VERSION_HEADER } from "@chopin/protocol/connector";
@@ -253,12 +255,9 @@ describe("launch relay credential custody (bridge, mcp, planner)", () => {
 			expect(l1.standIn).not.toBe(l2.standIn);
 			let encoded = formatRelayCredentialFile(l1.url, l1.standIn);
 			expect(JSON.parse(encoded)).toEqual({ url: l1.url, token: l1.standIn });
-			let withProxy = formatRelayCredentialFile(l1.url, l1.standIn, "http://10.0.2.2:41343");
-			expect(JSON.parse(withProxy)).toEqual({
-				url: l1.url,
-				token: l1.standIn,
-				proxy: "http://10.0.2.2:41343",
-			});
+			expect(Object.keys(JSON.parse(encoded))).toEqual(["url", "token"]);
+			expect(relayProxySidecarPath("/tmp/tokens/planner")).toBe("/tmp/tokens/planner.proxy");
+			expect(formatRelayProxySidecar("http://10.0.2.2:41343")).toBe("http://10.0.2.2:41343\n");
 
 			// Missing or wrong bearer, or cross-launch stand-in -> 401 with zero upstream calls
 			expect((await fetch(l1.hostUrl, { method: "POST", body: "{}" })).status).toBe(401);

@@ -1408,7 +1408,8 @@ async function relayedCredentialFiles(
 			scheduled: false,
 			standIn: {
 				file: mcpFile,
-				contents: formatRelayCredentialFile(relayedMcp.url, relayedMcp.standIn, relayProxy),
+				contents: formatRelayCredentialFile(relayedMcp.url, relayedMcp.standIn),
+				...(relayProxy ? { proxy: relayProxy } : {}),
 			},
 		});
 		memoryTokens = await memoryPlannerToken({
@@ -1418,7 +1419,8 @@ async function relayedCredentialFiles(
 			first: credential,
 			standIn: {
 				file: plannerFile,
-				contents: formatRelayCredentialFile(relayedPlanner.url, relayedPlanner.standIn, relayProxy),
+				contents: formatRelayCredentialFile(relayedPlanner.url, relayedPlanner.standIn),
+				...(relayProxy ? { proxy: relayProxy } : {}),
 			},
 			onEnded: () => {
 				relayedPlanner.close();

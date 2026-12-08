@@ -2,6 +2,7 @@ import { rename, rm, writeFile } from "node:fs/promises";
 import { classifyConnectorError, plannerCredential } from "./machine";
 import { transient } from "./reconnect";
 import { later, removeQuietly } from "./background";
+import { formatRelayProxySidecar, relayProxySidecarPath } from "./credential-relay";
 import { ConnectorError } from "./mcp";
 
 /** A Planner credential opens links for 15 minutes; this one is replaced 5 before that ends. */
@@ -59,21 +60,40 @@ export async function memoryPlannerToken(options: {
 	machine: string;
 	document: string;
 	first: { token: string; expiresAt: number; guest?: true };
-	standIn: { file: string; contents: string };
+	standIn: { file: string; contents: string; proxy?: string };
 	renewed?: (token: string) => Promise<void>;
 	onEnded?: () => void;
 	renewBeforeMs?: number;
 	retryMs?: number;
 	floorMs?: number;
 }): Promise<MemoryPlannerToken> {
-	let { file, contents } = options.standIn;
+	let { file, contents, proxy } = options.standIn;
+	let proxyFile = relayProxySidecarPath(file);
 	let active: string | undefined = options.first.token;
 	let seen = [options.first.token];
 	let saveStandIn = async () => {
+		if (proxy) {
+			let proxyTmp = `${proxyFile}.${process.pid}.tmp`;
+			await rm(proxyTmp, { force: true });
+			await writeFile(proxyTmp, formatRelayProxySidecar(proxy), { mode: 0o600, flag: "wx" });
+			await rename(proxyTmp, proxyFile);
+		} else {
+			await removeQuietly(proxyFile);
+		}
 		let temporary = `${file}.${process.pid}.tmp`;
-		await rm(temporary, { force: true });
-		await writeFile(temporary, contents, { mode: 0o600, flag: "wx" });
-		await rename(temporary, file);
+		try {
+			await rm(temporary, { force: true });
+			await writeFile(temporary, contents, { mode: 0o600, flag: "wx" });
+			await rename(temporary, file);
+		} catch (error) {
+			await removeQuietly(temporary);
+			await removeQuietly(proxyFile);
+			throw error;
+		}
+	};
+	let removeStandIn = async () => {
+		await removeQuietly(file);
+		await removeQuietly(proxyFile);
 	};
 	await saveStandIn();
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -92,7 +112,7 @@ export async function memoryPlannerToken(options: {
 		asking.abort();
 		options.onEnded?.();
 		if (reason) ending.abort(reason);
-		pendingRemoval = removeQuietly(file);
+		pendingRemoval = removeStandIn();
 		await pendingRemoval;
 	};
 	let schedule = (expiresAt: number, delay?: number, floor = options.floorMs ?? FLOOR_MS) => {
@@ -193,7 +213,7 @@ export async function memoryPlannerToken(options: {
 			asking.abort();
 			await renewing;
 			await pendingRemoval;
-			await removeQuietly(file);
+			await removeStandIn();
 		},
 	};
 }

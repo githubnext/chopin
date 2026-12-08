@@ -81,8 +81,9 @@ export type Sandbox = {
 	aiRelay?: AiRelay;
 	/**
 	 * The exact HTTP proxy URL launches inside this sandbox use to reach `host.chopin.internal`
-	 * (such as `http://10.0.2.2:<port>` in Linux MXC bubblewrap), written into `0600` launch
-	 * credential-relay files so launches send plaintext relay credentials only through that proxy.
+	 * (such as `http://10.0.2.2:<port>` in Linux MXC bubblewrap), written into a `0600` `<file>.proxy`
+	 * sidecar beside each launch's credential-relay stand-in file so the stand-in file stays
+	 * byte-identical `{"url","token"}` for older readers while new readers bind strictly to that proxy.
 	 */
 	relayProxy?: string;
 	/** What a process its guest starts needs to reach out: the proxy's variables. */
