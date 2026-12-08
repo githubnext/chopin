@@ -155,42 +155,31 @@ export type Move = [from: string, to: string];
 const IMAGE_PLACEHOLDER = "{image}";
 
 /**
- * `value` with each `{image}` placeholder at a token boundary expanded to `imageRoot`, normalizing
- * slashes in its path tail. Validates and emits the same complete path span (up to `"`, `'`, `;`,
- * `,`, or end of string), leaving occurrences preceded by a path or identifier character, followed
- * by a non-boundary character (such as `{images}`), or traversing outside `imageRoot` unchanged.
+ * Expands a Windows launch command argument whose whole value (or the value after `<flag>=` /
+ * `<NAME>=`) starts with `{image}` to `imageRoot`, normalizing slashes in its relative path.
+ * Leaves opaque inline text, embedded placeholders, and paths traversing outside `imageRoot`
+ * unchanged.
  */
 export function expandImage(value: string, imageRoot: string): string {
 	if (!imageRoot) return value;
-	let out = "";
-	let index = 0;
-	while (index < value.length) {
-		let at = value.indexOf(IMAGE_PLACEHOLDER, index);
-		if (at < 0) return out + value.slice(index);
-		let beforeOk = at === 0 || /[=\s"';,]/.test(value[at - 1]!);
-		let afterStart = at + IMAGE_PLACEHOLDER.length;
-		let after = value.slice(afterStart);
-		let afterOk = /^($|[\\/\s"';,])/.test(after);
-		if (!beforeOk || !afterOk) {
-			out += value.slice(index, afterStart);
-			index = afterStart;
-			continue;
-		}
-		let span = /^[\\/][^"';,]*/.exec(after)?.[0] ?? "";
-		let shortTail = /^[\\/][^\s"';,]*/.exec(after)?.[0] ?? "";
-		let joined = span ? win32.join(imageRoot, span.replaceAll("/", "\\")) : imageRoot;
-		let shortJoined = shortTail
-			? win32.join(imageRoot, shortTail.replaceAll("/", "\\"))
-			: imageRoot;
-		if (!under(joined, imageRoot) || !under(shortJoined, imageRoot)) {
-			out += value.slice(index, afterStart + span.length);
-			index = afterStart + span.length;
-			continue;
-		}
-		out += value.slice(index, at) + joined;
-		index = afterStart + span.length;
+	let prefix = "";
+	let candidate = value;
+	let eq = value.indexOf("=");
+	if (
+		eq > 0
+		&& !/[\s\\/"';,]/.test(value.slice(0, eq))
+		&& value.startsWith(IMAGE_PLACEHOLDER, eq + 1)
+	) {
+		prefix = value.slice(0, eq + 1);
+		candidate = value.slice(eq + 1);
 	}
-	return out;
+	if (!candidate.startsWith(IMAGE_PLACEHOLDER)) return value;
+	let tail = candidate.slice(IMAGE_PLACEHOLDER.length);
+	if (tail !== "" && tail[0] !== "\\" && tail[0] !== "/") return value;
+	if (tail.includes(IMAGE_PLACEHOLDER)) return value;
+	let joined = tail ? win32.join(imageRoot, tail.replaceAll("/", "\\")) : imageRoot;
+	if (!under(joined, imageRoot)) return value;
+	return prefix + joined;
 }
 
 /**
