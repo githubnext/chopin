@@ -279,8 +279,8 @@
 		"tests": 2
 	},
 	"connection.e2e.ts": {
-		"ms": 216915,
-		"tests": 19,
+		"ms": 167250,
+		"tests": 15,
 		"cases": {
 			"Reconnect asks again at once, and the bar goes when the connection returns": 12051,
 			"a /research pressed while offline adds no second connection banner, and nothing of it is left when the connection returns": 11533,
@@ -295,10 +295,6 @@
 			"edits made during a blip are dropped, and said to be, when the document was rebuilt meanwhile": 14248,
 			"in a compact window, the bar rests over Chat's transcript and is at the top of the document, one at a time as they take turns, and said once": 12460,
 			"on a phone, Chat shows the bar over its transcript, and Reconnect after repeated failures": 12416,
-			"on a phone, a /research pressed while offline adds no second connection banner either": 12251,
-			"on a phone, a lost connection is still one banner, with nothing else above the composer": 12251,
-			"on a phone, a send the connection cut off leaves no failure beside the connection banner either": 12445,
-			"on a phone, a server's refusal of a send gives way to the connection banner and is back, unchanged, when the connection returns": 12718,
 			"on a phone, the bar takes its own room at the top of Document and rests over Chat's transcript, and is one bar, said once, as the tabs switch": 14538,
 			"with reduced motion the banner comes and goes at once, with no entrance": 12319
 		}
