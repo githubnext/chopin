@@ -77,6 +77,15 @@ struct Relay {
 	thread: Option<JoinHandle<()>>,
 }
 
+impl Drop for Relay {
+	fn drop(&mut self) {
+		self.stopped.store(true, Ordering::SeqCst);
+		if let Some(thread) = self.thread.take() {
+			let _ = thread.join();
+		}
+	}
+}
+
 #[derive(Default)]
 pub struct Relays {
 	/// Each compartment's relay, with the number its start answered.
@@ -732,6 +741,45 @@ mod tests {
 		}
 	}
 
+	fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool, what: &str) {
+		let deadline = Instant::now() + timeout;
+		while !condition() {
+			assert!(Instant::now() < deadline, "timed out waiting for {what}");
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	/// Reserves a loopback TCP port without calling `listen()`, so no concurrent test can bind it
+	/// while every `connect()` to it is refused.
+	fn reserve_closed_port() -> (u16, TcpStream) {
+		use windows::Win32::Networking::WinSock::bind;
+		// Ensure WinSock is initialized even when this test runs alone.
+		drop(TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap());
+		let raw = unsafe { socket(AF_INET.0 as i32, SOCK_STREAM, IPPROTO_TCP.0) }.unwrap();
+		// Wrap immediately so Drop closes the socket even if bind fails.
+		let holder = unsafe { TcpStream::from_raw_socket(raw.0 as u64) };
+		let addr = SOCKADDR_IN {
+			sin_family: AF_INET,
+			sin_port: 0,
+			sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes([127, 0, 0, 1]) } },
+			sin_zero: [0; 8],
+		};
+		let rc = unsafe {
+			bind(
+				SOCKET(holder.as_raw_socket() as usize),
+				(&addr as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+				size_of::<SOCKADDR_IN>() as i32,
+			)
+		};
+		assert_eq!(rc, 0, "bind failed: {}", unsafe { WSAGetLastError().0 });
+		let port = holder.local_addr().unwrap().port();
+		assert!(
+			TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).is_err(),
+			"reserved closed port {port} should reject concurrent binds",
+		);
+		(port, holder)
+	}
+
 	#[test]
 	fn a_relay_is_stopped_by_the_number_its_own_start_answered_never_by_an_earlier_one() {
 		let relays = Relays::default();
@@ -784,6 +832,19 @@ mod tests {
 
 	#[test]
 	fn relay_enforces_concurrency_cap_and_idle_timeout_without_panicking() {
+		struct StopServer {
+			done: Arc<AtomicBool>,
+			thread: Option<JoinHandle<()>>,
+		}
+		impl Drop for StopServer {
+			fn drop(&mut self) {
+				self.done.store(true, Ordering::Relaxed);
+				if let Some(thread) = self.thread.take() {
+					let _ = thread.join();
+				}
+			}
+		}
+
 		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
 		let upstream_port = upstream.local_addr().unwrap().port();
 		let accepted = Arc::new(AtomicUsize::new(0));
@@ -791,17 +852,20 @@ mod tests {
 		let done = Arc::new(AtomicBool::new(false));
 		let done_bg = done.clone();
 		upstream.set_nonblocking(true).unwrap();
-		let server = std::thread::spawn(move || {
-			let mut held = Vec::new();
-			while !done_bg.load(Ordering::Relaxed) {
-				if let Ok((stream, _)) = upstream.accept() {
-					accepted_bg.fetch_add(1, Ordering::SeqCst);
-					held.push(stream);
-				} else {
-					std::thread::sleep(Duration::from_millis(10));
+		let mut server = StopServer {
+			done: done.clone(),
+			thread: Some(std::thread::spawn(move || {
+				let mut held = Vec::new();
+				while !done_bg.load(Ordering::Relaxed) {
+					if let Ok((stream, _)) = upstream.accept() {
+						accepted_bg.fetch_add(1, Ordering::SeqCst);
+						held.push(stream);
+					} else {
+						std::thread::sleep(Duration::from_millis(10));
+					}
 				}
-			}
-		});
+			})),
+		};
 
 		let limits = Limits {
 			max_per_relay: 2,
@@ -814,22 +878,40 @@ mod tests {
 			start_loop(None, 0, upstream_port, format!("{LAUNCH_LINE}cap\n"), |_| true, limits, total.clone(), None)
 				.unwrap();
 
-		// Open 4 idle connections; only 2 may be active at once.
+		// Open 4 idle connections; only 2 may be active at once, so the second batch must wait until
+		// idle timeout reaps the first batch, and every slot must drain back to 0.
+		let start = Instant::now();
 		let clients: Vec<TcpStream> =
 			(0..4).map(|_| TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap()).collect();
-		std::thread::sleep(Duration::from_millis(120));
-		assert!(total.load(Ordering::SeqCst) <= 2);
-		assert!(accepted.load(Ordering::SeqCst) <= 2);
-
-		// Wait for idle timeout to reap the first batch, allowing queued connections to proceed and
-		// also be reaped without exhausting threads or handles.
-		std::thread::sleep(Duration::from_millis(700));
+		let mut batch2_at: Option<Instant> = None;
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			let cur = total.load(Ordering::SeqCst);
+			assert!(cur <= 2, "relay exceeded concurrency cap: total={cur}");
+			let acc = accepted.load(Ordering::SeqCst);
+			if acc >= 3 {
+				batch2_at.get_or_insert_with(Instant::now);
+			}
+			if acc == 4 && cur == 0 {
+				break;
+			}
+			assert!(
+				Instant::now() < deadline,
+				"timed out waiting for all 4 idle connections to drain (accepted={acc}, total={cur})",
+			);
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		assert!(
+			batch2_at.expect("second batch should be accepted").duration_since(start) >= Duration::from_millis(200),
+			"second batch was accepted before the first batch's idle timeout elapsed",
+		);
+		assert_eq!(accepted.load(Ordering::SeqCst), 4);
 		assert_eq!(total.load(Ordering::SeqCst), 0);
 		drop(clients);
 
 		stop_relay(relay);
 		done.store(true, Ordering::Relaxed);
-		server.join().unwrap();
+		server.thread.take().unwrap().join().unwrap();
 	}
 
 	#[test]
@@ -982,9 +1064,7 @@ mod tests {
 
 	#[test]
 	fn relay_drops_connection_cleanly_when_upstream_port_is_closed() {
-		let unused = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-		let dead_port = unused.local_addr().unwrap().port();
-		drop(unused);
+		let (dead_port, closed_port_holder) = reserve_closed_port();
 		let limits = Limits {
 			max_per_relay: 4,
 			max_total: 4,
@@ -997,12 +1077,17 @@ mod tests {
 				.unwrap();
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
-		client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+		client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 		let mut buf = [0u8; 16];
-		assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)));
-		std::thread::sleep(Duration::from_millis(100));
-		assert_eq!(total.load(Ordering::SeqCst), 0);
+		let read = client.read(&mut buf);
+		assert!(
+			matches!(&read, Ok(0)) || matches!(&read, Err(e) if was_reset(e.kind())),
+			"expected relay to close or reset client when upstream port is closed, got {read:?}",
+		);
+		wait_until(Duration::from_secs(5), || total.load(Ordering::SeqCst) == 0, "relay slot to be released");
+		drop(client);
 		stop_relay(relay);
+		drop(closed_port_holder);
 	}
 
 	/// Whether a read ended as the relay resets a connection it passes a broken stream on to.
@@ -1208,5 +1293,37 @@ mod tests {
 			"relay busy-spun under >16 KiB backpressure + FIN: {count_while_stalled} polls"
 		);
 		assert_eq!(total.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn dropping_a_relay_stops_its_thread_and_releases_active_slots() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		let total = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) = start_loop(
+			None,
+			0,
+			upstream_port,
+			format!("{LAUNCH_LINE}drop-secret\n"),
+			|_| true,
+			Limits::default(),
+			total.clone(),
+			None,
+		)
+		.unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		let (_upstream_conn, _) = upstream.accept().unwrap();
+		wait_until(Duration::from_secs(5), || total.load(Ordering::SeqCst) == 1, "active relay slot");
+
+		drop(relay);
+		assert_eq!(total.load(Ordering::SeqCst), 0);
+		client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+		let mut buf = [0u8; 16];
+		let read = client.read(&mut buf);
+		assert!(
+			matches!(&read, Ok(0)) || matches!(&read, Err(e) if was_reset(e.kind())),
+			"expected dropped relay to close its client, got {read:?}",
+		);
 	}
 }
