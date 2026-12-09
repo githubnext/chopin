@@ -7080,7 +7080,7 @@ test("a connection says which coding agent it runs, keeping what it said of its 
 		400,
 		"The request doesn't fit this route: it has a field this route doesn't take (it takes only `name` and `version`).",
 	]);
-	expect((await said({ name: "atomic", version: "0.12.1" })).status).toBe(200);
+	expect((await said({ name: "atomic", version: "0.12.2" })).status).toBe(200);
 	// What the connection said of its machine as it connected stays.
 	expect(await listed()).toEqual(before);
 });

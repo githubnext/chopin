@@ -93,7 +93,7 @@ function installing(version: string): AdapterInstaller {
 }
 
 const fakeInstall: AdapterInstaller = async root => {
-	await installing("0.12.1")(root);
+	await installing("0.12.2")(root);
 	mkdirSync(join(root, "node_modules", "pg"), { recursive: true });
 	writeFileSync(join(root, "node_modules", "pg", "package.json"), "{}");
 };
@@ -285,7 +285,8 @@ describe("the database for agent sessions on the connector", () => {
 		expect(STORE_ADAPTER_VERSION).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
 		expect(Bun.semver.satisfies(STORE_ADAPTER_VERSION, STORE_ADAPTER_RANGE)).toBe(true);
 		expect(Bun.semver.satisfies("0.12.0", STORE_ADAPTER_RANGE)).toBe(true);
-		expect(Bun.semver.satisfies("0.12.2", STORE_ADAPTER_RANGE)).toBe(true);
+		expect(Bun.semver.satisfies("0.12.1", STORE_ADAPTER_RANGE)).toBe(true);
+		expect(Bun.semver.satisfies("0.12.3", STORE_ADAPTER_RANGE)).toBe(true);
 		expect(Bun.semver.satisfies("0.12.0-alpha.1", STORE_ADAPTER_RANGE)).toBe(false);
 		expect(Bun.semver.satisfies("0.11.1", STORE_ADAPTER_RANGE)).toBe(false);
 		expect(Bun.semver.satisfies("0.11.0", STORE_ADAPTER_RANGE)).toBe(false);
@@ -345,14 +346,14 @@ describe("the database for agent sessions on the connector", () => {
 			throw new Error("npm install failed: network");
 		})).rejects.toThrow("network");
 		expect(version()).toBe("0.11.1");
-		expect(await storeAdapter(directory, installing("0.12.1"))).toBe(root);
-		expect(version()).toBe("0.12.1");
+		expect(await storeAdapter(directory, installing("0.12.2"))).toBe(root);
+		expect(version()).toBe("0.12.2");
 		expect(existsSync(join(root, "stale.txt"))).toBe(false);
 		let installs = 0;
 		expect(
 			await storeAdapter(directory, async staging => {
 				installs++;
-				await installing("0.12.1")(staging);
+				await installing("0.12.2")(staging);
 			}),
 		).toBe(root);
 		expect(installs).toBe(0);
@@ -360,12 +361,12 @@ describe("the database for agent sessions on the connector", () => {
 		// Another release in ^0.12.0 that differs from the exact install pin is reused without reinstalling.
 		let retained = folder();
 		let retainedRoot = join(storeFolder(retained), "npm");
-		await installing("0.12.0")(retainedRoot);
+		await installing("0.12.1")(retainedRoot);
 		let retainedInstalls = 0;
 		expect(
 			await storeAdapter(retained, async staging => {
 				retainedInstalls++;
-				await installing("0.12.1")(staging);
+				await installing("0.12.2")(staging);
 			}),
 		).toBe(retainedRoot);
 		expect(retainedInstalls).toBe(0);
@@ -376,7 +377,7 @@ describe("the database for agent sessions on the connector", () => {
 					"utf8",
 				),
 			).version,
-		).toBe("0.12.0");
+		).toBe("0.12.1");
 	});
 
 	test("writes each agent's Atomic settings to read the database, keeping what was there", async () => {
