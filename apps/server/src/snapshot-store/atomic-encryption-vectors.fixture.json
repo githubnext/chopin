@@ -2,9 +2,9 @@
 	"regenerate": "bun scripts/snapshot-encryption-vectors.ts ATOMIC_CHECKOUT",
 	"atomic": {
 		"package": "@bastani/atomic",
-		"version": "0.12.0",
-		"tag": "0.12.0",
-		"commit": "6703f0da98e866b13e03c5ee344cba14c92940c9"
+		"version": "0.12.1",
+		"tag": "0.12.1",
+		"commit": "717a1ec01b53e5fa08adc9199de64a1c6919329e"
 	},
 	"keys": {
 		"dataKey": "3d8a42a672d8abe0628b4b2bc6c656af0e3af26cf4494876a482c93e24760d86",
@@ -16,12 +16,12 @@
 	"manifest": {
 		"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
 		"plaintext": "{\"snapshotId\":\"snap-0123456789abcdef0123456789abcdef\",\"blobs\":[\"data/sha256/3c/3c3ae7c111187f9b92a66a4e5dccafcafc6ca75382ac5f5bbaa7f4d6dea8ca67\",\"data/sha256/ab/abcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"data/sha256/12/1233333333333333333333333333333333333333333333333333333333333333\"],\"diff\":{\"chunks\":[{\"dataKey\":\"data/sha256/3c/3c3ae7c111187f9b92a66a4e5dccafcafc6ca75382ac5f5bbaa7f4d6dea8ca67\"}]}}",
-		"envelope": "QVRFTkMyAADXElYBZGC7WOMVwk1oOB8rKJJs40sQFjESZu1jVU3ihtkgwopRl2h9PtTpiTYIbC2WlGa5EgUrHBbHeelBNmvK+2CuqjKg9Avs4fgWQoyMdEEUea6jLv2v5SWK4lNgvFpYsBjXgI8Vi9lQipgluNlSxdjRhWvJlO/U8cSVecOv9mqYtb8+NdBki1R8QmbUBPM4WYPJbEU2eXHjpu3UkR1XSAaDYUaHZ4cZjEpJzV9VGYNSMrj23UgywiHobTLr/z8DNdRoICKhJULBUkjYVfiONsKkvrMfJW9GFZza5szXP4A+rfD3Pd69UBG9emJ9OHgBVJH05LaKw5y/qrB+drkMrZKgVRDsx80CtFougS/9l2Uufz+3Vry+y7RsN2ZRkzvEWhmt0MFFJsxYfHjvKBk22ePDg0VGsYBZZyRzQHIUZ1CMSFD0ZoDNvh5cKocSE0FjGatdQ4Qz7aaSHSvaxmYi53yQOUpFwSrE587WweGslGFVB6GJM3C80zUGjXOw/juXCwkY0cgilUaPhVtju5KbKqjt2ek702PkIeaOCf80Uxn4t4UkGvZkl0Xh8qlxC/f+YBVsBr59WoRUgCTvkigz5lQ0K4u1zcgrwVLp"
+		"envelope": "QVRFTkMyAADXElYBZGC7WB6DQvkhmNF0KJXhrYeoMK3A/B+FTtcvL2d1XPwLyxyoPrJU0Eq3ewzCj7OXWA9nLd9hYuZzZSDGMbtloXqOPSmnkPtxsUUUaV0sT13DhSFDvVQ/hs67BfKf2y1tFAgSooJYq4gflhDUKFlUQmhMEH5ReqFIzaf7ydT9BptE9Z+8pdEeiK/NhGySdvJinBEbw+jezV4WrERRstKz+BBi3trCVpnjhNQurVneCBoL9ntBK+lozioCrkQpjTRyRl4Iil/rz0OY6DaLmbjN0Jrf/JUF8WNCvf+9191RIIbBhfg+jlGnF7n7UK3zAwJB6URSUTfgGgojzl0qsYZmWvOliIFQDKb0/7/izB7aHfM+69OWmpRvXurYbmApQczRAQ+RXrHM1kc3mvwqKznGqTa0frmiboyZSipFqR5DTYCeoa+wNYayZqs9SCCfMbumgu9XwXXukBNae7NvA8kP7F4i6AwLhZAe7qwQhiDzGAa7tFi+RnnwjfV3kFZzMOyx36ysJfUb7qtRhmAAZ0Flgk2ikTRzHuMmsxCplfjVYDsAEpypbhnYjSZc64BVjk5ymaCgXDRTNfxLrAbS8R5dtZ330mbZMcXM"
 	},
 	"dataObject": {
 		"address": "data/sha256/3c/3c3ae7c111187f9b92a66a4e5dccafcafc6ca75382ac5f5bbaa7f4d6dea8ca67",
 		"storedName": "data/keyed/7c/7c2ee705f858950302ff282163d8b106043fb96291634dd0112fe20d3358cfe3",
-		"envelope": "QVRFTkMyAADXElYBZGC7WLGWiueDAfP0qWpLfdrUDnFngus/cfjufwW8QaNFqFQFSNwerZo47qSeKpy/5uR386W/n2LowiT6uNQ3WCtK2JsdaVir5Fv5Y1v0DHGL7kE="
+		"envelope": "QVRFTkMyAADXElYBZGC7WDaSKbFpPRoItKTT6NaylfaM+w9kz2DLWCAxAnMn0q30iL+wWXkrYGjqWKifqvwQzxBFbIGH8RZh5SawN+h162Kk/sBeGD8G7kB/lWLXqho="
 	},
 	"storedNames": {
 		"data/sha256/ab/abcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc": "data/keyed/8e/8e0ae71e82f92cdce8a4f81c43447ba6bd289a707b0a68c0976918e05365d1a5",
@@ -31,63 +31,63 @@
 		{
 			"case": "a manifest sealed under another data key",
 			"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
-			"envelope": "QVRFTkMyAADXElYBZGC7WOMVwk1oOB8rKJJs40sQFjESZu1jVU3ihtkgwopRl2h9PtTpiTYIbC2WlGa5EgUrHBbHeelBNmvK+2CuqjKg9Avs4fgWQoyMdEEUea6jLv2v5SWK4lNgvFpYsBjXgI8Vi9lQipgluNlSxdjRhWvJlO/U8cSVecOv9mqYtb8+NdBki1R8QmbUBPM4WYPJbEU2eXHjpu3UkR1XSAaDYUaHZ4cZjEpJzV9VGYNSMrj23UgywiHobTLr/z8DNdRoICKhJULBUkjYVfiONsKkvrMfJW9GFZza5szXP4A+rfD3Pd69UBG9emJ9OHgBVJH05LaKw5y/qrB+drkMrZKgVRDsx80CtFougS/9l2Uufz+3Vry+y7RsN2ZRkzvEWhmt0MFFJsxYfHjvKBk22ePDg0VGsYBZZyRzQHIUZ1CMSFD0ZoDNvh5cKocSE0FjGatdQ4Qz7aaSHSvaxmYi53yQOUpFwSrE587WweGslGFVB6GJM3C80zUGjXOw/juXCwkY0cgilUaPhVtju5KbKqjt2ek702PkIeaOCf80Uxn4t4UkGvZkl0Xh8qlxC/f+YBVsBr59WoRUgCTvkigz5lQ0K4u1zcgrwVLp",
+			"envelope": "QVRFTkMyAADXElYBZGC7WB6DQvkhmNF0KJXhrYeoMK3A/B+FTtcvL2d1XPwLyxyoPrJU0Eq3ewzCj7OXWA9nLd9hYuZzZSDGMbtloXqOPSmnkPtxsUUUaV0sT13DhSFDvVQ/hs67BfKf2y1tFAgSooJYq4gflhDUKFlUQmhMEH5ReqFIzaf7ydT9BptE9Z+8pdEeiK/NhGySdvJinBEbw+jezV4WrERRstKz+BBi3trCVpnjhNQurVneCBoL9ntBK+lozioCrkQpjTRyRl4Iil/rz0OY6DaLmbjN0Jrf/JUF8WNCvf+9191RIIbBhfg+jlGnF7n7UK3zAwJB6URSUTfgGgojzl0qsYZmWvOliIFQDKb0/7/izB7aHfM+69OWmpRvXurYbmApQczRAQ+RXrHM1kc3mvwqKznGqTa0frmiboyZSipFqR5DTYCeoa+wNYayZqs9SCCfMbumgu9XwXXukBNae7NvA8kP7F4i6AwLhZAe7qwQhiDzGAa7tFi+RnnwjfV3kFZzMOyx36ysJfUb7qtRhmAAZ0Flgk2ikTRzHuMmsxCplfjVYDsAEpypbhnYjSZc64BVjk5ymaCgXDRTNfxLrAbS8R5dtZ330mbZMcXM",
 			"dataKey": "otherDataKey",
 			"engineRefuses": "invalid-setting"
 		},
 		{
 			"case": "a manifest read under another object's name",
 			"name": "manifests/snap-fedcba9876543210fedcba9876543210.json",
-			"envelope": "QVRFTkMyAADXElYBZGC7WOMVwk1oOB8rKJJs40sQFjESZu1jVU3ihtkgwopRl2h9PtTpiTYIbC2WlGa5EgUrHBbHeelBNmvK+2CuqjKg9Avs4fgWQoyMdEEUea6jLv2v5SWK4lNgvFpYsBjXgI8Vi9lQipgluNlSxdjRhWvJlO/U8cSVecOv9mqYtb8+NdBki1R8QmbUBPM4WYPJbEU2eXHjpu3UkR1XSAaDYUaHZ4cZjEpJzV9VGYNSMrj23UgywiHobTLr/z8DNdRoICKhJULBUkjYVfiONsKkvrMfJW9GFZza5szXP4A+rfD3Pd69UBG9emJ9OHgBVJH05LaKw5y/qrB+drkMrZKgVRDsx80CtFougS/9l2Uufz+3Vry+y7RsN2ZRkzvEWhmt0MFFJsxYfHjvKBk22ePDg0VGsYBZZyRzQHIUZ1CMSFD0ZoDNvh5cKocSE0FjGatdQ4Qz7aaSHSvaxmYi53yQOUpFwSrE587WweGslGFVB6GJM3C80zUGjXOw/juXCwkY0cgilUaPhVtju5KbKqjt2ek702PkIeaOCf80Uxn4t4UkGvZkl0Xh8qlxC/f+YBVsBr59WoRUgCTvkigz5lQ0K4u1zcgrwVLp",
+			"envelope": "QVRFTkMyAADXElYBZGC7WB6DQvkhmNF0KJXhrYeoMK3A/B+FTtcvL2d1XPwLyxyoPrJU0Eq3ewzCj7OXWA9nLd9hYuZzZSDGMbtloXqOPSmnkPtxsUUUaV0sT13DhSFDvVQ/hs67BfKf2y1tFAgSooJYq4gflhDUKFlUQmhMEH5ReqFIzaf7ydT9BptE9Z+8pdEeiK/NhGySdvJinBEbw+jezV4WrERRstKz+BBi3trCVpnjhNQurVneCBoL9ntBK+lozioCrkQpjTRyRl4Iil/rz0OY6DaLmbjN0Jrf/JUF8WNCvf+9191RIIbBhfg+jlGnF7n7UK3zAwJB6URSUTfgGgojzl0qsYZmWvOliIFQDKb0/7/izB7aHfM+69OWmpRvXurYbmApQczRAQ+RXrHM1kc3mvwqKznGqTa0frmiboyZSipFqR5DTYCeoa+wNYayZqs9SCCfMbumgu9XwXXukBNae7NvA8kP7F4i6AwLhZAe7qwQhiDzGAa7tFi+RnnwjfV3kFZzMOyx36ysJfUb7qtRhmAAZ0Flgk2ikTRzHuMmsxCplfjVYDsAEpypbhnYjSZc64BVjk5ymaCgXDRTNfxLrAbS8R5dtZ330mbZMcXM",
 			"dataKey": "dataKey",
 			"engineRefuses": "corrupt"
 		},
 		{
 			"case": "a data object read as a manifest",
 			"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
-			"envelope": "QVRFTkMyAADXElYBZGC7WLGWiueDAfP0qWpLfdrUDnFngus/cfjufwW8QaNFqFQFSNwerZo47qSeKpy/5uR386W/n2LowiT6uNQ3WCtK2JsdaVir5Fv5Y1v0DHGL7kE=",
+			"envelope": "QVRFTkMyAADXElYBZGC7WDaSKbFpPRoItKTT6NaylfaM+w9kz2DLWCAxAnMn0q30iL+wWXkrYGjqWKifqvwQzxBFbIGH8RZh5SawN+h162Kk/sBeGD8G7kB/lWLXqho=",
 			"dataKey": "dataKey",
 			"engineRefuses": "corrupt"
 		},
 		{
 			"case": "a manifest cut short inside its header",
 			"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
-			"envelope": "QVRFTkMyAADXElYBZGC7WOMVwk1oOB8rKJJs40sQ",
+			"envelope": "QVRFTkMyAADXElYBZGC7WB6DQvkhmNF0KJXhrYeo",
 			"dataKey": "dataKey",
 			"engineRefuses": "corrupt"
 		},
 		{
 			"case": "a manifest cut short by a byte",
 			"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
-			"envelope": "QVRFTkMyAADXElYBZGC7WOMVwk1oOB8rKJJs40sQFjESZu1jVU3ihtkgwopRl2h9PtTpiTYIbC2WlGa5EgUrHBbHeelBNmvK+2CuqjKg9Avs4fgWQoyMdEEUea6jLv2v5SWK4lNgvFpYsBjXgI8Vi9lQipgluNlSxdjRhWvJlO/U8cSVecOv9mqYtb8+NdBki1R8QmbUBPM4WYPJbEU2eXHjpu3UkR1XSAaDYUaHZ4cZjEpJzV9VGYNSMrj23UgywiHobTLr/z8DNdRoICKhJULBUkjYVfiONsKkvrMfJW9GFZza5szXP4A+rfD3Pd69UBG9emJ9OHgBVJH05LaKw5y/qrB+drkMrZKgVRDsx80CtFougS/9l2Uufz+3Vry+y7RsN2ZRkzvEWhmt0MFFJsxYfHjvKBk22ePDg0VGsYBZZyRzQHIUZ1CMSFD0ZoDNvh5cKocSE0FjGatdQ4Qz7aaSHSvaxmYi53yQOUpFwSrE587WweGslGFVB6GJM3C80zUGjXOw/juXCwkY0cgilUaPhVtju5KbKqjt2ek702PkIeaOCf80Uxn4t4UkGvZkl0Xh8qlxC/f+YBVsBr59WoRUgCTvkigz5lQ0K4u1zcgrwVI=",
+			"envelope": "QVRFTkMyAADXElYBZGC7WB6DQvkhmNF0KJXhrYeoMK3A/B+FTtcvL2d1XPwLyxyoPrJU0Eq3ewzCj7OXWA9nLd9hYuZzZSDGMbtloXqOPSmnkPtxsUUUaV0sT13DhSFDvVQ/hs67BfKf2y1tFAgSooJYq4gflhDUKFlUQmhMEH5ReqFIzaf7ydT9BptE9Z+8pdEeiK/NhGySdvJinBEbw+jezV4WrERRstKz+BBi3trCVpnjhNQurVneCBoL9ntBK+lozioCrkQpjTRyRl4Iil/rz0OY6DaLmbjN0Jrf/JUF8WNCvf+9191RIIbBhfg+jlGnF7n7UK3zAwJB6URSUTfgGgojzl0qsYZmWvOliIFQDKb0/7/izB7aHfM+69OWmpRvXurYbmApQczRAQ+RXrHM1kc3mvwqKznGqTa0frmiboyZSipFqR5DTYCeoa+wNYayZqs9SCCfMbumgu9XwXXukBNae7NvA8kP7F4i6AwLhZAe7qwQhiDzGAa7tFi+RnnwjfV3kFZzMOyx36ysJfUb7qtRhmAAZ0Flgk2ikTRzHuMmsxCplfjVYDsAEpypbhnYjSZc64BVjk5ymaCgXDRTNfxLrAbS8R5dtZ330mbZMcU=",
 			"dataKey": "dataKey",
 			"engineRefuses": "corrupt"
 		},
 		{
 			"case": "a manifest with a flipped byte in its tag",
 			"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
-			"envelope": "QVRFTkMyAADXElYBZGC7WOMVwk1oOB8rKJJs40oQFjESZu1jVU3ihtkgwopRl2h9PtTpiTYIbC2WlGa5EgUrHBbHeelBNmvK+2CuqjKg9Avs4fgWQoyMdEEUea6jLv2v5SWK4lNgvFpYsBjXgI8Vi9lQipgluNlSxdjRhWvJlO/U8cSVecOv9mqYtb8+NdBki1R8QmbUBPM4WYPJbEU2eXHjpu3UkR1XSAaDYUaHZ4cZjEpJzV9VGYNSMrj23UgywiHobTLr/z8DNdRoICKhJULBUkjYVfiONsKkvrMfJW9GFZza5szXP4A+rfD3Pd69UBG9emJ9OHgBVJH05LaKw5y/qrB+drkMrZKgVRDsx80CtFougS/9l2Uufz+3Vry+y7RsN2ZRkzvEWhmt0MFFJsxYfHjvKBk22ePDg0VGsYBZZyRzQHIUZ1CMSFD0ZoDNvh5cKocSE0FjGatdQ4Qz7aaSHSvaxmYi53yQOUpFwSrE587WweGslGFVB6GJM3C80zUGjXOw/juXCwkY0cgilUaPhVtju5KbKqjt2ek702PkIeaOCf80Uxn4t4UkGvZkl0Xh8qlxC/f+YBVsBr59WoRUgCTvkigz5lQ0K4u1zcgrwVLp",
+			"envelope": "QVRFTkMyAADXElYBZGC7WB6DQvkhmNF0KJXhrYaoMK3A/B+FTtcvL2d1XPwLyxyoPrJU0Eq3ewzCj7OXWA9nLd9hYuZzZSDGMbtloXqOPSmnkPtxsUUUaV0sT13DhSFDvVQ/hs67BfKf2y1tFAgSooJYq4gflhDUKFlUQmhMEH5ReqFIzaf7ydT9BptE9Z+8pdEeiK/NhGySdvJinBEbw+jezV4WrERRstKz+BBi3trCVpnjhNQurVneCBoL9ntBK+lozioCrkQpjTRyRl4Iil/rz0OY6DaLmbjN0Jrf/JUF8WNCvf+9191RIIbBhfg+jlGnF7n7UK3zAwJB6URSUTfgGgojzl0qsYZmWvOliIFQDKb0/7/izB7aHfM+69OWmpRvXurYbmApQczRAQ+RXrHM1kc3mvwqKznGqTa0frmiboyZSipFqR5DTYCeoa+wNYayZqs9SCCfMbumgu9XwXXukBNae7NvA8kP7F4i6AwLhZAe7qwQhiDzGAa7tFi+RnnwjfV3kFZzMOyx36ysJfUb7qtRhmAAZ0Flgk2ikTRzHuMmsxCplfjVYDsAEpypbhnYjSZc64BVjk5ymaCgXDRTNfxLrAbS8R5dtZ330mbZMcXM",
 			"dataKey": "dataKey",
 			"engineRefuses": "corrupt"
 		},
 		{
 			"case": "a manifest with a flipped byte in its ciphertext",
 			"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
-			"envelope": "QVRFTkMyAADXElYBZGC7WOMVwk1oOB8rKJJs40sQFjESZu1jVU3ihtkgwopRl2h9PtTpiTYIbC2WlGa5EgUrHBbHeelBNmvK+2CuqjKg9Avs4fgWQoyMdEEUea6jLv2v5SWK4lNgvFpYsBjXgI8Vi9lQipgluNlSxdjRhWvJlO/U8cSVecOv9mqYtb8+NdBki1R8QmbUBPM4WYPJbEU2eXHjpu3UkR1XSAaDYUaHZ4cZjEpJzV9VGYNSMrj23UgywiHobTLr/z8DNdRoICKhJULBUkjYVfiONsKkvrMfJW9GFZza5szXP4A+rfD3Pd69UBG9emJ9OHgBVJH05LaKw5y/qrB+drkMrZKgVRDsx80CtFougS/9l2Uufz+3Vry+y7RsN2ZRkzvEWhmt0MFFJsxYfHjvKBk22ePDg0VGsYBZZyRzQHIUZ1CMSFD0ZoDNvh5cKocSE0FjGatdQ4Qz7aaSHSvaxmYi53yQOUpFwSrE587WweGslGFVB6GJM3C80zUGjXOw/juXCwkY0cgilUaPhVtju5KbKqjt2ek702PkIeaOCf80Uxn4t4UkGvZkl0Xh8qlxC/f+YBVsBr59WoRUgCTvkigz5lQ0K4u1zcgrwVLo",
+			"envelope": "QVRFTkMyAADXElYBZGC7WB6DQvkhmNF0KJXhrYeoMK3A/B+FTtcvL2d1XPwLyxyoPrJU0Eq3ewzCj7OXWA9nLd9hYuZzZSDGMbtloXqOPSmnkPtxsUUUaV0sT13DhSFDvVQ/hs67BfKf2y1tFAgSooJYq4gflhDUKFlUQmhMEH5ReqFIzaf7ydT9BptE9Z+8pdEeiK/NhGySdvJinBEbw+jezV4WrERRstKz+BBi3trCVpnjhNQurVneCBoL9ntBK+lozioCrkQpjTRyRl4Iil/rz0OY6DaLmbjN0Jrf/JUF8WNCvf+9191RIIbBhfg+jlGnF7n7UK3zAwJB6URSUTfgGgojzl0qsYZmWvOliIFQDKb0/7/izB7aHfM+69OWmpRvXurYbmApQczRAQ+RXrHM1kc3mvwqKznGqTa0frmiboyZSipFqR5DTYCeoa+wNYayZqs9SCCfMbumgu9XwXXukBNae7NvA8kP7F4i6AwLhZAe7qwQhiDzGAa7tFi+RnnwjfV3kFZzMOyx36ysJfUb7qtRhmAAZ0Flgk2ikTRzHuMmsxCplfjVYDsAEpypbhnYjSZc64BVjk5ymaCgXDRTNfxLrAbS8R5dtZ330mbZMcXN",
 			"dataKey": "dataKey",
 			"engineRefuses": "corrupt"
 		},
 		{
 			"case": "an envelope of an unknown version (ATENC3)",
 			"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
-			"envelope": "QVRFTkMzAADXElYBZGC7WOMVwk1oOB8rKJJs40sQFjESZu1jVU3ihtkgwopRl2h9PtTpiTYIbC2WlGa5EgUrHBbHeelBNmvK+2CuqjKg9Avs4fgWQoyMdEEUea6jLv2v5SWK4lNgvFpYsBjXgI8Vi9lQipgluNlSxdjRhWvJlO/U8cSVecOv9mqYtb8+NdBki1R8QmbUBPM4WYPJbEU2eXHjpu3UkR1XSAaDYUaHZ4cZjEpJzV9VGYNSMrj23UgywiHobTLr/z8DNdRoICKhJULBUkjYVfiONsKkvrMfJW9GFZza5szXP4A+rfD3Pd69UBG9emJ9OHgBVJH05LaKw5y/qrB+drkMrZKgVRDsx80CtFougS/9l2Uufz+3Vry+y7RsN2ZRkzvEWhmt0MFFJsxYfHjvKBk22ePDg0VGsYBZZyRzQHIUZ1CMSFD0ZoDNvh5cKocSE0FjGatdQ4Qz7aaSHSvaxmYi53yQOUpFwSrE587WweGslGFVB6GJM3C80zUGjXOw/juXCwkY0cgilUaPhVtju5KbKqjt2ek702PkIeaOCf80Uxn4t4UkGvZkl0Xh8qlxC/f+YBVsBr59WoRUgCTvkigz5lQ0K4u1zcgrwVLp",
+			"envelope": "QVRFTkMzAADXElYBZGC7WB6DQvkhmNF0KJXhrYeoMK3A/B+FTtcvL2d1XPwLyxyoPrJU0Eq3ewzCj7OXWA9nLd9hYuZzZSDGMbtloXqOPSmnkPtxsUUUaV0sT13DhSFDvVQ/hs67BfKf2y1tFAgSooJYq4gflhDUKFlUQmhMEH5ReqFIzaf7ydT9BptE9Z+8pdEeiK/NhGySdvJinBEbw+jezV4WrERRstKz+BBi3trCVpnjhNQurVneCBoL9ntBK+lozioCrkQpjTRyRl4Iil/rz0OY6DaLmbjN0Jrf/JUF8WNCvf+9191RIIbBhfg+jlGnF7n7UK3zAwJB6URSUTfgGgojzl0qsYZmWvOliIFQDKb0/7/izB7aHfM+69OWmpRvXurYbmApQczRAQ+RXrHM1kc3mvwqKznGqTa0frmiboyZSipFqR5DTYCeoa+wNYayZqs9SCCfMbumgu9XwXXukBNae7NvA8kP7F4i6AwLhZAe7qwQhiDzGAa7tFi+RnnwjfV3kFZzMOyx36ysJfUb7qtRhmAAZ0Flgk2ikTRzHuMmsxCplfjVYDsAEpypbhnYjSZc64BVjk5ymaCgXDRTNfxLrAbS8R5dtZ330mbZMcXM",
 			"dataKey": "dataKey",
 			"engineRefuses": "corrupt"
 		},
 		{
 			"case": "an envelope of the earlier version (ATENC1)",
 			"name": "manifests/snap-0123456789abcdef0123456789abcdef.json",
-			"envelope": "QVRFTkMxAADXElYBZGC7WOMVwk1oOB8rKJJs40sQFjESZu1jVU3ihtkgwopRl2h9PtTpiTYIbC2WlGa5EgUrHBbHeelBNmvK+2CuqjKg9Avs4fgWQoyMdEEUea6jLv2v5SWK4lNgvFpYsBjXgI8Vi9lQipgluNlSxdjRhWvJlO/U8cSVecOv9mqYtb8+NdBki1R8QmbUBPM4WYPJbEU2eXHjpu3UkR1XSAaDYUaHZ4cZjEpJzV9VGYNSMrj23UgywiHobTLr/z8DNdRoICKhJULBUkjYVfiONsKkvrMfJW9GFZza5szXP4A+rfD3Pd69UBG9emJ9OHgBVJH05LaKw5y/qrB+drkMrZKgVRDsx80CtFougS/9l2Uufz+3Vry+y7RsN2ZRkzvEWhmt0MFFJsxYfHjvKBk22ePDg0VGsYBZZyRzQHIUZ1CMSFD0ZoDNvh5cKocSE0FjGatdQ4Qz7aaSHSvaxmYi53yQOUpFwSrE587WweGslGFVB6GJM3C80zUGjXOw/juXCwkY0cgilUaPhVtju5KbKqjt2ek702PkIeaOCf80Uxn4t4UkGvZkl0Xh8qlxC/f+YBVsBr59WoRUgCTvkigz5lQ0K4u1zcgrwVLp",
+			"envelope": "QVRFTkMxAADXElYBZGC7WB6DQvkhmNF0KJXhrYeoMK3A/B+FTtcvL2d1XPwLyxyoPrJU0Eq3ewzCj7OXWA9nLd9hYuZzZSDGMbtloXqOPSmnkPtxsUUUaV0sT13DhSFDvVQ/hs67BfKf2y1tFAgSooJYq4gflhDUKFlUQmhMEH5ReqFIzaf7ydT9BptE9Z+8pdEeiK/NhGySdvJinBEbw+jezV4WrERRstKz+BBi3trCVpnjhNQurVneCBoL9ntBK+lozioCrkQpjTRyRl4Iil/rz0OY6DaLmbjN0Jrf/JUF8WNCvf+9191RIIbBhfg+jlGnF7n7UK3zAwJB6URSUTfgGgojzl0qsYZmWvOliIFQDKb0/7/izB7aHfM+69OWmpRvXurYbmApQczRAQ+RXrHM1kc3mvwqKznGqTa0frmiboyZSipFqR5DTYCeoa+wNYayZqs9SCCfMbumgu9XwXXukBNae7NvA8kP7F4i6AwLhZAe7qwQhiDzGAa7tFi+RnnwjfV3kFZzMOyx36ysJfUb7qtRhmAAZ0Flgk2ikTRzHuMmsxCplfjVYDsAEpypbhnYjSZc64BVjk5ymaCgXDRTNfxLrAbS8R5dtZ330mbZMcXM",
 			"dataKey": "dataKey",
 			"engineRefuses": "invalid-setting"
 		},
