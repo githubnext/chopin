@@ -213,6 +213,162 @@ test("real git clone, fetch and push succeed through the relay with HTTPS and SS
 	expect(Object.values(env).some(value => value.includes("x-access-token"))).toBe(false);
 });
 
+/** Runs git and gives back what it printed on stderr, with every command it ran traced there, whether it failed or not. */
+async function tracedGit(
+	cwd: string,
+	args: string[],
+	env: Record<string, string>,
+): Promise<string> {
+	let child = spawn("git", args, {
+		cwd,
+		env: {
+			PATH: process.env.PATH,
+			HOME: cwd,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_CONFIG_GLOBAL: "/dev/null",
+			GIT_TERMINAL_PROMPT: "0",
+			GIT_TRACE: "1",
+			...env,
+		},
+	});
+	let stderr = "";
+	child.stderr.on("data", chunk => stderr += String(chunk));
+	await new Promise(resolve => child.once("close", resolve));
+	return stderr;
+}
+
+test("with the key in a header, git clones and pushes through the relay with no URL naming the key, so no git command line holds it", async () => {
+	let root = await scratch("chopin-git-header-root-");
+	let bare = await seedBareRepo(root, "octo-org/score.git", "README.md", "hello\n");
+	let upstream = await startGitHttpServer({ root, requireToken: FULL_TOKEN });
+	let gitRelay = relay().openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: FULL_TOKEN, expiresAt: Date.now() + 3_600_000 }),
+		upstreamBase: upstream.origin,
+		redirectBase: upstream.origin,
+	});
+	expect(gitRelay.headerBaseUrl).not.toContain(gitRelay.key);
+	let env = gitRelayCredentials(gitRelay.headerBaseUrl, "octo-org/score", [], gitRelay.key);
+	let probe = await scratch("chopin-git-header-probe-");
+	expect(
+		(await runGit(probe, ["ls-remote", "--get-url", "https://github.com/octo-org/score.git"], env))
+			.trim(),
+	)
+		.toBe(`${gitRelay.headerBaseUrl}/octo-org/score.git`);
+
+	let work = await scratch("chopin-git-header-work-");
+	let traced = await tracedGit(
+		work,
+		["clone", "-q", "https://github.com/octo-org/score", "repo"],
+		env,
+	);
+	expect(traced).toContain("remote-http");
+	expect(traced).not.toContain(gitRelay.key);
+	let repo = join(work, "repo");
+	expect(await readFile(join(repo, "README.md"), "utf8")).toBe("hello\n");
+	await runGit(repo, ["checkout", "-q", "-b", "chopin/header-push"], env);
+	await writeFile(join(repo, "pushed.txt"), "via header\n");
+	await runGit(repo, ["add", "pushed.txt"], env);
+	await runGit(repo, ["commit", "-q", "-m", "push with the key in a header"], env);
+	expect(await tracedGit(repo, ["push", "-q", "origin", "HEAD:refs/heads/chopin/header-push"], env))
+		.not.toContain(gitRelay.key);
+	expect(await runGit(bare, ["show", "refs/heads/chopin/header-push:pushed.txt"])).toBe(
+		"via header\n",
+	);
+	expect(upstream.seen.every(item => !JSON.stringify(item).includes(gitRelay.key))).toBe(true);
+});
+
+test("the keyless relay route answers a missing key and a wrong key alike, and sends a sibling repository no redirect", async () => {
+	let mainRoot = await scratch("chopin-git-header-main-");
+	await seedBareRepo(mainRoot, "octo-org/score.git", "main.txt", "main\n");
+	let siblingRoot = await scratch("chopin-git-header-sibling-");
+	await seedBareRepo(siblingRoot, "octo-org/score-tools.git", "tool.txt", "sibling\n");
+	let mainUpstream = await startGitHttpServer({ root: mainRoot, requireToken: FULL_TOKEN });
+	let publicGitHub = await startGitHttpServer({ root: siblingRoot });
+	let gitRelay = relay().openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: FULL_TOKEN, expiresAt: Date.now() + 3_600_000 }),
+		upstreamBase: mainUpstream.origin,
+		redirectBase: publicGitHub.origin,
+	});
+	let refs = (repository: string) =>
+		`${gitRelay.headerBaseUrl}/${repository}.git/info/refs?service=git-upload-pack`;
+	let missing = await fetch(refs("octo-org/score"), { redirect: "manual" });
+	let wrong = await fetch(refs("octo-org/score"), {
+		redirect: "manual",
+		headers: { "x-chopin-relay-key": `${gitRelay.key}x` },
+	});
+	expect([missing.status, await missing.text()]).toEqual([404, '{"code":"no-launch"}']);
+	expect([wrong.status, await wrong.text()]).toEqual([404, '{"code":"no-launch"}']);
+	expect(mainUpstream.seen).toEqual([]);
+	let right = await fetch(refs("octo-org/score"), {
+		redirect: "manual",
+		headers: { "x-chopin-relay-key": gitRelay.key },
+	});
+	expect(right.status).toBe(200);
+	await right.body?.cancel();
+
+	let sibling = await fetch(refs("octo-org/score-tools"), {
+		redirect: "manual",
+		headers: { "x-chopin-relay-key": gitRelay.key },
+	});
+	expect(sibling.status).toBe(404);
+	expect(sibling.headers.get("location")).toBeNull();
+	await sibling.body?.cancel();
+	let work = await scratch("chopin-git-header-sibling-work-");
+	let env = gitRelayCredentials(gitRelay.headerBaseUrl, "octo-org/score", [], gitRelay.key);
+	await expect(
+		runGit(work, ["clone", "-q", "https://github.com/octo-org/score-tools.git", "tools"], env),
+	).rejects.toThrow();
+	expect(publicGitHub.seen).toEqual([]);
+});
+
+test("git sends the relay key header to the relay's URLs alone, and follows no redirect from them", async () => {
+	let elsewhere: Array<Record<string, string>> = [];
+	let other = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			elsewhere.push(Object.fromEntries(request.headers));
+			return new Response("not here\n", { status: 404 });
+		},
+	});
+	stops.push(() => other.stop(true));
+	let atRelay: Array<Record<string, string>> = [];
+	let redirecting = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			atRelay.push(Object.fromEntries(request.headers));
+			let url = new URL(request.url);
+			return new Response(null, {
+				status: 302,
+				headers: { location: `http://127.0.0.1:${other.port}${url.pathname}${url.search}` },
+			});
+		},
+	});
+	stops.push(() => redirecting.stop(true));
+	let key = "k".repeat(43);
+	let env = gitRelayCredentials(
+		`http://127.0.0.1:${redirecting.port}/git`,
+		"octo-org/score",
+		[],
+		key,
+	);
+	let work = await scratch("chopin-git-header-scope-");
+	await tracedGit(work, ["ls-remote", "https://github.com/octo-org/score.git"], env);
+	expect(atRelay.length).toBeGreaterThan(0);
+	expect(atRelay.every(headers => headers["x-chopin-relay-key"] === key)).toBe(true);
+	expect(elsewhere).toEqual([]);
+	await tracedGit(
+		work,
+		["ls-remote", `http://127.0.0.1:${other.port}/git/octo-org/score.git`],
+		env,
+	);
+	expect(elsewhere.length).toBeGreaterThan(0);
+	expect(elsewhere.some(headers => "x-chopin-relay-key" in headers)).toBe(false);
+});
+
 test("sandboxed git reaches the relay via host.chopin.internal through the allowlist proxy", async () => {
 	let root = await scratch("chopin-git-proxy-root-");
 	await seedBareRepo(root, "octo-org/score.git", "hello.txt", "sandboxed\n");

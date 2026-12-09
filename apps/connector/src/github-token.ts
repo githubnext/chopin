@@ -8,6 +8,7 @@ import {
 	type GitHubGrantRequest,
 	machineGitHubToken,
 } from "./machine";
+import { GIT_RELAY_KEY_HEADER } from "./git-relay";
 import { renewalDelay, retryDelay } from "./reconnect";
 import { githubExpired, githubRefusal, githubWithdrawn, type Told } from "./told-chopin";
 import { background, later, removeQuietly } from "./background";
@@ -562,7 +563,7 @@ export function withoutGitHub<T extends string | undefined>(
 export function githubEnvironment(
 	github: GitHubToken,
 	repository?: string,
-	options?: { gitRelayBaseUrl?: string },
+	options?: GitRelayReach,
 ): Record<string, string> {
 	return {
 		...githubPaths(github.file, github.config, repository, options),
@@ -579,6 +580,7 @@ export function githubToolsEnvironment(
 	identity: Pick<GitHubToken, "identity" | "starter">,
 	repository: string,
 	gitRelayBaseUrl: string,
+	gitRelayKey?: string,
 ): Record<string, string> {
 	let common: Array<[string, string]> = [
 		["user.useConfigOnly", "true"],
@@ -590,7 +592,7 @@ export function githubToolsEnvironment(
 		GH_PROMPT_DISABLED: "1",
 		GIT_TERMINAL_PROMPT: "0",
 		GIT_SSH_COMMAND: "false",
-		...gitRelayCredentials(gitRelayBaseUrl, repository, common),
+		...gitRelayCredentials(gitRelayBaseUrl, repository, common, gitRelayKey),
 		...githubIdentity(identity),
 	};
 }
@@ -605,7 +607,7 @@ export function githubPaths(
 	file: string,
 	config: string,
 	repository?: string,
-	options?: { gitRelayBaseUrl?: string },
+	options?: GitRelayReach,
 ): Record<string, string> {
 	let common: Array<[string, string]> = [
 		["user.useConfigOnly", "true"],
@@ -613,7 +615,7 @@ export function githubPaths(
 		["tag.gpgsign", "false"],
 	];
 	let gitEnv = options?.gitRelayBaseUrl && repository
-		? gitRelayCredentials(options.gitRelayBaseUrl, repository, common)
+		? gitRelayCredentials(options.gitRelayBaseUrl, repository, common, options.gitRelayKey)
 		: gitCredentials(file, repository, common);
 	return {
 		GH_CONFIG_DIR: config,
@@ -688,14 +690,34 @@ export function githubRelayUrlRules(
 	return rules;
 }
 
+/**
+ * Where a launch's git reaches its git relay: `gitRelayBaseUrl`, with the launch's key in its path, or, with
+ * `gitRelayKey`, the relay's keyless base URL, git sending the key in a header to that URL alone.
+ */
+export type GitRelayReach = { gitRelayBaseUrl?: string; gitRelayKey?: string };
+
+/**
+ * Git configuration, through the environment, that sends `repository`'s github.com URLs to the git relay at
+ * `relayBaseUrl`, with no github.com credential helper. Given `key`, `relayBaseUrl` names no key: git sends the key
+ * in `GIT_RELAY_KEY_HEADER` to URLs under `relayBaseUrl` alone and follows no redirect from there, so the key is in
+ * no URL, where git would put it on its remote helper's command line, and reaches no other host.
+ */
 export function gitRelayCredentials(
 	relayBaseUrl: string,
 	repository: string,
 	more: Array<[string, string]> = [],
+	key?: string,
 ): Record<string, string> {
+	let scope = `http.${relayBaseUrl.replace(/\/$/, "")}/`;
 	let entries: Array<[string, string]> = [
 		["credential.https://github.com.helper", ""],
 		...githubRelayUrlRules(repository, relayBaseUrl),
+		...key
+			? [[`${scope}.extraHeader`, `${GIT_RELAY_KEY_HEADER}: ${key}`], [
+				`${scope}.followRedirects`,
+				"false",
+			]] as Array<[string, string]>
+			: [],
 		...more,
 	];
 	let env: Record<string, string> = {

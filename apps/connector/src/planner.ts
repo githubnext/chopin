@@ -36,11 +36,18 @@ import {
 	type RelayedGit,
 	type RelayedMcp,
 	type RelayedPlanner,
+	relayReach,
 	startAiRelay,
 	useGitProxyPush,
 } from "./ai-relay";
 import { formatRelayCredentialFile } from "./credential-relay";
-import { GITHUB_TOOLS, RELAY_CREDENTIALS, RELAY_GIT } from "./hosted-services";
+import {
+	GITHUB_TOOLS,
+	RELAY_CREDENTIALS,
+	RELAY_GIT,
+	RELAY_GIT_HEADER,
+	withoutRelayGit,
+} from "./hosted-services";
 import {
 	type MemoryPlannerToken,
 	memoryPlannerToken,
@@ -797,10 +804,12 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 		let declaresRelayGit = options.plannerUses?.includes(RELAY_GIT) ?? false;
 		let declaresGithubTools = options.plannerUses?.includes(GITHUB_TOOLS) ?? false;
 		let useCredentialRelay = options.plannerUses?.includes(RELAY_CREDENTIALS) ?? false;
-		if (!handled && declaresGithubTools && !declaresRelayGit) {
+		let declaresRelayGitHeader = options.plannerUses?.includes(RELAY_GIT_HEADER) ?? false;
+		let missing = withoutRelayGit(options.plannerUses ?? []);
+		if (!handled && missing) {
 			outcome = {
 				how:
-					'Planner declared "github-tools" without "relay-git": "github-tools" requires "relay-git".',
+					`Planner declared "${missing}" without "relay-git": "${missing}" requires "relay-git".`,
 			};
 			handled = true;
 			output.error(
@@ -932,7 +941,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							asked ?? Promise.reject(new Error("github-tools launch has no sandbox GitHub token")),
 						own.repo,
 						true,
-						{ baseUrl: relay.hostBaseUrl },
+						{ baseUrl: relay.hostHeaderBaseUrl, key: relay.key },
 					)
 				)
 				: options.checkouts.guest(repository, () => asked!, own.repo, true)).then(value =>
@@ -1237,7 +1246,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 							booted,
 							// Never the machine's own store in place of one Chopin refused: then none.
 							agentStore: store,
-							...(relayedGit ? { gitRelayBaseUrl: relayedGit.baseUrl } : {}),
+							...(relayedGit ? relayReach(relayedGit, declaresRelayGitHeader) : {}),
 							...(credentialRelayFiles ? { credentialRelay: credentialRelayFiles } : {}),
 							...(useGithubTools && gitToken?.identity && relayedGit
 								? {
@@ -1246,7 +1255,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 											identity: gitToken.identity,
 											...(gitToken.starter ? { starter: gitToken.starter } : {}),
 										},
-										gitRelayBaseUrl: relayedGit.baseUrl,
+										...relayReach(relayedGit, declaresRelayGitHeader),
 									},
 								}
 								: {}),
@@ -1615,11 +1624,14 @@ async function launch(
 		guest: GuestFolder;
 		/** Hears once that its workload started in its sandbox, or never will (see `LaunchGate`). */
 		booted?: () => void;
+		/** Where its git reaches its git relay: with the key in the URL's path, or, with `gitRelayKey`, in a header. */
 		gitRelayBaseUrl?: string;
+		gitRelayKey?: string;
 		credentialRelay?: { mcpFile: string; plannerFile: string };
 		githubTools?: {
 			identity: Pick<GitHubToken, "identity" | "starter">;
 			gitRelayBaseUrl: string;
+			gitRelayKey?: string;
 		};
 		snapshot?: { image: PlannerImage; service: string; fastForward?: FastForward };
 	},
@@ -1654,7 +1666,12 @@ async function launch(
 						...githubEnvironment(
 							github,
 							repository,
-							options.gitRelayBaseUrl ? { gitRelayBaseUrl: options.gitRelayBaseUrl } : undefined,
+							options.gitRelayBaseUrl
+								? {
+									gitRelayBaseUrl: options.gitRelayBaseUrl,
+									...(options.gitRelayKey ? { gitRelayKey: options.gitRelayKey } : {}),
+								}
+								: undefined,
 						),
 						CHOPIN_GITHUB_TOKEN: github.token,
 						CHOPIN_GITHUB_TOKEN_EXPIRES_AT: new Date(github.expiresAt).toISOString(),
@@ -1664,6 +1681,7 @@ async function launch(
 						options.githubTools.identity,
 						repository,
 						options.githubTools.gitRelayBaseUrl,
+						options.githubTools.gitRelayKey,
 					)
 					: {}),
 				CHOPIN_URL: options.url,

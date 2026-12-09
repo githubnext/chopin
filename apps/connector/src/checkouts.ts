@@ -77,11 +77,11 @@ export function checkouts() {
 			token: () => Promise<GitHubToken>,
 			path: string,
 			files = false,
-			relay?: { baseUrl: string },
+			relay?: { baseUrl: string; key?: string },
 		): Promise<Resolved> {
 			checkedRepository(repository);
 			let env = relay
-				? gitRelayCredentials(relay.baseUrl, repository)
+				? gitRelayCredentials(relay.baseUrl, repository, [], relay.key)
 				: gitCredentials((await token()).file, repository);
 			await rm(path, { recursive: true, force: true });
 			await mkdir(dirname(path), { recursive: true, mode: 0o700 });

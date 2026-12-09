@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	AI_LAUNCH_HEADER,
 	AI_PROXY_PATH,
@@ -9,6 +9,7 @@ import { background } from "./background";
 import {
 	closeHeldGit,
 	createHeldGit,
+	GIT_RELAY_KEY_HEADER,
 	type GitRelayOptions,
 	handleGitRelayRequest,
 	type HeldGit,
@@ -53,6 +54,7 @@ export {
 	type GitRelayOptions,
 	type GitRelayToken,
 	type RelayedGit,
+	relayReach,
 	useGitProxyPush,
 } from "./git-relay";
 
@@ -141,6 +143,9 @@ type Held = {
 /** The launch a request was sent with, which every decision about its answer is about. */
 type Used = Pick<Held, "launch" | "providers" | "expiresAt">;
 
+/** A relay key's SHA-256, by which a key given in a header finds its launch. */
+const keyDigest = (key: string) => createHash("sha256").update(key).digest("base64url");
+
 function refusal(status: number, code: string) {
 	return Response.json({ code }, { status, headers: { "cache-control": "no-store" } });
 }
@@ -212,6 +217,8 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 	let send = options.fetch ?? fetch;
 	let launches = new Map<string, Held>();
 	let gitLaunches = new Map<string, HeldGit>();
+	/** The same launches by their key's SHA-256, for a request that carries the key in a header: the lookup times the digest, not the key. */
+	let gitLaunchesByDigest = new Map<string, HeldGit>();
 	let bridgeLaunches = new Map<string, HeldBridge>();
 	let mcpLaunches = new Map<string, HeldMcp>();
 	let plannerLaunches = new Map<string, HeldPlanner>();
@@ -267,6 +274,21 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 		async fetch(request, bunServer) {
 			let url = new URL(request.url);
 			let [, key = "", provider = ""] = url.pathname.split("/");
+			// A key is 43 base64url characters, never "git": `/git/…` is the keyless route, whose key is in a header.
+			if (key === "git") {
+				let heldGit = gitLaunchesByDigest.get(
+					keyDigest(request.headers.get(GIT_RELAY_KEY_HEADER) ?? ""),
+				);
+				if (!heldGit) return refusal(404, "no-launch");
+				return await handleGitRelayRequest(
+					request,
+					url,
+					url.pathname.slice("/git".length),
+					heldGit,
+					send,
+					{ redirects: false },
+				);
+			}
 			if (provider === "git") {
 				let heldGit = gitLaunches.get(key);
 				if (!heldGit) return refusal(404, "no-launch");
@@ -409,6 +431,9 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 			let held = createHeldGit(gitOptions);
 			let key = uniqueKey();
 			gitLaunches.set(key, held);
+			gitLaunchesByDigest.set(keyDigest(key), held);
+			let headerBaseUrl = `http://${options.reachedAs ?? "127.0.0.1"}:${server.port}/git`;
+			let hostHeaderBaseUrl = `http://127.0.0.1:${server.port}/git`;
 			let baseUrl = `http://${options.reachedAs ?? "127.0.0.1"}:${server.port}/${key}/git`;
 			let hostBaseUrl = `http://127.0.0.1:${server.port}/${key}/git`;
 			let repository = `${held.owner}/${held.name}`;
@@ -417,11 +442,14 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 				baseUrl,
 				hostUrl: `${hostBaseUrl}/${repository}`,
 				hostBaseUrl,
+				headerBaseUrl,
+				hostHeaderBaseUrl,
 				key,
 				proxyPush: held.proxyPush,
 				close() {
 					closeHeldGit(held);
 					gitLaunches.delete(key);
+					gitLaunchesByDigest.delete(keyDigest(key));
 				},
 			};
 		},
@@ -483,6 +511,7 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 				closeHeldGit(held);
 			}
 			gitLaunches.clear();
+			gitLaunchesByDigest.clear();
 			for (let held of bridgeLaunches.values()) {
 				closeHeldBridge(held);
 			}

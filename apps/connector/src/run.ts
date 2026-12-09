@@ -61,6 +61,7 @@ import {
 	type RelayedGit,
 	type RelayedLaunch,
 	type RelayedMcp,
+	relayReach,
 	startAiRelay,
 	useGitProxyPush,
 } from "./ai-relay";
@@ -69,7 +70,13 @@ import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { formatRelayCredentialFile } from "./credential-relay";
 import { type McpTokenFile, mcpTokenFile, type MemoryMcpToken, memoryMcpToken } from "./mcp-token";
 import { AgentFailed, AgentTimedOut, runAgent } from "./acp";
-import { GITHUB_TOOLS, RELAY_CREDENTIALS, RELAY_GIT } from "./hosted-services";
+import {
+	GITHUB_TOOLS,
+	RELAY_CREDENTIALS,
+	RELAY_GIT,
+	RELAY_GIT_HEADER,
+	withoutRelayGit,
+} from "./hosted-services";
 import {
 	type ClassifiedReason,
 	type FailureFacts,
@@ -390,6 +397,8 @@ export async function runWork(
 	let gitIssued: Promise<MemoryGitToken> | undefined;
 	let gitToken: MemoryGitToken | undefined;
 	let relayedGit: RelayedGit | undefined;
+	/** Whether the agent declared `relay-git-header`, so its git is handed the relay key in a header, never in a URL. */
+	let declaresRelayGitHeader = false;
 	let useGitRelay = false;
 	let useGitProxy = false;
 	let tokens = tokenFolder(guest.slot);
@@ -572,9 +581,11 @@ export async function runWork(
 		let declaresRelayGit = declaredUses.includes(RELAY_GIT);
 		let declaresGithubTools = declaredUses.includes(GITHUB_TOOLS);
 		let declaresRelayCredentials = declaredUses.includes(RELAY_CREDENTIALS);
-		if (declaresGithubTools && !declaresRelayGit) {
+		declaresRelayGitHeader = declaredUses.includes(RELAY_GIT_HEADER);
+		let missing = withoutRelayGit(declaredUses);
+		if (missing) {
 			throw new Error(
-				'Agent declared "github-tools" without "relay-git": "github-tools" requires "relay-git".',
+				`Agent declared "${missing}" without "relay-git": "${missing}" requires "relay-git".`,
 			);
 		}
 		let capabilities: HostedCapabilities = declaresRelayGit
@@ -686,7 +697,7 @@ export async function runWork(
 					: token,
 				guest.repo,
 				false,
-				{ baseUrl: relayedGit.hostBaseUrl },
+				{ baseUrl: relayedGit.hostHeaderBaseUrl, key: relayedGit.key },
 			)
 			: await options.checkouts.guest(repository, token, guest.repo);
 		// Its clone is its own: fetching the run's commit into it takes the run's own token, in this
@@ -826,6 +837,7 @@ export async function runWork(
 			? "build"
 			: "investigation";
 		output.job(kind, name, guest.folder);
+		let gitReach = relayedGit ? relayReach(relayedGit, declaresRelayGitHeader) : undefined;
 		/** When its agent began to start: its start clears no failure that came after that. */
 		let starting = Date.now();
 		// A sandboxed agent can't reach this process's loopback bridge, and it may not honor the proxy
@@ -871,14 +883,11 @@ export async function runWork(
 							...(gitToken.starter ? { starter: gitToken.starter } : {}),
 						},
 						repository,
-						relayedGit.baseUrl,
+						gitReach!.gitRelayBaseUrl,
+						gitReach!.gitRelayKey,
 					)
 					: github
-					? githubEnvironment(
-						github,
-						repository,
-						relayedGit ? { gitRelayBaseUrl: relayedGit.baseUrl } : undefined,
-					)
+					? githubEnvironment(github, repository, gitReach)
 					: {}),
 				...(relayedMcpFile
 					? { CHOPIN_MCP_TOKEN_FILE: relayedMcpFile }
