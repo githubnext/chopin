@@ -63,6 +63,8 @@ A publish needs a protected GitHub Actions environment named `chopin-cli-release
 - The `chopin-cli-release` environment exists.
 - At least one required reviewer is configured.
 - **Deployment branches and tags** allows only the tag pattern `cli-v*`.
+- An active tag ruleset on `refs/tags/cli-v*` blocks moving and deleting the tags, so a tag can't point at another commit after a reviewer approves its release.
+- The tagged commit is on `main`.
 
 ### Before you begin
 
@@ -108,6 +110,21 @@ Configure `chopin-cli-release` through **Settings > Environments** in GitHub, or
    gh api --method POST \
      repos/githubnext/chopin/environments/chopin-cli-release/deployment-branch-policies \
      -f name='cli-v*' -f type=tag
+   ```
+
+4. Keep `cli-v*` tags from being moved or deleted:
+
+   ```bash
+   gh api --method POST repos/githubnext/chopin/rulesets --input - <<'EOF'
+   {
+     "name": "Protect release tags",
+     "target": "tag",
+     "enforcement": "active",
+     "conditions": { "ref_name": { "include": ["refs/tags/cli-v*"], "exclude": [] } },
+     "rules": [{ "type": "deletion" }, { "type": "update" }, { "type": "non_fast_forward" }],
+     "bypass_actors": []
+   }
+   EOF
    ```
 
 ## Check protocol compatibility

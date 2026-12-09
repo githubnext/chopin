@@ -394,14 +394,17 @@ jobs:
 
   # GitHub creates an environment that a job names but that does not exist, without any
   # protection, so publish waits for this check that chopin-cli-release requires a reviewer
-  # and only lets cli-v* tags deploy. It fails closed on anything else.
+  # and only lets cli-v* tags deploy, that cli-v* tags can't be moved or deleted, and that the
+  # tagged commit is on main. It fails closed on anything else.
   preflight:
     name: Check the chopin-cli-release environment
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    # Reading an environment and its deployment branch policies needs actions: read.
+    # Reading an environment and its deployment branch policies needs actions: read; reading
+    # main and comparing the tagged commit with it needs contents: read.
     permissions:
       actions: read
+      contents: read
     steps:
       - name: Require a reviewer and only cli-v* tags on chopin-cli-release
         env:
@@ -439,6 +442,47 @@ jobs:
             "$scratch/policies.json" >/dev/null \
             || fail "Only the cli-v* tag may deploy to the $ENVIRONMENT environment, but its deployment policies are $(jq -c '[.branch_policies[]? | {name, type}]' "$scratch/policies.json")."
           echo "$ENVIRONMENT requires a reviewer, and only cli-v* tags may deploy to it."
+
+      # A cli-v* tag a ruleset doesn't protect could be moved to another commit after a person
+      # approved its release, and a tag on a commit main doesn't have releases code nobody merged.
+      - name: Require cli-v* tags that can't be moved, and a tagged commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fail() {
+            echo "::error::$1 Nothing was published."
+            exit 1
+          }
+          scratch="$(mktemp -d)"
+          get() {
+            curl -sS --retry 3 -o "$scratch/$2" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
+          }
+
+          status="$(get 'rulesets?targets=tag&per_page=100' rulesets.json)" || status=unreachable
+          [ "$status" = 200 ] || fail "Could not read the repository's tag rulesets (HTTP $status)."
+          protected=false
+          for id in $(jq -r '.[] | select(.enforcement == "active") | .id' "$scratch/rulesets.json"); do
+            status="$(get "rulesets/$id" "ruleset-$id.json")" || status=unreachable
+            [ "$status" = 200 ] || fail "Could not read tag ruleset $id (HTTP $status)."
+            if jq -e '(.conditions.ref_name.include | index("refs/tags/cli-v*")) != null
+                and ([.rules[].type] | index("update") != null and index("deletion") != null)' \
+              "$scratch/ruleset-$id.json" >/dev/null; then
+              protected=true
+            fi
+          done
+          [ "$protected" = true ] || fail "No active tag ruleset on refs/tags/cli-v* blocks moving and deleting the tags, so an approved release's tag could be moved. docs/releasing-cli.md says how to add it."
+
+          status="$(get 'git/ref/heads/main' main.json)" || status=unreachable
+          [ "$status" = 200 ] || fail "Could not read main (HTTP $status)."
+          main="$(jq -r '.object.sha' "$scratch/main.json")"
+          status="$(get "compare/$GITHUB_SHA...$main" compare.json)" || status=unreachable
+          [ "$status" = 200 ] || fail "Could not compare $GITHUB_REF_NAME's commit $GITHUB_SHA with main (HTTP $status)."
+          jq -e '(.status == "ahead" or .status == "identical") and .behind_by == 0' "$scratch/compare.json" >/dev/null \
+            || fail "$GITHUB_REF_NAME is on $GITHUB_SHA, which main doesn't contain ($(jq -r '.status' "$scratch/compare.json")). Tag a merged commit on main."
+          echo "cli-v* tags can't be moved or deleted, and $GITHUB_REF_NAME is on $GITHUB_SHA, which main contains."
 
   publish:
     name: publish
