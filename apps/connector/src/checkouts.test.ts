@@ -215,3 +215,20 @@ test.skipIf(process.platform === "win32")(
 		);
 	},
 );
+
+test("a clone through a git relay that fails says why without the relay's key", async () => {
+	let key = "relaykey0123456789abcdefghijklmnopqrstuvwxyz";
+	let path = join(await mkdtemp(join(tmpdir(), "chopin-relay-clone-")), "repo");
+	let failed = await checkouts().guest(
+		"org/repo",
+		async () => Promise.reject(new Error("no token")),
+		path,
+		false,
+		{
+			baseUrl: `http://127.0.0.1:9/${key}/git`,
+			key,
+		},
+	).then(() => undefined, (error: Error) => error);
+	expect(failed?.message).toStartWith("Couldn't clone org/repo (");
+	expect(failed?.message).not.toContain(key);
+});

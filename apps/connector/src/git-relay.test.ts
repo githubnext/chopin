@@ -323,6 +323,42 @@ test("the keyless relay route answers a missing key and a wrong key alike, and s
 	expect(publicGitHub.seen).toEqual([]);
 });
 
+test("the connector's own clone reaches a relay on loopback straight, never through a proxy the environment names", async () => {
+	let root = await scratch("chopin-git-header-direct-root-");
+	await seedBareRepo(root, "octo-org/score.git", "README.md", "direct\n");
+	let upstream = await startGitHttpServer({ root, requireToken: FULL_TOKEN });
+	let gitRelay = relay().openGit!({
+		repository: "octo-org/score",
+		token: () => ({ token: FULL_TOKEN, expiresAt: Date.now() + 3_600_000 }),
+		upstreamBase: upstream.origin,
+		redirectBase: upstream.origin,
+	});
+	let proxied: string[] = [];
+	let proxy = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			proxied.push(`${request.url} ${JSON.stringify(Object.fromEntries(request.headers))}`);
+			return new Response(null, { status: 502 });
+		},
+	});
+	stops.push(() => proxy.stop(true));
+	let ambient = `http://127.0.0.1:${proxy.port}`;
+	let env = {
+		...gitRelayCredentials(gitRelay.hostHeaderBaseUrl, "octo-org/score", [], gitRelay.key),
+		http_proxy: ambient,
+		HTTP_PROXY: ambient,
+		ALL_PROXY: ambient,
+		all_proxy: ambient,
+		NO_PROXY: "",
+		no_proxy: "",
+	};
+	let work = await scratch("chopin-git-header-direct-work-");
+	await runGit(work, ["clone", "-q", "https://github.com/octo-org/score", "repo"], env);
+	expect(await readFile(join(work, "repo", "README.md"), "utf8")).toBe("direct\n");
+	expect(proxied).toEqual([]);
+});
+
 test("git sends the relay key header to the relay's URLs alone, and follows no redirect from them", async () => {
 	let elsewhere: Array<Record<string, string>> = [];
 	let other = Bun.serve({

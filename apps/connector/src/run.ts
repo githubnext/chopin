@@ -515,6 +515,7 @@ export async function runWork(
 		...memoryMcp?.secrets() ?? [],
 		...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
 		...relayedBridge ? [relayedBridge.key] : [],
+		...relayedGit ? [relayedGit.key] : [],
 		...launched?.launch ? [launched.launch] : [],
 		...launched?.providers.map(grant => grant.placeholder) ?? [],
 		...kept?.secrets() ?? [],

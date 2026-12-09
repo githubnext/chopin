@@ -1325,6 +1325,7 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 			...memoryMcp?.secrets() ?? [],
 			...relayedMcp ? [relayedMcp.key, relayedMcp.standIn] : [],
 			...relayedPlanner ? [relayedPlanner.key, relayedPlanner.standIn] : [],
+			...relayedGit ? [relayedGit.key] : [],
 			...github?.secrets() ?? [],
 			...gitToken?.secrets() ?? [],
 			...fullGithub?.secrets() ?? [],
