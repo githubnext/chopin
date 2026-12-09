@@ -208,7 +208,7 @@ A build request that is already in progress, and placed after the revoke commits
 | Agent                                                                                               | In its sandboxes                              | Connect with      | Runs                               | Tested with Chopin |
 | --------------------------------------------------------------------------------------------------- | --------------------------------------------- | ----------------- | ---------------------------------- | ------------------ |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                     | `--agent copilot` | `copilot --acp --allow-all`        | Yes                |
-| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.12.0`, `@bastani/atomic-acp@0.0.33` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
+| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.12.1`, `@bastani/atomic-acp@0.0.34` | `--agent atomic`  | `ATOMIC_ACP_HEADLESS=1 atomic-acp` | Yes                |
 
 Extra arguments after `--` go to the agent, for example `chopin connect --agent atomic -- --model openai/gpt-5.5`. Builds use the Chat model choice of the document where the agent offers it (see [Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs)).
 
