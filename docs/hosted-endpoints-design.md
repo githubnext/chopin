@@ -527,8 +527,8 @@ The policy is decided from the command list, plus two records Chopin keeps. Each
 - **Branches named for the document** are branches whose last path component is the document's ID, such as `plans/DOC`. The Planner's plugin publishes the plan's files on such a branch for each revision, then records the commit with `record_plan_source`. Chopin keeps no record for this rule: the name, compared with the launch token's document, makes the branch the document's.
   - It covers a branch pushed before the proxy kept records, and one whose answer was lost. Without it, such a branch would refuse every later revision.
   - It never applies when another document owns the branch.
-  - The branch names in `record_plan_source` don't count. The launch writes them itself, and Chopin checks only that the commit exists, so any branch could be named there.
-  - A plugin that moves to a new branch after a refusal, as one from before this rule does, creates that branch, so the proxy records the document as its owner.
+  - The branch names in `record_plan_source` do not count. The launch writes them itself, and Chopin checks only that the commit exists, so any branch could be named there.
+  - A plugin that moves to a new branch after a refusal creates that branch. The proxy then records the document as its owner.
 
 | Command                                                                                                                            | Forwarded when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Otherwise                                    |
 | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
@@ -943,7 +943,8 @@ Each phase's pull request includes at least these tests. They exercise the publi
   - ownership is recorded only on report-status `ok`;
   - a rewind or delete with a stale `old` is refused;
   - a `prBranches` fast-forward through staging and `force: false` succeeds, a non-fast-forward is refused, and the staging ref is deleted either way;
-  - a branch named for the document that has no record is fast-forwarded for it, a non-fast-forward and a delete are refused, a branch whose name only starts with the document's ID is refused, and another document's push is refused, as is the document's own push once another document owns the branch;
+  - a branch named for the document with no record fast-forwards for it, while a rewind, a delete, and a prefix-only branch name are refused;
+  - another document's push to that branch is refused, and the first document's push is refused after another document owns it;
   - GitHub accepts the staging namespace from the App, and a staged push starts no workflow run;
   - `prBranches` ignores `report_pr` for another document's pull request;
   - the default branch, protected branches and tags are refused;
