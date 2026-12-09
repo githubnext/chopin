@@ -467,7 +467,11 @@ jobs:
           for id in $(jq -r '.[] | select(.enforcement == "active") | .id' "$scratch/rulesets.json"); do
             status="$(get "rulesets/$id" "ruleset-$id.json")" || status=unreachable
             [ "$status" = 200 ] || fail "Could not read tag ruleset $id (HTTP $status)."
-            if jq -e '(.conditions.ref_name.include | index("refs/tags/cli-v*")) != null
+            # Only an active tag ruleset that names cli-v* and excludes nothing counts. A ruleset's bypass list
+            # isn't shown to this read-only token, so it stays a repository setting to keep empty.
+            if jq -e '.target == "tag" and .enforcement == "active"
+                and (.conditions.ref_name.include | type == "array" and index("refs/tags/cli-v*") != null)
+                and (.conditions.ref_name.exclude | type == "array" and length == 0)
                 and ([.rules[].type] | index("update") != null and index("deletion") != null)' \
               "$scratch/ruleset-$id.json" >/dev/null; then
               protected=true
@@ -477,7 +481,8 @@ jobs:
 
           status="$(get 'git/ref/heads/main' main.json)" || status=unreachable
           [ "$status" = 200 ] || fail "Could not read main (HTTP $status)."
-          main="$(jq -r '.object.sha' "$scratch/main.json")"
+          main="$(jq -r 'select(.ref == "refs/heads/main" and .object.type == "commit") | .object.sha' "$scratch/main.json")" || main=
+          [[ "$main" =~ ^[0-9a-f]{40}$ ]] || fail "GitHub's answer for main doesn't name branch main and a commit."
           status="$(get "compare/$GITHUB_SHA...$main" compare.json)" || status=unreachable
           [ "$status" = 200 ] || fail "Could not compare $GITHUB_REF_NAME's commit $GITHUB_SHA with main (HTTP $status)."
           jq -e '(.status == "ahead" or .status == "identical") and .behind_by == 0' "$scratch/compare.json" >/dev/null \
