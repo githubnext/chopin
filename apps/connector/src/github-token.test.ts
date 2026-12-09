@@ -9,6 +9,7 @@ import {
 	GitHubRefused,
 	githubToken,
 	githubToolsEnvironment,
+	gitRelayCredentials,
 	inheritsGitHub,
 	revokeGitHubToken,
 	withoutGitHub,
@@ -526,6 +527,36 @@ test("a launch inherits none of the machine's GitHub setup, and keeps everything
 	expect(inheritsGitHub("chopin_github_token")).toBe(true);
 	expect(inheritsGitHub("chopin_github_token_file")).toBe(true);
 	expect(inheritsGitHub("chopin_github_token_expires_at")).toBe(true);
+});
+
+test("gitRelayCredentials with a key names the relay by its keyless URL and sends the key in a header to that URL alone, following no redirect", () => {
+	let key = "r".repeat(43);
+	let env = gitRelayCredentials("http://host.chopin.internal:43210/git", "org/repo", [], key);
+	let entries = Array.from(
+		{ length: Number(env.GIT_CONFIG_COUNT) },
+		(_, index) => [env[`GIT_CONFIG_KEY_${index}`], env[`GIT_CONFIG_VALUE_${index}`]],
+	);
+	expect(entries).toContainEqual([
+		"url.http://host.chopin.internal:43210/git/org/repo.insteadOf",
+		"https://github.com/org/repo",
+	]);
+	expect(entries).toContainEqual([
+		"http.http://host.chopin.internal:43210/git/.extraHeader",
+		`x-chopin-relay-key: ${key}`,
+	]);
+	expect(entries).toContainEqual([
+		"http.http://host.chopin.internal:43210/git/.followRedirects",
+		"false",
+	]);
+	expect(entries.filter(([name, value]) => `${name}=${value}`.includes(key))).toEqual([
+		["http.http://host.chopin.internal:43210/git/.extraHeader", `x-chopin-relay-key: ${key}`],
+	]);
+	let keyed = gitRelayCredentials("http://host.chopin.internal:43210/k/git", "org/repo");
+	expect(
+		Object.keys(keyed).filter(name => name.startsWith("GIT_CONFIG_KEY_")).map(name => keyed[name]),
+	).not.toContainEqual(
+		expect.stringContaining(".extraHeader"),
+	);
 });
 
 test("githubToolsEnvironment sets CHOPIN_GITHUB_TOOLS=1, commit identity, and git relay rules without any App token", () => {

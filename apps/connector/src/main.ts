@@ -6,7 +6,7 @@ import { hostname } from "node:os";
 import { basename, isAbsolute, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
 import { checkAgent, failureWords } from "./acp";
-import { GITHUB_TOOLS, HOSTED_SERVICES, RELAY_GIT } from "./hosted-services";
+import { HOSTED_SERVICES, RELAY_GIT, withoutRelayGit } from "./hosted-services";
 import { sweepGitFolders } from "./git-host";
 import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
@@ -460,9 +460,10 @@ export function parsePlannerUses(
 		}
 		seen.add(raw);
 	}
-	if (seen.has(GITHUB_TOOLS) && !seen.has(RELAY_GIT)) {
+	let missing = withoutRelayGit(seen);
+	if (missing) {
 		throw new UsageError(
-			`${SELF} ${mode} --planner-uses ${GITHUB_TOOLS} requires --planner-uses ${RELAY_GIT}.`,
+			`${SELF} ${mode} --planner-uses ${missing} requires --planner-uses ${RELAY_GIT}.`,
 		);
 	}
 	return [...seen].sort();
@@ -615,7 +616,7 @@ export function createAgentUsesTracker(options: {
 					&& (cached.uses === undefined
 						|| (Array.isArray(cached.uses)
 							&& cached.uses.every(item => typeof item === "string")
-							&& !(cached.uses.includes(GITHUB_TOOLS) && !cached.uses.includes(RELAY_GIT))))
+							&& !withoutRelayGit(cached.uses)))
 				) {
 					return cached.uses ?? [];
 				}
@@ -979,7 +980,7 @@ export async function connect(
 	if (
 		!Array.isArray(plannerUses)
 		|| plannerUses.some(item => typeof item !== "string" || !HOSTED_SERVICES.has(item))
-		|| (plannerUses.includes(GITHUB_TOOLS) && !plannerUses.includes(RELAY_GIT))
+		|| withoutRelayGit(plannerUses)
 	) {
 		throw unusable("Planner services");
 	}
@@ -1810,7 +1811,9 @@ const HELP = [
 	"                                (needs relay-git and takes effect only",
 	"                                where pushes route through Chopin's git",
 	"                                proxy and the server offers pull request",
-	"                                tools), or relay-credentials. Requires",
+	"                                tools), relay-git-header (needs relay-git;",
+	"                                git gets the relay's key in a header, never",
+	"                                in a URL), or relay-credentials. Requires",
 	"                                --planner-command.",
 	"  --env KEY=VALUE               Repeatable. Saves a non-secret environment",
 	"                                variable in config.json for every launch's",

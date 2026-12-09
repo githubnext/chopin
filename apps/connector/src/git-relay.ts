@@ -34,11 +34,20 @@ export type GitRelayOptions = {
 	now?: () => number;
 };
 
+/** The header that carries a launch's git relay key to its relay's keyless URLs (see `headerBaseUrl`). */
+export const GIT_RELAY_KEY_HEADER = "x-chopin-relay-key";
+
 export type RelayedGit = {
 	url: string;
 	baseUrl: string;
 	hostUrl: string;
 	hostBaseUrl: string;
+	/**
+	 * `baseUrl` and `hostBaseUrl` without the key: a request under them carries `key` in
+	 * `GIT_RELAY_KEY_HEADER`, so the key is in no URL, where git would put it on a command line.
+	 */
+	headerBaseUrl: string;
+	hostHeaderBaseUrl: string;
 	key: string;
 	/** True only when this relay actually routes pushes through Chopin's git proxy with an exchanged git token. */
 	proxyPush: boolean;
@@ -51,6 +60,19 @@ export type RelayedGit = {
  */
 export function useGitProxyPush(relayed: RelayedGit | undefined): boolean {
 	return relayed?.proxyPush === true;
+}
+
+/**
+ * Where a launch's git reaches `relayed`: by the key in the base URL's path, or, for a launch that declared
+ * `relay-git-header`, by the keyless base URL with the key in `GIT_RELAY_KEY_HEADER`.
+ */
+export function relayReach(
+	relayed: RelayedGit,
+	inHeader: boolean,
+): { gitRelayBaseUrl: string; gitRelayKey?: string } {
+	return inHeader
+		? { gitRelayBaseUrl: relayed.headerBaseUrl, gitRelayKey: relayed.key }
+		: { gitRelayBaseUrl: relayed.baseUrl };
 }
 
 export type HeldGit = {
@@ -385,6 +407,7 @@ export async function handleGitRelayRequest(
 	rest: string,
 	held: HeldGit,
 	send: typeof fetch,
+	options: { redirects?: boolean } = {},
 ): Promise<Response> {
 	if (held.closed) {
 		return plain(403, "The launch this git relay was opened for has ended.");
@@ -412,6 +435,10 @@ export async function handleGitRelayRequest(
 	let sameRepository = reqOwner.toLowerCase() === held.owner.toLowerCase()
 		&& reqRepo.toLowerCase() === held.name.toLowerCase();
 	if (!sameRepository) {
+		// A request that carried the key in a header gets no redirect: git would send the header on to where it led.
+		if (options.redirects === false) {
+			return plain(404, "This git relay serves only its launch's repository.");
+		}
 		if (hasControl(url.search)) return plain(400, "Invalid repository path.");
 		let destination: URL;
 		try {

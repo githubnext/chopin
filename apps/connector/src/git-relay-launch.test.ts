@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentInfo, agentUses, checkAgent, GITHUB_TOOLS, parseHostedUses, RELAY_GIT } from "./acp";
+import { RELAY_GIT_HEADER } from "./hosted-services";
 import { startAiRelay, useGitProxyPush } from "./ai-relay";
 import { MachineError } from "../../server/src/auth/machines";
 import { gitAccess, type GitAccessSources } from "../../server/src/experiments/git-access";
@@ -688,17 +689,18 @@ new AgentApp()
 	expect(revoked).toContain(FULL_TOKEN);
 });
 
-test("a declaring Planner keeps full token out of env and files (including CHOPIN_GITHUB_TOKEN) and pushes through the relay", async () => {
-	let gitRoot = await scratch("chopin-p4-planner-git-");
-	let { bare } = await seedBareRepo(gitRoot, "org/repo.git");
-	let upstream = await startGitHttpServer(gitRoot, FULL_TOKEN);
-	let chopin = fakeChopin({ gitRelay: true });
-	let state = await scratch("chopin-p4-planner-state-");
-	let captureFile = join(state, "planner-captured.json");
-	let plannerScript = join(state, "fake-planner.ts");
-	await writeFile(
-		plannerScript,
-		`import { spawnSync } from "node:child_process";
+for (let uses of [[RELAY_GIT], [RELAY_GIT, RELAY_GIT_HEADER]]) {
+	test(`a Planner declaring ${uses.join(" and ")} keeps full token out of env and files (including CHOPIN_GITHUB_TOKEN) and pushes through the relay`, async () => {
+		let gitRoot = await scratch("chopin-p4-planner-git-");
+		let { bare } = await seedBareRepo(gitRoot, "org/repo.git");
+		let upstream = await startGitHttpServer(gitRoot, FULL_TOKEN);
+		let chopin = fakeChopin({ gitRelay: true });
+		let state = await scratch("chopin-p4-planner-state-");
+		let captureFile = join(state, "planner-captured.json");
+		let plannerScript = join(state, "fake-planner.ts");
+		await writeFile(
+			plannerScript,
+			`import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -729,62 +731,75 @@ for (let args of [
 writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ env: process.env, files }));
 process.exit(0);
 `,
-	);
-	let aiRelay = startAiRelay();
-	stops.push(() => aiRelay.close());
-	let sandbox = hostSandbox({ aiRelay });
-	let revoked: string[] = [];
-	let stop = new AbortController();
-	let planners = dispatchedPlanners({
-		url: chopin.url,
-		machine: MACHINE,
-		command: [process.execPath, plannerScript],
-		plannerUses: [RELAY_GIT],
-		gitUpstreamBase: upstream.origin,
-		gitRedirectBase: upstream.origin,
-		revokeGitHub: async token => {
-			revoked.push(token);
-		},
-		checkouts: checkouts(),
-		directory: state,
-		output: createOutput({ write: () => {} }),
-		signal: stop.signal,
-		sandbox,
-	});
-	planners.assign([{ id: "doc-p1", url: `${chopin.url}/documents/doc-p1` }]);
-	let deadline = Date.now() + 25_000;
-	while (Date.now() < deadline) {
-		try {
-			await readFile(captureFile, "utf8");
-			break;
-		} catch {
-			await Bun.sleep(50);
+		);
+		let aiRelay = startAiRelay();
+		stops.push(() => aiRelay.close());
+		let sandbox = hostSandbox({ aiRelay });
+		let revoked: string[] = [];
+		let stop = new AbortController();
+		let planners = dispatchedPlanners({
+			url: chopin.url,
+			machine: MACHINE,
+			command: [process.execPath, plannerScript],
+			plannerUses: uses,
+			gitUpstreamBase: upstream.origin,
+			gitRedirectBase: upstream.origin,
+			revokeGitHub: async token => {
+				revoked.push(token);
+			},
+			checkouts: checkouts(),
+			directory: state,
+			output: createOutput({ write: () => {} }),
+			signal: stop.signal,
+			sandbox,
+		});
+		planners.assign([{ id: "doc-p1", url: `${chopin.url}/documents/doc-p1` }]);
+		let deadline = Date.now() + 25_000;
+		while (Date.now() < deadline) {
+			try {
+				await readFile(captureFile, "utf8");
+				break;
+			} catch {
+				await Bun.sleep(50);
+			}
 		}
-	}
-	stop.abort();
-	await planners.stop();
-	let revokeDeadline = Date.now() + 5_000;
-	while (
-		(!revoked.includes(FULL_TOKEN) || !revoked.includes(NARROW_TOKEN))
-		&& Date.now() < revokeDeadline
-	) {
-		await Bun.sleep(20);
-	}
-	let captured = JSON.parse(await readFile(captureFile, "utf8")) as {
-		env: Record<string, string>;
-		files: Record<string, string>;
-	};
-	expect(captured.env.CHOPIN_GITHUB_TOKEN).toBe(NARROW_TOKEN);
-	expect(JSON.stringify(captured.env)).not.toContain(FULL_TOKEN);
-	expect(JSON.stringify(captured.files)).not.toContain(FULL_TOKEN);
-	expect(JSON.stringify(captured.files)).toContain(NARROW_TOKEN);
-	expect(Object.values(captured.env).some(value => value.includes("x-access-token"))).toBe(false);
-	expect(runGit(bare, ["show", "refs/heads/chopin/planner-test:from-planner.txt"])).toBe(
-		"pushed from declaring planner\n",
-	);
-	expect(revoked).toContain(FULL_TOKEN);
-	expect(revoked).toContain(NARROW_TOKEN);
-});
+		stop.abort();
+		await planners.stop();
+		let revokeDeadline = Date.now() + 5_000;
+		while (
+			(!revoked.includes(FULL_TOKEN) || !revoked.includes(NARROW_TOKEN))
+			&& Date.now() < revokeDeadline
+		) {
+			await Bun.sleep(20);
+		}
+		let captured = JSON.parse(await readFile(captureFile, "utf8")) as {
+			env: Record<string, string>;
+			files: Record<string, string>;
+		};
+		expect(captured.env.CHOPIN_GITHUB_TOKEN).toBe(NARROW_TOKEN);
+		expect(JSON.stringify(captured.env)).not.toContain(FULL_TOKEN);
+		expect(JSON.stringify(captured.files)).not.toContain(FULL_TOKEN);
+		expect(JSON.stringify(captured.files)).toContain(NARROW_TOKEN);
+		expect(Object.values(captured.env).some(value => value.includes("x-access-token"))).toBe(false);
+		expect(runGit(bare, ["show", "refs/heads/chopin/planner-test:from-planner.txt"])).toBe(
+			"pushed from declaring planner\n",
+		);
+		expect(revoked).toContain(FULL_TOKEN);
+		expect(revoked).toContain(NARROW_TOKEN);
+		let settings = Object.entries(captured.env).filter(([name]) =>
+			/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(name)
+		).map(([, value]) => value);
+		let header = settings.map(value => /^x-chopin-relay-key: (.+)$/.exec(value)?.[1]).find(Boolean);
+		if (uses.includes(RELAY_GIT_HEADER)) {
+			expect(header).toBeDefined();
+			expect(settings.filter(value => value.includes(header!))).toEqual([
+				`x-chopin-relay-key: ${header}`,
+			]);
+		} else {
+			expect(header).toBeUndefined();
+		}
+	});
+}
 
 test("serverGitRelay reads gitRelay from /api/connector/version, and non-declaring launches stay unchanged on a gitRelay server", async () => {
 	let withRelay = fakeChopin({ gitRelay: true });
@@ -1599,6 +1614,16 @@ test("phase 5: github-tools declarations require relay-git, serverHostedCapabili
 		RELAY_GIT,
 	]);
 	expect(() => parsePlannerUses(["github-tools"], "init")).toThrow(UsageError);
+	expect(parsePlannerUses(["relay-git", "relay-git-header"], "init")).toEqual([
+		"relay-git",
+		"relay-git-header",
+	]);
+	expect(() => parsePlannerUses(["relay-git-header"], "init")).toThrow(
+		"--planner-uses relay-git-header requires --planner-uses relay-git",
+	);
+	expect(() => parseHostedUses(["relay-git-header"], "Atomic")).toThrow(
+		'Atomic declared "relay-git-header" in _meta["chopin/uses"] without "relay-git"',
+	);
 	expect(() =>
 		COMMANDS.init.check!([
 			"--agent",
