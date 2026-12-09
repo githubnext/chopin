@@ -262,3 +262,44 @@ test("a database the connector allows on this machine's loopback keeps the addre
 		expect(allowedEntry(bad), bad).toBeUndefined();
 	}
 });
+
+test("certificate revocation and AIA entries are exact public CA hosts, port-scoped where HTTP-only, without retired or broad hosts", () => {
+	let hosts = allowedHosts("https://chopin.example.com");
+	for (let entry of HOST_GROUPS.certificates) {
+		expect(entry.startsWith("*."), entry).toBe(false);
+		expect(ownerEntry(entry), entry).toBe(false);
+	}
+	for (
+		let host of [
+			"c.pki.goog",
+			"i.pki.goog",
+			"crt.sectigo.com",
+			"ocsp2.globalsign.com",
+			"secure.globalsign.com",
+			"crl2.microsoft.com",
+			"caissuers.microsoft.com",
+			"cacerts.digicert.com",
+			"ye1.c.lencr.org",
+			"ye1.i.lencr.org",
+			"yr2.c.lencr.org",
+			"yr2.i.lencr.org",
+			"x2.c.lencr.org",
+			"ocsp.r2m04.amazontrust.com",
+			"crl.r2m04.amazontrust.com",
+			"crt.r2m04.amazontrust.com",
+			"ocsp.rootca1.amazontrust.com",
+			"crl.rootca1.amazontrust.com",
+			"ocsp.rootg2.amazontrust.com",
+			"crl.rootg2.amazontrust.com",
+		]
+	) {
+		expect(matchingEntry(hosts, host, 80), `${host}:80`).toBe(`${host}:80`);
+		expect(matchingEntry(hosts, host, 443), `${host}:443`).toBeUndefined();
+	}
+	for (let retiredOrBroad of ["r10.o.lencr.org", "r11.o.lencr.org", "www.microsoft.com"]) {
+		for (let port of [80, 443]) {
+			expect(matchingEntry(hosts, retiredOrBroad, port), `${retiredOrBroad}:${port}`)
+				.toBeUndefined();
+		}
+	}
+});
