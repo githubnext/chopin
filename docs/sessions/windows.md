@@ -178,7 +178,7 @@ Windows isolation sessions have these platform limits:
 - **Windows 11 26H2 or later on x64 only:** Older builds do not have isolation sessions. The bundled Node.js, Git for Windows, and the released `chopin-windows-x64.exe` are x64 only.
 - **Shared host folders follow standard Windows ACLs:** `chopin` seals `C:\ProgramData\chopin-APP_ID`. The default Access Control List (ACL) of Windows protects `%USERPROFILE%`, and `CHOPIN_HOME` in it. Some folders are open to all signed-in accounts in Windows, for example directories at the `C:\` root, which inherit `Authenticated Users: Modify`. These folders stay writable unless the pool image closes them. A pool VM serves only one document at a time, and Chopin deletes it after it is spent.
 - **250 ms job sweep window:** COM and WMI processes started out of band run outside the job for up to 250 ms. Processes that Windows protects cannot join. Nothing is removed while the helper is stopped.
-- **Schannel-based HTTPS clients:** Windows sandboxes cannot use Schannel-based HTTPS clients (such as `curl.exe`) yet. Use the npm, Python, or PowerShell 7 equivalents instead.
+- **Built-in `curl.exe` HTTPS requests:** In Windows isolation sessions, `curl.exe` HTTPS requests can fail with `CRYPT_E_REVOCATION_OFFLINE` when Windows cannot reach a certificate revocation server. Use `npm` for npm package downloads.
 
 ## Windows sessions as virtual machines
 
