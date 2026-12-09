@@ -646,6 +646,7 @@ export function githubIdentity(github: Pick<GitHubToken, "identity" | "starter">
 }
 
 const REPOSITORY = /^[\w.-]+\/[\w.-]+$/;
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 /**
  * The Git configuration that keeps `repository`'s github.com URLs on https, where the machine's
@@ -700,7 +701,8 @@ export type GitRelayReach = { gitRelayBaseUrl?: string; gitRelayKey?: string };
  * Git configuration, through the environment, that sends `repository`'s github.com URLs to the git relay at
  * `relayBaseUrl`, with no github.com credential helper. Given `key`, `relayBaseUrl` names no key: git sends the key
  * in `GIT_RELAY_KEY_HEADER` to URLs under `relayBaseUrl` alone and follows no redirect from there, so the key is in
- * no URL, where git would put it on its remote helper's command line, and reaches no other host.
+ * no URL, where git would put it on its remote helper's command line, and reaches no other host: a relay on loopback
+ * straight, through no proxy.
  */
 export function gitRelayCredentials(
 	relayBaseUrl: string,
@@ -713,10 +715,13 @@ export function gitRelayCredentials(
 		["credential.https://github.com.helper", ""],
 		...githubRelayUrlRules(repository, relayBaseUrl),
 		...key
-			? [[`${scope}.extraHeader`, `${GIT_RELAY_KEY_HEADER}: ${key}`], [
-				`${scope}.followRedirects`,
-				"false",
-			]] as Array<[string, string]>
+			? [
+				[`${scope}.extraHeader`, `${GIT_RELAY_KEY_HEADER}: ${key}`],
+				[`${scope}.followRedirects`, "false"],
+				// A relay on loopback is reached straight, never through a proxy the environment names; a sandbox's
+				// relay keeps the proxy its sandbox sets.
+				...LOOPBACK.has(new URL(relayBaseUrl).hostname) ? [[`${scope}.proxy`, ""]] : [],
+			] as Array<[string, string]>
 			: [],
 		...more,
 	];

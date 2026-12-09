@@ -38,6 +38,7 @@ async function cloned(
 	env: Record<string, string>,
 	args: string[],
 	signal?: AbortSignal,
+	secrets: string[] = [],
 ) {
 	try {
 		await gitAsync(["clone", "--quiet", ...args], {
@@ -53,6 +54,7 @@ async function cloned(
 		let lines = stderr.split("\n");
 		let detail = redacted(
 			lines.find(line => line.startsWith("fatal:")) ?? (lines.at(-1) || (error as Error).message),
+			secrets,
 		);
 		throw new Error(`Couldn't clone ${repository} (${detail}).`, { cause: error });
 	}
@@ -85,12 +87,18 @@ export function checkouts() {
 				: gitCredentials((await token()).file, repository);
 			await rm(path, { recursive: true, force: true });
 			await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-			await cloned(repository, env, [
-				...files ? [] : ["--no-checkout"],
-				"--",
-				githubUrl(repository),
-				path,
-			]);
+			await cloned(
+				repository,
+				env,
+				[
+					...files ? [] : ["--no-checkout"],
+					"--",
+					githubUrl(repository),
+					path,
+				],
+				undefined,
+				relay?.key ? [relay.key] : [],
+			);
 			return { root: await realpath(path), env };
 		},
 	};

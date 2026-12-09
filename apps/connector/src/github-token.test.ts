@@ -529,7 +529,7 @@ test("a launch inherits none of the machine's GitHub setup, and keeps everything
 	expect(inheritsGitHub("chopin_github_token_expires_at")).toBe(true);
 });
 
-test("gitRelayCredentials with a key names the relay by its keyless URL and sends the key in a header to that URL alone, following no redirect", () => {
+test("gitRelayCredentials with a key names the relay by its keyless URL and sends the key in a header to that URL alone, following no redirect, and straight to a relay on loopback", () => {
 	let key = "r".repeat(43);
 	let env = gitRelayCredentials("http://host.chopin.internal:43210/git", "org/repo", [], key);
 	let entries = Array.from(
@@ -551,6 +551,19 @@ test("gitRelayCredentials with a key names the relay by its keyless URL and send
 	expect(entries.filter(([name, value]) => `${name}=${value}`.includes(key))).toEqual([
 		["http.http://host.chopin.internal:43210/git/.extraHeader", `x-chopin-relay-key: ${key}`],
 	]);
+	expect(entries.map(([name]) => name)).not.toContain(
+		"http.http://host.chopin.internal:43210/git/.proxy",
+	);
+	let loopback = gitRelayCredentials("http://127.0.0.1:43210/git", "org/repo", [], key);
+	expect(
+		Object.entries(loopback).filter(([, value]) =>
+			value === "http.http://127.0.0.1:43210/git/.proxy"
+		).length,
+	).toBe(1);
+	let proxyAt = Object.entries(loopback).find(([, value]) =>
+		value === "http.http://127.0.0.1:43210/git/.proxy"
+	)![0].replace("KEY", "VALUE");
+	expect(loopback[proxyAt]).toBe("");
 	let keyed = gitRelayCredentials("http://host.chopin.internal:43210/k/git", "org/repo");
 	expect(
 		Object.keys(keyed).filter(name => name.startsWith("GIT_CONFIG_KEY_")).map(name => keyed[name]),

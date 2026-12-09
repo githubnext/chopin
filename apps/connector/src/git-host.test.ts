@@ -377,6 +377,21 @@ test("a guest launch's git reads none of the person's or the system's configurat
 	expect(hostGitEnvironment(env, undefined, [], true).GIT_CONFIG_NOSYSTEM).toBe("1");
 });
 
+test("a guest launch's git takes no tracing from the connector's environment, so no HTTP trace prints a relay key's header", () => {
+	let traced = {
+		GIT_TRACE: "1",
+		GIT_TRACE_CURL: "1",
+		GIT_CURL_VERBOSE: "1",
+		git_trace_packet: "2",
+		GIT_TRACE2_EVENT: "/tmp/t",
+		KEEP: "yes",
+	};
+	let alone = hostGitEnvironment(traced, undefined, [], true);
+	expect(Object.keys(alone).filter(name => /^GIT_(TRACE|CURL_VERBOSE)/i.test(name))).toEqual([]);
+	expect(alone.KEEP).toBe("yes");
+	expect(hostGitEnvironment(traced).GIT_TRACE_CURL).toBe("1");
+});
+
 test("the copy of the person's configuration is in the state directory, in a folder of this process's that the next connector removes only once the process is gone", () => {
 	let base = join(scratch, "state");
 	let previous = process.env.CHOPIN_HOME;

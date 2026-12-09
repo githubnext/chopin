@@ -311,6 +311,12 @@ export function hostGitEnvironment(
 	// Alone, nothing of the environment the connector runs in says where git's configuration,
 	// repository or objects are: `git -c` settings its parent passed down among them.
 	if (alone) { for (let name of ALONE_UNSET) delete hardened[name]; }
+	// Nor does it trace: a trace of its HTTP prints a relay key's header into what the connector keeps of its output.
+	if (alone) {
+		for (let name of Object.keys(hardened)) {
+			if (/^GIT_(TRACE|CURL_VERBOSE)/i.test(name)) delete hardened[name];
+		}
+	}
 	// Credential helpers any configuration named are reset first, and none is named again.
 	let entries: Array<[string, string]> = [["credential.helper", ""]];
 	for (let index = 0; index < count; index++) {
