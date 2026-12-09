@@ -168,16 +168,25 @@ test("a save's time still reaches the sidebar, so an older read of the document 
 		});
 	});
 	type Channel = Record<string, unknown>;
-	let held: { release: (rewrite: (channels: Channel[]) => Channel[]) => Promise<void> }[] = [];
-	let holding = true;
+	type Rewrite = (channels: Channel[]) => Channel[];
+	let held: { release: (rewrite: Rewrite) => Promise<void> }[] = [];
+	// Once the late read is let go, every read of the list after it says what it said. The sidebar
+	// reads its list again as soon as the late read lands, as its socket began watching the
+	// repository while that read was held, and again whenever another test changes the repository's
+	// documents; a read without the late read's extra row would take the row away before it is
+	// looked for.
+	let lateRead: Rewrite | undefined;
 	await page.route("**/api/repositories/octo-org/score/channels*", async route => {
-		if (!holding || route.request().method() !== "GET") return route.fallback();
+		if (route.request().method() !== "GET") return route.fallback();
 		let response = await route.fetch();
 		let page = await response.json() as { channels: Channel[] };
+		let answer = (rewrite: Rewrite) =>
+			route.fulfill({ response, json: { ...page, channels: rewrite(page.channels) } });
+		if (lateRead) return answer(lateRead);
 		await new Promise<void>(resolve => {
 			held.push({
 				release: async rewrite => {
-					await route.fulfill({ response, json: { ...page, channels: rewrite(page.channels) } });
+					await answer(rewrite);
 					resolve();
 				},
 			});
@@ -212,24 +221,24 @@ test("a save's time still reaches the sidebar, so an older read of the document 
 	await expect.poll(() => frames(page)).toBeGreaterThan(handled);
 	// The late read says the document was archived in between, and carries one more document, whose
 	// row says the read has been taken in.
-	holding = false;
 	let late = `A read that landed late ${crypto.randomUUID().slice(0, 8)}`;
-	for (let read of held.splice(0)) {
-		await read.release(channels => {
-			let own = channels.find(channel => channel.id === document.channelId)!;
-			return [
-				...channels.map(channel =>
-					channel === own ? { ...channel, archivedAt: between, updatedAt: between } : channel
-				),
-				{
-					...own,
-					id: crypto.randomUUID(),
-					slug: `late-${crypto.randomUUID().slice(0, 8)}`,
-					title: late,
-				},
-			];
-		});
-	}
+	let lateRow: Channel | undefined;
+	lateRead = channels => {
+		let own = channels.find(channel => channel.id === document.channelId);
+		lateRow ??= {
+			...own,
+			id: crypto.randomUUID(),
+			slug: `late-${crypto.randomUUID().slice(0, 8)}`,
+			title: late,
+		};
+		return [
+			...channels.map(channel =>
+				channel === own ? { ...channel, archivedAt: between, updatedAt: between } : channel
+			),
+			lateRow,
+		];
+	};
+	for (let read of held.splice(0)) await read.release(lateRead);
 	let sidebar = page.getByRole("complementary", { name: "Projects" });
 	await expect(sidebar.getByRole("link", { name: late, exact: true })).toBeVisible();
 	await expect(sidebar.getByRole("link", { name: title, exact: true })).toBeVisible();
