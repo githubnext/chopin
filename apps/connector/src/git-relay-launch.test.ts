@@ -265,9 +265,9 @@ function fakeChopin(options: {
 
 test("agentInfo, agentUses and checkAgent extract _meta['chopin/uses'], tolerate odd _meta without it, and refuse malformed chopin/uses", async () => {
 	expect(agentInfo({
-		agentInfo: { name: "Atomic", version: "0.12.1" },
+		agentInfo: { name: "Atomic", version: "0.12.2" },
 		_meta: { "chopin/uses": ["relay-git", "unknown-future"] },
-	})).toEqual({ name: "Atomic", version: "0.12.1", uses: ["relay-git"] });
+	})).toEqual({ name: "Atomic", version: "0.12.2", uses: ["relay-git"] });
 	// Absent, null, non-object _meta, or _meta without chopin/uses stays undeclared (third-party safe).
 	for (
 		let benign of [
@@ -1644,7 +1644,7 @@ test("phase 5: github-tools declarations require relay-git, serverHostedCapabili
 	let oldFp = fp.replace(/\|services:[^|]+$/, "");
 	await updateConfig(dir, value => {
 		value.agents = {
-			[bin]: { name: "Atomic", version: "0.12.1", uses: [RELAY_GIT], binary: oldFp },
+			[bin]: { name: "Atomic", version: "0.12.2", uses: [RELAY_GIT], binary: oldFp },
 		};
 	});
 	let probes = 0;
@@ -1659,7 +1659,7 @@ test("phase 5: github-tools declarations require relay-git, serverHostedCapabili
 		report: async () => {},
 		probe: async (_cmd, opts) => {
 			probes++;
-			opts.onInfo?.({ name: "Atomic", version: "0.12.1", uses: [GITHUB_TOOLS, RELAY_GIT] });
+			opts.onInfo?.({ name: "Atomic", version: "0.12.2", uses: [GITHUB_TOOLS, RELAY_GIT] });
 			opts.onUses?.([GITHUB_TOOLS, RELAY_GIT]);
 			return undefined;
 		},
