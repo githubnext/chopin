@@ -63,8 +63,10 @@ A publish needs a protected GitHub Actions environment named `chopin-cli-release
 - The `chopin-cli-release` environment exists.
 - At least one required reviewer is configured.
 - **Deployment branches and tags** allows only the tag pattern `cli-v*`.
-- An active tag ruleset on `refs/tags/cli-v*` blocks moving and deleting the tags, so a tag can't point at another commit after a reviewer approves its release.
+- An active tag ruleset on `refs/tags/cli-v*`, with no exclusions, blocks moving and deleting the tags. Then a tag can't point at another commit after a reviewer approves its release.
 - The tagged commit is on `main`.
+
+The read-only token of `preflight` can't see who may bypass a ruleset, so the job doesn't check the bypass list. Keep that list empty.
 
 ### Before you begin
 

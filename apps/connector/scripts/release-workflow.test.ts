@@ -420,16 +420,30 @@ describe("the release preflight's tag check", () => {
 	let main = "b".repeat(40);
 	let protect = {
 		id: 7,
+		target: "tag",
 		enforcement: "active",
 		conditions: { ref_name: { include: ["refs/tags/cli-v*"], exclude: [] } },
 		rules: [{ type: "deletion" }, { type: "update" }, { type: "non_fast_forward" }],
 	};
 	let onMain = { status: "ahead", ahead_by: 2, behind_by: 0 };
 
-	/** Runs the tag check against an API that serves these tag rulesets and this comparison with main. */
-	async function checkTag(responses: { rulesets?: unknown[]; compare?: unknown; status?: number }) {
+	/**
+	 * Runs the tag check against an API that serves these tag rulesets and this comparison with main. `listed`
+	 * replaces the list of rulesets, `detail` the answer for any one ruleset, and `main` the answer for main.
+	 */
+	async function checkTag(
+		responses: {
+			rulesets?: unknown[];
+			listed?: unknown;
+			detail?: unknown;
+			main?: unknown;
+			compare?: unknown;
+			status?: number;
+		},
+	) {
 		let base = "/repos/githubnext/chopin";
 		let rulesets = responses.rulesets ?? [];
+		let requested: string[] = [];
 		let server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -440,18 +454,24 @@ describe("the release preflight's tag check", () => {
 				if (responses.status) return Response.json({}, { status: responses.status });
 				let url = new URL(request.url);
 				let path = url.pathname;
+				requested.push(path);
 				if (path === `${base}/rulesets` && url.searchParams.get("targets") === "tag") {
-					return Response.json(rulesets.map(ruleset => {
-						let { id, enforcement } = ruleset as { id: number; enforcement: string };
-						return { id, enforcement, target: "tag" };
-					}));
+					return Response.json(
+						responses.listed ?? rulesets.map(ruleset => {
+							let { id, enforcement } = ruleset as { id: number; enforcement: string };
+							return { id, enforcement, target: "tag" };
+						}),
+					);
 				}
 				let detail = /^\/repos\/githubnext\/chopin\/rulesets\/(\d+)$/.exec(path);
+				if (detail && responses.detail !== undefined) return Response.json(responses.detail);
 				let ruleset = detail
 					&& rulesets.find(each => (each as { id: number }).id === Number(detail![1]));
 				if (ruleset) return Response.json(ruleset);
 				if (path === `${base}/git/ref/heads/main`) {
-					return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: main } });
+					return Response.json(
+						responses.main ?? { ref: "refs/heads/main", object: { type: "commit", sha: main } },
+					);
 				}
 				if (path === `${base}/compare/${tagged}...${main}` && responses.compare) {
 					return Response.json(responses.compare);
@@ -479,7 +499,7 @@ describe("the release preflight's tag check", () => {
 				new Response(child.stderr).text(),
 				child.exited,
 			]);
-			return { code, output: stdout + stderr };
+			return { code, output: stdout + stderr, requested };
 		} finally {
 			server.stop(true);
 		}
@@ -508,6 +528,52 @@ describe("the release preflight's tag check", () => {
 			expect(result.output).toContain(
 				"::error::No active tag ruleset on refs/tags/cli-v* blocks moving and deleting the tags",
 			);
+		}
+	});
+
+	test("fails when a ruleset listed as active doesn't protect every cli-v* tag by its own answer, or the answer is malformed", async () => {
+		let listed = [{ id: 7, enforcement: "active", target: "tag" }];
+		let named = { ref_name: { include: ["refs/tags/cli-v*"] } };
+		for (
+			let detail of [
+				{ ...protect, enforcement: "disabled" },
+				{ ...protect, enforcement: "evaluate" },
+				{ ...protect, target: "branch" },
+				{
+					...protect,
+					conditions: { ref_name: { ...named.ref_name, exclude: ["refs/tags/cli-v9*"] } },
+				},
+				{ ...protect, conditions: named },
+				{ ...protect, conditions: { ref_name: { ...named.ref_name, exclude: null } } },
+				{ ...protect, conditions: null },
+				{ ...protect, rules: null },
+				"not a ruleset",
+			]
+		) {
+			let result = await checkTag({ listed, detail, compare: onMain });
+			expect(result.code).not.toBe(0);
+			expect(result.output).toContain(
+				"::error::No active tag ruleset on refs/tags/cli-v* blocks moving and deleting the tags",
+			);
+		}
+	});
+
+	test("fails before comparing when GitHub's answer for main doesn't name branch main and a commit", async () => {
+		for (
+			let answer of [
+				{ ref: "refs/heads/release", object: { type: "commit", sha: main } },
+				{ ref: "refs/heads/main", object: { type: "tag", sha: main } },
+				{ ref: "refs/heads/main", object: { type: "commit", sha: "../../rulesets" } },
+				{ ref: "refs/heads/main" },
+				[{ ref: "refs/heads/main", object: { type: "commit", sha: main } }],
+			]
+		) {
+			let result = await checkTag({ rulesets: [protect], main: answer, compare: onMain });
+			expect(result.code).not.toBe(0);
+			expect(result.output).toContain(
+				"::error::GitHub's answer for main doesn't name branch main and a commit.",
+			);
+			expect(result.requested.some(path => path.includes("/compare/"))).toBe(false);
 		}
 	});
 
