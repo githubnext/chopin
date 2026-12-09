@@ -78,7 +78,7 @@ describe("the CLI release workflow", () => {
 		expect(workflow.jobs["session-helper"]!.permissions).toEqual({ contents: "read" });
 		expect(defender.permissions).toEqual({});
 		expect(sbom.permissions).toEqual({ contents: "read" });
-		expect(preflight.permissions).toEqual({ actions: "read" });
+		expect(preflight.permissions).toEqual({ actions: "read", contents: "read" });
 		expect(publish.permissions).toEqual({
 			contents: "write",
 			"id-token": "write",
@@ -141,7 +141,7 @@ describe("the CLI release workflow", () => {
 	test("checks the approval environment before publishing, with read access only", () => {
 		expect(preflight.if).toBe("github.event_name == 'push'");
 		expect(preflight.needs).toBeUndefined();
-		expect(preflight.permissions).toEqual({ actions: "read" });
+		expect(preflight.permissions).toEqual({ actions: "read", contents: "read" });
 		expect(preflight.steps.every(step => !step.uses)).toBe(true);
 	});
 
@@ -412,5 +412,131 @@ describe("the release preflight", () => {
 			expect(result.output).toContain("cli-v*");
 			expect(result.output).toContain(settings);
 		}
+	});
+});
+
+describe("the release preflight's tag check", () => {
+	let tagged = "a".repeat(40);
+	let main = "b".repeat(40);
+	let protect = {
+		id: 7,
+		enforcement: "active",
+		conditions: { ref_name: { include: ["refs/tags/cli-v*"], exclude: [] } },
+		rules: [{ type: "deletion" }, { type: "update" }, { type: "non_fast_forward" }],
+	};
+	let onMain = { status: "ahead", ahead_by: 2, behind_by: 0 };
+
+	/** Runs the tag check against an API that serves these tag rulesets and this comparison with main. */
+	async function checkTag(responses: { rulesets?: unknown[]; compare?: unknown; status?: number }) {
+		let base = "/repos/githubnext/chopin";
+		let rulesets = responses.rulesets ?? [];
+		let server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				if (request.headers.get("authorization") !== "Bearer job-token") {
+					return Response.json({ message: "Bad credentials" }, { status: 401 });
+				}
+				if (responses.status) return Response.json({}, { status: responses.status });
+				let url = new URL(request.url);
+				let path = url.pathname;
+				if (path === `${base}/rulesets` && url.searchParams.get("targets") === "tag") {
+					return Response.json(rulesets.map(ruleset => {
+						let { id, enforcement } = ruleset as { id: number; enforcement: string };
+						return { id, enforcement, target: "tag" };
+					}));
+				}
+				let detail = /^\/repos\/githubnext\/chopin\/rulesets\/(\d+)$/.exec(path);
+				let ruleset = detail
+					&& rulesets.find(each => (each as { id: number }).id === Number(detail![1]));
+				if (ruleset) return Response.json(ruleset);
+				if (path === `${base}/git/ref/heads/main`) {
+					return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: main } });
+				}
+				if (path === `${base}/compare/${tagged}...${main}` && responses.compare) {
+					return Response.json(responses.compare);
+				}
+				return Response.json({ message: "Not Found" }, { status: 404 });
+			},
+		});
+		try {
+			let step = preflight.steps.find(each => each.name?.startsWith("Require cli-v* tags"))!;
+			let child = Bun.spawn(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step.run!], {
+				env: {
+					PATH: process.env.PATH,
+					...step.env,
+					GH_TOKEN: "job-token",
+					GITHUB_API_URL: `http://127.0.0.1:${server.port}`,
+					GITHUB_REPOSITORY: "githubnext/chopin",
+					GITHUB_SHA: tagged,
+					GITHUB_REF_NAME: "cli-v9.9.9",
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			let [stdout, stderr, code] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			return { code, output: stdout + stderr };
+		} finally {
+			server.stop(true);
+		}
+	}
+
+	test("passes when an active ruleset keeps cli-v* tags from moving and main contains the tagged commit", async () => {
+		for (let compare of [onMain, { status: "identical", ahead_by: 0, behind_by: 0 }]) {
+			let result = await checkTag({ rulesets: [protect], compare });
+			expect(result.output).not.toContain("::error::");
+			expect(result.code).toBe(0);
+		}
+	});
+
+	test("fails unless an active tag ruleset on cli-v* blocks both moving and deleting the tags", async () => {
+		for (
+			let rulesets of [
+				[],
+				[{ ...protect, enforcement: "disabled" }],
+				[{ ...protect, rules: [{ type: "deletion" }] }],
+				[{ ...protect, rules: [{ type: "update" }] }],
+				[{ ...protect, conditions: { ref_name: { include: ["refs/tags/v*"], exclude: [] } } }],
+			]
+		) {
+			let result = await checkTag({ rulesets, compare: onMain });
+			expect(result.code).not.toBe(0);
+			expect(result.output).toContain(
+				"::error::No active tag ruleset on refs/tags/cli-v* blocks moving and deleting the tags",
+			);
+		}
+	});
+
+	test("fails when main doesn't contain the tagged commit", async () => {
+		for (
+			let compare of [{ status: "diverged", ahead_by: 2, behind_by: 1 }, {
+				status: "behind",
+				ahead_by: 0,
+				behind_by: 3,
+			}]
+		) {
+			let result = await checkTag({ rulesets: [protect], compare });
+			expect(result.code).not.toBe(0);
+			expect(result.output).toContain(
+				`::error::cli-v9.9.9 is on ${tagged}, which main doesn't contain (${compare.status})`,
+			);
+		}
+	});
+
+	test("fails when the rulesets or main cannot be read", async () => {
+		let unreadable = await checkTag({ status: 403 });
+		expect(unreadable.code).not.toBe(0);
+		expect(unreadable.output).toContain(
+			"::error::Could not read the repository's tag rulesets (HTTP 403).",
+		);
+		let noCompare = await checkTag({ rulesets: [protect] });
+		expect(noCompare.code).not.toBe(0);
+		expect(noCompare.output).toContain(
+			`::error::Could not compare cli-v9.9.9's commit ${tagged} with main (HTTP 404).`,
+		);
 	});
 });
