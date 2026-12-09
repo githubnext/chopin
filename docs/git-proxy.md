@@ -43,7 +43,7 @@ For each request, the proxy does these steps:
    - After GitHub makes a token, Chopin checks the launch records again. If the launch, the machine, or the user ended, it revokes the token immediately. It also does this if the same server process ended one of them after its first check.
 5. For pushes (`git-receive-pack`), it does these steps:
    - It parses the pkt-line commands, and does not buffer the packfile.
-   - It enforces branch protection (`branches/BRANCH` + `rules/branches/BRANCH`, which need only `contents`/`metadata` read). It also enforces the compare-and-swap ownership of Chopin (`document_refs` and `prBranches`).
+   - It enforces branch protection (`branches/BRANCH` + `rules/branches/BRANCH`, which need only `contents`/`metadata` read). It also enforces the compare-and-swap ownership of Chopin (`document_refs` and `prBranches`). A document can also fast-forward a branch named for it, whose last path component is its ID (such as `plans/DOCUMENT_ID`), unless another document owns it.
    - It gets hold tokens that the server signs.
    - It streams the pack to a staging ref under `refs/chopin/staging/`, unique for each generation.
    - Unless workflow edits are allowed, it verifies `.github/workflows` through the non-recursive Git Trees API.

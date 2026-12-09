@@ -85,9 +85,20 @@ type HeldCommand = {
 	holdLost: boolean;
 	reservation?: BranchReservation;
 	staging?: { ref: string; stagingToken: string };
-	/** When set for a `prBranches` fast-forward, forward as CAS `pinnedTip -> cmd.new` (M7). */
+	/** When set for a fast-forward, forward as CAS `pinnedTip -> cmd.new` (M7). */
 	pinnedTip?: string;
 };
+
+/**
+ * Whether `ref` is a branch named for the document: its last path component is the document's ID,
+ * as for the branch a Planner publishes the document's plan files on. The document may fast-forward
+ * it unless another document owns it, so a branch pushed before the proxy recorded anything, or
+ * after a lost answer, still moves forward and never back. The name comes from the launch token's
+ * document, never from a branch recorded through `record_plan_source`, which can name any branch.
+ */
+export function namedForDocument(ref: string, documentId: string): boolean {
+	return ref.startsWith("refs/heads/") && ref.slice(ref.lastIndexOf("/") + 1) === documentId;
+}
 
 function says(status: number, message: string, headers: Record<string, string> = {}): Response {
 	return new Response(`${message}\n`, {
@@ -526,14 +537,17 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 					});
 					continue;
 				}
+				let ownNamed = namedForDocument(cmd.ref, context.documentId)
+					&& !(owner && owner.documentId !== context.documentId);
 				if (
 					!isDelete
-					&& await deps.refs.inPullRequestBranches({
-						token,
-						repositoryId: context.repository.id,
-						ref: cmd.ref,
-						documentId: context.documentId,
-					})
+					&& (ownNamed
+						|| await deps.refs.inPullRequestBranches({
+							token,
+							repositoryId: context.repository.id,
+							ref: cmd.ref,
+							documentId: context.documentId,
+						}))
 				) {
 					candidates.push({ index: i, cmd, branch, operation: "fast-forward" });
 					continue;
@@ -600,7 +614,11 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 							documentId: context.documentId,
 						}),
 					]);
-					if (!inPrAfter || (ownerAfter && ownerAfter.documentId !== context.documentId)) {
+					let ownNamed = namedForDocument(cand.cmd.ref, context.documentId);
+					if (
+						(!inPrAfter && !ownNamed)
+						|| (ownerAfter && ownerAfter.documentId !== context.documentId)
+					) {
 						await releaseHold(entry);
 						results[cand.index] = {
 							ref: cand.cmd.ref,
@@ -1104,7 +1122,7 @@ export function createReceivePackHandlers(deps: ReceivePackDeps): {
 										old: h.cmd.old,
 									});
 								} else {
-									// prBranches fast-forward never records ownership.
+									// A fast-forward (prBranches or a branch named for the document) records no ownership.
 									await deps.refs.release({
 										operationToken: h.operationToken,
 										repositoryId: context.repository.id,

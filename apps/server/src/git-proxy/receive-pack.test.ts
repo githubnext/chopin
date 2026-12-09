@@ -396,6 +396,80 @@ describe("git proxy receive-pack end-to-end with real git push", () => {
 		expect(ownerAfter?.sha).toBe(owned.sha);
 	});
 
+	it("fast-forwards a branch named for the document that it has no record of, such as one pushed before the proxy, and never rewinds or deletes it", async () => {
+		let planBranch = `plans/${docA}`;
+		let planRef = `refs/heads/${planBranch}`;
+		// The Planner pushed this branch straight to GitHub before the proxy existed: no record.
+		let before = github.push(REPO_NAME, 1, {
+			branch: planBranch,
+			files: { "plan/plan.json": '{"revision":1}\n' },
+		});
+		expect(await storage.documentRefs.owner({ repositoryId, ref: planRef })).toBeUndefined();
+
+		let tokA = mintLaunchToken(docA, "R_plan");
+		let dir = await cloneWork("plan-branch", tokA);
+		expect((await git(["checkout", "-q", "-b", planBranch, `origin/${planBranch}`], dir)).code)
+			.toBe(0);
+		let next = await commitFile(dir, "plan/plan.json", '{"revision":2}\n', "r2");
+		let published = await git(["push", "origin", `HEAD:${planRef}`], dir, tokA);
+		expect(published.code, published.err).toBe(0);
+		expect(github.rev(REPO_NAME, planRef)).toBe(next);
+		expect(
+			await storage.documentRefs.owner({ repositoryId, ref: planRef }),
+			"a fast-forward records no ownership",
+		).toBeUndefined();
+
+		// A rewind past the commit pushed before the proxy is refused, and so is a delete.
+		expect((await git(["reset", "-q", "--hard", before], dir)).code).toBe(0);
+		await commitFile(dir, "plan/plan.json", '{"revision":3}\n', "diverged");
+		let rewind = await git(["push", "--force", "origin", `HEAD:${planRef}`], dir, tokA);
+		expect(rewind.code).not.toBe(0);
+		expect(rewind.err).toContain("non-fast-forward");
+		let deleted = await git(["push", "origin", `:${planRef}`], dir, tokA);
+		expect(deleted.code).not.toBe(0);
+		expect(deleted.err).toContain("not this document's branch");
+		expect(github.rev(REPO_NAME, planRef)).toBe(next);
+
+		// Another document can't move it, even forward.
+		let tokB = mintLaunchToken(docB, "R_plan_b");
+		let dirB = await cloneWork("plan-branch-b", tokB);
+		expect((await git(["checkout", "-q", "-b", planBranch, `origin/${planBranch}`], dirB)).code)
+			.toBe(0);
+		await commitFile(dirB, "b.txt", "b\n", "b");
+		let fromB = await git(["push", "origin", `HEAD:${planRef}`], dirB, tokB);
+		expect(fromB.code).not.toBe(0);
+		expect(fromB.err).toContain("not this document's branch");
+		expect(github.rev(REPO_NAME, planRef)).toBe(next);
+
+		// A branch whose last part only starts with the document's ID isn't named for it.
+		let near = `plans/${docA}-old`;
+		github.push(REPO_NAME, 1, { branch: near, fromRef: planRef, files: { "near.txt": "near\n" } });
+		expect((await git(["fetch", "-q", "origin", near], dir, tokA)).code).toBe(0);
+		expect((await git(["reset", "-q", "--hard", "FETCH_HEAD"], dir)).code).toBe(0);
+		await commitFile(dir, "plan/plan.json", '{"revision":5}\n', "near");
+		let nearPush = await git(["push", "origin", `HEAD:refs/heads/${near}`], dir, tokA);
+		expect(nearPush.code).not.toBe(0);
+		expect(nearPush.err).toContain("not this document's branch");
+
+		// Once another document owns a branch of that name, it is that document's alone.
+		await fetch(`${github.origin}/repos/${REPO_NAME}/git/refs/heads/${planBranch}`, {
+			method: "DELETE",
+			headers: { authorization: `Bearer ${github.token}` },
+		});
+		expect(github.rev(REPO_NAME, planRef)).toBeUndefined();
+		let createdByB = await git(["push", "origin", `HEAD:${planRef}`], dirB, tokB);
+		expect(createdByB.code, createdByB.err).toBe(0);
+		expect(await storage.documentRefs.owner({ repositoryId, ref: planRef })).toMatchObject({
+			documentId: docB,
+		});
+		expect((await git(["fetch", "-q", "origin", planBranch], dir, tokA)).code).toBe(0);
+		expect((await git(["reset", "-q", "--hard", "FETCH_HEAD"], dir)).code).toBe(0);
+		await commitFile(dir, "plan/plan.json", '{"revision":4}\n', "r4");
+		let overB = await git(["push", "origin", `HEAD:${planRef}`], dir, tokA);
+		expect(overB.code).not.toBe(0);
+		expect(overB.err).toContain("not this document's branch");
+	});
+
 	it("ends prior document's ownership and prBranches when another document recreates the branch at the same commit", async () => {
 		let tokA = mintLaunchToken(docA, "R_recA");
 		let tokB = mintLaunchToken(docB, "R_recB");
