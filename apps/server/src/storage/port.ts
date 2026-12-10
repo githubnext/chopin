@@ -18,6 +18,7 @@ import type {
 	BackgroundJobCursor,
 	BackgroundJobDetail,
 	BackgroundJobPage,
+	BackgroundJobTarget,
 	BaseAsk,
 	BaseBuild,
 	BasePush,
@@ -1679,6 +1680,8 @@ export interface BackgroundJobStore {
 		after?: BackgroundJobCursor,
 	): Promise<BackgroundJobPage | undefined>;
 	get(channelId: string, jobId: string): Promise<BackgroundJobDetail | undefined>;
+	/** A job target as it is now, or none where no job was ever enqueued for it. */
+	target(channelId: string, targetKey: string): Promise<BackgroundJobTarget | undefined>;
 }
 
 export interface ResearchWorkspaceStore {

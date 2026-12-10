@@ -291,7 +291,7 @@ async function setup(
 			restored.push({ id, changed: result.changed });
 			return result;
 		},
-		onVersionSummaries: async (id, versions, by) => {
+		onVersionSummaries: async id => async (versions, by) => {
 			summaryRequests.push({ id, versions, by });
 			return summaries.answer;
 		},

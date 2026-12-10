@@ -488,6 +488,15 @@ export class JobService {
 		};
 	}
 
+	/**
+	 * The generation of `type`'s job target `targetKey` now: 0 where no job was ever enqueued for it.
+	 * A request that reads it as it arrives enqueues with it (`whileGeneration`), so it never
+	 * supersedes a job a newer request queued meanwhile.
+	 */
+	async generation(channelId: string, type: string, targetKey: string): Promise<number> {
+		return (await this.#storage.jobs.target(channelId, `${type}:${targetKey}`))?.generation ?? 0;
+	}
+
 	async get(channelId: string, jobId: string): Promise<JobDetail | undefined> {
 		let found = await this.#storage.jobs.get(channelId, jobId);
 		return found && detail(found);

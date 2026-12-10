@@ -375,6 +375,14 @@ export class MemoryBackgroundJobStore implements BackgroundJobStore {
 		jobId: string,
 	): Promise<BackgroundJobDetail | undefined> => this.detail(channelId, jobId);
 
+	readonly target = async (
+		channelId: string,
+		targetKey: string,
+	): Promise<BackgroundJobTarget | undefined> => {
+		let found = this.#targets.get(key(channelId, targetKey));
+		return found && { ...found };
+	};
+
 	detail(channelId: string, jobId: string): BackgroundJobDetail | undefined {
 		if (!this.#options.channelExists(channelId)) return undefined;
 		let found = this.#jobs.get(jobId);

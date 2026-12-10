@@ -5903,7 +5903,10 @@ registerChannelRoutes(router, hostedAuth, {
 	onChannelRestored: restoreChannel,
 	onVersionRestore: restoreDocumentVersion,
 	onVersionSummaries: config.backgroundJobs && config.agent
-		? (channelId, versions, by) => historySummaries.ask(channelId, versions, by)
+		? async channelId => {
+			let arrived = await historySummaries.arrived(channelId);
+			return (versions, by) => historySummaries.ask(channelId, versions, by, arrived);
+		}
 		: undefined,
 	references: hostedAuth.github instanceof GitHubClient
 		? new GitHubReferences(hostedAuth.github)
