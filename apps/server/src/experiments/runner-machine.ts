@@ -779,12 +779,14 @@ function endsCopy(effect: PendingEffect): boolean {
 
 /**
  * Whether an open runner has nothing of its document to do: what its idle wait counts. A Planner
- * starting while its person is signed out does nothing until they are back.
+ * starting while its person is signed out does nothing until they are back. A Planner counts only
+ * known saved: one read back after a restart, or adopted, whose save isn't known keeps its runner
+ * (its restart deadline aside).
  */
 function quiet(state: RunnerState): boolean {
 	return state.vm === "open" && state.runs === 0 && !state.queued
 		&& (state.planner === "none" || state.planner === "idle" && state.saved
-			|| state.planner === "starting" && state.signedOutSince !== undefined);
+			|| state.planner === "starting" && state.signedOutSince !== undefined && state.saved);
 }
 
 /**
@@ -952,9 +954,10 @@ export function step(
 		delete state.quietSince;
 		effects.push({ type: "announce" });
 		// One read back after a restart waits to attach again, saying whether a turn runs on it, or
-		// for its deadline; one dispatched here that never attached, or idle and saved, stops now.
+		// for its deadline; one adopted here, whose save isn't known, waits to attach and say; one
+		// dispatched here that never ran (saved), or idle and saved, stops now.
 		if (
-			state.planner === "starting" && state.restoredAt === undefined
+			state.planner === "starting" && state.restoredAt === undefined && state.saved
 			|| state.planner === "idle" && state.saved
 		) stop(false);
 		spend();

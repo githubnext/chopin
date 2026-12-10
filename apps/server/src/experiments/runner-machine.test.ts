@@ -462,12 +462,7 @@ describe("a pool runner", () => {
 		expect(saved.effects).not.toContain("notice");
 	});
 
-	for (
-		let [saved, next, expected] of [
-			[true, "adopt", ["unconfirmed-dropped"]],
-			[false, "admit", []],
-		] as const
-	) {
+	for (let [saved, next] of [[true, "adopt"], [false, "admit"]] as const) {
 		test(`a reserved turn leaves no save status behind when the runner ${next === "adopt" ? "adopts" : "admits"} another Planner`, () => {
 			let previous = run([
 				[0, { ...LEASE, kind: "planner" }],
@@ -476,10 +471,17 @@ describe("a pool runner", () => {
 				[3, { type: "planner-left" }],
 				[4, { type: next, kind: "planner" }],
 			]).state;
+			expect(previous.unsentTurn).toBeUndefined();
 			let closed = step(previous, { type: "needs-changed", covered: false }, 5);
-			expect(closed.effects.some(effect => effect.type === "end-planner-copy")).toBe(true);
-			expect(closed.effects.flatMap(effect => effect.type === "notice" ? [effect.notice] : []))
-				.toEqual([...expected]);
+			expect(closed.effects.filter(effect => effect.type === "notice")).toEqual([]);
+			// One admitted here never ran: it stops as the runner closes. One adopted, whose save isn't
+			// known, is kept until it attaches and says.
+			expect(closed.effects.some(effect => effect.type === "end-planner-copy")).toBe(
+				next === "admit",
+			);
+			if (next === "adopt") {
+				expect(closed.state).toMatchObject({ vm: "closing", planner: "starting", saved: false });
+			}
 		});
 	}
 
@@ -828,12 +830,12 @@ describe("a pool runner", () => {
 			.not.toContain("notice");
 	});
 
-	test("read back after a restart and released unused while its person is signed out, before it attaches, a Planner not known saved has its people told that Chopin couldn't confirm its files", () => {
+	test("read back after a restart while its person is signed out, a Planner not known saved is never released unused: only its restart deadline ends it, saying Chopin couldn't confirm its files", () => {
 		for (
-			let [stored, notice] of [
-				[{ plannerKnown: true }, "unconfirmed-dropped"],
-				[{ plannerKnown: true, plannerSaved: false }, "unconfirmed-dropped"],
-				[{ plannerKnown: false }, undefined],
+			let [stored, known] of [
+				[{ plannerKnown: true }, false],
+				[{ plannerKnown: true, plannerSaved: false }, false],
+				[{ plannerKnown: false }, true],
 			] as const
 		) {
 			let restored = restore({
@@ -846,17 +848,27 @@ describe("a pool runner", () => {
 			let signedOut = step(restored, { type: "sign-in", live: false }, 101);
 			let unused = step(signedOut.state, { type: "unused" }, 102);
 			let ticked = step(unused.state, { type: "tick" }, 103);
-			expect(ticked.state.vm, JSON.stringify(stored)).toBe("closing");
-			let dropped = ticked.effects.filter(effect =>
-				effect.type === "notice" && effect.notice.endsWith("-dropped")
+			let dropped = (effects: RunnerEffect[]) =>
+				effects.filter(effect => effect.type === "notice" && effect.notice.endsWith("-dropped"));
+			if (known) {
+				// Nothing it hadn't saved: released, and nothing to say.
+				expect(ticked.state.vm, JSON.stringify(stored)).toBe("closing");
+				expect(dropped(ticked.effects), JSON.stringify(stored)).toEqual([]);
+				continue;
+			}
+			expect(ticked.state.vm, JSON.stringify(stored)).toBe("open");
+			expect(ticked.effects.map(effect => effect.type), JSON.stringify(stored)).not.toContain(
+				"end-planner-copy",
 			);
-			expect(dropped, JSON.stringify(stored)).toEqual(
-				notice ? [expect.objectContaining({ notice })] : [],
-			);
+			let deadline = step(ticked.state, { type: "tick" }, 100 + POOL_RUNNER_RECOVERY_MS);
+			expect(deadline.effects.map(effect => effect.type)).toContain("end-planner-copy");
+			expect(dropped(deadline.effects), JSON.stringify(stored)).toEqual([
+				expect.objectContaining({ notice: "unconfirmed-dropped" }),
+			]);
 		}
 	});
 
-	test("a runner that closes with a Planner it adopted, never attached here, tells its people Chopin couldn't confirm its files", () => {
+	test("a runner that closes with a Planner it adopted, never attached here, keeps it until it attaches and says whether it saved", () => {
 		let leased = step(spareRunner(true), {
 			type: "lease",
 			key: "document:d",
@@ -865,12 +877,25 @@ describe("a pool runner", () => {
 			kind: "run",
 		}, 0);
 		let adopted = step(leased.state, { type: "adopt", kind: "planner" }, 1);
-		let closed = step(adopted.state, { type: "needs-changed", covered: false }, 2);
-		expect(closed.state.vm).toBe("closing");
-		expect(closed.effects.map(effect => effect.type)).toContain("end-planner-copy");
-		expect(closed.effects).toContainEqual(
-			expect.objectContaining({ type: "notice", notice: "unconfirmed-dropped" }),
-		);
+		for (let close of [{ type: "needs-changed", covered: false }, { type: "drained" }] as const) {
+			let closed = step(adopted.state, close, 2);
+			expect(closed.state.vm).toBe("closing");
+			expect(closed.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
+			expect(closed.effects.filter(effect => effect.type === "notice")).toEqual([]);
+			// However long, no timer ends it.
+			let later = step(closed.state, { type: "tick" }, 2 + WEEK);
+			expect(later.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
+			// It attaches with its turn unsaved: kept, and its turns run there; saved, it stops.
+			let back = step(later.state, { type: "planner-attached", saved: false }, 3 + WEEK).state;
+			expect(back).toMatchObject({ planner: "idle", saved: false, stopping: false });
+			expect(step(back, { type: "turn-asked" }, 4 + WEEK).effects).toEqual([]);
+			let saved = step(back, { type: "saved", flushed: true }, 5 + WEEK);
+			expect(saved.effects.map(effect => effect.type)).toEqual(["end-planner-copy"]);
+		}
+		// Its life up by the clock, the same.
+		let aged = step(adopted.state, { type: "tick" }, POOL_RUNNER_MAX_LIFE_MS);
+		expect(aged.state).toMatchObject({ vm: "closing", planner: "starting" });
+		expect(aged.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
 	});
 
 	test("no timer ends an unsaved Planner's copy: open and idle, closing, or adopted on a runner released idle", () => {
