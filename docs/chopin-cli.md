@@ -32,6 +32,7 @@ All pool VMs pull Planners, builds, and investigations from one line:
   - **Closing and max life:** A runner closes 12 hours after its lease. This time counts from the lease, not from the last turn or run. A runner also closes when the needs of the document become larger than the capabilities of the VM. A closing runner accepts no new work. After its active work completes, it becomes **spent**. These rules apply:
     - No timer stops turns, builds, or investigations in progress.
     - A Planner with unsaved files stays on the closing runner, and its turns continue to run there. It stops when a turn saves the files. Then the runner becomes spent. Builds and other Planners do not start on that runner.
+    - A message that arrives before the save of the last turn waits up to 30 seconds for the save. If the files are saved in that time, the Planner stops, and the message runs on a different runner. If the client says that the files are not saved, or the 30 seconds pass, the message runs on the closing runner. So a person who keeps sending messages cannot keep a closing runner open.
     - Failed turns that Chopin did not send do not mark files as unsaved.
     - The next work continues silently from the saved state on a different runner. The autoscaler replaces spent VMs.
 

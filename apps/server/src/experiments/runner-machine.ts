@@ -79,6 +79,16 @@ export function runnerReleaseTime(
  */
 export const POOL_RUNNER_MAX_LIFE_MS = 12 * 60 * 60_000;
 /**
+ * How long a closing runner's next turn waits for its Planner's client to say whether the turn
+ * before it is saved, where the client says so of each turn (`awaitsSaveWord`). A save lands in
+ * seconds, and a person's next message only later, so the save comes first: the Planner stops, the
+ * runner is spent, and the turn runs on the document's next runner. Once the word says the turn
+ * isn't saved, or the wait passes with no word, the turn runs on the closing runner, as no save is
+ * coming. Without the wait, a person who keeps asking could start each turn before the save of the
+ * one before lands, and the runner would never be spent.
+ */
+export const POOL_RUNNER_SAVE_WAIT_MS = 30_000;
+/**
  * The whole minutes an operator may set `POOL_RUNNER_RELEASE_MINUTES` to: the range Devin lets an
  * enterprise set its sessions' sleep timeout to.
  */
@@ -135,6 +145,16 @@ export type RunnerState = {
 	planner: RunnerPlanner;
 	/** The Planner's last turn is saved, or it has run none. */
 	saved: boolean;
+	/**
+	 * Until when its client's word on whether the Planner's last turn is saved is waited for, on the
+	 * monotonic clock (`awaitsSaveWord`): set once the turn ends with the word due, and cleared once
+	 * the word comes, or the wait passes (`saveWaitDone`).
+	 */
+	saveWordDue?: number;
+	/** The wait for the word on the Planner's last turn is over: it isn't waited for again. */
+	saveWaitDone?: true;
+	/** A turn asked of the Planner is held while its word is due: its line is woken once it isn't. */
+	heldForSave?: true;
 	turnAsked: boolean;
 	turnEndedAt?: number;
 	idleSince?: number;
@@ -255,7 +275,13 @@ export type RunnerEvent =
 	| { type: "turn-sent" }
 	| { type: "turn-started" }
 	| { type: "turn-ended" }
+	/**
+	 * Its client said whether the Planner's last turn is saved (`flushed`): or, `flushed` false, that
+	 * no word on it is coming any more.
+	 */
 	| { type: "saved"; flushed: boolean }
+	/** Its client will say whether the Planner's last turn, ended unsaved, is saved, and hasn't yet. */
+	| { type: "save-awaited" }
 	| { type: "queue"; queued: boolean }
 	/**
 	 * What its document needs changed: one it no longer has (`covered` false) closes it. Never its OS
@@ -340,6 +366,11 @@ export type RunnerFacts = {
 	ranTurn: boolean;
 	/** Its client says its last turn's files are saved (`portable-idle`). */
 	portable: boolean;
+	/**
+	 * Its client says whether each turn's files are saved, and hasn't said it of the Planner's last
+	 * turn yet (absent: false).
+	 */
+	saveWordAwaited?: boolean;
 	/** The builds and investigations of its document there, but those lost with it. */
 	runs: number;
 	/** One of them has started there. */
@@ -415,6 +446,11 @@ export type RunnerEffect =
 	/** A Planner just placed has nothing unsaved: so stored, as its runner's Planner's saved state. */
 	| { type: "persist-placed" }
 	| { type: "hold-turn" }
+	/**
+	 * A turn held while its Planner's word on the turn before was due may run there now: its
+	 * document's line is woken for it (`document`, filled in as the step ends).
+	 */
+	| { type: "resume-turns"; document?: string }
 	/**
 	 * What its document's people are told (`document`, filled in as the step ends): files its Planner
 	 * hadn't saved were dropped as it closed for `why`, or, after a restart, may have been; it
@@ -765,11 +801,26 @@ export function keepsTurns(state: RunnerState): boolean {
 }
 
 /**
- * Whether a turn asked of a runner's Planner waits for its document's next runner: the runner
- * starts nothing new now (`closingAt`), and its Planner doesn't keep it (`keepsTurns`).
+ * Whether a runner's Planner that keeps it (`keepsTurns`) waits for its client's word on whether
+ * its last turn is saved, at `mono` on the monotonic clock (`POOL_RUNNER_SAVE_WAIT_MS`).
  */
-export function turnHeldAt(state: RunnerState, now: number, covered: boolean): boolean {
-	return closingAt(state, now, covered) && !keepsTurns(state);
+export function awaitsSaveWord(state: RunnerState, mono: number): boolean {
+	return keepsTurns(state) && state.saveWordDue !== undefined && mono < state.saveWordDue;
+}
+
+/**
+ * Whether a turn asked of a runner's Planner waits: the runner starts nothing new now
+ * (`closingAt`), and its Planner doesn't keep it (`keepsTurns`), so the turn waits for its
+ * document's next runner; or the Planner keeps it but its word on its last turn is due
+ * (`awaitsSaveWord`), so the turn waits for that word, `mono` being the monotonic clock's now.
+ */
+export function turnHeldAt(
+	state: RunnerState,
+	now: number,
+	covered: boolean,
+	mono: number = now,
+): boolean {
+	return closingAt(state, now, covered) && (!keepsTurns(state) || awaitsSaveWord(state, mono));
 }
 
 /** Whether an owed effect ends a copy of a launch taken from the VM. */
@@ -856,6 +907,17 @@ function observe(
 	}
 	if (facts.here && state.planner === "idle" && !state.saved && facts.portable) {
 		hear({ type: "saved", flushed: true });
+	}
+	// Its client's word on whether the Planner's last turn is saved: due, or come (saying it isn't),
+	// or not coming any more (its link went).
+	if (
+		facts.here && state.planner === "idle" && !state.saved && facts.saveWordAwaited
+		&& state.saveWordDue === undefined && !state.saveWaitDone
+	) {
+		hear({ type: "save-awaited" });
+	}
+	if (state.saveWordDue !== undefined && !(facts.here && facts.saveWordAwaited)) {
+		hear({ type: "saved", flushed: false });
 	}
 	// One that left another way (moved, yielded, nobody uses it) has its copy ended by what moved
 	// it; one read back after a restart that hasn't attached again waits for its deadline.
@@ -981,12 +1043,41 @@ export function step(
 		return true;
 	};
 	/**
+	 * The wait for the Planner's word on its last turn is over: a turn held for it may run there now,
+	 * so its document's line is woken, once.
+	 */
+	let endSaveWait = () => {
+		delete state.saveWordDue;
+		state.saveWaitDone = true;
+		if (!state.heldForSave) return;
+		delete state.heldForSave;
+		effects.push({ type: "resume-turns" });
+	};
+	/**
+	 * A turn of the Planner runs or ends, or it attaches on a new link: what was waited for of a turn
+	 * before is over.
+	 */
+	let forgetSaveWait = () => {
+		delete state.saveWordDue;
+		delete state.saveWaitDone;
+		delete state.heldForSave;
+	};
+	/**
 	 * A turn asked of its Planner: one a runner that starts nothing new holds (g), unless its Planner
-	 * keeps it (`keepsTurns`), and an idle saved Planner there stops. True where it is held.
+	 * keeps it (`keepsTurns`) and its word on its last turn isn't due (`awaitsSaveWord`), and an idle
+	 * saved Planner there stops. True where it is held.
 	 */
 	let askTurn = () => {
 		state.turnAsked = true;
-		if (state.vm !== "closing" && !state.gone || keepsTurns(state)) return false;
+		if (state.vm !== "closing" && !state.gone) return false;
+		// A Planner that keeps its closing runner runs the turn there, once its word on its last turn
+		// isn't due: until then the turn is held, and nothing stops or is spent, as the save may land.
+		if (keepsTurns(state)) {
+			if (!awaitsSaveWord(state, mono)) return false;
+			effects.push({ type: "hold-turn" });
+			state.heldForSave = true;
+			return true;
+		}
 		effects.push({ type: "hold-turn" });
 		if (state.planner === "idle" && state.saved) stop(false);
 		spend();
@@ -1058,6 +1149,7 @@ export function step(
 			delete state.unsentTurn;
 			state.saved = event.turn === "running" ? false : event.saved;
 			state.attachedAt = mono;
+			forgetSaveWait();
 			if (state.saved) delete state.savedUnknown;
 			// One that attaches idle and saved to a runner that closes, or is gone, stops now.
 			if ((state.vm === "closing" || state.gone) && state.planner === "idle" && state.saved) {
@@ -1097,6 +1189,7 @@ export function step(
 			state.planner = "running-turn";
 			state.saved = false;
 			state.turnAsked = false;
+			forgetSaveWait();
 			break;
 		case "turn-unsent":
 			if (state.gone || state.planner !== "running-turn" || state.unsentTurn?.id !== event.turn) {
@@ -1120,6 +1213,7 @@ export function step(
 			state.planner = "running-turn";
 			state.saved = false;
 			state.turnAsked = false;
+			forgetSaveWait();
 			break;
 		case "turn-ended":
 			if (state.planner !== "running-turn") break;
@@ -1129,10 +1223,24 @@ export function step(
 			delete state.savedUnknown;
 			state.turnEndedAt = mono;
 			state.idleSince = mono;
+			forgetSaveWait();
+			break;
+		case "save-awaited":
+			if (
+				state.planner !== "idle" || state.saved || state.saveWordDue !== undefined
+				|| state.saveWaitDone
+			) break;
+			state.saveWordDue = mono + POOL_RUNNER_SAVE_WAIT_MS;
 			break;
 		case "saved":
 			if (state.planner !== "idle") break;
 			state.saved = event.flushed || state.saved;
+			if (state.saved) {
+				// Saved, a held turn waits for the document's next runner: nothing wakes it here.
+				delete state.heldForSave;
+				delete state.saveWordDue;
+				state.saveWaitDone = true;
+			} else if (state.saveWordDue !== undefined) endSaveWait();
 			if (state.saved) delete state.savedUnknown;
 			if (state.vm === "closing" && state.saved) stop(false);
 			spend();
@@ -1150,6 +1258,8 @@ export function step(
 			break;
 		case "tick": {
 			if (state.vm === "spent") break;
+			// The wait for the Planner's word on its last turn passed with none: a turn held for it runs.
+			if (state.saveWordDue !== undefined && mono >= state.saveWordDue) endSaveWait();
 			// Away past the recovery time: gone.
 			if (
 				(state.lease || state.builder) && !state.gone && !state.connected
@@ -1411,7 +1521,7 @@ export function step(
 		}
 		if (
 			effect.type === "notice" || effect.type === "released" || effect.type === "announce"
-			|| effect.type === "planner-started"
+			|| effect.type === "planner-started" || effect.type === "resume-turns"
 		) {
 			effect.document ??= lease?.document;
 		}

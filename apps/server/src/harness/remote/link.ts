@@ -3042,6 +3042,15 @@ export class AgentLink {
 	}
 
 	/**
+	 * Whether the client will say whether the Planner turn it ran last is saved, and hasn't yet: it
+	 * offers `portable-idle`, it is idle, and that turn has no word yet.
+	 */
+	get saveWordAwaited(): boolean {
+		if (!this.offersPortable || this.busy) return false;
+		return !!this.#lastTurn && this.#lastTurn.flushed === undefined;
+	}
+
+	/**
 	 * Whether a Planner turn, or a background job's, has run on this link: one that has run none has
 	 * nothing to save.
 	 */

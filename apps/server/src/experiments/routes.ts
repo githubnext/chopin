@@ -426,6 +426,11 @@ type Options = {
 	plannerStatus?: (documentId: string) => void;
 	/** What a document's runner runs or how far it has come changed (`runnerStatus`). */
 	runnerChanged?: (documentId: string) => void;
+	/**
+	 * A turn held on a document's closing runner while its Planner's word on the turn before was due
+	 * may run there now: the document's line is started again.
+	 */
+	resumeTurns?: (documentId: string) => void;
 	/** What one person may run at once on a machine that isn't theirs; no cap unless set. */
 	caps?: Caps;
 	/** POOL_DEFAULT_NEEDS: what a pool launch needs of its OS when its document names none. */
@@ -1513,6 +1518,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			waiting: here && !!attachments?.waiting(documentId),
 			ranTurn: !!attachments?.ranTurn(documentId),
 			portable: !!attachments?.portable(documentId),
+			saveWordAwaited: here && !!attachments?.saveWordAwaited(documentId),
 			runs: Math.max(0, held.runs - left),
 			runStarted: await runStarted(machineId),
 			claimed: here || await runStarted(machineId, true),
@@ -1724,6 +1730,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					break;
 				case "announce":
 					if (effect.document) options.runnerChanged?.(effect.document);
+					break;
+				case "resume-turns":
+					// Its Planner no longer waits for a word: the turn it held asks no other runner, and runs.
+					if (!effect.document) break;
+					plannerChanged(effect.document);
+					options.resumeTurns?.(effect.document);
 					break;
 				case "persist-placed":
 					// A Planner just placed has nothing unsaved, of its own or its jobs'. Best effort: where
@@ -2188,7 +2200,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	function turnHeld(machineId: string) {
 		let state = runners().get(machineId);
-		return !!state && turnHeldAt(state, auth.clock().getTime(), true);
+		return !!state && turnHeldAt(state, auth.clock().getTime(), true, monotonic());
 	}
 	/**
 	 * Whether a pool machine may take `item` as a runner: never once spent; as a document's runner,
@@ -10935,7 +10947,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// On the runner as it is once that is known.
 		let state = runnerOf(machineId);
 		if (
-			runnerDocument(state) !== documentId || !turnHeldAt(state, auth.clock().getTime(), covered)
+			runnerDocument(state) !== documentId
+			|| !turnHeldAt(state, auth.clock().getTime(), covered, monotonic())
 		) return false;
 		// Its runner hears what its Planner did since the last settle before it closes, so a turn under
 		// way, or one not saved, is kept until it saves; then the turn asked.

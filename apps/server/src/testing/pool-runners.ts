@@ -134,6 +134,8 @@ export async function poolServer(opts: {
 	let monotonic = () => globalThis.performance.now() + passedMs;
 	let notices: Array<[string, string]> = [];
 	let runnerEvents: string[] = [];
+	/** The documents whose line a runner woke: a turn it held for a save word may run there now. */
+	let resumed: string[] = [];
 	let builds = new Map<string, { state: string; connectionId: string }>();
 	let app = fakeApp();
 
@@ -213,6 +215,7 @@ export async function poolServer(opts: {
 				attachments: () => own.attachments,
 				plannerNotice: (id, text) => notices.push([id, text]),
 				runnerChanged: id => runnerEvents.push(id),
+				resumeTurns: id => resumed.push(id),
 				...(opts.poolRunnerReleaseMs ? { poolRunnerReleaseMs: opts.poolRunnerReleaseMs } : {}),
 				ai: () =>
 					({
@@ -499,6 +502,7 @@ export async function poolServer(opts: {
 		builds,
 		notices,
 		runnerEvents,
+		resumed,
 		get server() {
 			return server;
 		},

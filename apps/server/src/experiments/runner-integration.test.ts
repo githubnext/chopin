@@ -27,7 +27,11 @@ import {
 	POOL_RUNNER_RELEASE_MS,
 } from "./routes";
 import { POOL_START_BREAKER_BACKOFF_MS } from "./start-breaker";
-import { POOL_RUNNER_RECOVERY_MS, POOL_RUNNER_START_DEADLINE_MS } from "./runner-machine";
+import {
+	POOL_RUNNER_RECOVERY_MS,
+	POOL_RUNNER_SAVE_WAIT_MS,
+	POOL_RUNNER_START_DEADLINE_MS,
+} from "./runner-machine";
 import { CREDENTIAL_PURPOSES } from "./machine-may";
 
 /**
@@ -1506,6 +1510,123 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 		}
 		return { env, doc, m1, m2, link, turn };
 	}
+
+	/**
+	 * A runner whose Planner's turn ended with its client's word on it still due, then closed as its
+	 * life is up, and a turn asked of it: held for that word.
+	 */
+	async function heldForSaveWord() {
+		let env = await poolServer();
+		let doc = env.channel.id;
+		let m1 = await env.connectPool("pool-1");
+		let m2 = await env.connectPool("pool-2");
+		await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
+		expect((await m1.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
+		let link = await m1.backend(AGENT_FEATURES.portableIdle);
+		await link.next("attached");
+		await m1.poll([doc]);
+		let started = link.next("start").then(start =>
+			link.send({ type: "started", session: start.session })
+		);
+		let session = await env.server.links.at(-1)!.startSession("s1", {
+			channelId: doc,
+			isolated: false,
+		});
+		await started;
+		let running = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+		let { turn } = await link.next("turn");
+		link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
+		await running;
+		await Bun.sleep(20);
+		// Its life is up before its client says whether the turn is saved: it closes and keeps the Planner.
+		env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
+		await env.req("GET", "/api/pool/demand", { login: "member" });
+		expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", planner: "idle" });
+		// A person's next message: held while the word is due, nothing ends, and no other runner is taken.
+		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
+		await Bun.sleep(20);
+		expect(await env.runtime.runnerTurnHeld(doc)).toBe(true);
+		await Bun.sleep(20);
+		expect(env.runtime.runnerState(m1.id)).toMatchObject({
+			vm: "closing",
+			planner: "idle",
+			stopping: false,
+			heldForSave: true,
+		});
+		expect((await m2.poll([])).planners ?? []).toEqual([]);
+		return { env, doc, m1, m2, link, turn };
+	}
+
+	it("a turn asked of a closing runner while its Planner's save word is due waits for it: the save lands, the Planner stops, and the turn takes a fresh runner", async () => {
+		let { env, doc, m1, m2, link, turn } = await heldForSaveWord();
+		try {
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: true,
+				snapshot: "snap-1",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
+			expect(env.resumed).toEqual([]);
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
+			expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a turn held for a closing runner's save word runs there once its client says the turn isn't saved: the line is woken", async () => {
+		let { env, doc, m1, link, turn } = await heldForSaveWord();
+		try {
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: false,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.resumed).toEqual([doc]);
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(false);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "idle",
+				stopping: false,
+			});
+			expect(env.server.attachments.attached(doc)).toBe(true);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a turn held for a closing runner's save word runs there once the wait passes with no word: the line is woken once", async () => {
+		let { env, doc, m1 } = await heldForSaveWord();
+		try {
+			env.advance(POOL_RUNNER_SAVE_WAIT_MS - 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.resumed).toEqual([]);
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(true);
+			env.advance(2_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.resumed).toEqual([doc]);
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(false);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				planner: "idle",
+				stopping: false,
+			});
+		} finally {
+			await env.cleanup();
+		}
+	});
 
 	it("tells the pool's scaler why a closing runner closes, before it is spent", async () => {
 		let { env, m1 } = await closingWithUnsavedTurn(false);
