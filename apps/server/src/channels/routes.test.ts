@@ -1374,7 +1374,9 @@ describe("channel routes", () => {
 	});
 
 	it("creates a unique generated document when a title is omitted", async () => {
-		let { router, cookie } = await setup();
+		// Both draw the same generated title, which documents may share: each is still its own
+		// document, with its own id and slug.
+		let { router, cookie } = await setup(() => 0);
 		let create = () =>
 			router.handle(request(
 				"/api/repositories/octo-org/score/channels",
@@ -1385,10 +1387,11 @@ describe("channel routes", () => {
 		let second = await create();
 		expect(first!.status).toBe(201);
 		expect(second!.status).toBe(201);
-		let firstBody = await first!.json();
-		let secondBody = await second!.json();
-		expect(firstBody.channel.title).toMatch(/^[a-z]+-[a-z]+$/);
-		expect(secondBody.channel.title).not.toBe(firstBody.channel.title);
+		let firstChannel = (await first!.json()).channel;
+		let secondChannel = (await second!.json()).channel;
+		expect(firstChannel).toMatchObject({ title: "amber-anchor", slug: "amber-anchor" });
+		expect(secondChannel).toMatchObject({ title: "amber-anchor", slug: "amber-anchor-2" });
+		expect(secondChannel.id).not.toBe(firstChannel.id);
 	});
 
 	it("permits a duplicate generated title with its own slug", async () => {
