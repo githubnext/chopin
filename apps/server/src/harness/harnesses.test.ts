@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+	creditLimit,
 	harnesses,
 	harnessFor,
 	plannerCatalog,
@@ -21,6 +22,20 @@ import type { RuntimeClient } from "./copilot-sdk/runtime";
 import type { AgentLink } from "./remote/link";
 
 afterEach(shutdownHarnesses);
+
+it("keeps the AI credit limit a session was registered with as its worker asked, below Copilot's minimum too", () => {
+	let small = registerCredential("small-worker", () => "token", 4);
+	let unlimited = registerCredential("unlimited-worker", () => "token");
+	try {
+		// Raised to Copilot's minimum only where the Copilot SDK opens its session: never here.
+		expect(creditLimit("small-worker")).toEqual({ maxAiCredits: 4 });
+		expect(creditLimit("unlimited-worker")).toBeUndefined();
+	} finally {
+		small();
+		unlimited();
+	}
+	expect(creditLimit("small-worker")).toBeUndefined();
+});
 
 it("selects the tested Copilot SDK, Atomic, and remote harnesses", () => {
 	expect(Object.keys(harnesses)).toEqual(["copilot-sdk", "atomic", "remote"]);

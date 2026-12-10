@@ -600,6 +600,45 @@ describe("copilot-sdk adapter", () => {
 		await session.doDestroy();
 	});
 
+	it("opens a credit-limited session at Copilot's 30-credit minimum where its own limit is below it, and at its own where it isn't", async () => {
+		// What each session's limit opens Copilot's session with; none with no limit.
+		for (
+			let [limit, opened] of [
+				[4, 30],
+				[29, 30],
+				[30, 30],
+				[64, 64],
+				[undefined, undefined],
+			] as const
+		) {
+			let source = stubRuntimeSource();
+			let harness = createCopilotSdk({
+				credentials: () => "ghu_test",
+				limits: () => (limit === undefined ? undefined : { maxAiCredits: limit }),
+				connect: () => source,
+			});
+			let session = await harness.doStart({
+				sessionId: `limited-${limit}`,
+				sandboxSession: { defaultWorkingDirectory: "/tmp" } as never,
+				sessionWorkDir: "/tmp",
+			});
+			try {
+				let control = await session.doPromptTurn({
+					prompt: "output",
+					model: "fixed-model",
+					tools: [],
+					skills: [],
+					responseFormat: { type: "json" as const, schema: { type: "object" } },
+					emit: () => {},
+				});
+				await control.done;
+				expect(source.sessions[0]!.config.sessionLimits?.maxAiCredits, String(limit)).toBe(opened);
+			} finally {
+				await session.doDestroy();
+			}
+		}
+	});
+
 	it("keeps one 64-credit Copilot session across structured turns and rebinds output", async () => {
 		let source = stubRuntimeSource();
 		let sends = 0;
