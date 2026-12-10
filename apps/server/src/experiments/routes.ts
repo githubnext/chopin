@@ -243,6 +243,7 @@ import {
 	spent,
 	startingDispatched,
 	step,
+	turnHeldAt,
 	waitsForSignIn,
 } from "./runner-machine";
 import type {
@@ -665,12 +666,6 @@ const BUILDER_RECHECK_MS = 5 * 60_000;
  * on) before it gives its room to work waiting for a pool machine.
  */
 export const POOL_PLANNER_YIELD_MS = 5 * 60_000;
-/**
- * How long a Planner whose client can't say whether its turns are saved (no `portable-idle`) must
- * have been idle before it gives its room to work no machine can take, dropping what it hadn't
- * saved on the machine.
- */
-export const NONPORTABLE_YIELD_MS = 4 * 60 * 60_000;
 export { POOL_RUNNER_MAX_LIFE_MS, POOL_RUNNER_RELEASE_MS } from "./runner-machine";
 /** How often the log names documents that have waited this long for a runner. */
 export const POOL_UNPLACEABLE_LOG_MS = 10 * 60_000;
@@ -1691,8 +1686,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							effect.document,
 							effect.notice === "unconfirmed-dropped"
 								? NOTICES["restart-unconfirmed"]()
-								: effect.unsavedBound
-								? NOTICES["idle-released-unsaved"](plannerTurns.get(machineId)?.unsaved)
 								: NOTICES["closed-unsaved"](plannerTurns.get(machineId)?.unsaved),
 						);
 					}
@@ -2187,6 +2180,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function closing(machineId: string) {
 		let state = runners().get(machineId);
 		return !!state && closingAt(state, auth.clock().getTime(), true);
+	}
+	/**
+	 * Whether a runner's Planner takes no turn there now (`turnHeldAt`): it closes, unless its
+	 * Planner holds files it hasn't saved, which keeps it and its turns there until a save covers
+	 * them.
+	 */
+	function turnHeld(machineId: string) {
+		let state = runners().get(machineId);
+		return !!state && turnHeldAt(state, auth.clock().getTime(), true);
 	}
 	/**
 	 * Whether a pool machine may take `item` as a runner: never once spent; as a document's runner,
@@ -2782,7 +2784,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return connections.machine(machineId).some(value =>
 			isPool(value) && serves(value, channel.repositoryId) && runsPlanners(value)
 			// A runner's own Planner stays while its runner keeps it: a drain closes the runner, which
-			// stops it once saved or past its save bound (`runner-machine.ts`).
+			// stops it once saved, however long that takes (`runner-machine.ts`).
 			&& (ours || !value.about?.draining || drainingKeeps(machineId, channel.id))
 			&& (ours || !lacking(value.about?.capabilities, needsOnPool(channel.needs)).length)
 			// A draining machine keeps a busy Planner, so its draining doesn't count here.
@@ -3667,8 +3669,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * to nobody and waiting on no question, for `plannerIdleMs`: the machine the line gave its
 	 * Planner stops running it. Work under way and a question never time out by this route, however
 	 * long they take. Nor does a Planner on its runner with files it hasn't saved: it stays until it
-	 * saves, or its runner's bound on an unsaved Planner releases it and tells its people what went
-	 * (`POOL_RUNNER_UNSAVED_MS`), so nothing it hadn't saved goes unsaid.
+	 * saves, however long, so idle time never drops what it hadn't saved.
 	 */
 	async function plannersIdle() {
 		let now = monotonic();
@@ -3863,15 +3864,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	/**
-	 * Whether a document's Planner on a live runner has files of its last turn only there, as its
-	 * client said (`portable-idle`) and its runner hasn't heard saved since, a turn that just ended
-	 * included: one whose client can't say is taken as it always was.
+	 * Whether a document's Planner on a live runner may have files of its last turn only there: its
+	 * runner hasn't heard them saved, a turn that just ended included, whatever its client says or
+	 * can't say. Unconfirmed counts as unsaved.
 	 */
 	function unsavedOnRunner(documentId: string) {
-		return !!options.attachments?.()?.unsaved(documentId)
-			&& Array.from(runnerStates?.values() ?? []).some(state =>
-				runnerDocument(state) === documentId && plannerUnsaved(state)
-			);
+		return Array.from(runnerStates?.values() ?? []).some(state =>
+			runnerDocument(state) === documentId && plannerUnsaved(state)
+		);
 	}
 	/**
 	 * Stop the Planner backends `machineId` was told to run, except where `keep` says otherwise:
@@ -4244,7 +4244,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (begun.machineId !== machineId) continue;
 			let item = poolQueue.admittedTo(machineId).find(value => value.id === id);
 			if (!item) yielding.delete(id);
-			else return await finishYield(machineId, item, begun.dropped);
+			else return await finishYield(machineId, item);
 		}
 		let now = monotonic();
 		let attachments = options.attachments?.();
@@ -4260,19 +4260,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			&& (idleFor(item) >= POOL_PLANNER_YIELD_MS
 				|| next?.kind === "run" && next.documentId === item.documentId)
 		);
+		// Only one whose client said its last turn is saved where another machine resumes it: one
+		// whose client can't say keeps its room however long it is idle, as giving it could drop what
+		// it hadn't saved; work waiting behind it gets a machine the scaler adds.
 		let yielded = idle.length ? poolQueue.yieldFor(machineId, idle) : undefined;
-		let dropped = false;
-		if (!yielded) {
-			// One whose client can't say whether its turns are saved gives its room, losing what it
-			// hadn't saved here, only after hours idle, and only to work no other machine can take now:
-			// otherwise the scaler adds a machine.
-			let stale = planners.filter(item =>
-				idleFor(item) >= NONPORTABLE_YIELD_MS && !attachments?.offersPortable(item.documentId)
-			);
-			let others = connections.all().map(value => value.machineId);
-			yielded = stale.length ? poolQueue.yieldFor(machineId, stale, others) : undefined;
-			dropped = true;
-		}
 		if (!yielded) return false;
 		// Idle still: a turn or a question that started since it was last seen idle keeps it, and so
 		// does one starting, not yet sent: it began its runner's turn under this same lock, or will
@@ -4285,7 +4276,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return false;
 		}
 		// Its link closes first, then its copy ends, which a later poll tries again should storage fail.
-		yielding.set(yielded.id, { machineId, dropped });
+		yielding.set(yielded.id, { machineId });
 		let leaving = yielded.documentId;
 		let work = next?.kind !== "run" || next.documentId !== leaving
 			? undefined
@@ -4298,15 +4289,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				!work
 					? `Nobody used this document's Planner for a while, so ${label} let someone else's `
 						+ "work run in its place. It starts again on the pool the next time it's used."
-					: dropped
-					? `Nobody used this document's Planner for 4 hours, so ${label} runs this document's `
-						+ `${work} in its room. It starts again the next time it's used.`
 					: `${label} runs this document's ${work} in the room its Planner had, so the Planner `
 						+ "stopped once it had saved its work. It starts again the next time it's used.",
 			documentId => documentId !== leaving,
 			leaving,
 		);
-		return await finishYield(machineId, yielded, dropped);
+		return await finishYield(machineId, yielded);
 	}
 	/**
 	 * A yield's last step: the Planner's copy on the machine ends, and only then its room frees and
@@ -4314,7 +4302,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * storage can't end the copy: until then it holds the machine, and nothing new is admitted in its
 	 * place.
 	 */
-	async function finishYield(machineId: string, item: PoolItem, dropped: boolean) {
+	async function finishYield(machineId: string, item: PoolItem) {
 		try {
 			await endLaunchCopy(machineId, item);
 		} catch (error) {
@@ -4324,12 +4312,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolQueue.release(item.id);
 		poolIdle.delete(item.id);
 		yielding.delete(item.id);
-		if (dropped) {
-			options.plannerNotice?.(
-				item.documentId,
-				NOTICES["idle-reclaimed-unsaved"](plannerTurns.get(machineId)?.unsaved),
-			);
-		}
 		if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
 		bumpStopEpoch(machineId, item.documentId);
 		// Its connector hears it yielded, so it removes what the Planner kept there.
@@ -4346,10 +4328,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let yieldedOn = new Map<string, Set<string>>();
 	/**
 	 * Planners whose yield began on a machine (their link there closed) and whose copy there hasn't
-	 * ended yet, by line item, and whether what they hadn't saved is dropped with it. One that leaves
-	 * the machine another way (it is lost, moved, released or placed again) is forgotten.
+	 * ended yet, by line item. One that leaves the machine another way (it is lost, moved, released or
+	 * placed again) is forgotten.
 	 */
-	let yielding = new Map<string, { machineId: string; dropped: boolean }>();
+	let yielding = new Map<string, { machineId: string }>();
 	/**
 	 * Bind an item the line admitted to a machine's connection; false when it no longer waits. A pool
 	 * machine is leased as the item's runner first, in storage, unless it is that runner already:
@@ -9554,6 +9536,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("GET", "/api/pool/machines", async request => {
 		await poolReader(request);
+		await readPoolRunners();
 		let [machines, active] = await Promise.all([
 			auth.storage.machines.pool(),
 			service.store.active(),
@@ -9578,6 +9561,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						}
 						: null,
 					draining: !!machine.drainingAt || !!newest?.about?.draining,
+					// Its Planner holds files it hasn't saved: why it isn't released, or, closing, isn't spent.
+					...plannerUnsaved(runnerOf(machine.id)) ? { unsavedPlanner: true } : {},
 					capabilities: machine.capabilities ?? [],
 					running: {
 						planners: work.filter(item => item.kind === "planner").length,
@@ -10125,6 +10110,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				closing: leased && !spent && closing(machine.id),
 				spent,
 				...(closeWhy ? { closeWhy } : {}),
+				// Its Planner holds files it hasn't saved: why it isn't released, or, closing, isn't spent.
+				...plannerUnsaved(runnerOf(machine.id)) ? { unsavedPlanner: true } : {},
 				spare: spareNow(machine),
 				capabilities: machine.capabilities ?? [],
 				room: {
@@ -10795,7 +10782,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * saved (`yieldIdlePlanner`): `replying` while its turn runs or waits on a question. `unsaved`
 	 * while, between turns, it keeps files its last turn didn't save on that machine: it keeps its
 	 * room until a turn saves them. The runner takes no new work from `closingBy` on, when its life
-	 * ends (or sooner), and drops what is still unsaved as it then closes.
+	 * ends (or sooner), and keeps the Planner, and what is still unsaved, until a turn saves it.
 	 * None for one the runner could take now, or that something else keeps out, or before storage's
 	 * runners are read.
 	 */
@@ -10855,7 +10842,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let said = { os, ...(channel.osFixed ? { fixed: true as const } : {}) };
 		await readPoolRunners();
 		let open = [...runners()].find(([machineId, state]) =>
-			runnerDocument(state) === documentId && !closing(machineId)
+			runnerDocument(state) === documentId && !turnHeld(machineId)
 		)?.[0];
 		// Its Planner attached there, or a run of it started there, is a launch of it started, said as
 		// soon as it is, before a settle tells its runner.
@@ -10927,8 +10914,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether a document's attached Planner is on a runner that starts nothing new there now, Planner
-	 * turns included (`closingAt`): it closes, or is gone, or its life is up, or it no longer has what
-	 * the document needs, whether or not a settle has told it yet. A turn asked then waits for the
+	 * turns included (`turnHeldAt`): it closes, or is gone, or its life is up, or it no longer has
+	 * what the document needs, whether or not a settle has told it yet, and its Planner holds no files
+	 * it hasn't saved there, which would keep its turns there. A turn asked then waits for the
 	 * document's next runner. Answered once storage's runners are read; its runner then hears all
 	 * that, and the turn asked, so a Planner idle with its turn saved stops there.
 	 */
@@ -10940,10 +10928,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// On the runner as it is once that is known.
 		let state = runnerOf(machineId);
 		if (
-			runnerDocument(state) !== documentId || !closingAt(state, auth.clock().getTime(), covered)
+			runnerDocument(state) !== documentId || !turnHeldAt(state, auth.clock().getTime(), covered)
 		) return false;
 		// Its runner hears what its Planner did since the last settle before it closes, so a turn under
-		// way, or one not saved, is kept to its save bound; then the turn asked.
+		// way, or one not saved, is kept until it saves; then the turn asked.
 		if (requestedBy !== undefined) {
 			if (!plannerRequests.has(documentId)) plannerRequests.set(documentId, requestedBy);
 			void connections.locked("pool", async () => {
@@ -12607,7 +12595,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** A document's Planner attached, detached or was released: its chosen machines are asked again. */
 	function plannerChanged(channelId: string) {
 		let runner = attachedRunner(channelId);
-		if (runner !== undefined && !closing(runner) && options.attachments?.()?.attached(channelId)) {
+		if (runner !== undefined && !turnHeld(runner) && options.attachments?.()?.attached(channelId)) {
 			plannerRequests.delete(channelId);
 		}
 		// It attached, so whatever kept it from starting is over.

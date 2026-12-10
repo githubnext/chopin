@@ -163,7 +163,7 @@ The following table lists the runtime variables:
 | `POOL_CONNECTIONS_MAX`                                                                                        | `4096`                                               | The maximum number of live pool connections that one server process takes at a time (32–100,000). Each pool VM holds 4 connections at most.                                                                                                                                                                                                                                                                                                                                                                                |
 | `CHOPIN_POOL_ATTESTATION_TENANT` / `_AUDIENCE` / `_RESOURCES` / `_PRINCIPALS` / `_IDENTITIES`                 | unset                                                | The configuration to pair pool VMs by their Azure managed identity. Set all five or none.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `CHOPIN_POOL_ATTESTATION_WINDOWS_RESOURCES`                                                                   | unset                                                | The ARM IDs of trusted Windows Flexible scale sets in the allowed scope. See [Pool image pairing](pool-image-pairing.md).                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `SNAPSHOT_IMAGES` / `POOL_SIGNING_KEY_FILE` / `POOL_SIGNING_KEY`                                              | `off` / unset / unset                                | Optional Azure pairing for snapshot images. The Ed25519 key is for the server only: a path to a `.pem` file with mode `0600`, or an inline PEM, not both. See [Pair Azure pool machines](pool-image-pairing.md).                                                                                                                                                                                                                                                                                                           |
+| `SNAPSHOT_IMAGES` / `POOL_SIGNING_KEY_FILE` / `POOL_SIGNING_KEY`                                              | `off` / unset / unset                                | Optional Azure pairing for snapshot images. With `CHOPIN_POOL_ATTESTATION_*`, set `SNAPSHOT_IMAGES` to `on` or `off`, or the server does not start (see [Azure pools and `SNAPSHOT_IMAGES`](#azure-pool-saving)). The Ed25519 key is for the server only: a path to a `.pem` file with mode `0600`, or an inline PEM, not both. See [Pair Azure pool machines](pool-image-pairing.md).                                                                                                                                     |
 | `SNAPSHOT_KEY_VAULT_KEY`                                                                                      | unset                                                | When you set it, snapshot encryption starts, and this Key Vault RSA key wraps the data keys. Use its ID without a version, for example `https://VAULT.vault.azure.net/keys/chopin-snapshot-keys`. Do not use it with `SNAPSHOT_KEY_FILE`.                                                                                                                                                                                                                                                                                  |
 | `SNAPSHOT_KEY_FILE`                                                                                           | unset                                                | When you set it, snapshot encryption starts, and the 32-byte secret in this file wraps the data keys. An example is `/etc/chopin/snapshot-keys/key`. See [Encrypt Planners' saved files](#encrypt-planners-saved-files).                                                                                                                                                                                                                                                                                                   |
 | `SNAPSHOT_PREVIOUS_KEY_FILE`                                                                                  | unset                                                | While you rotate `SNAPSHOT_KEY_FILE`: the file of the old secret, for example `/etc/chopin/snapshot-keys/key.previous`. Keys that the old secret wraps still open, and they move under the new secret. Use it only with `SNAPSHOT_KEY_FILE`.                                                                                                                                                                                                                                                                               |
@@ -302,6 +302,21 @@ To let pool VMs that the server owns run remote Planners, investigations, and bu
 
 - [Hosted runner pool and `chopin` CLI](chopin-cli.md) for the full `/api/pool/*` API, the runner lifecycle, the preparation of VM images, and troubleshooting.
 - [Isolated agent sessions](sessions/README.md) for the setup of Linux MXC and Windows isolation.
+
+<a id="azure-pool-saving"></a>
+
+### Azure pools and `SNAPSHOT_IMAGES`
+
+A Planner on a pool VM keeps the files of its replies on that VM. With saving on, Chopin saves those files in the [Planner snapshot store](#planner-snapshot-store-snapshot_store_url), and a different VM can continue the work. Chopin does not release a runner while its Planner has unsaved files. Idle time, the 12-hour limit, and a change of needs do not stop that Planner. Without saving, a VM that stops loses those files.
+
+With Azure managed-identity pairing (`CHOPIN_POOL_ATTESTATION_*`), the server does not start until you set `SNAPSHOT_IMAGES`:
+
+- To save the files of Planners, set `SNAPSHOT_IMAGES=on`. Also set `SNAPSHOT_STORE_URL` and the pool signing key (see [Pair Azure pool machines](pool-image-pairing.md)).
+- To run the pool without saving, set `SNAPSHOT_IMAGES=off`. The server then logs this warning each time it starts: `chopin: saving is off (SNAPSHOT_IMAGES=off): a Planner's unsaved files are lost if its pool VM stops, and a VM whose Planner holds unsaved files is never released`.
+
+Without Azure pairing, `SNAPSHOT_IMAGES` is `off` by default.
+
+To find the runners that a Planner with unsaved files keeps, read `unsavedPlanner: true` in `GET /api/pool/machines` or `GET /api/pool/demand`.
 
 ### Rotate Azure IMDS certificate pins
 
@@ -1186,6 +1201,8 @@ To cancel a retirement before you disable anything, run `bun run credentials unr
 ### Backups and upgrades
 
 Before you upgrade, make a consistent backup of PostgreSQL. Then stop the old server and start the new one, or use `HANDOVER=wait` for zero downtime ([Deploys nobody can see](zero-downtime-deploys.md)). Migrations have checksums and go only forward.
+
+**Breaking change for Azure pools:** A server with `CHOPIN_POOL_ATTESTATION_*` and no `SNAPSHOT_IMAGES` does not start. To keep the previous behavior, set `SNAPSHOT_IMAGES=off` (see [Azure pools and `SNAPSHOT_IMAGES`](#azure-pool-saving)).
 
 <a id="moving-to-a-new-origin"></a>
 

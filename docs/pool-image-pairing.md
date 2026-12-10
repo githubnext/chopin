@@ -71,7 +71,7 @@ To make the pool signing key and enable snapshot pairing, do these steps:
 
 Before a connector tries to pair, configure [Scaler registration](#scaler-registration).
 
-`SNAPSHOT_IMAGES` is `off` by default, also after an upgrade. While it is off, these rules apply:
+With Azure managed-identity pairing (`CHOPIN_POOL_ATTESTATION_*`), set `SNAPSHOT_IMAGES` to `on` or `off`. If it is not set, the server does not start (see [Azure pools and `SNAPSHOT_IMAGES`](self-hosting.md#azure-pool-saving)). Without Azure pairing, `SNAPSHOT_IMAGES` is `off` by default. While it is off, these rules apply:
 
 - Chopin does not advertise the feature.
 - The snapshot pairing routes return `404`.

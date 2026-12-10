@@ -27,7 +27,6 @@ import {
 import { Machines } from "../../auth/machines";
 import {
 	CONNECTOR_PROTOCOLS,
-	NONPORTABLE_YIELD_MS,
 	PLANNER_PATIENCE_MS,
 	POOL_PLANNER_YIELD_MS,
 	POOL_RECOVERY_MS,
@@ -38,7 +37,7 @@ import {
 import { runnerKey } from "../../experiments/runner-key";
 import { signer, trustedKeys, verifySigned } from "../../experiments/pool-signed";
 import type { AuthConfig } from "../../auth/config";
-import { POOL_RUNNER_RECOVERY_MS, POOL_RUNNER_UNSAVED_MS } from "../../experiments/runner-machine";
+import { POOL_RUNNER_RECOVERY_MS } from "../../experiments/runner-machine";
 import { Router } from "../../http/router";
 import { linkAuth, linkServer, rawLink, upgradeRequest } from "../../testing/agent-link";
 import { createHumanInput } from "../atomic/human-input";
@@ -2239,14 +2238,17 @@ describe("a document's Planner, placed by the line", () => {
 			});
 	});
 
-	/** A Planner on a pool machine, attached and running a session, on a document nobody has open. */
-	async function unwatched(resumable = false) {
+	/**
+	 * A Planner on a pool machine, attached and running a session, on a document nobody has open. Its
+	 * client says whether each turn's files are saved (`portable-idle`).
+	 */
+	async function unwatched() {
 		let dispatch = await dispatchServer();
 		let { machine, visit, channel, server, runtime, open } = dispatch;
 		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
-		let link = await laptop.backend(resumable ? "resumable-sessions" : undefined);
+		let link = await laptop.backend(AGENT_FEATURES.portableIdle);
 		await link.next("attached");
 		let room = await hostInputRoom();
 		cleanups.push(room.close);
@@ -2274,7 +2276,10 @@ describe("a document's Planner, placed by the line", () => {
 	}
 
 	it("keeps the Planner while it waits on a question, and stops it once that has been answered for a while", async () => {
-		let { link, room, idle } = await unwatched();
+		let { link, room, session, idle } = await unwatched();
+		let turn = session.doPromptTurn({ prompt: "ship it", skills: [], tools: [], emit: () => {} });
+		let { turn: id } = await link.next("turn");
+		await turn;
 		link.send({
 			type: "input-request",
 			request: "ship",
@@ -2288,6 +2293,17 @@ describe("a document's Planner, placed by the line", () => {
 
 		await room.answer(card!.id, [0]);
 		expect(await link.next("input-result")).toMatchObject({ status: "answered", value: true });
+		// Its turn ends, and its files are saved.
+		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
+		link.send({
+			type: "flushed",
+			session: "planner-session",
+			turn: id,
+			flushed: true,
+			snapshot: "snap-1",
+			omitted: [],
+		});
+		await Bun.sleep(50);
 		expect(await idle(POOL_RUNNER_RELEASE_MS.windows - 1_000)).toBe(true);
 		expect(await idle(2_000)).toBe(false);
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
@@ -2307,10 +2323,29 @@ describe("a document's Planner, placed by the line", () => {
 		expect(await idle(POOL_RUNNER_RELEASE_MS.windows * 4)).toBe(true);
 
 		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
+		link.send({
+			type: "flushed",
+			session: "planner-session",
+			turn: id,
+			flushed: true,
+			snapshot: "snap-1",
+			omitted: [],
+		});
 		await Bun.sleep(50);
 		expect(await idle(POOL_RUNNER_RELEASE_MS.windows - 1_000)).toBe(true);
 		expect(await idle(2_000)).toBe(false);
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
+	});
+
+	it("never stops an unused Planner whose last turn's files aren't known saved, however long it is idle", async () => {
+		let { link, session, idle } = await unwatched();
+		let turn = session.doPromptTurn({ prompt: "outline", skills: [], tools: [], emit: () => {} });
+		let { turn: id } = await link.next("turn");
+		await turn;
+		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
+		await Bun.sleep(50);
+		// Its client never says whether that turn is saved: it is kept, however long nobody uses it.
+		for (let hour = 0; hour < 6; hour++) expect(await idle(60 * 60_000)).toBe(true);
 	});
 
 	it("includes a machine's restored/parked holds in plannerDocuments after a server restart even when inUse is empty", async () => {
@@ -3551,7 +3586,7 @@ describe("the pool", () => {
 		]]);
 	});
 
-	it("keeps what a snapshot Planner said it couldn't save, and names it when its runner lets it go", async () => {
+	it("keeps what a snapshot Planner said it couldn't save, never lets it go for being idle, and shows operators why its runner stays", async () => {
 		let { first, visit, send, channel, server, storage, notices, skew, runtime } = await pooled(
 			undefined,
 			{
@@ -3582,13 +3617,22 @@ describe("the pool", () => {
 		for (let i = 0; i < 40 && (await stored())?.[0]?.path !== "a.ts"; i++) await Bun.sleep(5);
 		expect(await stored()).toEqual(aFile);
 		await first.poll([channel.id], 50);
-		// Idle past its runner's bound on an unsaved Planner: let go, and Chat names what went.
-		skew.ms += POOL_RUNNER_UNSAVED_MS + 60_000;
-		await runtime.sweep();
-		await first.poll([channel.id], 50).catch(() => {});
-		await send("/api/pool/demand", { login: "member" });
-		for (let i = 0; i < 40 && !notices.length; i++) await Bun.sleep(5);
-		expect(notices.map(([, text]) => text)).toEqual([expect.stringContaining("`a.ts`")]);
+		// Idle for hours, it keeps its runner: nothing it hadn't saved is dropped, and operators see
+		// why the runner stays.
+		for (let hour = 0; hour < 6; hour++) {
+			skew.ms += 60 * 60_000;
+			await runtime.sweep();
+			await first.poll([channel.id], 50).catch(() => {});
+		}
+		let demand = await (await send("/api/pool/demand", { login: "member" })).json();
+		await Bun.sleep(20);
+		expect(notices).toEqual([]);
+		expect(server.attachments.attached(channel.id)).toBe(true);
+		expect(demand.machines.find((value: { id: string }) => value.id === first.id))
+			.toMatchObject({ leased: true, closing: false, spent: false, unsavedPlanner: true });
+		let machines = await (await send("/api/pool/machines", { login: "member" })).json();
+		expect(machines.find((value: { id: string }) => value.id === first.id))
+			.toMatchObject({ unsavedPlanner: true });
 	});
 
 	it("grants the leased helper a signed wake record and a read-only base credential", async () => {
@@ -7677,14 +7721,14 @@ describe("the pool", () => {
 			expect(await pool.poll([channel.id], 300), how).toEqual({ waiting: true });
 			expect((await runtime.plannerStarting(notes.id))?.waiting, how).toBe(1);
 			if (how === "unsaid") continue;
-			// One whose client said it isn't saved keeps its runner, which is its document's alone, until
-			// 4 hours idle: then the runner is released, and what it hadn't saved is dropped.
-			skew.ms += NONPORTABLE_YIELD_MS;
-			expect(await pool.poll([channel.id], 300), how).toMatchObject({ yielded: [channel.id] });
+			// One with files it hasn't saved keeps its runner, which is its document's alone, however
+			// long it is idle: nothing it hadn't saved is dropped.
+			skew.ms += 6 * 60 * 60_000;
+			expect(await pool.poll([channel.id], 300), how).toEqual({ waiting: true });
 		}
 	});
 
-	it("releases the runner of a Planner whose client can't say whether it saved only after 4 hours idle, and says what was dropped", async () => {
+	it("never releases the runner of a Planner whose client can't say whether it saved, however long it is idle", async () => {
 		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
 		let { machine, visit, channel, url, skew, open, notices, runtime } = dispatch;
 		let spare = {
@@ -7715,24 +7759,17 @@ describe("the pool", () => {
 		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
 		await turn;
 		await pool.poll([channel.id], 50);
-		// Just short of 4 hours idle: it keeps its runner.
-		skew.ms += NONPORTABLE_YIELD_MS - 60_000;
-		expect(await pool.poll([channel.id], 300)).toEqual({ waiting: true });
+		// Hours idle, it keeps its runner, and nothing it hadn't saved is dropped.
+		for (let hour = 0; hour < 6; hour++) {
+			skew.ms += 60 * 60_000;
+			expect(await pool.poll([channel.id], 300)).toEqual({ waiting: true });
+		}
 		expect(notices).toEqual([]);
-		// Past 4 hours idle, the runner is released, and its document is told what that dropped. It
-		// takes a fresh runner.
-		skew.ms += 2 * 60_000;
-		expect(await pool.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
-		expect(notices).toEqual([[
-			channel.id,
-			"This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped.",
-		]]);
+		// Its next message runs there, not on a fresh runner.
 		let fresh = await machine("pool-2", spare);
 		await runtime.plannerAsked(channel.id, "chat-send", "U_member");
-		expect(await fresh.poll([], 300)).toEqual({
-			kind: "planners",
-			planners: [{ id: channel.id, url }],
-		});
+		expect(await fresh.poll([], 300)).toEqual({ waiting: true });
+		expect(dispatch.server.attachments.attached(channel.id)).toBe(true);
 	});
 
 	it("closes a runner whose document now needs what it lacks: its Planner's copy ends, and only then is it spent and the document leases one that has it", async () => {
@@ -7962,7 +7999,7 @@ describe("the pool", () => {
 		expect([await place(first.id), await place(second.id)]).toEqual([1, 2]);
 	});
 
-	it("a closing runner's attached Planner starts no turn on its link, whoever asks (C1)", async () => {
+	it("a closing runner's attached Planner with files it hasn't saved runs its turns there, whoever asks, and stops once saved (C1)", async () => {
 		let { first, visit, channel, url, storage, server, runtime } = await pooled();
 		await visit();
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
@@ -7981,11 +8018,23 @@ describe("the pool", () => {
 		});
 		cleanups.push(() => session.doDestroy?.());
 		await started;
-		await expect(
-			Promise.resolve(
-				session.doPromptTurn({ prompt: "go on", skills: [], tools: [], emit: () => {} }),
-			),
-		).rejects.toThrow(RUNNER_HELD);
+		let turn = session.doPromptTurn({ prompt: "go on", skills: [], tools: [], emit: () => {} });
+		let { turn: id } = await link.next("turn");
+		link.send({ type: "turn-end", session: "held-session", turn: id, status: "finished" });
+		await turn;
+		expect(runtime.runnerState(first.id)).toMatchObject({ vm: "closing", planner: "idle" });
+		// Saved, it stops there.
+		link.send({
+			type: "flushed",
+			session: "held-session",
+			turn: id,
+			flushed: true,
+			snapshot: "snap-1",
+			omitted: [],
+		});
+		await Bun.sleep(20);
+		await first.poll([channel.id], 50);
+		expect(runtime.runnerState(first.id).planner).not.toBe("idle");
 	});
 
 	it("keeps a lost runner its document's until its Planner's copy there has ended, and only then leases another (C3)", async () => {

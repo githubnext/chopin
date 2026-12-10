@@ -3734,7 +3734,8 @@ function listen(): Server<SocketData> {
 						attachments: plannerAttachments,
 						granted: grantedLinks,
 						unavailable: channelId => deletingChannels.has(channelId),
-						// On a pool runner that closes, its Planner takes no new turn, whoever asks.
+						// On a pool runner that closes, its Planner takes no new turn, whoever asks, unless it
+						// holds files it hasn't saved there (`turnHeldAt`).
 						// A turn's start, and whether it is saved, are stored with its runner (`runnerTurnStart`).
 						turnHeld: async (channelId, start) => {
 							let rested = await restTurn(

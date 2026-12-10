@@ -314,17 +314,9 @@ export function droppedFiles(unsaved: readonly UnsavedThing[] | undefined): stri
  */
 export const NOTICES = {
 	/**
-	 * Its machine was needed for other work after hours idle, with files it hadn't saved: those its
-	 * Planner last named, and why (`droppedFiles`).
-	 */
-	"idle-reclaimed-unsaved": (unsaved?: readonly UnsavedThing[]) =>
-		`This session gave its machine to other work after 4 hours idle. ${droppedFiles(unsaved)}`,
-	/** Its runner was released after hours idle, with files it hadn't saved (`droppedFiles`). */
-	"idle-released-unsaved": (unsaved?: readonly UnsavedThing[]) =>
-		`This session let its machine go after 4 hours idle. ${droppedFiles(unsaved)}`,
-	/**
-	 * Its runner closed (its life was up, its OS changed, it drained) before it saved, with the files
-	 * it hadn't saved (`droppedFiles`).
+	 * Its runner's Planner stopped before it saved, as after a restart that couldn't confirm the save,
+	 * with the files it hadn't saved (`droppedFiles`). Idle time, a runner's life, a drain or a change
+	 * of needs never stop a Planner with files it hasn't saved, so none of them says this.
 	 */
 	"closed-unsaved": (unsaved?: readonly UnsavedThing[]) =>
 		`This session's machine closed before it saved. ${droppedFiles(unsaved)}`,

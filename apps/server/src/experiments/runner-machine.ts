@@ -6,7 +6,12 @@
  * launches end there; nothing new starts, a turn included) and spent (it takes nothing ever again).
  * A VM gone (lost, revoked, or away past the recovery time) stays its document's until every copy
  * taken from it has ended, so the document leases nothing else meanwhile. Ending a Planner's copy
- * always comes before spending, and spending only follows a copy ended ok.
+ * always comes before spending, and spending only follows a copy ended ok. Nothing Chopin decides
+ * (idle time, a runner's life, a drain, a change of its document's needs) ends a Planner's copy
+ * that holds files it hasn't saved: an open runner isn't released while it does, and a closing one
+ * keeps it, and runs that Planner's turns (`keepsTurns`), until a save covers them, however long
+ * that takes. Only its machine gone, or a restart that can't confirm the save, ends such a copy,
+ * and its people are told.
  *
  * What a runner owes that can fail (ending a copy, revoking its credentials, spending it in storage)
  * stays in its state (`pending`) until its caller says it is done (`effect-done`), as a controller
@@ -69,16 +74,10 @@ export function runnerReleaseTime(
  * How long after its lease a runner takes new work, so no document keeps an old image for long.
  * Past it, the runner closes: it starts nothing new, what runs there (a turn, a build, an
  * investigation) runs to its end however long, as a Devin session runs as long as its work, and
- * its document's next turn or run wakes on another runner, from what it saved.
+ * its document's next turn or run wakes on another runner, from what it saved. A Planner there
+ * with files it hasn't saved stays, and its turns run there, until a save covers them (`keepsTurns`).
  */
 export const POOL_RUNNER_MAX_LIFE_MS = 12 * 60 * 60_000;
-/**
- * How long a closing runner's Planner has to save its last turn, counted from that turn's end,
- * whatever closed the runner: its life, a drain, or needs it no longer has.
- */
-export const POOL_RUNNER_CLOSING_SAVE_MS = 60 * 60_000;
-/** How long an open runner's idle Planner may leave its last turn unsaved before it is released. */
-export const POOL_RUNNER_UNSAVED_MS = 4 * 60 * 60_000;
 /**
  * The whole minutes an operator may set `POOL_RUNNER_RELEASE_MINUTES` to: the range Devin lets an
  * enterprise set its sessions' sleep timeout to.
@@ -431,8 +430,6 @@ export type RunnerEffect =
 			| "start-failed"
 			| "signed-out";
 		why?: CloseWhy;
-		/** Dropped by the bound on an open runner's idle unsaved Planner (`POOL_RUNNER_UNSAVED_MS`). */
-		unsavedBound?: true;
 		document?: string;
 	}
 	/** Its document's Planner started there: it attached. */
@@ -757,6 +754,24 @@ export function closingAt(state: RunnerState, now: number, covered: boolean): bo
 		&& (!covered || !!state.lease && now - state.lease.at >= POOL_RUNNER_MAX_LIFE_MS);
 }
 
+/**
+ * Whether a runner's idle Planner holds files it hasn't saved (its last turn not saved, or not
+ * known saved) on a machine still there: it keeps its runner, and its turns run there even as the
+ * runner closes, until a save covers them, so a close never drops them nor leaves its document
+ * waiting for a runner it can't have.
+ */
+export function keepsTurns(state: RunnerState): boolean {
+	return live(state) && !state.gone && state.planner === "idle" && !state.saved;
+}
+
+/**
+ * Whether a turn asked of a runner's Planner waits for its document's next runner: the runner
+ * starts nothing new now (`closingAt`), and its Planner doesn't keep it (`keepsTurns`).
+ */
+export function turnHeldAt(state: RunnerState, now: number, covered: boolean): boolean {
+	return closingAt(state, now, covered) && !keepsTurns(state);
+}
+
 /** Whether an owed effect ends a copy of a launch taken from the VM. */
 function endsCopy(effect: PendingEffect): boolean {
 	return effect.type === "end-planner-copy" || effect.type === "end-run-copy";
@@ -895,7 +910,7 @@ export function step(
 	 * End the Planner's copy here: it stops, and what it hadn't saved may go with it. Its people are
 	 * told whenever its last turn isn't known saved, whatever ended it.
 	 */
-	let stop = (dropped: boolean, unsavedBound = false) => {
+	let stop = (dropped: boolean) => {
 		if (state.planner === "none" || stopping()) return;
 		owe({ type: "end-planner-copy", withdraw: PLANNER_COPY });
 		let saved = state.unsentTurn?.saved ?? state.saved;
@@ -909,7 +924,6 @@ export function step(
 					? "unconfirmed-dropped"
 					: "unsaved-dropped",
 				...(state.closeWhy ? { why: state.closeWhy } : {}),
-				...(unsavedBound ? { unsavedBound: true as const } : {}),
 			});
 		}
 	};
@@ -963,12 +977,12 @@ export function step(
 		return true;
 	};
 	/**
-	 * A turn asked of its Planner: one a runner that starts nothing new holds (g), and an idle saved
-	 * Planner there stops. True where it is held.
+	 * A turn asked of its Planner: one a runner that starts nothing new holds (g), unless its Planner
+	 * keeps it (`keepsTurns`), and an idle saved Planner there stops. True where it is held.
 	 */
 	let askTurn = () => {
 		state.turnAsked = true;
-		if (state.vm !== "closing" && !state.gone) return false;
+		if (state.vm !== "closing" && !state.gone || keepsTurns(state)) return false;
 		effects.push({ type: "hold-turn" });
 		if (state.planner === "idle" && state.saved) stop(false);
 		spend();
@@ -1066,7 +1080,7 @@ export function step(
 			break;
 		case "turn-begin":
 			lifeUp();
-			if (askTurn() || state.vm !== "open" || state.planner !== "idle") break;
+			if (askTurn() || state.planner !== "idle" || state.vm !== "open" && !keepsTurns(state)) break;
 			if (event.turn !== undefined) {
 				state.unsentTurn = {
 					id: event.turn,
@@ -1095,8 +1109,10 @@ export function step(
 			delete state.unsentTurn;
 			break;
 		case "turn-started":
-			// A closing runner starts no turn (g).
-			if (state.vm !== "open" || state.gone || state.planner !== "idle") break;
+			// A closing runner starts no turn (g), but one of a Planner that keeps it (`keepsTurns`).
+			if (state.gone || state.planner !== "idle" || state.vm !== "open" && !keepsTurns(state)) {
+				break;
+			}
 			state.planner = "running-turn";
 			state.saved = false;
 			state.turnAsked = false;
@@ -1175,9 +1191,9 @@ export function step(
 				delete state.reported;
 				stop(false);
 			}
+			// Released once quiet for its release time: quiet needs its Planner's files saved, so one
+			// holding files it hasn't saved is never let go for being idle, however long.
 			if (state.vm === "open" && state.runs === 0 && !state.queued) {
-				let unsaved = state.planner === "idle" && !state.saved && state.idleSince !== undefined
-					&& mono - state.idleSince >= POOL_RUNNER_UNSAVED_MS;
 				// Its release time runs from when it went quiet, or from when its person signed out if
 				// that was sooner: a Planner waiting for them waits out one release time in all.
 				let quietFrom = state.quietSince === undefined
@@ -1185,31 +1201,25 @@ export function step(
 					: Math.min(state.quietSince, state.signedOutSince ?? state.quietSince);
 				let released = quietFrom !== undefined
 					&& (state.unused || mono - quietFrom >= releaseMs);
-				if (unsaved || released) {
+				if (released) {
 					state.vm = "closing";
 					state.closeWhy = "idle";
 					delete state.quietSince;
 					delete state.unused;
 					effects.push({ type: "announce" });
 					// Let go while its person wasn't signed in: its people hear why.
-					if (released && state.signedOutSince !== undefined) {
+					if (state.signedOutSince !== undefined) {
 						effects.push({ type: "notice", notice: "signed-out" });
 					}
-					stop(unsaved && !released, unsaved && !released);
+					stop(false);
 					effects.push({ type: "released" });
 					spend();
 					break;
 				}
 			}
-			// A closing runner's Planner idle and saved stops, whichever event came last.
+			// A closing runner's Planner idle and saved stops, whichever event came last. One that
+			// hasn't saved waits for its save, however long: closing never drops what it hadn't saved.
 			if (state.vm === "closing" && state.planner === "idle" && state.saved) stop(false);
-			// The save bound on a closing runner: what it hadn't saved goes.
-			if (
-				state.vm === "closing" && state.planner === "idle" && !state.saved
-				&& mono - (state.turnEndedAt ?? state.idleSince ?? mono) >= POOL_RUNNER_CLOSING_SAVE_MS
-			) {
-				stop(true);
-			}
 			// A spend that couldn't be carried out yet is asked again.
 			spend();
 			break;

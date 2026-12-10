@@ -27,12 +27,7 @@ import {
 	POOL_RUNNER_RELEASE_MS,
 } from "./routes";
 import { POOL_START_BREAKER_BACKOFF_MS } from "./start-breaker";
-import {
-	POOL_RUNNER_CLOSING_SAVE_MS,
-	POOL_RUNNER_RECOVERY_MS,
-	POOL_RUNNER_START_DEADLINE_MS,
-	POOL_RUNNER_UNSAVED_MS,
-} from "./runner-machine";
+import { POOL_RUNNER_RECOVERY_MS, POOL_RUNNER_START_DEADLINE_MS } from "./runner-machine";
 import { CREDENTIAL_PURPOSES } from "./machine-may";
 
 /**
@@ -390,7 +385,7 @@ describe("a document's OS is fixed once its Planner starts", () => {
 });
 
 describe("a runner decides on what is so now, and every request of it is its own (round 3)", () => {
-	it("H1. a turn asked past a runner's life keeps a turn that ran and wasn't saved, and closes the runner to its save bound, rather than spending it", async () => {
+	it("H1. a turn asked past a runner's life keeps a turn that ran and wasn't saved, and its Planner, on the closing runner, rather than spending it", async () => {
 		let env = await poolServer();
 		try {
 			let { m1, link, session } = await unsavedTurn(env);
@@ -415,7 +410,14 @@ describe("a runner decides on what is so now, and every request of it is its own
 			env.advance(POOL_RUNNER_MAX_LIFE_MS + 1_000);
 			await env.runtime.plannerAsked(env.channel.id, "chat-send", "U_member");
 			await Bun.sleep(50);
-			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", closeWhy: "max-life" });
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "closing",
+				closeWhy: "max-life",
+				planner: "idle",
+				saved: false,
+				stopping: false,
+			});
 			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
 			expect(env.notices).toEqual([]);
 		} finally {
@@ -449,7 +451,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 		}
 	});
 
-	it("H2. a runner whose connector drains keeps its idle Planner's unsaved turn to its save bound", async () => {
+	it("H2. a runner whose connector drains keeps its idle Planner's unsaved turn until it saves", async () => {
 		let env = await poolServer();
 		try {
 			let { m1, link, session } = await unsavedTurn(env);
@@ -490,12 +492,11 @@ describe("a runner decides on what is so now, and every request of it is its own
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", closeWhy: "drain" });
 			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
 			expect(env.notices).toEqual([]);
-			// Past its save bound, its files known unsaved are dropped, saying so.
-			env.advance(POOL_RUNNER_CLOSING_SAVE_MS);
+			// However long it waits, it drops nothing it hadn't saved: its runner keeps it.
+			env.advance(2 * POOL_RUNNER_MAX_LIFE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
-			]);
+			expect(env.notices).toEqual([]);
+			expect(env.runtime.runnerState(m1.id).stopping).toBe(false);
 		} finally {
 			await env.cleanup();
 		}
@@ -1201,7 +1202,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 		return m1;
 	}
 
-	it("F1. a Planner whose turn ended not saved keeps its files across a crash to its save bound, then drops them, saying so", async () => {
+	it("F1. a Planner whose turn ended not saved keeps its files across a crash, however long, dropping nothing", async () => {
 		let env = await poolServer();
 		try {
 			let m1 = await crashAfterTurn(env, false);
@@ -1213,17 +1214,17 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			});
 			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
 			expect(env.notices).toEqual([]);
-			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
+			// However long it waits, it drops nothing it hadn't saved: its runner keeps it.
+			env.advance(2 * POOL_RUNNER_MAX_LIFE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
-			]);
+			expect(env.notices).toEqual([]);
+			expect(env.runtime.runnerState(m1.id).stopping).toBe(false);
 		} finally {
 			await env.cleanup();
 		}
 	});
 
-	it("F1. a crash after a turn ended and before its client said whether it saved keeps its files to the save bound, then says it couldn't confirm them", async () => {
+	it("F1. a crash after a turn ended and before its client said whether it saved keeps its files, however long, dropping nothing", async () => {
 		let env = await poolServer();
 		try {
 			let m1 = await crashAfterTurn(env);
@@ -1233,11 +1234,11 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 				saved: false,
 			});
 			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
-			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
+			// However long it waits, it drops nothing it hadn't saved: its runner keeps it.
+			env.advance(2 * POOL_RUNNER_MAX_LIFE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			expect(env.notices.map(([, text]) => text)).toEqual([
-				"Chopin couldn't confirm this session's files were saved before it stopped. Anything unsaved there was dropped.",
-			]);
+			expect(env.notices).toEqual([]);
+			expect(env.runtime.runnerState(m1.id).stopping).toBe(false);
 		} finally {
 			await env.cleanup();
 		}
@@ -1255,7 +1256,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 		}
 	});
 
-	it("F1. a turn's word that it saved, written after the next turn began, changes nothing: a crash then drops that turn's files only after its bound, saying it couldn't confirm them", async () => {
+	it("F1. a turn's word that it saved, written after the next turn began, changes nothing: after a crash, that turn's files are kept, however long", async () => {
 		let env = await poolServer();
 		try {
 			// Storage takes a word of whether a turn saved later than it was given, as a slow write on
@@ -1309,11 +1310,11 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 				planner: "idle",
 				saved: false,
 			});
-			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
+			// However long it waits, it drops nothing it hadn't saved: its runner keeps it.
+			env.advance(2 * POOL_RUNNER_MAX_LIFE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			expect(env.notices.map(([, text]) => text)).toEqual([
-				"Chopin couldn't confirm this session's files were saved before it stopped. Anything unsaved there was dropped.",
-			]);
+			expect(env.notices).toEqual([]);
+			expect(env.runtime.runnerState(m1.id).stopping).toBe(false);
 		} finally {
 			await env.cleanup();
 		}
@@ -1461,7 +1462,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 
 /**
  * F4 (walk Walk_IntegAll.56: Restart, TurnEnd, Loaded, Flush, StopClosing). A Planner's turn
- * ends unsaved, and its runner, its life up, closes and keeps it to its save bound. Its client then
+ * ends unsaved, and its runner, its life up, closes and keeps it until it saves. Its client then
  * says that turn is saved. Said on the link that ran the turn, the Planner stops at once and the next
  * turn takes a fresh runner; said on its next link, after a deploy's hand-over, the same.
  */
@@ -1497,7 +1498,7 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 			omitted: [{ reason: "uncommitted", path: "a.ts", bytes: 12 }],
 		});
 		await Bun.sleep(20);
-		// Its life is up: the runner closes, and keeps its unsaved Planner to the save bound.
+		// Its life is up: the runner closes, and keeps its unsaved Planner until it saves.
 		if (close) {
 			env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
@@ -1514,9 +1515,14 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 				return demand.machines.find((machine: { id: string }) => machine.id === m1.id);
 			};
 			expect((await view()).closeWhy).toBeUndefined();
-			// Its life is up: it closes, keeping its unsaved Planner to the save bound, and says why.
+			// Its life is up: it closes, keeping its unsaved Planner until it saves, and says why.
 			env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
-			expect(await view()).toMatchObject({ closing: true, spent: false, closeWhy: "max-life" });
+			expect(await view()).toMatchObject({
+				closing: true,
+				spent: false,
+				closeWhy: "max-life",
+				unsavedPlanner: true,
+			});
 			expect(env.runtime.runnerState(m1.id).vm).toBe("closing");
 		} finally {
 			await env.cleanup();
@@ -1717,7 +1723,7 @@ describe("a runner that closes between a turn's check and its send (F5)", () => 
 		}
 	});
 
-	it("with its last turn unsaved, a turn let through before its runner closed is never stopped while it runs: the save bound counts from its end", async () => {
+	it("with its last turn unsaved, a turn let through before its runner closed is never stopped while it runs, nor its Planner after it ends unsaved", async () => {
 		let { env, m1, link, end, second } = await slowSecondStart();
 		try {
 			// The first turn runs until five minutes before the runner's life is up, and ends unsaved.
@@ -1733,7 +1739,7 @@ describe("a runner that closes between a turn's check and its send (F5)", () => 
 				planner: "running-turn",
 			});
 			let turn = await two.release();
-			// Past the first turn's save bound, the second still runs, and keeps its Planner.
+			// An hour on, the second still runs, and keeps its Planner.
 			env.advance(55 * 60_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({
@@ -1747,11 +1753,11 @@ describe("a runner that closes between a turn's check and its send (F5)", () => 
 			await Bun.sleep(20);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
-			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
+			// However long it waits, it drops nothing it hadn't saved: its runner keeps it.
+			env.advance(2 * POOL_RUNNER_MAX_LIFE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
-			]);
+			expect(env.notices).toEqual([]);
+			expect(env.runtime.runnerState(m1.id).stopping).toBe(false);
 		} finally {
 			await env.cleanup();
 		}
@@ -2019,7 +2025,7 @@ describe("a background job's files on a runner", () => {
 		}
 	});
 
-	it("a job that ended before its word leaves the Planner unsaved: a closing runner keeps it to its bound, then says what it dropped", async () => {
+	it("a job that ended before its word leaves the Planner unsaved: a closing runner keeps it, however long, dropping nothing", async () => {
 		let { env, m1, jobTurn, close } = await plannerWithJob(true);
 		try {
 			await jobTurn();
@@ -2030,11 +2036,11 @@ describe("a background job's files on a runner", () => {
 				planner: "idle",
 				stopping: false,
 			});
-			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
+			// However long it waits, it drops nothing it hadn't saved: its runner keeps it.
+			env.advance(2 * POOL_RUNNER_MAX_LIFE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
-			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
-			]);
+			expect(env.notices).toEqual([]);
+			expect(env.runtime.runnerState(m1.id).stopping).toBe(false);
 		} finally {
 			await env.cleanup();
 		}
@@ -2174,7 +2180,7 @@ describe("a background job's files on a runner", () => {
 			expect(stored).toMatchObject({ plannerSaved: true });
 			expect(stored?.plannerJobs).toBeUndefined();
 			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
-			env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
+			env.advance(2 * POOL_RUNNER_MAX_LIFE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices).toEqual([]);
 		} finally {
@@ -3150,75 +3156,63 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 		}
 	}, 60_000);
 
+	/** `ms` at once, then a quarter minute of sweeps and demand polls: a runner's timers see it all. */
+	let leap = async (env: Env, ms: number) => {
+		env.advance(ms);
+		await pass(env, 15_000);
+	};
+
 	it(
-		"never saving, stays until its runner's bound on an unsaved Planner, which tells its people what went",
+		"never saving, stays on its runner however long, its runner closing past its 12 hours, and nothing is dropped; once it saves, it stops with nothing to say",
 		async () => {
 			let env = await poolServer();
 			try {
-				let { m1 } = await unsaved(env);
-				await pass(env, POOL_RUNNER_UNSAVED_MS - 60_000);
-				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", saved: false });
+				let { m1, flushed } = await unsaved(env);
+				await leap(env, 2 * POOL_RUNNER_MAX_LIFE_MS);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({
+					vm: "closing",
+					closeWhy: "max-life",
+					planner: "idle",
+					saved: false,
+					stopping: false,
+				});
+				expect(env.server.attachments.attached(env.channel.id)).toBe(true);
 				expect(env.notices).toEqual([]);
-				await pass(env, 120_000);
-				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
-				expect(env.notices).toEqual([[
-					env.channel.id,
-					"This session let its machine go after 4 hours idle. Files it hadn't saved there were "
-					+ "dropped: `a.ts`.",
-				]]);
-			} finally {
-				await env.cleanup();
-			}
-		},
-		120_000,
-	);
-
-	it(
-		"a step of the wall clock longer than its bound doesn't cut it short: it stays for 4 hours of time",
-		async () => {
-			let env = await poolServer();
-			try {
-				let { m1 } = await unsaved(env);
-				// The wall clock jumps 5 hours ahead, with no time passing.
-				env.stepWall(5 * 60 * 60_000);
-				await pass(env, POOL_RUNNER_UNSAVED_MS - 60_000);
-				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", saved: false });
+				flushed(true);
+				await Bun.sleep(20);
+				await pass(env, 30_000);
+				expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
 				expect(env.notices).toEqual([]);
-				await pass(env, 120_000);
-				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
-				expect(env.notices).toHaveLength(1);
 			} finally {
 				await env.cleanup();
 			}
 		},
-		120_000,
+		60_000,
 	);
 
 	it(
-		"its bound counts from its attaching again after a restart, as nothing of the time before is kept",
+		"a step of the wall clock past its 12 hours closes its runner, which keeps it while it hasn't saved",
 		async () => {
 			let env = await poolServer();
 			try {
 				let { m1 } = await unsaved(env);
-				await pass(env, 3 * 60 * 60_000);
-				await env.restart("crash");
-				await m1.reconnect();
-				await m1.poll([env.channel.id]);
-				let next = await m1.backend(AGENT_FEATURES.portableIdle);
-				await next.next("attached");
-				await pass(env, POOL_RUNNER_UNSAVED_MS - 60_000);
-				expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "open", saved: false });
-				await pass(env, 120_000);
-				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
+				env.stepWall(13 * 60 * 60_000);
+				await pass(env, 60_000);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({
+					vm: "closing",
+					saved: false,
+					stopping: false,
+				});
+				expect(env.notices).toEqual([]);
 			} finally {
 				await env.cleanup();
 			}
 		},
-		240_000,
+		60_000,
 	);
 
 	it(
-		"its runner's bound reached after a restart: the notice names what its Planner last said it hadn't saved, and why, as its runner stored it",
+		"attached again after a restart, what its runner stored as not saved keeps it there however long, with nothing dropped",
 		async () => {
 			let env = await poolServer();
 			try {
@@ -3237,18 +3231,15 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 				await m1.poll([env.channel.id]);
 				let next = await m1.backend(AGENT_FEATURES.portableIdle);
 				await next.next("attached");
-				await pass(env, POOL_RUNNER_UNSAVED_MS + 60_000);
-				expect(env.runtime.runnerState(m1.id).closeWhy).toBe("idle");
-				expect(env.notices).toEqual([[
-					env.channel.id,
-					"This session let its machine go after 4 hours idle. Files it hadn't saved there were "
-					+ "dropped: `notes.md`, plus 2 commits not pushed. Saving was off on this machine.",
-				]]);
+				await leap(env, 2 * POOL_RUNNER_MAX_LIFE_MS);
+				expect(env.runtime.runnerState(m1.id)).toMatchObject({ saved: false, stopping: false });
+				expect(env.server.attachments.attached(env.channel.id)).toBe(true);
+				expect(env.notices).toEqual([]);
 			} finally {
 				await env.cleanup();
 			}
 		},
-		120_000,
+		60_000,
 	);
 
 	it(

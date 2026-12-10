@@ -224,7 +224,7 @@ Refusal codes: `idempotency-conflict`, `unknown-decision`, `implementation-activ
 
 The success statuses are `started`, `queued` (with `position` and `machine: "Chopin pool"`), `already-building`, `drafting`, `rebuilding`, and `held`. These rules apply:
 
-- **Waiting for the Planner:** A build that waits only for the room of the Planner on the runner includes `waitingForPlanner`. Its value is `replying: true` while the Planner replies, or `unsaved: true` with `closingBy`. `closingBy` is the ISO 8601 max-life timestamp of the runner. The runner can close sooner, and drops unsaved files when it closes. As a result, send the Planner a message to save them (see [Run builds on the pool](implementation-lifecycle.md#running-builds-on-the-pool)).
+- **Waiting for the Planner:** A build that waits only for the room of the Planner on the runner includes `waitingForPlanner`. Its value is `replying: true` while the Planner replies, or `unsaved: true` with `closingBy`. `closingBy` is the ISO 8601 max-life timestamp of the runner. The runner can close sooner, but it keeps the Planner and its unsaved files until a reply saves them. As a result, send the Planner a message to save them (see [Run builds on the pool](implementation-lifecycle.md#running-builds-on-the-pool)).
 - **Queue visibility and gates:** `read_implementation` returns the same `position`, `machine`, and `waitingForPlanner` as `waiting` while the build is in the queue. Draft plans return `not-ready` with `blockers`. Missing pushed plan commits return `plan-source-unavailable`.
 
 A build counts as requested when the call starts, on the database clock. Chopin then checks again your app grant (or launch token) and your Chopin sign-in. These rules apply:

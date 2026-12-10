@@ -753,11 +753,8 @@ describe("living document sync", () => {
 
 	it("explains a first build waiting in the line for its document's Planner, and what to do", () => {
 		let line = { ...build("queued"), connectionId: "pool" };
-		let waits = (waitingForPlanner: WaitingForPlanner, now?: number) =>
-			startingHint(
-				snapshot({ build: line, waitingForDocument: { ahead: 0 }, waitingForPlanner }),
-				now,
-			);
+		let waits = (waitingForPlanner: WaitingForPlanner) =>
+			startingHint(snapshot({ build: line, waitingForDocument: { ahead: 0 }, waitingForPlanner }));
 		expect(waits({ replying: true })).toBe(
 			"Starts when this document’s Planner finishes its reply. They share one machine, and the "
 				+ "Planner starts again the next time you use it",
@@ -766,14 +763,10 @@ describe("living document sync", () => {
 			"Starts when this document’s Planner stops. They share one machine, and the Planner "
 				+ "starts again the next time you use it",
 		);
-		let now = Date.parse("2026-12-06T10:00:00Z");
-		let closingBy = "2026-12-06T21:40:00Z";
-		expect(waits({ unsaved: true, closingBy }, now)).toBe(
-			"Starts when this document’s Planner saves the files its last reply left on its machine. "
-				+ "Its next reply may save them: send it a message now if you need them, or stop the "
-				+ `build. Its machine stops taking work by ${clockTime(Date.parse(closingBy), now)}, or `
-				+ "sooner if it’s lost; files still unsaved when it then closes are dropped, and the "
-				+ "build moves to another machine",
+		expect(waits({ unsaved: true, closingBy: "2026-12-06T21:40:00Z" })).toBe(
+			"Starts when this document’s Planner saves the files its last reply left on its machine, "
+				+ "which Chopin keeps until then. Its next reply may save them: send it a message, or stop "
+				+ "the build",
 		);
 	});
 
