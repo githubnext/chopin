@@ -367,7 +367,7 @@ export function engineReadsKeyFiles(engine: string, withinMs = EXIT_GRACE_MS): P
 		let timer = later("stop a snapshot engine's help that didn't end", withinMs, () => {
 			stopped = true;
 			child.kill("SIGKILL");
-			void reader.cancel().catch(() => {});
+			return reader.cancel();
 		});
 		try {
 			let chunks: Uint8Array[] = [];
