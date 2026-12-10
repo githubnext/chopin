@@ -868,6 +868,60 @@ describe("a pool runner", () => {
 		}
 	});
 
+	test("a Planner it adopted, attaching on a link that has run no turn, stays not known saved until it saves: its closing runner keeps it, then lets it go", () => {
+		let facts = {
+			connected: true,
+			placed: true,
+			stopping: false,
+			here: true,
+			attached: false,
+			turnRunning: false,
+			turnStarting: false,
+			waiting: false,
+			ranTurn: false,
+			portable: false,
+			runs: 0,
+			runStarted: false,
+			claimed: false,
+			queued: false,
+			revoked: false,
+			drained: false,
+			covered: true,
+			signedIn: true,
+		};
+		let leased = step(spareRunner(true), {
+			type: "lease",
+			key: "document:d",
+			document: "d",
+			userId: "u",
+			kind: "run",
+		}, 0).state;
+		// The line has a Planner placed there its runner never heard of: adopted, its save not known.
+		let adopted = step(leased, { type: "observed", facts }, 1).state;
+		expect(adopted).toMatchObject({ planner: "starting", saved: false });
+		let closed = step(adopted, { type: "observed", facts: { ...facts, covered: false } }, 2);
+		expect(closed.state.vm).toBe("closing");
+		// It attaches on a fresh link that has run no turn: that says nothing of what it did before.
+		let attached = step(closed.state, {
+			type: "observed",
+			facts: { ...facts, covered: false, attached: true },
+		}, 3);
+		expect(attached.state).toMatchObject({ planner: "idle", saved: false, stopping: false });
+		expect(attached.effects.map(effect => effect.type)).not.toContain("end-planner-copy");
+		expect(attached.effects.filter(effect => effect.type === "notice")).toEqual([]);
+		// A turn of it runs there and its client says it saved: it stops, and the runner is let go.
+		let ran = step(attached.state, {
+			type: "observed",
+			facts: { ...facts, covered: false, attached: true, ranTurn: true, portable: true },
+		}, 4);
+		expect(ran.effects.map(effect => effect.type)).toContain("end-planner-copy");
+		expect(ran.effects.filter(effect => effect.type === "notice")).toEqual([]);
+		// A Planner placed fresh, that never ran anywhere, still counts saved on such a link.
+		let fresh = run([[0, { ...LEASE, kind: "planner" }]]).state;
+		expect(step(fresh, { type: "observed", facts: { ...facts, attached: true } }, 1).state)
+			.toMatchObject({ planner: "idle", saved: true });
+	});
+
 	test("a runner that closes with a Planner it adopted, never attached here, keeps it until it attaches and says whether it saved", () => {
 		let leased = step(spareRunner(true), {
 			type: "lease",
