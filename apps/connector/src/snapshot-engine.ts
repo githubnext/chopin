@@ -369,8 +369,19 @@ export function engineReadsKeyFiles(engine: string, withinMs = EXIT_GRACE_MS): P
 		let stopped = false;
 		let timer = later("stop a snapshot engine's help that didn't end", withinMs, () => {
 			stopped = true;
-			if (!signalProcessGroup(child.pid, "SIGKILL")) child.kill("SIGKILL");
-			return reader.cancel();
+			// Its answer is no at the limit whatever stopping it comes to: the read ends first, and its help
+			// is stopped alone where its group can't be, the group's refusal logged after.
+			let cancelled = reader.cancel();
+			let refused: unknown;
+			try {
+				if (signalProcessGroup(child.pid, "SIGKILL")) return cancelled;
+			} catch (error) {
+				refused = error;
+			}
+			child.kill("SIGKILL");
+			return refused === undefined ? cancelled : cancelled.then(() => {
+				throw refused;
+			});
 		});
 		try {
 			let chunks: Uint8Array[] = [];
