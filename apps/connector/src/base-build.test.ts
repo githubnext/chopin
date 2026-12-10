@@ -78,6 +78,45 @@ test("failed repository setup publishes only the clean checkout and its attestat
 	]);
 });
 
+test("a setup Chopin can't use, as a blueprint that isn't valid, publishes the clean checkout and says why in Chopin's words", async () => {
+	let { runtime, events, reports } = builder({ ok: false, unusable: "invalid" });
+	await expect(run(runtime)).resolves.toBe("reported");
+	expect(events).toEqual([
+		"mount",
+		"clone",
+		"checkpoint:clean",
+		"setup",
+		"upload:clean",
+		"release:clean",
+		"detach",
+		"report",
+	]);
+	expect(reports).toEqual([
+		{ ...base, lease: leaseId, attestation: clean, setup: { ok: false, unusable: "invalid" } },
+	]);
+});
+
+test("a build that fails leaves its own error in this machine's log, never in its report", async () => {
+	let { runtime, reports } = builder({ ok: true });
+	runtime.setup = async () => {
+		throw new Error("The repository setup didn't return a usable result.");
+	};
+	let told: string[] = [];
+	await expect(
+		runBaseBuild({
+			leaseId,
+			deadline: performance.now() + 60 * 60_000,
+			runtime,
+			signal: new AbortController().signal,
+			told: line => told.push(line),
+		}),
+	).resolves.toBe("failed");
+	expect(reports).toEqual([{ lease: leaseId, failed: true }]);
+	expect(told).toEqual([
+		"This machine didn't make a repository base: The repository setup didn't return a usable result.",
+	]);
+});
+
 test("successful setup releases the clean checkpoint before taking the prepared one", async () => {
 	let { runtime, events, reports } = builder({ ok: true });
 	await expect(run(runtime)).resolves.toBe("reported");

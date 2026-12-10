@@ -4060,6 +4060,43 @@ test("a setup that doesn't finish in time leaves a plain clone, and its document
 		]]);
 	}));
 
+test("a setup that couldn't be used, as a blueprint that isn't valid, leaves a plain clone, and its documents are told why in Chopin's words", () =>
+	withImds(async fixture => {
+		let notices: Array<[string, string]> = [];
+		let { context, written, builder } = await builderPool(fixture, { notices });
+		let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+		await context.runtime.requestBase(machine.id, context.documentId);
+		let job = await (await ask("/api/connector/base-build")).json();
+		publish(written, job);
+		let clean = attestation(helper, job, { position: 1 });
+		// Why is one of Chopin's own: never words from the machine.
+		for (let unusable of ["blueprint.yaml line 169", true, ""]) {
+			expect(
+				(await ask("/api/connector/base-build/result", {
+					lease: job.leaseId,
+					attestation: clean,
+					setup: { ok: false, unusable },
+					...PUBLISHED,
+				})).status,
+				String(unusable),
+			).toBe(400);
+		}
+		let answer = await ask("/api/connector/base-build/result", {
+			lease: job.leaseId,
+			attestation: clean,
+			setup: { ok: false, unusable: "invalid" },
+			...PUBLISHED,
+		});
+		let answered = await answer.json();
+		expect(answered, JSON.stringify(answered)).toHaveProperty("base");
+		expect(answered.base.kind).toBe("clone-only");
+		expect(notices).toEqual([[
+			context.documentId,
+			"Chopin couldn't prepare this repository: its setup file, .atomic/blueprint.yaml, isn't "
+			+ "valid. New sessions start from a plain clone of the repository until its setup is fixed.",
+		]]);
+	}));
+
 test("a base builders on two pool VMs found too large to check isn't built again at that commit and image, and each document that waited is told why", () =>
 	withImds(async fixture => {
 		let notices: Array<[string, string]> = [];

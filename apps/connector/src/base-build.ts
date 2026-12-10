@@ -1,13 +1,22 @@
 import { ConnectorError } from "./mcp";
+import { errorLine } from "./terminal-text";
 
 const MAX_LEASE_MS = 60 * 60_000;
 const UPLOAD_RESERVE_MS = 15 * 60_000;
 const CONTENT_ID = /^base-[0-9a-f]{32}$/;
 
+/** Why a repository's setup couldn't be used (see `UNUSABLE` in builder-blueprint.ts). */
+export type SetupUnusable = "invalid" | "unsupported" | "failed";
+
+/**
+ * How a repository's setup went: whichever way it failed, its base is the clean checkout, and Chopin
+ * is told why in its own words.
+ */
 export type BaseSetup =
 	| { ok: true }
 	| { ok: false; step: number; exitCode: number }
-	| { ok: false; timedOut: true };
+	| { ok: false; timedOut: true }
+	| { ok: false; unusable: SetupUnusable };
 
 export type PublishedBase = { contentId: string; rawSha256: string; compactSha256: string };
 
@@ -95,12 +104,14 @@ export async function runBaseBuild(options: {
 		report = { lease, failed: true };
 		// A base the pool image helper finds too large to check stays so, however often it is built:
 		// Chopin is told so, in its own words, and this machine's log keeps the helper's, which name the
-		// size and the limit.
+		// size and the limit. Any other failure's own words stay in this machine's log too.
 		if (error instanceof ConnectorError && error.code === "pool-image-too-large") {
 			report = { lease, failed: true, reason: "too-large" };
 			options.told?.(
 				`The pool image helper found this repository's base too large to check: ${error.message}`,
 			);
+		} else {
+			options.told?.(`This machine didn't make a repository base: ${errorLine(error)}`);
 		}
 	}
 	if (!active()) return "stopped";

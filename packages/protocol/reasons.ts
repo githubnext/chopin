@@ -364,6 +364,19 @@ export const NOTICES = {
 		"Chopin couldn't prepare this repository: its setup didn't finish in time. New sessions start "
 		+ "from a plain clone of the repository until its setup is fixed.",
 	/**
+	 * Its repository's base was built without its setup, as the setup couldn't be used: its blueprint
+	 * isn't valid (`invalid`), a step uses an action Chopin can't run (`unsupported`), or it failed
+	 * another way (`failed`).
+	 */
+	"base-setup-unusable": (why: "invalid" | "unsupported" | "failed") =>
+		`Chopin couldn't prepare this repository: ${
+			why === "invalid"
+				? "its setup file, .atomic/blueprint.yaml, isn't valid"
+				: why === "unsupported"
+				? "its setup uses an action Chopin can't run"
+				: "its setup couldn't run"
+		}. New sessions start from a plain clone of the repository until its setup is fixed.`,
+	/**
 	 * Its repository's base at commit `commit` (shortened), on its pool image, was too large for the
 	 * pool image helper to check: none is built until the default branch or the image changes. The
 	 * helper's own words, with the size and the limit, stay on the pool machine.
