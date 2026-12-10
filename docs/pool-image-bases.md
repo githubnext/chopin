@@ -128,7 +128,7 @@ A base build that waits shows in `unplaceable` while at least one pool machine w
 
 A builder clones the repository, and then runs its blueprint setup. These rules apply:
 
-- If the setup fails, times out, or cannot be used, Chopin records the clean clone from before the setup (`"kind": "clone-only"`). A setup cannot be used when its `.atomic/blueprint.yaml` is not valid (for example, a step with no `run`), when a step uses an action that the pool machine cannot run, or when it fails in a different way.
+- If the setup fails, times out, or cannot be used, Chopin records the clean clone from before the setup (`"kind": "clone-only"`). A setup cannot be used if `.atomic/blueprint.yaml` is not valid, for example a step with no `run`. It also cannot be used if a step uses an action the pool machine cannot run, or if it fails another way.
 - A completed setup records `"kind": "blueprint"`.
 - The current base is the newest `"blueprint"` base. If no `"blueprint"` base exists, it is the newest `"clone-only"` base.
 
@@ -146,7 +146,7 @@ When `.atomic/blueprint.yaml` is not valid, Chopin posts this notice:
 
 For a step whose action the pool machine cannot run, the notice says "its setup uses an action Chopin can't run". For a setup that fails in a different way, it says "its setup couldn't run".
 
-The log of the builder machine keeps the error of a build that made no base. Chopin receives only the reasons above.
+The log of the builder machine keeps the error of a build that made no base. Chopin receives only those reasons.
 
 Correct the setup in the repository. Chopin puts a new build in the queue in these cases:
 
@@ -268,7 +268,7 @@ Send a build report after you upload the base files under the prefix of the job.
 - `setup`: `{ "ok": true }` (with `position: 2`), or one of these failure objects (with `position: 1`):
   - `{ "ok": false, "step", "exitCode" }`: `step` in `1`–`100`, and `exitCode` in `1`–`255`.
   - `{ "ok": false, "timedOut": true }`: The setup took more than its time budget.
-  - `{ "ok": false, "unusable": "invalid" | "unsupported" | "failed" }`: The setup cannot be used. `invalid` is a blueprint that is not valid, `unsupported` is a step with an action that the machine cannot run, and `failed` is any other failure, including a failed step after step `100`.
+  - `{ "ok": false, "unusable": "invalid" | "unsupported" | "failed" }`: The setup cannot be used. `invalid` means an invalid blueprint, and `unsupported` means a step uses an action the machine cannot run. `failed` means any other failure, including a failed step after step `100`.
 
     An older server can refuse `unusable` with `400 invalid-request`. Then send `{ "lease", "failed": true }` one time, so that the build closes quickly during deploys with mixed versions.
 
