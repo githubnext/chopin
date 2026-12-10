@@ -86,7 +86,7 @@ import { localWrapper, SnapshotKeys } from "../snapshot-store/data-keys";
 import { type BuilderJob, jobOf } from "../../../connector/src/base-builder";
 import { baseEngine, engineCheckpoint } from "../../../connector/src/base-engine";
 import { atomicSnapshots } from "../../../connector/src/testing/atomic-snapshots";
-import { applyRequestTimeout } from "../http/timeout";
+import { applyRequestTimeout, BASE_REPORT_SECONDS } from "../http/timeout";
 import type { SnapshotKeyWrapper } from "../snapshot-store/data-keys";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
@@ -2953,12 +2953,20 @@ test.skipIf(process.platform !== "linux")(
 			let engines: Array<Awaited<ReturnType<typeof atomicSnapshots>>> = [];
 			// Chopin's listener as it serves, its idle timeout cut to a second: a request unanswered for
 			// a few seconds is closed, but a builder's report has a limit of its own.
+			let now = globalThis.performance.now.bind(globalThis.performance);
+			let clock = spyOn(globalThis.performance, "now");
+			/** How long a handover holds the next request before its route runs, as this clock sees it. */
+			let held = 0;
 			let listener = Bun.serve({
 				hostname: "127.0.0.1",
 				port: 0,
 				idleTimeout: 1,
 				fetch: async (request, server) => {
 					applyRequestTimeout(request, server);
+					if (held) {
+						let hold = held;
+						clock.mockImplementation(() => now() + hold);
+					}
 					return (await context.router.handle(request))!;
 				},
 			});
@@ -3075,6 +3083,17 @@ test.skipIf(process.platform !== "linux")(
 						}),
 						...(signal ? { signal } : {}),
 					});
+				// A report a handover held past its time to answer reads no image: its time runs from its
+				// arrival, not from when its route runs.
+				held = BASE_REPORT_SECONDS * 1_000;
+				let overdue = await sent();
+				expect([overdue.status, (await overdue.json()).error]).toEqual([
+					503,
+					"snapshot-store-unavailable",
+				]);
+				expect(reads.started).toEqual([]);
+				held = 0;
+				clock.mockRestore();
 				// A builder that stops waiting part way through the read stops the read, which records
 				// nothing.
 				let gone = new AbortController();
@@ -3118,6 +3137,7 @@ test.skipIf(process.platform !== "linux")(
 					error: { error: { code: "invalid-setting" } },
 				});
 			} finally {
+				clock.mockRestore();
 				await listener.stop(true);
 				await close();
 				for (let engine of engines) await engine[Symbol.asyncDispose]();

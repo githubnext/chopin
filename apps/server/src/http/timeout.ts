@@ -15,6 +15,20 @@ const UNLIMITED_EXACT_PATHS = new Set(["/mcp", "/connector/mcp"]);
  */
 export const BASE_REPORT_SECONDS = 240;
 const BOUNDED_EXACT_PATHS = new Map([["/api/connector/base-build/result", BASE_REPORT_SECONDS]]);
+
+/**
+ * When each request a route bounds arrived, on this process's monotonic clock: its limit runs from
+ * then, whatever holds it before its route runs, as a handover does.
+ */
+const arrivals = new WeakMap<Request, number>();
+
+/**
+ * When `request` arrived, where its route has a limit of its own (`applyRequestTimeout`); else now,
+ * as for a request handed to the router directly.
+ */
+export function arrivedAt(request: Request): number {
+	return arrivals.get(request) ?? performance.now();
+}
 const AI_PROXY_PREFIX = `${AI_PROXY_PATH}/`;
 
 export function serverIdleTimeoutSeconds(holdMs: number): number {
@@ -38,5 +52,8 @@ export function applyRequestTimeout(
 	}
 	if (isUnlimitedTimeoutPath(pathname)) server.timeout(request, 0);
 	let bounded = BOUNDED_EXACT_PATHS.get(pathname);
-	if (bounded !== undefined) server.timeout(request, bounded);
+	if (bounded !== undefined) {
+		arrivals.set(request, performance.now());
+		server.timeout(request, bounded);
+	}
 }

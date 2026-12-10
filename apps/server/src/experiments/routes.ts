@@ -338,7 +338,7 @@ import {
 	SnapshotStoreError,
 } from "../snapshot-store/store";
 import type { SnapshotStore } from "../snapshot-store/store";
-import { BASE_REPORT_SECONDS } from "../http/timeout";
+import { arrivedAt, BASE_REPORT_SECONDS } from "../http/timeout";
 import {
 	ENVELOPE_BYTES,
 	type ObjectKeys,
@@ -9132,7 +9132,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * that base.
 	 */
 	route("POST", "/api/connector/base-build/result", async request => {
-		let answerBy = performance.now() + BASE_REPORT_ANSWER_MS;
+		// Counted from its arrival, before anything held it, as a handover's hold does.
+		let answerBy = arrivedAt(request) + BASE_REPORT_ANSWER_MS;
 		let { machine, helperPublicKey } = await builderMachine(request);
 		let report = builderReport.parse(await body(request, 32 * 1024));
 		let found = await auth.storage.machines.builderLease(report.lease);
@@ -9262,12 +9263,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (sealed) {
 				let keys = sealed;
 				let { key, bytes } = compact;
+				// A read that can't finish in what is left of the time to answer is a store not reached, and
+				// isn't started.
+				let left = answerBy - performance.now();
+				if (left <= 0) {
+					throw new SnapshotStoreError(
+						"The time to answer this report ran out before its base was read.",
+					);
+				}
 				let opened = await store.readStreamed(
 					prefix,
 					storedName(key, keys),
 					body => sealedDataObject(key, bytes, keys, body),
-					// What is left of the time to answer: a read that can't finish in it is a store not reached.
-					Math.max(1, answerBy - performance.now()),
+					left,
 					// A builder that stopped waiting, as one that sends its report again does, stops the read.
 					request.signal,
 				);
