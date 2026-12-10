@@ -5315,6 +5315,11 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		),
 	plannerStatus: announcePlanner,
 	runnerChanged: announceRunner,
+	// A turn held on a closing runner for its Planner's save word runs there once no save is coming.
+	resumeTurns: channelId =>
+		void resumeLine(channelId).catch(err =>
+			console.error("chopin: could not start a document's waiting messages -", err)
+		),
 	operatorNotice: (id, notice) =>
 		announceBuildNotice(id, notice).then(outcome => outcome === "posted" ? "posted" : "skipped"),
 	snapshotNotice: async (id, notice) => {

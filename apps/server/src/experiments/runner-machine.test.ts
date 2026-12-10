@@ -16,6 +16,7 @@ import {
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
+	POOL_RUNNER_SAVE_WAIT_MS,
 	POOL_RUNNER_START_DEADLINE_MS,
 	releaseMsFor,
 	restore,
@@ -525,6 +526,84 @@ describe("a pool runner", () => {
 		let after = step(saved.state, { type: "turn-asked" }, 25);
 		expect(after.effects.map(effect => effect.type)).toEqual(["hold-turn"]);
 		expect(step(after.state, { type: "turn-started" }, 26).state.planner).toBe("idle");
+	});
+
+	/**
+	 * A runner leased for a Planner whose client says whether each turn is saved: its one turn ended at
+	 * 10, the client's word on it due from 11, and the runner closing at 20.
+	 */
+	function closingAwaitingWord(): RunnerState {
+		return run([
+			...turned(),
+			[11, { type: "save-awaited" }],
+			[20, { type: "needs-changed", covered: false }],
+		]).state;
+	}
+
+	test("holds a closing runner's next turn while its unsaved Planner's word on its last turn is due, and stops that Planner once the save lands, so the runner is spent and the turn waits for the next one", () => {
+		let closing = closingAwaitingWord();
+		expect(closing).toMatchObject({
+			vm: "closing",
+			planner: "idle",
+			saved: false,
+			stopping: false,
+		});
+		expect(keepsTurns(closing)).toBe(true);
+		expect(turnHeldAt(closing, 21, true, 21)).toBe(true);
+		// Asked, then begun: held both times, and nothing ends or is spent while the word is due.
+		let asked = step(closing, { type: "turn-asked" }, 21);
+		expect(asked.effects.map(effect => effect.type)).toEqual(["hold-turn"]);
+		let begun = step(asked.state, { type: "turn-begin" }, 22);
+		expect(begun.effects.map(effect => effect.type)).toEqual(["hold-turn"]);
+		expect(begun.state).toMatchObject({ vm: "closing", planner: "idle", stopping: false });
+		expect(begun.state.pending).toEqual([]);
+		// The save lands: the Planner stops and the runner is spent. Its held turn waits for the
+		// document's next runner, so the line isn't woken here.
+		let saved = step(begun.state, { type: "saved", flushed: true }, 30);
+		let types = saved.effects.map(effect => effect.type);
+		expect(types).toContain("end-planner-copy");
+		expect(types).not.toContain("resume-turns");
+	});
+
+	test("runs the held turn on the closing runner once its client says the last turn isn't saved, and wakes the line for it", () => {
+		let held = step(closingAwaitingWord(), { type: "turn-asked" }, 21).state;
+		let said = step(held, { type: "saved", flushed: false }, 25);
+		expect(said.effects.map(effect => effect.type)).toEqual(["resume-turns"]);
+		expect(said.effects).toContainEqual({ type: "resume-turns", document: "d" });
+		expect(turnHeldAt(said.state, 26, true, 26)).toBe(false);
+		let begun = step(said.state, { type: "turn-begin" }, 26);
+		expect(begun.effects).toEqual([]);
+		expect(begun.state).toMatchObject({ vm: "closing", planner: "running-turn" });
+	});
+
+	test("runs the held turn on the closing runner once the wait for the word passes with none, and wakes the line for it once", () => {
+		let held = step(closingAwaitingWord(), { type: "turn-asked" }, 21).state;
+		let due = 11 + POOL_RUNNER_SAVE_WAIT_MS;
+		let early = step(held, { type: "tick" }, due - 1);
+		expect(early.effects.map(effect => effect.type)).not.toContain("resume-turns");
+		expect(turnHeldAt(early.state, due - 1, true, due - 1)).toBe(true);
+		let over = step(early.state, { type: "tick" }, due);
+		expect(over.effects.map(effect => effect.type)).toEqual(["resume-turns"]);
+		expect(step(over.state, { type: "tick" }, due + 1).effects.map(effect => effect.type)).not
+			.toContain("resume-turns");
+		let begun = step(over.state, { type: "turn-begin" }, due + 1);
+		expect(begun.effects).toEqual([]);
+		expect(begun.state).toMatchObject({ vm: "closing", planner: "running-turn" });
+		// Its next turn waits for that turn's own word, as the first did.
+		let ended =
+			run([[due + 2, { type: "turn-ended" }], [due + 3, { type: "save-awaited" }]], begun.state)
+				.state;
+		expect(turnHeldAt(ended, due + 4, true, due + 4)).toBe(true);
+	});
+
+	test("waits for no word on an open runner, nor where its client gives none: the turn runs at once", () => {
+		let open = run([...turned(), [11, { type: "save-awaited" }]]).state;
+		expect(open.vm).toBe("open");
+		expect(turnHeldAt(open, 12, true, 12)).toBe(false);
+		expect(step(open, { type: "turn-begin" }, 12).state.planner).toBe("running-turn");
+		let silent = run([...turned(), [20, { type: "needs-changed", covered: false }]]).state;
+		expect(turnHeldAt(silent, 21, true, 21)).toBe(false);
+		expect(step(silent, { type: "turn-begin" }, 21).state.planner).toBe("running-turn");
 	});
 
 	test("decides a turn's check and its start in one step: held where it starts nothing new, its life up by the clock included; else running from then, so a close keeps it (F5)", () => {

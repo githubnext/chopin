@@ -558,6 +558,14 @@ export class PlannerAttachments {
 	}
 
 	/**
+	 * Whether the document's attached client will say whether its Planner's last turn is saved, and
+	 * hasn't yet (`AgentLink.saveWordAwaited`).
+	 */
+	saveWordAwaited(channelId: string): boolean {
+		return !!this.#holds.get(channelId)?.link?.saveWordAwaited;
+	}
+
+	/**
 	 * Whether a Planner turn ran on the document's attached link, or on one that dropped with its
 	 * work kept: none ran on one just attached, which has nothing to save.
 	 */
