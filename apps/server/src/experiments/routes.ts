@@ -9046,6 +9046,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					exitCode: z.int().min(1).max(255),
 				}),
 				z.strictObject({ ok: z.literal(false), timedOut: z.literal(true) }),
+				// Why it couldn't be used, in Chopin's own words (`NOTICES["base-setup-unusable"]`).
+				z.strictObject({
+					ok: z.literal(false),
+					unusable: z.enum(["invalid", "unsupported", "failed"]),
+				}),
 			]),
 			contentId: z.string().regex(CONTENT_ID),
 			rawSha256: z.string().regex(SHA256),
@@ -9268,6 +9273,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!report.setup.ok && current?.kind === "clone-only") {
 			let line = "timedOut" in report.setup
 				? NOTICES["base-setup-timed-out"]()
+				: "unusable" in report.setup
+				? NOTICES["base-setup-unusable"](report.setup.unusable)
 				: NOTICES["base-setup-failed"](report.setup.step, report.setup.exitCode);
 			for (let documentId of documents) options.plannerNotice?.(documentId, line);
 		}

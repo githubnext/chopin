@@ -1,6 +1,6 @@
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
-import type { BaseSetup } from "./base-build";
+import type { BaseSetup, SetupUnusable } from "./base-build";
 
 export type BuilderBlueprint = { modules: string; entry: string };
 
@@ -51,6 +51,14 @@ try {
     let error = outcome.failures[0]?.error;
     if (error?.code === 'blueprint-step-failed' && error.exitStatus !== null) {
       status = { ok: false, step: error.index + 1, exitCode: error.exitStatus };
+    } else if (error?.code === 'blueprint-step-timed-out') {
+      status = { ok: false, timedOut: true };
+    } else if (error?.code === 'blueprint-invalid') {
+      status = { ok: false, unusable: 'invalid' };
+    } else if (error?.code === 'blueprint-uses-unsupported') {
+      status = { ok: false, unusable: 'unsupported' };
+    } else {
+      status = { ok: false, unusable: 'failed' };
     }
   }
 } finally {
@@ -73,9 +81,20 @@ export function setupOutcome(stdout: string): BaseSetup {
 		if (
 			answer.ok === false && smallInt(answer.step, 100) && smallInt(answer.exitCode, 255)
 		) return { ok: false, step: answer.step, exitCode: answer.exitCode };
+		if (answer.ok === false && answer.timedOut === true) return { ok: false, timedOut: true };
+		if (answer.ok === false && UNUSABLE.has(answer.unusable as never)) {
+			return { ok: false, unusable: answer.unusable as SetupUnusable };
+		}
 	}
 	throw refusal();
 }
+
+/**
+ * Why a repository's setup couldn't be used, in Chopin's own words: its blueprint isn't valid
+ * (`blueprint-invalid`), a step uses an action this machine can't run (`blueprint-uses-unsupported`),
+ * or it failed another way (a step stopped by a signal or never started, or the build itself).
+ */
+const UNUSABLE = new Set(["invalid", "unsupported", "failed"] as const);
 
 function smallInt(value: unknown, max: number): value is number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= max;
