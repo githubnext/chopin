@@ -827,12 +827,13 @@ function observe(
 		hear({ type: "adopt", kind: "planner" });
 	}
 	if (state.planner === "starting" && facts.here && facts.attached) {
-		// Saved as its client says: one that has run no turn on this link has nothing to save, unless
-		// it was read back after a restart: then as storage last said (`restore`), and otherwise only
-		// once a turn its link says is flushed.
+		// Saved as its client says of a turn on this link (`portable`). A link that has run no turn
+		// says nothing of what the Planner did before it: it stays as its runner knew it, saved only
+		// where it was placed fresh, or read back saved after a restart (`restore`); one adopted, or
+		// read back not known saved, stays unsaved until a turn its link says is flushed.
 		hear({
 			type: "planner-attached",
-			saved: facts.portable || !facts.ranTurn && (state.restoredAt === undefined || state.saved),
+			saved: facts.portable || !facts.ranTurn && state.saved,
 			turn: facts.turnRunning ? "running" : "idle",
 		});
 	}
