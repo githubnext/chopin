@@ -6,7 +6,7 @@ import {
 	startForwarder,
 	UNNAMED_CONNECTIONS,
 } from "./guest-forwarder";
-import { LAUNCH_LINE } from "./sandbox-proxy";
+import { LAUNCH_LINE, launchSecrets, PROXY_USER, startProxy } from "./sandbox-proxy";
 
 let cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -165,4 +165,82 @@ test("adding a launch again gives it a fresh secret and ends the old one", async
 	await old.closed;
 	expect(old.heard()).toBe("");
 	expect(host.received).toEqual([]);
+});
+
+test("guest-forwarder relays absolute-form HTTP and GET WebSocket upgrades cleanly to an authorization slot proxy", async () => {
+	let seenPaths: string[] = [];
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request, server) {
+			let url = new URL(request.url);
+			seenPaths.push(url.pathname + url.search);
+			if (url.pathname === "/ws" && server.upgrade(request)) return undefined;
+			return new Response("plain-ok");
+		},
+		websocket: {
+			message(ws, message) {
+				ws.send(`ws:${message}`);
+				ws.close();
+			},
+		},
+	});
+	cleanups.push(() => server.stop(true));
+	let port = server.port!;
+	let launches = launchSecrets();
+	let slotProxy = await startProxy({
+		hosts: [`127.0.0.1:${port}`],
+		launches,
+		secretIn: "authorization",
+	});
+	cleanups.push(() => slotProxy.close());
+	let proxySecret = launches.issue();
+	let proxyAuth = `proxy-authorization: Basic ${
+		Buffer.from(`${PROXY_USER}:${proxySecret}`).toString("base64")
+	}\r\n`;
+
+	let forwarding = await forwarder();
+	let relaySecret = forwarding.add("planner-node26", { host: "127.0.0.1", port: slotProxy.port });
+
+	// 1. Absolute-form HTTP GET through guest-forwarder -> slot proxy.
+	let httpConn = await relay(
+		forwarding,
+		`${LAUNCH_LINE}${relaySecret}\n`
+			+ `GET http://host.chopin.internal:${port}/http?n=26 HTTP/1.1\r\n`
+			+ `host: host.chopin.internal:${port}\r\n`
+			+ proxyAuth
+			+ "\r\n",
+	);
+	await httpConn.closed;
+	expect(httpConn.heard()).toContain("HTTP/1.1 200 OK");
+	expect(httpConn.heard()).toContain("plain-ok");
+
+	// 2. Absolute-form GET + Upgrade: websocket through guest-forwarder -> slot proxy.
+	let payload = Buffer.from("node26", "utf8");
+	let mask = Buffer.from([1, 2, 3, 4]);
+	let frame = Buffer.alloc(6 + payload.length);
+	frame[0] = 0x81;
+	frame[1] = 0x80 | payload.length;
+	mask.copy(frame, 2);
+	for (let i = 0; i < payload.length; i++) frame[6 + i] = payload[i]! ^ mask[i & 3]!;
+	let wsConn = await relay(
+		forwarding,
+		Buffer.concat([
+			Buffer.from(
+				`${LAUNCH_LINE}${relaySecret}\n`
+					+ `GET ws://host.chopin.internal:${port}/ws?n=26 HTTP/1.1\r\n`
+					+ `host: host.chopin.internal:${port}\r\n`
+					+ proxyAuth
+					+ "upgrade: websocket\r\nconnection: Upgrade\r\n"
+					+ `sec-websocket-key: ${Buffer.from("forwarder-ws-16b").toString("base64")}\r\n`
+					+ "sec-websocket-version: 13\r\n\r\n",
+				"latin1",
+			),
+			frame,
+		]),
+	);
+	await wsConn.closed;
+	expect(wsConn.heard()).toStartWith("HTTP/1.1 101 ");
+	expect(wsConn.heard()).toContain("ws:node26");
+	expect(seenPaths).toEqual(["/http?n=26", "/ws?n=26"]);
 });

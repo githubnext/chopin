@@ -153,6 +153,19 @@ function checkedHead(line: string, fields: string[]): string[] | undefined {
 	return checked;
 }
 
+/** Whether an upstream response head accepted a WebSocket upgrade (`101 Switching Protocols`). */
+function isWebSocketUpgradeAccepted(head: string) {
+	let [statusLine = "", ...headers] = head.split("\r\n");
+	if (!/^HTTP\/1\.1 101(?:\s|$)/.test(statusLine)) return false;
+	let hasUpgrade = false;
+	let hasConnection = false;
+	for (let header of headers) {
+		if (/^upgrade:\s*websocket\s*$/i.test(header)) hasUpgrade = true;
+		else if (/^connection:.*\bupgrade\b/i.test(header)) hasConnection = true;
+	}
+	return hasUpgrade && hasConnection;
+}
+
 /** The launch secret a request's `Proxy-Authorization: Basic …` header names, or none. */
 function proxySecret(headers: string[]) {
 	let found = headers.filter(header => /^proxy-authorization:/i.test(header));
@@ -404,6 +417,12 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			 * that goes on: the bytes of the body still to come, and none after it.
 			 */
 			let framed: number | undefined;
+			/**
+			 * For a `GET` WebSocket upgrade authenticated by `Proxy-Authorization`, hold any bytes after
+			 * the request head until the destination confirms `101 Switching Protocols` for `websocket`,
+			 * so a refused upgrade can never carry a second unchecked HTTP request.
+			 */
+			let awaitUpgrade = false;
 			if (method === "CONNECT") {
 				let match = target.match(/^(\[[0-9a-f:]+\]|[^:]+):(\d{1,5})$/i);
 				if (!match) {
@@ -436,37 +455,44 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 				let upgrading = kept.some(header => /^upgrade:\s*\S/i.test(header))
 					&& headers.some(header => /^connection:.*\bupgrade\b/i.test(header));
 				if (options.secretIn === "authorization") {
-					// One request, framed by its length: a body of another framing, an upgrade, or a request
-					// sent after it could carry what this one was checked for, so none goes on unchecked.
+					// One request, framed by its length, or a body-less GET WebSocket upgrade gated on the
+					// destination's 101 Switching Protocols reply: any other framing, non-WebSocket upgrade,
+					// or request sent after a non-upgraded head could carry work unchecked.
+					let upgradeHeaders = kept.filter(header => /^upgrade:/i.test(header));
+					let wsUpgrade = upgrading && method === "GET" && upgradeHeaders.length === 1
+						&& /^upgrade:\s*websocket\s*$/i.test(upgradeHeaders[0]!);
 					let lengths = kept.filter(header => /^content-length:/i.test(header));
 					let length = lengths.length
 						? /^content-length:\s*(\d{1,15})\s*$/i.exec(lengths[0]!)
 						: null;
 					if (
-						upgrading || kept.some(header => /^transfer-encoding:/i.test(header))
+						(upgrading && !wsUpgrade) || kept.some(header => /^transfer-encoding:/i.test(header))
 						|| lengths.length > 1 || (lengths.length === 1 && !length)
+						|| (wsUpgrade && length && Number(length[1]) !== 0)
 					) {
 						client.end(
 							"HTTP/1.1 411 Length Required\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
 						);
 						return;
 					}
-					let bytes = length ? Number(length[1]) : 0;
-					framed = bytes - Math.min(bytes, rest.length);
-					rest = rest.subarray(0, bytes);
-					// The length it goes on with is the one it was framed by, written plainly.
 					kept = kept.filter(header => !/^content-length:/i.test(header));
-					if (length) kept.push(`content-length: ${bytes}`);
+					if (wsUpgrade) {
+						awaitUpgrade = true;
+					} else {
+						let bytes = length ? Number(length[1]) : 0;
+						framed = bytes - Math.min(bytes, rest.length);
+						rest = rest.subarray(0, bytes);
+						// The length it goes on with is the one it was framed by, written plainly.
+						if (length) kept.push(`content-length: ${bytes}`);
+					}
 				}
-				forward = Buffer.concat([
-					Buffer.from(
-						`${method} ${url.pathname}${url.search} HTTP/1.1\r\n${
-							kept.join("\r\n")
-						}\r\nconnection: ${upgrading ? "Upgrade" : "close"}\r\n\r\n`,
-						"latin1",
-					),
-					rest,
-				]);
+				let requestHead = Buffer.from(
+					`${method} ${url.pathname}${url.search} HTTP/1.1\r\n${kept.join("\r\n")}\r\nconnection: ${
+						upgrading ? "Upgrade" : "close"
+					}\r\n\r\n`,
+					"latin1",
+				);
+				forward = awaitUpgrade ? requestHead : Buffer.concat([requestHead, rest]);
 			}
 			let upstream = await open(client, host, port);
 			if (!upstream) return;
@@ -481,6 +507,52 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			upstream.on("error", () => client.destroy());
 			client.once("close", () => upstream.destroy());
 			upstream.once("close", () => client.destroy());
+			if (awaitUpgrade) {
+				let respBuf: Buffer = Buffer.alloc(0);
+				let settled = false;
+				let onUpstreamEnd = () => {
+					if (settled) return;
+					settled = true;
+					upstream.off("data", onUpstreamData);
+					if (respBuf.length && !client.destroyed) client.write(respBuf);
+					client.end();
+				};
+				let onUpstreamData = (chunk: Buffer) => {
+					respBuf = Buffer.concat([respBuf, chunk]);
+					let respEnd = respBuf.indexOf(HEAD_END);
+					if (respEnd < 0 && respBuf.length <= HEAD_LIMIT) return;
+					settled = true;
+					upstream.off("data", onUpstreamData);
+					upstream.off("end", onUpstreamEnd);
+					if (client.destroyed) {
+						upstream.destroy();
+						return;
+					}
+					client.write(respBuf);
+					let accepted = respEnd >= 0
+						&& isWebSocketUpgradeAccepted(respBuf.subarray(0, respEnd).toString("latin1"));
+					if (accepted) {
+						if (launches && !launches.live(secret!)) {
+							upstream.destroy();
+							client.destroy();
+							return;
+						}
+						if (rest.length) upstream.write(rest);
+						client.pipe(upstream);
+						upstream.pipe(client);
+						client.resume();
+					} else {
+						// Destination refused the upgrade: forward its response body only, never any bytes
+						// pipelined behind the client's request.
+						upstream.end();
+						upstream.pipe(client);
+					}
+				};
+				upstream.on("data", onUpstreamData);
+				upstream.once("end", onUpstreamEnd);
+				upstream.write(forward!);
+				return;
+			}
 			if (forward) upstream.write(forward);
 			else {
 				client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
