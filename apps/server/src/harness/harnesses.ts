@@ -135,10 +135,7 @@ export function harnessFor(config: {
 	}
 	return selected ??= harnesses[config.harness as HarnessName]({
 		credentials: id => credentials.get(id)?.currentToken(),
-		limits: id => {
-			let maxAiCredits = credentials.get(id)?.maxAiCredits;
-			return maxAiCredits === undefined ? undefined : { maxAiCredits };
-		},
+		limits: creditLimit,
 		auth,
 		extensions,
 	});
@@ -375,6 +372,16 @@ export function plannerRanWithoutOffer(harness: string, channelId: string): bool
 	if (!link) return false;
 	link.settleWithoutCatalog();
 	return true;
+}
+
+/**
+ * The AI credit limit session `id` was registered with, as its worker asked: only the Copilot SDK
+ * harness reads it, and raises one below Copilot's minimum there (`COPILOT_MIN_AI_CREDITS`). Atomic
+ * and remote harnesses take none.
+ */
+export function creditLimit(id: string): { maxAiCredits: number } | undefined {
+	let maxAiCredits = credentials.get(id)?.maxAiCredits;
+	return maxAiCredits === undefined ? undefined : { maxAiCredits };
 }
 
 export function registerCredential(

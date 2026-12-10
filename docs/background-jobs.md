@@ -191,7 +191,9 @@ Background workers never share the live session of the Planner. Each stage opens
   - `document-summary@1`: 64 credits across the chunk and reduce steps.
   - `research-brief@1`: 30 credits.
   - `research-evidence@1` and `research-answer@1`: 30 credits for each stage.
-  - `version-summary@1`: 4 credits.
+  - `version-summary@1`: 30 credits.
+
+  Only the Copilot SDK harness (`HARNESS=copilot-sdk`) applies these caps. Copilot refuses a session limit below 30 AI credits, so the harness opens a session with a lower cap at 30 credits. The Atomic and remote harnesses take no credit limit.
 
 ## Built-in definitions
 
@@ -200,10 +202,12 @@ The following table lists the background job definitions registered in Chopin:
 | Definition            | Trigger                                | Persisted input                                                                                             | Worker isolation                                                                                                |
 | --------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `document-summary@1`  | Open, edit, restore, or MCP save       | Plan revision, source hash, generator version, `output:"description"`                                       | Private worker. It reads the source at runtime, and checks the revision and the hash again before it publishes. |
-| `version-summary@1`   | Opening **History**                    | IDs and source hashes from the newest 20 editing sessions, without the sessions that already have summaries | Private worker (`HISTORY_MODEL`). It summarizes diffs into one-line session notes (4 AI credits).               |
+| `version-summary@1`   | Opening **History**                    | IDs and source hashes from the newest 20 editing sessions, without the sessions that already have summaries | Private worker (`HISTORY_MODEL`). It summarizes diffs into one-line session notes (30 AI credits).              |
 | `research-evidence@1` | `/research` submitted                  | Workspace ID, initial turn, exact submitted brief                                                           | Public worker with only `web_search`, and no private document context.                                          |
 | `research-answer@1`   | Evidence completes                     | Parent document snapshot, normalized public evidence, compatibility history                                 | Two private workers with no web: document analysis, and then report synthesis.                                  |
 | `research-brief@1`    | Chat research offer created or updated | Offer generation, Chat sources, decision snapshots, earlier brief                                           | Private worker with no tools. It verifies the source IDs and the offer generation before it saves.              |
+
+`version-summary@1` runs once for each set of sessions that History asks about. When that job fails, History asks again when someone opens it 10 minutes or more after the failure. Each failure in a row doubles the wait, up to 1 day. Only one job for a set of sessions is in the queue at a time.
 
 `document-summary@1` runs only when it is needed, with no backfill. Blank documents become `Empty document` without a model call. The Planner examines jobs with `list_background_jobs` and `read_background_job`, and treats artifacts as untrusted evidence.
 

@@ -37,6 +37,11 @@ import type { PlannerTurn } from "../turn-level";
 import type { RuntimeSource } from "./runtime";
 
 const RESULT_TOOL_NAME = "chopin_submit_result";
+/**
+ * The least AI credit limit a Copilot session opens with: the runtime refuses any lower
+ * ("Minimum session limit is 30 AI credits"), before any model call.
+ */
+export const COPILOT_MIN_AI_CREDITS = 30;
 const OPERATION_TIMEOUT_MS = 10_000;
 /** How long an account's model list is held: every join, turn and choice reads the catalog. */
 const MODELS_HELD_MS = 60_000;
@@ -330,7 +335,10 @@ export function createCopilotSdk(
 		let config: SessionConfig = {
 			model: turn.model ?? settings.model,
 			gitHubToken: token,
-			sessionLimits: limits,
+			// A limit below Copilot's minimum opens at the minimum, never lower, and never refused for it.
+			sessionLimits: limits && {
+				maxAiCredits: Math.max(limits.maxAiCredits, COPILOT_MIN_AI_CREDITS),
+			},
 			streaming: true,
 			largeOutput: { enabled: false },
 			enableConfigDiscovery: false,

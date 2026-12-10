@@ -12,6 +12,13 @@ import type { VersionSummaryInput } from "./version-summary";
 
 /** How many requests' jobs are remembered, newest last. */
 const MAX_REMEMBERED = 1_000;
+/**
+ * How long after a request's job failed it is asked for again, doubling with each failure in a row
+ * up to `MAX_RETRY_AFTER_MS`: a fault fixed since, such as a deploy, is summarized at a later open,
+ * and one that isn't costs an attempt at most this often.
+ */
+const RETRY_AFTER_MS = 10 * 60_000;
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000;
 
 export type HistorySummariesDeps = {
 	jobs: Pick<JobService, "enqueueScheduler" | "get">;
@@ -24,6 +31,7 @@ export type HistorySummariesDeps = {
 	 */
 	unpaid: (userId: string) => Promise<"no-ai-account" | "unavailable" | undefined>;
 	wake: () => void;
+	now?: () => Date;
 };
 
 export class HistorySummaries {
@@ -48,23 +56,30 @@ export class HistorySummaries {
 			let unpaid = await this.#deps.unpaid(by.userId);
 			if (unpaid) return unpaid;
 		}
-		let { job, repeated } = await this.#deps.jobs.enqueueScheduler({
-			channelId,
-			type: "version-summary",
-			targetKey: "history",
-			idempotencyKey: key,
-			input: { generatorVersion: 1, versions },
-			payerId: by.userId,
-		});
-		if (!repeated) {
-			this.#asked.set(key, job.id);
-			for (let oldest of this.#asked.keys()) {
-				if (this.#asked.size <= MAX_REMEMBERED) break;
-				this.#asked.delete(oldest);
+		let now = (this.#deps.now ?? (() => new Date()))().getTime();
+		// The request's first job, then one more for each that failed once its wait passed: each under a
+		// key of its own, so a request has at most one job on its way, however many ask at once.
+		for (let retry = 0;; retry++) {
+			let { job, repeated } = await this.#deps.jobs.enqueueScheduler({
+				channelId,
+				type: "version-summary",
+				targetKey: "history",
+				idempotencyKey: retry ? `${key}:retry-${retry}` : key,
+				input: { generatorVersion: 1, versions },
+				payerId: by.userId,
+			});
+			if (!repeated) {
+				this.#asked.set(key, job.id);
+				for (let oldest of this.#asked.keys()) {
+					if (this.#asked.size <= MAX_REMEMBERED) break;
+					this.#asked.delete(oldest);
+				}
 			}
+			let wait = Math.min(RETRY_AFTER_MS * 2 ** retry, MAX_RETRY_AFTER_MS);
+			if (job.state === "failed" && job.updatedAt.getTime() + wait <= now) continue;
+			this.#deps.wake();
+			// A job that completed, or failed too lately to ask again yet, leaves its missing rows plain.
+			return job.state === "pending" || job.state === "running" ? "pending" : "unavailable";
 		}
-		this.#deps.wake();
-		// A finished job with the same key will not run again, so its missing rows stay plain.
-		return job.state === "pending" || job.state === "running" ? "pending" : "unavailable";
 	}
 }

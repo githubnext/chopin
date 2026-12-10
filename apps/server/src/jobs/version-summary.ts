@@ -14,7 +14,11 @@ export const MAX_SUMMARIZED_VERSIONS = 20;
 const MAX_CHANGE_BYTES = 1_536;
 const MAX_PROMPT_BYTES = 48 * 1024;
 const MAX_SUMMARY_CHARACTERS = 120;
-const MAX_AI_CREDITS = 4;
+/**
+ * One short turn's budget, at Copilot's minimum session limit: the only harness that holds a worker to
+ * a limit opens none lower (`COPILOT_MIN_AI_CREDITS`).
+ */
+const MAX_AI_CREDITS = 30;
 
 export type VersionSummaryInput = {
 	generatorVersion: 1;
