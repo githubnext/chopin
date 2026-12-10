@@ -563,12 +563,15 @@ exit 0
 			expect(ok.code).toBe(0);
 			expect(ok.stderr).toBeUndefined();
 
-			// A background grandchild that keeps stderr open after the engine exits does not hang the call.
+			// A background grandchild that keeps stderr open after the engine exits does not hang the call,
+			// and any unterminated trailing fragment cut off by the grace cancellation is dropped.
 			let pidFile = join(directory, "grandchild.pid");
+			let halfKey = diskKeyHex.slice(0, 24);
 			await writeFile(
 				engine,
 				`#!/bin/sh
 printf 'orphan child left stderr open %s\\n' '${ghToken}' >&2
+printf 'unterminated partial key=%s' '${halfKey}' >&2
 sleep 3 >/dev/null &
 printf '%s' "$!" > '${pidFile}'
 printf '{"type":"result","error":{"code":"restore-refused"}}\\n'
@@ -582,7 +585,7 @@ exit 1
 				cwd: directory,
 				args: ["host", "restore", "--json"],
 				signal: new AbortController().signal,
-				secrets: [ghToken],
+				secrets: [ghToken, diskKeyHex],
 			});
 			try {
 				let gpid = Number((await readFile(pidFile, "utf8")).trim());
@@ -592,6 +595,35 @@ exit 1
 			expect(orphaned.code).toBe(1);
 			expect(orphaned.stderr).toContain("orphan child left stderr open [redacted]");
 			expect(orphaned.stderr).not.toContain(ghToken);
+			expect(orphaned.stderr).not.toContain(halfKey);
+			expect(orphaned.stderr).not.toContain("unterminated partial");
+
+			// If an interrupted read has only unterminated text (no newline at all), omit stderr cleanly.
+			let pidFileOnly = join(directory, "grandchild-only.pid");
+			await writeFile(
+				engine,
+				`#!/bin/sh
+printf 'cut-mid-secret=%s' '${halfKey}' >&2
+sleep 3 >/dev/null &
+printf '%s' "$!" > '${pidFileOnly}'
+printf '{"type":"result","error":{"code":"restore-refused"}}\\n'
+exit 1
+`,
+				{ mode: 0o700 },
+			);
+			let onlyPartial = await runHostSnapshots({
+				engine,
+				cwd: directory,
+				args: ["host", "restore", "--json"],
+				signal: new AbortController().signal,
+				secrets: [diskKeyHex],
+			});
+			try {
+				let gpid = Number((await readFile(pidFileOnly, "utf8")).trim());
+				if (Number.isInteger(gpid) && gpid > 1) process.kill(gpid, "SIGTERM");
+			} catch {}
+			expect(onlyPartial.code).toBe(1);
+			expect(onlyPartial.stderr).toBeUndefined();
 
 			// A credential crossing the raw STDERR_TAIL_BYTES capture boundary is dropped with its
 			// truncated line rather than leaking an unredacted suffix fragment.
