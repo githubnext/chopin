@@ -603,6 +603,94 @@ describe("git proxy receive-pack end-to-end with real git push", () => {
 		expect(tooBig.code).not.toBe(0);
 		expect(tooBig.err).toContain("413");
 	});
+
+	it("after a creation whose answer was lost, the document owns nothing: its next update is refused whoever made the branch, and only a new creation records it", async () => {
+		let tokA = mintLaunchToken(docA, "R_lost_create");
+		let dir = await cloneWork("lost-create", tokA);
+		let base = (await git(["rev-parse", "HEAD"], dir)).out.trim();
+
+		/** Creates `branch` with the forward's answer lost, after GitHub applied it (`applied`) or before it got there. */
+		let createLost = async (branch: string, applied: boolean) => {
+			let ref = `refs/heads/${branch}`;
+			expect((await git(["checkout", "-q", "-B", branch, base], dir)).code).toBe(0);
+			let tip = await commitFile(dir, `${branch}.txt`, "x\n", branch);
+			let calls = 0;
+			github.intercept = (req, url) => {
+				if (req.method !== "POST" || !url.pathname.endsWith("/git-receive-pack")) return undefined;
+				// The first call stages the pack; the second forwards the creation.
+				if (++calls !== 2) return undefined;
+				if (applied) github.setRef(REPO_NAME, ref, tip);
+				return new Response("upstream dropped", { status: 502 });
+			};
+			let lost = await git(["push", "origin", `HEAD:${ref}`], dir, tokA);
+			github.intercept = undefined;
+			expect(lost.code).not.toBe(0);
+			expect(lost.err).toContain("outcome unknown");
+			expect(await storage.documentRefs.owner({ repositoryId, ref })).toBeUndefined();
+			// The lost answer's hold runs out before the document pushes again.
+			let later = Date.now() + 10 * 60_000;
+			let at = { repositoryId, ref, holder: "after-expiry" };
+			expect(
+				await storage.documentRefs.take(lease, {
+					...at,
+					documentId: docA,
+					operation: "create",
+					now: new Date(later),
+					until: new Date(later + 1_000),
+				}),
+			).toBe(true);
+			await storage.documentRefs.release(lease, at);
+			return { ref, tip };
+		};
+		/** The document's update on top of the commit it tried to create. */
+		let updateOnTop = async (ref: string, force = false) => {
+			await commitFile(dir, "next.txt", `${ref}\n`, "next");
+			return git(["push", ...(force ? ["--force"] : []), "origin", `HEAD:${ref}`], dir, tokA);
+		};
+
+		// GitHub applied the creation: the branch is at the document's commit, yet its update is refused.
+		let s1 = await createLost("chopin/lost-applied", true);
+		expect(github.rev(REPO_NAME, s1.ref)).toBe(s1.tip);
+		let s1Update = await updateOnTop(s1.ref);
+		expect(s1Update.code).not.toBe(0);
+		expect(s1Update.err).toContain("not this document's branch");
+		expect(github.rev(REPO_NAME, s1.ref)).toBe(s1.tip);
+
+		// The creation never reached GitHub: the branch is absent, and creating it again records it.
+		let s2 = await createLost("chopin/lost-absent", false);
+		expect(github.rev(REPO_NAME, s2.ref)).toBeUndefined();
+		let s2Create = await git(["push", "origin", `HEAD:${s2.ref}`], dir, tokA);
+		expect(s2Create.code, s2Create.err).toBe(0);
+		expect(await storage.documentRefs.owner({ repositoryId, ref: s2.ref })).toMatchObject({
+			documentId: docA,
+			sha: s2.tip,
+		});
+
+		// Someone else made the branch at the same commit: the update is refused just the same.
+		let s3 = await createLost("chopin/lost-same-commit", false);
+		github.setRef(REPO_NAME, s3.ref, s3.tip);
+		let s3Update = await updateOnTop(s3.ref);
+		expect(s3Update.code).not.toBe(0);
+		expect(s3Update.err).toContain("not this document's branch");
+		expect(github.rev(REPO_NAME, s3.ref)).toBe(s3.tip);
+
+		// A person moved the branch to their own commit: neither a forced update nor a fast-forward
+		// on top of theirs is forwarded.
+		let s4 = await createLost("chopin/lost-moved", true);
+		let theirs = github.push(REPO_NAME, 1, {
+			branch: "chopin/lost-moved",
+			files: { "person.txt": "theirs\n" },
+		});
+		let s4Forced = await updateOnTop(s4.ref, true);
+		expect(s4Forced.code).not.toBe(0);
+		expect(s4Forced.err).toContain("not this document's branch");
+		expect((await git(["fetch", "-q", "origin", "chopin/lost-moved"], dir, tokA)).code).toBe(0);
+		expect((await git(["reset", "-q", "--hard", "FETCH_HEAD"], dir)).code).toBe(0);
+		let s4Forward = await updateOnTop(s4.ref);
+		expect(s4Forward.code).not.toBe(0);
+		expect(s4Forward.err).toContain("not this document's branch");
+		expect(github.rev(REPO_NAME, s4.ref)).toBe(theirs);
+	});
 });
 
 function baseContext(
