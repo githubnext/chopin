@@ -268,7 +268,9 @@ Send a build report after you upload the base files under the prefix of the job.
 - `setup`: `{ "ok": true }` (with `position: 2`), or one of these failure objects (with `position: 1`):
   - `{ "ok": false, "step", "exitCode" }`: `step` in `1`–`100`, and `exitCode` in `1`–`255`.
   - `{ "ok": false, "timedOut": true }`: The setup took more than its time budget.
-  - `{ "ok": false, "unusable": "invalid" | "unsupported" | "failed" }`: The setup cannot be used. `invalid` is a blueprint that is not valid, `unsupported` is a step with an action that the machine cannot run, and `failed` is any other failure.
+  - `{ "ok": false, "unusable": "invalid" | "unsupported" | "failed" }`: The setup cannot be used. `invalid` is a blueprint that is not valid, `unsupported` is a step with an action that the machine cannot run, and `failed` is any other failure, including a failed step after step `100`.
+
+    An older server can refuse `unusable` with `400 invalid-request`. Then send `{ "lease", "failed": true }` one time, so that the build closes quickly during deploys with mixed versions.
 
   Chopin accepts no free-form text from the machine for Chat notices.
 - `contentId`: The base ID of the snapshot engine: `base-`, followed by 32 lowercase hex characters.
