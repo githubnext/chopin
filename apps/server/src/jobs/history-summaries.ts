@@ -22,7 +22,7 @@ const RETRY_AFTER_MS = 10 * 60_000;
 const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000;
 
 export type HistorySummariesDeps = {
-	jobs: Pick<JobService, "enqueueScheduler" | "get">;
+	jobs: Pick<JobService, "enqueueScheduler" | "generation" | "get">;
 	/** Whether the document's work runs on the AI accounts of whoever caused it. */
 	perPerson: (channelId: string) => boolean;
 	/**
@@ -44,10 +44,19 @@ export class HistorySummaries {
 		this.#deps = deps;
 	}
 
+	/**
+	 * The generation of History's job target as a request arrives, read before its sessions are: what
+	 * it hands `ask`, whose enqueue then writes only while no newer request has queued a job since.
+	 */
+	async arrived(channelId: string): Promise<number> {
+		return await this.#deps.jobs.generation(channelId, "version-summary", "history");
+	}
+
 	async ask(
 		channelId: string,
 		versions: VersionSummaryInput["versions"],
 		by: Payer,
+		arrived: number,
 	): Promise<"pending" | "unavailable" | "no-ai-account"> {
 		let key = versionSummaryKey(versions);
 		if (this.#deps.perPerson(channelId)) {
@@ -59,10 +68,11 @@ export class HistorySummaries {
 		}
 		let now = (this.#deps.now ?? (() => new Date()))().getTime();
 		// The request's first job, then one more for each that failed once its wait passed: each under a
-		// key of its own, so a request has at most one job on its way, however many ask at once. A retry
-		// is enqueued only while the job it follows is still History's latest, in the same write: one for
-		// sessions a newer request has since asked about never supersedes that request's job.
-		let follows: number | undefined;
+		// key of its own, so a request has at most one job on its way, however many ask at once. Each is
+		// enqueued only while History's target is still where it was, in the same write: the first job at
+		// the generation the request arrived at, a retry at that of the job it follows. So a request never
+		// supersedes the job of a newer one, which asked after it arrived.
+		let follows = arrived;
 		for (let retry = 0;; retry++) {
 			let enqueued;
 			try {
@@ -73,7 +83,7 @@ export class HistorySummaries {
 					idempotencyKey: retry ? `${key}:retry-${retry}` : key,
 					input: { generatorVersion: 1, versions },
 					payerId: by.userId,
-					...(follows === undefined ? {} : { whileGeneration: follows }),
+					whileGeneration: follows,
 				});
 			} catch (error) {
 				if (error instanceof TargetMovedOn) return "unavailable";

@@ -606,6 +606,19 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
 				}),
 		);
 
+	readonly target = (
+		channelId: string,
+		targetKey: string,
+	): Promise<BackgroundJobTarget | undefined> =>
+		this.#run("read background job target", async () => {
+			let [row] = await this.#sql<TargetRow[]>`
+				SELECT ${this.#sql.unsafe(TARGET_COLUMNS)}
+				FROM background_job_targets
+				WHERE channel_id = ${channelId} AND target_key = ${targetKey}
+			`;
+			return row ? target(row) : undefined;
+		});
+
 	readonly get = (channelId: string, jobId: string): Promise<BackgroundJobDetail | undefined> =>
 		this.#run(
 			"read background job",

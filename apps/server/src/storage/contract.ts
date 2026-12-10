@@ -3471,7 +3471,11 @@ export function storageContract(name: string, factory: Factory): void {
 				let { channelId, lease } = await userAndChannel(storage);
 				let start = Date.parse("2026-01-07T03:04:00.000Z");
 				let at = (ms: number) => new Date(start + ms);
+				// A target no job was enqueued for has none.
+				expect(await storage.jobs.target(channelId, "document-summary")).toBeUndefined();
+				// A first job that names generation 0 is enqueued only while none was, as here.
 				let first = await storage.jobs.enqueue(backgroundJob(channelId, lease, {
+					whileGeneration: 0,
 					id: id("first-job"),
 					idempotencyKey: id("first-key"),
 					fingerprint: "sha256:first",
@@ -3484,6 +3488,11 @@ export function storageContract(name: string, factory: Factory): void {
 					now: at(1),
 				}));
 				expect(newer.job.targetGeneration).toBe(2);
+				expect(await storage.jobs.target(channelId, "document-summary")).toEqual({
+					channelId,
+					targetKey: "document-summary",
+					generation: 2,
+				});
 				// One that follows the first, which a newer job has since followed: nothing is written.
 				let stale = backgroundJob(channelId, lease, {
 					id: id("stale-job"),
