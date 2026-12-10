@@ -1,3 +1,4 @@
+import { terminalSafe } from "@chopin/protocol/terminal-safe";
 import { createHash } from "node:crypto";
 import {
 	constants,
@@ -11,12 +12,22 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { background, later } from "./background";
-import { signalProcessGroup } from "./processes";
 import type { PoolImage } from "./config";
+import { signalProcessGroup } from "./processes";
+import type { SnapshotGrant } from "./snapshot-grant";
 import { readSnapshotJson, snapshotObject } from "./snapshot-json";
+import { redacted, SHOWN_CHARS } from "./terminal-text";
 
 const REPORT_BYTES = 256 * 1024;
+const STDERR_TAIL_BYTES = 16 * 1024;
+const STDERR_DRAIN_GRACE_MS = 200;
 const EXIT_GRACE_MS = 15_000;
+
+const URL_QUERY_SECRET =
+	/([?&](?:sig|signature|se|sp|skoid|sktid|ske|sks|skv|skt|sdd|token|access_token|auth|key|apikey|api_key|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential)=)[^&\s"'<>]+/gi;
+const SAS_SIG_PARAM = /(\bsig=)[^&\s"'<>]+/gi;
+const AUTH_HEADER_SECRET =
+	/\b((?:SharedAccessSignature|SharedKey|SharedKeyLite|Basic)\s+)[^\s"',;]+/gi;
 
 export type HostSnapshotPaths = {
 	engine: string;
@@ -418,6 +429,130 @@ export function engineReadsKeyFiles(engine: string, withinMs = EXIT_GRACE_MS): P
 	return asking;
 }
 
+function keyForms(key: Uint8Array) {
+	let bytes = Buffer.from(key);
+	let base64 = bytes.toString("base64");
+	return [bytes.toString("hex"), bytes.toString("base64url"), base64, base64.replace(/=+$/, "")];
+}
+
+/** Collects every credential and encryption key in a snapshot grant for log redaction. */
+export function grantSnapshotSecrets(grant: SnapshotGrant): string[] {
+	let secrets: string[] = [grant.credential.sas, grant.base.credential.sas];
+	if (grant.encryption) {
+		secrets.push(...keyForms(grant.encryption.disk.key), ...keyForms(grant.encryption.base.key));
+	}
+	if (grant.memory?.writeKey?.key) {
+		secrets.push(grant.memory.writeKey.key);
+		try {
+			secrets.push(...keyForms(Buffer.from(grant.memory.writeKey.key, "base64url")));
+		} catch {}
+	}
+	if (grant.memory?.resume === "memory" && grant.memory.key.key) {
+		secrets.push(grant.memory.key.key);
+		try {
+			secrets.push(...keyForms(Buffer.from(grant.memory.key.key, "base64url")));
+		} catch {}
+	}
+	return secrets.filter(Boolean);
+}
+
+/**
+ * Redacts credentials and strips terminal controls from snapshot engine stderr, keeping at most the
+ * last `limit` characters (where the failure reason appears) on one line.
+ */
+export function redactSnapshotStderr(
+	text: string,
+	secrets: readonly string[] = [],
+	limit = SHOWN_CHARS,
+): string {
+	let explicit: string[] = [];
+	for (let secret of secrets) {
+		if (!secret) continue;
+		explicit.push(secret);
+		for (let match of secret.matchAll(/(?:^|[?&])sig=([^&\s]+)/gi)) {
+			let raw = match[1];
+			if (!raw) continue;
+			explicit.push(raw);
+			try {
+				let decoded = decodeURIComponent(raw);
+				if (decoded !== raw) explicit.push(decoded);
+			} catch {}
+		}
+	}
+	let mask = (value: string) =>
+		redacted(value, explicit)
+			.replace(URL_QUERY_SECRET, "$1[redacted]")
+			.replace(SAS_SIG_PARAM, "$1[redacted]")
+			.replace(AUTH_HEADER_SECRET, "$1[redacted]");
+	let line = mask(terminalSafe(mask(text))).trim();
+	if (!line) return "";
+	let chars = [...line];
+	return chars.length > limit ? `…${chars.slice(-(limit - 1)).join("")}` : line;
+}
+
+async function readStderrTail(
+	stream: ReadableStream<Uint8Array>,
+	maxBytes: number,
+	signal: AbortSignal,
+): Promise<string> {
+	let reader = stream.getReader();
+	let chunks: Uint8Array[] = [];
+	let total = 0;
+	let truncated = false;
+	let cancel = () =>
+		background("stop reading snapshot engine stderr", reader.cancel().catch(() => {}));
+	signal.addEventListener("abort", cancel, { once: true });
+	try {
+		while (!signal.aborted) {
+			let chunk = await reader.read();
+			if (chunk.done) break;
+			let value = chunk.value;
+			if (value.byteLength === 0) continue;
+			if (value.byteLength >= maxBytes) {
+				chunks = [value.subarray(value.byteLength - maxBytes)];
+				total = maxBytes;
+				truncated = true;
+				continue;
+			}
+			chunks.push(value);
+			total += value.byteLength;
+			while (total > maxBytes && chunks.length > 0) {
+				let excess = total - maxBytes;
+				let first = chunks[0]!;
+				if (first.byteLength <= excess) {
+					chunks.shift();
+					total -= first.byteLength;
+				} else {
+					chunks[0] = first.subarray(excess);
+					total -= excess;
+				}
+				truncated = true;
+			}
+		}
+	} catch {
+		// Return whatever bounded tail was captured before abort or stream error.
+	} finally {
+		signal.removeEventListener("abort", cancel);
+		cancel();
+		reader.releaseLock();
+	}
+	if (total === 0) return "";
+	let joined = new Uint8Array(total);
+	let offset = 0;
+	for (let chunk of chunks) {
+		joined.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	let start = 0;
+	if (truncated) {
+		// Drop any leading UTF-8 continuation bytes left when slicing mid-character.
+		while (start < joined.byteLength && start < 3 && (joined[start]! & 0xc0) === 0x80) {
+			start += 1;
+		}
+	}
+	return new TextDecoder("utf-8", { fatal: false }).decode(joined.subarray(start));
+}
+
 export async function runHostSnapshots(options: {
 	engine: string;
 	cwd: string;
@@ -425,8 +560,9 @@ export async function runHostSnapshots(options: {
 	signal: AbortSignal;
 	env?: HostSnapshotEnv;
 	captured?: () => void;
+	secrets?: readonly string[];
 }) {
-	let { engine, cwd, args, signal, captured } = options;
+	let { engine, cwd, args, signal, captured, secrets } = options;
 	if (!isAbsolute(engine) || !isAbsolute(cwd)) {
 		throw new Error("Host snapshot tools need absolute paths.");
 	}
@@ -448,9 +584,12 @@ export async function runHostSnapshots(options: {
 		env,
 		stdin: "ignore",
 		stdout: "pipe",
-		stderr: "ignore",
+		stderr: "pipe",
 	});
 	let killed: ReturnType<typeof setTimeout> | undefined;
+	let stderrTimer: ReturnType<typeof setTimeout> | undefined;
+	let stderrStop = new AbortController();
+	let stderrSignal = AbortSignal.any([signal, stderrStop.signal]);
 	let terminate = () => {
 		if (child.exitCode !== null || killed) return;
 		child.kill("SIGTERM");
@@ -462,6 +601,7 @@ export async function runHostSnapshots(options: {
 	};
 	signal.addEventListener("abort", terminate, { once: true });
 	if (signal.aborted) terminate();
+	let stderrReading = readStderrTail(child.stderr, STDERR_TAIL_BYTES, stderrSignal);
 	try {
 		let reading = captured
 			? engineEvents(child.stdout, signal, captured)
@@ -469,10 +609,22 @@ export async function runHostSnapshots(options: {
 		let value = await reading;
 		if (value === undefined) terminate();
 		let code = await child.exited;
+		// Stop waiting on stderr shortly after the process exits, in case a grandchild inherited the pipe.
+		stderrTimer = later(
+			"stop waiting for snapshot engine stderr",
+			STDERR_DRAIN_GRACE_MS,
+			() => stderrStop.abort(),
+		);
+		let rawStderr = await stderrReading;
 		signal.throwIfAborted();
-		return { code, value };
+		let failed = code !== 0 || value === undefined;
+		let stderr = failed ? redactSnapshotStderr(rawStderr, secrets) : "";
+		return { code, value, ...(stderr ? { stderr } : {}) };
 	} finally {
 		signal.removeEventListener("abort", terminate);
 		clearTimeout(killed);
+		clearTimeout(stderrTimer);
+		stderrStop.abort();
+		await stderrReading.catch(() => {});
 	}
 }

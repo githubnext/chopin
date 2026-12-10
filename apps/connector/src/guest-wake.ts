@@ -22,7 +22,8 @@ import { ConnectorError } from "./mcp";
 import { askImageHelper, plainCode } from "./pool-image-helper";
 import { delay } from "./reconnect";
 import type { Launch, Spawned } from "./sandbox";
-import { type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
+import { grantSnapshotSecrets, type HostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
+import { shownText } from "./terminal-text";
 import {
 	MEMORY_REFUSALS,
 	type MemoryRefusalCode,
@@ -1005,6 +1006,7 @@ export async function guestWake(
 				baseOnly: boolean,
 				useSignal = options.signal,
 				onDispatch?: () => void,
+				secretGrant = grant,
 			) => {
 				let keys = options.storageKeyArgs ? await options.storageKeyArgs(baseOnly) : undefined;
 				try {
@@ -1016,6 +1018,7 @@ export async function guestWake(
 						args: [...args, ...(keys?.args ?? []), "--json"],
 						signal: useSignal,
 						env,
+						secrets: grantSnapshotSecrets(secretGrant),
 					});
 				} finally {
 					keys?.cleanup();
@@ -1026,17 +1029,31 @@ export async function guestWake(
 				args: string[],
 				useSignal = options.signal,
 				onDispatch?: () => void,
+				secretGrant = grant,
 			) => {
 				slotOwner.assertOwned();
 				let beforeImageId = fileIdentity(image);
 				try {
-					return await runWithStorageKeys(args, false, useSignal, onDispatch);
+					return await runWithStorageKeys(args, false, useSignal, onDispatch, secretGrant);
 				} finally {
 					let afterImageId = fileIdentity(image);
 					if (afterImageId !== undefined && afterImageId !== beforeImageId) {
 						diskImageIdentity = afterImageId;
 					}
 				}
+			};
+
+			let logEngineFailure = (
+				verb: string,
+				answer: Awaited<ReturnType<typeof runHostSnapshots>>,
+			) => {
+				if (!answer.stderr) return;
+				let code = plainCode(commandError(answer.value)?.code);
+				options.log?.error(
+					`Guest snapshot ${verb} failed for ${
+						shownText(options.document)
+					} (${code}): ${answer.stderr}`,
+				);
 			};
 
 			try {
@@ -1053,6 +1070,7 @@ export async function guestWake(
 					baseImage,
 				], true);
 				if (fetched.code !== 0 || !snapshotObject(fetched.value)) {
+					logEngineFailure("fetch", fetched);
 					throw new GuestWakeError(
 						plainCode(commandError(fetched.value)?.code),
 						"Couldn't fetch the Planner's base image.",
@@ -1164,17 +1182,23 @@ export async function guestWake(
 						let beforeImageId = fileIdentity(image);
 						let copied: Awaited<ReturnType<typeof runHostSnapshots>>;
 						try {
-							copied = await runWithStorageKeys([
-								"host",
-								"fetch",
-								diskGrant.base.contentId,
-								"--expect-raw-sha256",
-								diskGrant.base.rawSha256,
-								"--expect-compact-sha256",
-								diskGrant.base.compactSha256,
-								"--output",
-								image,
-							], true);
+							copied = await runWithStorageKeys(
+								[
+									"host",
+									"fetch",
+									diskGrant.base.contentId,
+									"--expect-raw-sha256",
+									diskGrant.base.rawSha256,
+									"--expect-compact-sha256",
+									diskGrant.base.compactSha256,
+									"--output",
+									image,
+								],
+								true,
+								options.signal,
+								undefined,
+								diskGrant,
+							);
 						} finally {
 							let afterImageId = fileIdentity(image);
 							if (afterImageId !== undefined && afterImageId !== beforeImageId) {
@@ -1182,6 +1206,7 @@ export async function guestWake(
 							}
 						}
 						if (copied.code !== 0 || !snapshotObject(copied.value)) {
+							logEngineFailure("fetch", copied);
 							cleanupFreshImageOnly();
 							throw new GuestWakeError(
 								plainCode(commandError(copied.value)?.code),
@@ -1254,6 +1279,7 @@ export async function guestWake(
 							[...selection, "--head-must-be", String(diskGrant.generation)],
 							options.signal,
 							onDispatch,
+							diskGrant,
 						);
 					} catch (error) {
 						if (dispatched && diskImageIdentity !== undefined) {
@@ -1298,6 +1324,7 @@ export async function guestWake(
 								],
 								options.signal,
 								onDispatch,
+								diskGrant,
 							);
 						} catch (error) {
 							if (dispatched && diskImageIdentity !== undefined) {
@@ -1328,6 +1355,7 @@ export async function guestWake(
 							recorded = begin.generation;
 							skipped = diskGrant.generation + 1;
 						} else {
+							logEngineFailure("restore", restored);
 							if (
 								dispatched && diskImageIdentity !== undefined
 								&& !isDefiniteHelperPreCommit(restored.value)
@@ -1348,6 +1376,7 @@ export async function guestWake(
 						restored.code !== 0 || !answer || answer.chain !== diskGrant.chain
 						|| answer.generation !== recorded
 					) {
+						logEngineFailure("restore", restored);
 						if (
 							dispatched && diskImageIdentity !== undefined
 							&& !isDefiniteHelperPreCommit(restored.value)
