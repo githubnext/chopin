@@ -907,7 +907,7 @@ The snapshot engine seals the manifests under the document key, and writes opaqu
 
 Enable snapshot images and encryption together, before Planners save files. Each chain keeps the encryption mode that it started with. If you change the encryption setting after that, the chain gets `409 snapshot-encryption-changed`, and Chat shows a notice one time. Then reset the Planner, or restore the earlier encryption setting.
 
-Each repository also has a wrapped base key. The base key is bound to the ID of the repository, and to a random deployment ID. The deployment ID is a single row in `snapshot_deployment`. As a result, neither the wrapping key alone nor the database alone opens bases. These rules apply:
+Each repository also has a wrapped base key. A builder seals each base that it publishes under the base key of its repository, and the Planners of the repository read the base with that key. Before Chopin records a base, it opens the descriptor of the base with the key. It refuses a base that is not sealed under the key. The base key is bound to the ID of the repository, and to a random deployment ID. The deployment ID is a single row in `snapshot_deployment`. As a result, neither the wrapping key alone nor the database alone opens bases. These rules apply:
 
 - If `snapshot_deployment` is missing while base keys exist, Chopin does not start. It tells you to restore `snapshot_deployment` from a backup.
 - A database that has only document keys makes the deployment ID when it makes the next base key.

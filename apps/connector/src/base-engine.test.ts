@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	chmodSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -10,8 +11,10 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { BaseBuildReport } from "./base-build";
+import { HOST_FACTS, type PathFacts } from "./snapshot-engine";
+import type { SnapshotKey } from "./snapshot-grant";
 import {
 	baseEngine,
 	engineCheckpoint,
@@ -136,13 +139,21 @@ async function checkpointed(
 		publish?: (args: string[], signal: AbortSignal) => Promise<Record<string, unknown>>;
 		deadline?: number;
 		secrets?: readonly string[];
+		host?: HostTools;
+		key?: SnapshotKey;
+		facts?: PathFacts;
 	} = {},
 ) {
 	let calls: string[][] = [];
 	let checkpoint = await engineCheckpoint({
-		host: host("/opt/atomic"),
+		host: options.host ?? host("/opt/atomic"),
 		imagePath: "/srv/images/b.img",
-		job: { repository: "octocat/Hello-World", commit: COMMIT },
+		job: {
+			repository: "octocat/Hello-World",
+			commit: COMMIT,
+			...(options.key ? { encryption: { base: options.key } } : {}),
+		},
+		...(options.facts ? { facts: options.facts } : {}),
 		scratch: () => scratch,
 		renew: async (): Promise<StoreGrant> => ({
 			url: "https://acct.blob.core.windows.net/c/r/_bases/b",
@@ -210,6 +221,130 @@ test("a checkpoint names the image to the helper, publishes it as the commit of 
 	});
 	expect(readdirSync(scratch.path)).toEqual([]);
 });
+
+/** This machine as it is, but kept as a pool machine that takes Chopin's keys is: no swap, no core dumps. */
+const KEEPS_KEYS: PathFacts = {
+	...HOST_FACTS,
+	swaps: () => "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
+	corePattern: () => "core\n",
+	limits: () => "Max core file size        0                    0                    bytes\n",
+};
+const BASE_KEY: SnapshotKey = { version: 1, key: new Uint8Array(32).map((_, i) => 100 + i) };
+
+/** A pool machine's snapshot tools whose engine reads key files, with a private folder in memory for them. */
+function keyedHost(
+	dir: string,
+	keys: string | undefined,
+	help = "--encryption-key-file --base-encryption-key-file\n",
+) {
+	return { ...host(engine(dir, help)), ...(keys ? { keys } : {}) } as HostTools;
+}
+
+test.skipIf(process.platform !== "linux")(
+	"with snapshot encryption on, a publish seals the base under the repository's base key, read from a private file in memory of its own, gone after",
+	async () => {
+		using dir = folder("base-engine");
+		using scratch = folder("base-scratch");
+		let keys = mkdtempSync("/dev/shm/base-engine-keys-");
+		try {
+			let seen: { key: string; mode: number; folder: number; inKeys: boolean } | undefined;
+			let { checkpoint, calls } = await checkpointed(scratch.path, {
+				host: keyedHost(dir.path, keys),
+				key: BASE_KEY,
+				facts: KEEPS_KEYS,
+				publish: async args => {
+					let file = args[args.indexOf("--encryption-key-file") + 1]!;
+					seen = {
+						key: readFileSync(file).toString("hex"),
+						mode: statSync(file).mode & 0o777,
+						folder: statSync(dirname(file)).mode & 0o777,
+						inKeys: dirname(dirname(file)) === keys,
+					};
+					return { base: { baseId: CONTENT, rawSha256: SHA, compactSha256: SHA } };
+				},
+			});
+			await checkpoint.upload(new AbortController().signal);
+			expect(seen).toEqual({
+				key: Buffer.from(BASE_KEY.key).toString("hex"),
+				mode: 0o600,
+				folder: 0o700,
+				inKeys: true,
+			});
+			// The publish's store, and the key it seals the base under: never the key itself.
+			let publish = calls[1]!;
+			expect(publish.slice(publish.indexOf("--storage"), publish.indexOf("--storage") + 2)).toEqual(
+				[
+					"--storage",
+					"https://acct.blob.core.windows.net/c/r/_bases/b",
+				],
+			);
+			expect(publish).toContain("--encryption-key-file");
+			for (
+				let form of [
+					Buffer.from(BASE_KEY.key).toString("hex"),
+					Buffer.from(BASE_KEY.key).toString("base64url"),
+					Buffer.from(BASE_KEY.key).toString("base64"),
+				]
+			) {
+				expect(publish.join(" ")).not.toContain(form);
+			}
+			expect(readdirSync(keys)).toEqual([]);
+			expect(readdirSync(scratch.path)).toEqual([]);
+		} finally {
+			rmSync(keys, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a machine that can't keep the base key in memory alone publishes nothing, never a base unsealed",
+	async () => {
+		using dir = folder("base-engine");
+		using scratch = folder("base-scratch");
+		let keys = mkdtempSync("/dev/shm/base-engine-keys-");
+		try {
+			let said =
+				"This pool machine can't keep Chopin's encryption keys in memory alone, so it didn't publish the repository's base. Turn swap off and send core dumps to a file in the pool image, and run the connector as its user's systemd service.";
+			mkdirSync(join(dir.path, "old"));
+			for (
+				let [what, machine, facts] of [
+					[
+						"swap on",
+						keyedHost(dir.path, keys),
+						{
+							...KEEPS_KEYS,
+							swaps: () => `${KEEPS_KEYS.swaps()}/swapfile\tfile\t4194300\t0\t-2\n`,
+						},
+					],
+					[
+						"core dumps to a program",
+						keyedHost(dir.path, keys),
+						{ ...KEEPS_KEYS, corePattern: () => "|/usr/share/apport/apport -p%p -- %E\n" },
+					],
+					["no private folder in memory", keyedHost(dir.path, undefined), KEEPS_KEYS],
+					["a folder on a disk", keyedHost(dir.path, scratch.path), KEEPS_KEYS],
+					[
+						"an engine that can't read key files",
+						keyedHost(join(dir.path, "old"), keys, "--storage\n"),
+						KEEPS_KEYS,
+					],
+				] as const
+			) {
+				let { checkpoint, calls } = await checkpointed(scratch.path, {
+					host: machine,
+					key: BASE_KEY,
+					facts,
+				});
+				await expect(checkpoint.upload(new AbortController().signal), what).rejects.toThrow(said);
+				expect(calls.map(args => args[0]), what).toEqual(["checkpoint"]);
+				expect(readdirSync(keys), what).toEqual([]);
+				expect(readdirSync(scratch.path), what).toEqual([]);
+			}
+		} finally {
+			rmSync(keys, { recursive: true, force: true });
+		}
+	},
+);
 
 test("a checkpoint the helper answers without a handle, an attestation or a position is refused", async () => {
 	using scratch = folder("base-scratch");

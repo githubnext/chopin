@@ -248,6 +248,33 @@ test("a builder refuses a job missing any part, or with any part it can't trust"
 	expect(jobOf(elsewhere, "test-image", 0)).toBeUndefined();
 });
 
+test("with snapshot encryption on, a builder takes its repository's base key from its job, and refuses a job whose key it can't read", () => {
+	let serverNow = Date.parse("2026-12-06T12:00:00Z");
+	let key = new Uint8Array(32).map((_, i) => i + 1);
+	let sealed = (encryption: unknown) => ({ ...job(serverNow), encryption });
+	let base = { version: 1, key: Buffer.from(key).toString("base64url") };
+	expect(jobOf(sealed({ base }), "test-image", 0)?.encryption).toEqual({
+		base: { version: 1, key },
+	});
+	// Without encryption, a job names no key.
+	expect(jobOf(job(serverNow), "test-image", 0)).not.toHaveProperty("encryption");
+	for (
+		let [what, encryption] of [
+			["no base key", {}],
+			["a document's key beside it", { base, disk: base }],
+			["a key that isn't 32 bytes", { base: { ...base, key: base.key.slice(0, 42) } }],
+			["a key in another encoding", { base: { ...base, key: Buffer.from(key).toString("hex") } }],
+			["no version", { base: { key: base.key } }],
+			["version 0", { base: { ...base, version: 0 } }],
+			["a field more", { base: { ...base, purpose: "base" } }],
+			["not an object", "sealed"],
+			["null", null],
+		] as const
+	) {
+		expect(jobOf(sealed(encryption), "test-image", 0), what).toBeUndefined();
+	}
+});
+
 test("a builder that can't use its job reports the build failed once, by its lease", async () => {
 	let results: unknown[] = [];
 	let server = Bun.serve({
