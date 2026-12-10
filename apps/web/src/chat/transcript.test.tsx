@@ -344,11 +344,11 @@ test("a build's line links its pull requests and nothing else", () => {
 });
 
 test("a session's line draws the files it names as code, and nothing in them as a link", () => {
-	let text = "This session let its machine go after 4 hours idle. Files it hadn't saved there were "
+	let text = "This session's machine closed before it saved. Files it hadn't saved there were "
 		+ "dropped: `src/@types/a.d.ts`, `[docs](https://example.com/x).md` and 2 more. Saving was off on this "
 		+ "machine.";
 	expect(systemParts(text)).toEqual([
-		"This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped: ",
+		"This session's machine closed before it saved. Files it hadn't saved there were dropped: ",
 		{ code: "src/@types/a.d.ts" },
 		", ",
 		{ code: "[docs](https://example.com/x).md" },

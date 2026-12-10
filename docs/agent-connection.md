@@ -158,7 +158,7 @@ With `portable-idle`, the client sends `flushed` after the `turn-end` of each tu
   - Launches without an image grant report saves without an attestation.
 - **`flushed: false`:** The latest capture omitted items (`omitted`, up to 32 entries with a short reason, a relative `path`, `bytes`, or `commits`).
 
-Chopin keeps the `omitted` of the own latest `flushed: false` of the Planner with its runner, in storage. It keeps it until a later `flushed` replaces it, or a new turn starts. The runner can close, or let the Planner go, before the Planner saved. Then the Chat notice names what was dropped, and why:
+Chopin keeps the `omitted` of the own latest `flushed: false` of the Planner with its runner, in storage. It keeps it until a later `flushed` replaces it, or a new turn starts. Chopin does not release a runner while its Planner has unsaved files. Idle time, the 12-hour limit, and a change of needs do not stop that Planner. The files go only when the VM stops, or when the Planner does not connect again after a server restart. Then the Chat notice names what was dropped, and why:
 
 - **Files:** Up to five paths relative to the repository, shown as inline code and cut to 200 characters, and then how many more. Chopin counts some paths, but does not show them. These paths have one of these items:
   - A control or format character, or a line or paragraph separator.
@@ -170,14 +170,14 @@ Chopin keeps the `omitted` of the own latest `flushed: false` of the Planner wit
   - `snapshots-off` shows as "Saving was off on this machine."
   - A reason that Chopin does not know shows as "Chopin couldn't confirm they were saved."
 
-For example, with seven changed files, two unpushed commits and saving off: "This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped: `src/a.ts`, `src/b.ts`, `src/c.ts`, `notes.md`, `README.md` and 2 more, plus 2 commits not pushed. Saving was off on this machine."
+For example, with seven changed files, two unpushed commits and saving off: "Files it hadn't saved there were dropped: `src/a.ts`, `src/b.ts`, `src/c.ts`, `notes.md`, `README.md` and 2 more, plus 2 commits not pushed. Saving was off on this machine."
 
 An idle Planner has no running turn and no open question. It gives its VM room after 5 minutes when two conditions are true. Work that waits needs the room. Its latest Planner turn and all background job turns report `flushed: true`. These rules apply:
 
 - A build or an investigation of the same document does not wait the 5 minutes. It claims the room immediately after those turns save.
 - Chopin closes the link with `access-revoked`, ends credentials and tokens, and returns `yielded` on the connector poll. `MACHINE` is the runner label in this example: "MACHINE runs this document's build in the room its Planner had, so the Planner stopped once it had saved its work."
 
-A Planner whose latest turn reported `flushed: false` keeps its room until a later turn saves. The build of its document then waits (see [Run builds on the pool](implementation-lifecycle.md#running-builds-on-the-pool)). Clients without `portable-idle` give their room only after 4 hours idle, to work that no other VM can accept. Chat then warns that unsaved files were dropped. For the separate idle runner release timeout, see **Runner lifecycle** in [Hosted runner pool and `chopin` CLI](chopin-cli.md#the-pool).
+A Planner whose latest turn reported `flushed: false` keeps its room until a later turn saves. The build of its document then waits (see [Run builds on the pool](implementation-lifecycle.md#running-builds-on-the-pool)). Clients without `portable-idle` never give their room, because Chopin cannot know that their files are saved. For the separate idle runner release timeout, see **Runner lifecycle** in [Hosted runner pool and `chopin` CLI](chopin-cli.md#the-pool).
 
 ### Capability catalog
 

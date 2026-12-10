@@ -85,11 +85,7 @@ const name = (node: unknown) =>
 		: undefined;
 
 /** The notices whose one value is the list of files a session dropped (`droppedFiles`). */
-const DROPPED_FILES_NOTICES = new Set([
-	"idle-reclaimed-unsaved",
-	"idle-released-unsaved",
-	"closed-unsaved",
-]);
+const DROPPED_FILES_NOTICES = new Set(["closed-unsaved"]);
 
 /**
  * Each table entry's own words, as written: whole where it takes no value, else each part around

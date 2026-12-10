@@ -319,21 +319,16 @@ export function liveTaskGroups<T extends { id: string }>(tasks: T[]): { first: T
  * on the document's machine; or, on a machine already, that machine is finishing a prototype, or
  * other documents' builds hold it, the builds queued before this one included.
  */
-export function startingHint(
-	snapshot: Snapshot | undefined,
-	now = Date.now(),
-): string | undefined {
+export function startingHint(snapshot: Snapshot | undefined): string | undefined {
 	if (snapshot?.build?.state !== "queued") return;
 	let other = snapshot.waitingForDocument;
 	let planner = snapshot.waitingForPlanner;
 	if (snapshot.build.connectionId === POOL_CHOICE && planner) {
 		let shared = "They share one machine, and the Planner starts again the next time you use it";
-		if (planner.unsaved && planner.closingBy) {
+		if (planner.unsaved) {
 			return "Starts when this document’s Planner saves the files its last reply left on its "
-				+ "machine. Its next reply may save them: send it a message now if you need them, or "
-				+ "stop the build. Its machine stops taking work by "
-				+ `${clockTime(Date.parse(planner.closingBy), now)}, or sooner if it’s lost; files still `
-				+ "unsaved when it then closes are dropped, and the build moves to another machine";
+				+ "machine, which Chopin keeps until then. Its next reply may save them: send it a "
+				+ "message, or stop the build";
 		}
 		return planner.replying
 			? `Starts when this document’s Planner finishes its reply. ${shared}`

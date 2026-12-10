@@ -178,8 +178,8 @@ describe("a notice that a session's files were dropped", () => {
 	test("names nothing beyond the plain sentence when its machine named nothing", () => {
 		expect(droppedFiles(undefined)).toBe("Files it hadn't saved there were dropped.");
 		expect(droppedFiles([])).toBe("Files it hadn't saved there were dropped.");
-		expect(NOTICES["idle-released-unsaved"]()).toBe(
-			"This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped.",
+		expect(NOTICES["closed-unsaved"]()).toBe(
+			"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
 		);
 	});
 

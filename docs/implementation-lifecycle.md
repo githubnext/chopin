@@ -96,16 +96,14 @@ The starter can select **Stop** on a build at any time, also while the build is 
   - At other times, Chopin shows **Starts when this document's Planner stops** (`waitingForPlanner: {}`).
 - **Unsaved Planner files, when the build waits for the room of the Planner:** This applies to an older connector without a shared memory budget. The room of the Planner can keep a build out. The latest reply of the Planner can also leave unsaved files on its machine. These are changed files on the machine, not files in your repository.
 
-  The Planner then keeps the runner until a later reply saves the files. If you need those files, send the Planner a message. If you do not, click **Stop** on the build.
+  The Planner then keeps the runner until a later reply saves the files. To let the build start, send the Planner a message. If you do not need the build now, click **Stop** on the build.
 
-  Chopin shows **Starts when this document's Planner saves the files its last reply left on its machine. Its next reply may save them: send it a message now if you need them, or stop the build. Its machine stops taking work by TIME, or sooner if it's lost; files still unsaved when it then closes are dropped, and the build moves to another machine**. `TIME` is 12 hours after the runner lease, in your local time.
+  Chopin shows **Starts when this document's Planner saves the files its last reply left on its machine, which Chopin keeps until then. Its next reply may save them: send it a message, or stop the build**. These rules apply:
+  - Chopin does not drop the unsaved files when the runner reaches its 12 hours. The runner stops to take new work, but the Planner stays, and its replies continue to run there.
+  - When a reply saves the files, the Planner gives its room to the build. After the 12 hours, the Planner stops, and the build starts on a different runner.
+  - The files go only if Chopin loses the VM. Then the build moves to a different runner.
 
-  `TIME` is the time when the runner stops to take new work. These rules apply:
-  - Work that is in progress can continue after `TIME`.
-  - `TIME` does not guarantee that the files stay until then. The runner can close sooner if Chopin loses the VM.
-  - The runner closes after its last reply finishes, and drops the unsaved files.
-
-  MCP adds `waitingForPlanner: { "unsaved": true, "closingBy": "ISO_TIMESTAMP" }`. `ISO_TIMESTAMP` is that time in ISO 8601 UTC. While the build waits, the 4-hour idle release for unsaved files does not apply.
+  MCP adds `waitingForPlanner: { "unsaved": true, "closingBy": "ISO_TIMESTAMP" }`. `ISO_TIMESTAMP` is the time, in ISO 8601 UTC, when the runner stops to take new work: 12 hours after its lease.
 
 ### How builds end and recover
 

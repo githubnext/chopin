@@ -764,7 +764,8 @@ export const TOOLS: Tool[] = [
 			+ "the runner also carries `waitingForPlanner`: `replying: true` while the Planner's reply "
 			+ "runs, or `unsaved: true` while it keeps files its last reply didn't save, which a "
 			+ "message to the Planner may let its next reply save, with `closingBy`: its runner takes "
-			+ "no new work from then at the latest, and drops what is still unsaved as it closes. "
+			+ "no new work from then at the latest, and keeps the Planner, and what is still unsaved, "
+			+ "until a reply saves it. "
 			+ "When the document's Planner isn't running, the request is kept until it runs and "
 			+ "answered `held`; `read_implementation` then reports it as `buildHeld` (`waiting`, "
 			+ "`drafting`, `built`, or `ended` with the reason).",
@@ -1724,7 +1725,7 @@ export const RESTARTING = JSON.stringify({
 });
 
 /** The `orchestrate` operations that change nothing. */
-const ORCHESTRATE_READS = ["list", "read", "decisions"];
+const ORCHESTRATE_READS = new Set(["list", "read", "decisions"]);
 
 /**
  * Whether a tool call only reads: what its token needs is `documents:read` alone (`toolScopes`), or
@@ -1732,7 +1733,7 @@ const ORCHESTRATE_READS = ["list", "read", "decisions"];
  */
 function onlyReads(tool: { name: string; arguments: Record<string, unknown> }): boolean {
 	if (tool.name === "orchestrate") {
-		return ORCHESTRATE_READS.includes(String(tool.arguments.operation));
+		return ORCHESTRATE_READS.has(String(tool.arguments.operation));
 	}
 	let needed = toolScopes(tool.name, isLifecycleTool);
 	return needed.length === 1 && needed[0] === READ;

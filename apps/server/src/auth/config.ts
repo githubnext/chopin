@@ -511,11 +511,35 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 	};
 }
 
+/**
+ * Snapshot images (`SNAPSHOT_IMAGES`): on, or off. A pool of Azure VMs (pool attestation set) must
+ * say which: unset there, the server refuses to start, so its Planners never run without saving by
+ * default. An explicit off starts, and says once what that costs.
+ */
 function snapshotImages(
 	attestation: PoolAttestationConfig | undefined,
 	operators: ReadonlySet<string> | undefined,
 ): Pick<AuthConfig, "snapshotImages"> {
-	if (process.env.SNAPSHOT_IMAGES !== "on") return {};
+	let setting = process.env.SNAPSHOT_IMAGES;
+	if (attestation && setting !== "on" && setting !== "off") {
+		throw new Error(
+			`${
+				setting ? `SNAPSHOT_IMAGES=${setting} is neither on nor off` : "SNAPSHOT_IMAGES is unset"
+			}, and CHOPIN_POOL_ATTESTATION_* pairs Azure pool VMs: set SNAPSHOT_IMAGES=on so their `
+				+ "Planners save their files where another VM can pick them up, or set "
+				+ "SNAPSHOT_IMAGES=off to run them without saving. See "
+				+ "docs/self-hosting.md#azure-pool-saving",
+		);
+	}
+	if (setting !== "on") {
+		if (attestation) {
+			console.warn(
+				"chopin: saving is off (SNAPSHOT_IMAGES=off): a Planner's unsaved files are lost if its "
+					+ "pool VM stops, and a VM whose Planner holds unsaved files is never released",
+			);
+		}
+		return {};
+	}
 	if (!attestation) {
 		throw new Error("SNAPSHOT_IMAGES requires Azure pool attestation to be configured");
 	}

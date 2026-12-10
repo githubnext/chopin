@@ -156,9 +156,9 @@ export type PlanStateView = {
  * is idle with its last reply saved. `replying` while its reply runs or waits on a question.
  * `unsaved` while, between replies, it keeps files its last reply didn't save on that machine: it
  * keeps its room until a reply saves them. `closingBy` is when the machine's life ends: it takes
- * no new work from then at the latest, sooner when it is lost. It closes once its last reply there
- * is done and saved, or not, and drops the files still unsaved then; no time is a promise that they
- * are kept until it. The build then moves to another machine.
+ * no new work from then at the latest, sooner when it is lost. It keeps the Planner, and the files
+ * still unsaved, until a reply saves them, however long; the build then moves to another machine.
+ * Only the machine lost drops them.
  */
 export type WaitingForPlanner = { replying?: true; unsaved?: true; closingBy?: string };
 

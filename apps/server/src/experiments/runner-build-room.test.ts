@@ -2,7 +2,6 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { AGENT_FEATURES } from "@chopin/agent-link";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
-import { NONPORTABLE_YIELD_MS } from "./routes";
 
 import type { ResourcesReport } from "@chopin/protocol/connector";
 
@@ -413,22 +412,19 @@ describe("a build of a document whose runner has room for its Planner or the bui
 		}
 	});
 
-	it("takes the room of a Planner whose client can't say what it saved after 4 hours idle, naming the build", async () => {
+	it("never takes the room of a Planner whose client can't say what it saved, however long it is idle: the build waits", async () => {
 		let env = await poolServer();
 		try {
 			let { vm } = await plannerAfterTurn(env, false, false);
 			await askBuild(env);
 			await vm.pollWork();
-			env.advance(NONPORTABLE_YIELD_MS - 60_000);
-			await vm.pollWork();
+			for (let hour = 0; hour < 6; hour++) {
+				env.advance(60 * 60_000);
+				await vm.pollWork();
+			}
 			expect(env.builds.get("b1")).toEqual({ state: "queued", connectionId: POOL_CHOICE });
-			env.advance(2 * 60_000);
-			await vm.pollWork();
-			expect(env.builds.get("b1")).toMatchObject({ state: "queued", machineId: vm.id });
-			expect(await stopped(env, vm)).toBe(
-				"Nobody used this document's Planner for 4 hours, so pool-1 runs this document's build "
-					+ "in its room. It starts again the next time it's used.",
-			);
+			expect(await stopped(env, vm)).toBeUndefined();
+			expect(env.server.attachments.attached(env.channel.id)).toBe(true);
 		} finally {
 			await env.cleanup();
 		}

@@ -306,6 +306,47 @@ describe("pool machines' Azure attestation", () => {
 
 	const OID = "aaaaaaaa-0000-0000-0000-000000000001";
 	const IDENTITY = `${RG}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/Pool-VM`;
+	// An Azure pool says whether its Planners save; these run one without saving.
+	beforeEach(() => {
+		process.env.SNAPSHOT_IMAGES = "off";
+	});
+
+	test("refuses to start an Azure pool that doesn't say whether its Planners save, and warns once of one that runs without saving", () => {
+		let attested = {
+			CHOPIN_POOL_ATTESTATION_TENANT: TENANT,
+			CHOPIN_POOL_ATTESTATION_AUDIENCE: "https://management.azure.com/",
+			CHOPIN_POOL_ATTESTATION_RESOURCES: RG,
+			CHOPIN_POOL_ATTESTATION_PRINCIPALS: OID,
+			CHOPIN_POOL_ATTESTATION_IDENTITIES: IDENTITY,
+		};
+		for (let setting of [undefined, "", "true"]) {
+			base(attested);
+			if (setting === undefined) delete process.env.SNAPSHOT_IMAGES;
+			else process.env.SNAPSHOT_IMAGES = setting;
+			expect(() => loadAuth(8787, "127.0.0.1"), String(setting)).toThrow(
+				"set SNAPSHOT_IMAGES=on so their Planners save their files where another VM can pick them "
+					+ "up, or set SNAPSHOT_IMAGES=off to run them without saving. See "
+					+ "docs/self-hosting.md#azure-pool-saving",
+			);
+		}
+		let warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			base({ ...attested, SNAPSHOT_IMAGES: "off" });
+			expect(loadAuth(8787, "127.0.0.1").snapshotImages).toBeUndefined();
+			expect(warn.mock.calls).toEqual([[
+				"chopin: saving is off (SNAPSHOT_IMAGES=off): a Planner's unsaved files are lost if its "
+				+ "pool VM stops, and a VM whose Planner holds unsaved files is never released",
+			]]);
+			// Without an Azure pool, unset is off, as it always was, and says nothing.
+			warn.mockClear();
+			base(Object.fromEntries(Object.keys(attested).map(key => [key, ""])));
+			delete process.env.SNAPSHOT_IMAGES;
+			expect(loadAuth(8787, "127.0.0.1").snapshotImages).toBeUndefined();
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
+	});
 
 	test("is off unless its tenant, audience, resources, principals and identities are all set, and then lower-cases them", () => {
 		expect(loadAuth(8787, "127.0.0.1").poolAttestation).toBeUndefined();

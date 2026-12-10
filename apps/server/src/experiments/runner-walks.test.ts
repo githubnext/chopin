@@ -5,12 +5,10 @@ import { AGENT_FEATURES } from "@chopin/agent-link";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { poolServer } from "../testing/pool-runners";
 import {
-	POOL_RUNNER_CLOSING_SAVE_MS,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_RECOVERY_MS,
 	POOL_RUNNER_RELEASE_MS,
 	POOL_RUNNER_START_DEADLINE_MS,
-	POOL_RUNNER_UNSAVED_MS,
 } from "./runner-machine";
 
 /**
@@ -241,8 +239,6 @@ describe("PoolRunner walks through the real server", () => {
 				};
 				let prev = steps[0].state;
 				let cur = steps[0].state;
-				/** The notes before a release the code merged with dropping unsaved work (the walk drops it later). */
-				let dropped: number | undefined;
 				for (const step of steps.slice(1)) {
 					stepNo = step.step;
 					action = step.action;
@@ -474,22 +470,6 @@ describe("PoolRunner walks through the real server", () => {
 								});
 								await Bun.sleep(5);
 								break;
-							case "StopUnflushed": {
-								// Past the save bound for why it closes, what it hadn't saved is dropped, with a note.
-								if (dropped !== undefined) {
-									dropped = undefined;
-									break;
-								}
-								const notes = env.notices.length;
-								env.advance(POOL_RUNNER_CLOSING_SAVE_MS + 1_000);
-								await settle();
-								if (env.notices.length === notes) {
-									diverged.push(
-										`step ${step.step} (StopUnflushed): unsaved work was dropped with no note`,
-									);
-								}
-								break;
-							}
 							case "Lost":
 								// A VM that left with nothing started there is waited for until its recovery time is up,
 								// as it may only be changing connections: the walk's Lost is the server's lapse then.
@@ -561,9 +541,7 @@ describe("PoolRunner walks through the real server", () => {
 							case "Age": {
 								// (Its runner is read once the server has read storage's: the walk may age it while loading.)
 								await env.runtime.runnersRead();
-								// Just past max life from its lease. A Planner idle with unsaved files that long is past its 4 h
-								// unsaved bound too: the code may drop that work in the same step, with a note (the walk's
-								// StopUnflushed, merged).
+								// Just past max life from its lease.
 								const lease = env.runtime.runnerState(vms[r!].id).lease;
 								env.advance(
 									Math.max(
@@ -571,11 +549,6 @@ describe("PoolRunner walks through the real server", () => {
 										(lease?.at ?? env.now()) + POOL_RUNNER_MAX_LIFE_MS - env.now() + 1_000,
 									),
 								);
-								const idle = env.runtime.runnerState(vms[r!].id).idleSince;
-								if (
-									prev.pstate.d1 === "dirty" && prev.at.p1 === r && idle !== undefined
-									&& env.monotonic() - idle >= POOL_RUNNER_UNSAVED_MS
-								) dropped = env.notices.length;
 								// A message for its Planner arrives before any settle (a turn asked: the link's turnHeld).
 								if (a.at.p1 === r && a.st.p1 === "running") {
 									await env.runtime.runnerTurnHeld(doc);
@@ -585,17 +558,9 @@ describe("PoolRunner walks through the real server", () => {
 								break;
 							}
 							case "Release":
-								// The idle wait counts from when the server saw the runner quiet; a Planner idle with unsaved
-								// files is released only after the longer unsaved bound (4 h), which is that open runner's save
-								// bound too: the code closes the runner and drops the work at once, with a note (the walk's
-								// Release, then its StopUnflushed).
-								if (prev.pstate.d1 === "dirty" && prev.at.p1 === r) dropped = env.notices.length;
+								// The idle wait counts from when the server saw the runner quiet.
 								await settle(r);
-								env.advance(
-									(prev.pstate.d1 === "dirty" && prev.at.p1 === r
-										? POOL_RUNNER_UNSAVED_MS
-										: POOL_RUNNER_RELEASE_MS.windows) + 1_000,
-								);
+								env.advance(POOL_RUNNER_RELEASE_MS.windows + 1_000);
 								await settle(r);
 								break;
 							case "Loaded": {
@@ -608,12 +573,10 @@ describe("PoolRunner walks through the real server", () => {
 									&& a.vm[host] === "up"
 									// (Not one that attached since the restart: its link is this process's already.)
 									&& !(live?.attached && live.machineId === vms[host].id)
-									// (Nor one whose unsaved files the code dropped already, with its runner's release.)
-									&& dropped === undefined
 								) {
 									// Unless the server has already stopped it: an idle, saved Planner on a closing runner
 									// is stopped at once (the walk's StopClosing, which comes next there).
-									// (Only one saved: one with unsaved files keeps its save bound.)
+									// (Only one saved: one with unsaved files stays until it saves.)
 									const server = env.runtime.runnerState(vms[host].id).vm;
 									if (
 										a.state[host] === "closing" && a.pstate.d1 === "clean"
@@ -832,21 +795,11 @@ describe("PoolRunner walks through the real server", () => {
 							);
 						}
 					}
-					// A Planner mid-turn or with unsaved files keeps running where the walk has it (no stop without the bound),
-					// read after the demand read above, which settles.
-					if (dropped !== undefined && !(a.st.p1 === "running" && a.pstate.d1 === "dirty")) {
-						dropped = undefined;
-					}
-					if (
-						dropped !== undefined && (action === "Release" || action === "Age")
-						&& env.notices.length === dropped
-						&& !env.server.attachments.holding(doc)?.attached
-					) {
-						diverged.push(`step ${step.step} (${action}): unsaved work was dropped with no note`);
-					}
+					// A Planner mid-turn or with unsaved files keeps running where the walk has it, read after the
+					// demand read above, which settles.
 					if (
 						stages && a.srv !== "loading" && a.st.p1 === "running" && a.pstate.d1 !== "clean"
-						&& vms[a.at.p1] && dropped === undefined
+						&& vms[a.at.p1]
 					) {
 						const held = env.server.attachments.holding(doc);
 						if (!(held?.attached && held.machineId === vms[a.at.p1].id)) {
