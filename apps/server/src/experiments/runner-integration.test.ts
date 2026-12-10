@@ -1698,6 +1698,75 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 		}
 	});
 
+	it("wakes a check held for a closing runner's save word when the next turn starts after the wait passed, before any settle", async () => {
+		let { env, doc, link, session } = await closingWithWordDue();
+		try {
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(true);
+			env.advance(POOL_RUNNER_SAVE_WAIT_MS + 1_000);
+			let running = session.doPromptTurn({ prompt: "more", skills: [], tools: [], emit: () => {} });
+			let { turn } = await link.next("turn");
+			expect(env.resumed).toEqual([doc]);
+			link.send({ type: "turn-end", session: "s1", turn, status: "finished" });
+			await running;
+			await Bun.sleep(20);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("lets a check held for a runner's save word go once that save lands: a later runner's own wait wakes nothing", async () => {
+		let { env, doc, m1, m2, link, turn } = await closingWithWordDue();
+		try {
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(true);
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: true,
+				snapshot: "snap-1",
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).planner).not.toBe("idle");
+			// The document's next runner: its Planner runs a turn, and its client's word on it says unsaved.
+			await env.runtime.plannerAsked(doc, "chat-retry", "U_member");
+			expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([doc]);
+			let next = await m2.backend(AGENT_FEATURES.portableIdle);
+			await next.next("attached");
+			await m2.poll([doc]);
+			let started = next.next("start").then(start =>
+				next.send({ type: "started", session: start.session })
+			);
+			let session = await env.server.links.at(-1)!.startSession("s2", {
+				channelId: doc,
+				isolated: false,
+			});
+			await started;
+			let running = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+			let { turn: later } = await next.next("turn");
+			next.send({ type: "turn-end", session: "s2", turn: later, status: "finished" });
+			await running;
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m2.id).saveWordDue).toBeDefined();
+			next.send({
+				type: "flushed",
+				session: "s2",
+				turn: later,
+				flushed: false,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m2.id).saveWaitDone).toBe(true);
+			expect(env.resumed).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
 	it("tells the pool's scaler why a closing runner closes, before it is spent", async () => {
 		let { env, m1 } = await closingWithUnsavedTurn(false);
 		try {
