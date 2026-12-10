@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -258,6 +259,57 @@ test.skipIf(process.platform !== "linux")(
 	},
 );
 
+/**
+ * Whether `pid` still runs: not gone, and not stopped and waiting to be reaped (`Z`, `X`), as a
+ * process a subreaper is slow to reap is.
+ */
+function running(pid: number) {
+	try {
+		let stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		let state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+		return state !== "Z" && state !== "X";
+	} catch {
+		return false;
+	}
+}
+
+test.skipIf(process.platform !== "linux")(
+	"an engine's help whose process group can't be signalled is still told no at the limit, its help stopped, and asked again next time",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "key-files-refused-"));
+		// Signalling a process group is refused, as it is where the connector may not signal it.
+		let kill = process.kill.bind(process);
+		let refused = spyOn(process, "kill").mockImplementation(
+			(pid: number, signal?: string | number) => {
+				if (pid < 0) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+				return kill(pid, signal);
+			},
+		);
+		try {
+			let engine = join(root, "engine");
+			let pid = join(root, "pid");
+			// It holds its output open a second, past the limit.
+			await writeFile(engine, `#!/bin/sh\necho $$ > ${pid}\nsleep 1\n`, { mode: 0o700 });
+			let started = performance.now();
+			expect(await engineReadsKeyFiles(engine, 100)).toBe(false);
+			expect(performance.now() - started).toBeLessThan(600);
+			let help = Number((await readFile(pid, "utf8")).trim());
+			for (let tries = 0; tries < 20 && running(help); tries++) await Bun.sleep(25);
+			expect(running(help)).toBe(false);
+			refused.mockRestore();
+			await writeFile(
+				engine,
+				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
+				{ mode: 0o700 },
+			);
+			expect(await engineReadsKeyFiles(engine)).toBe(true);
+		} finally {
+			refused.mockRestore();
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+);
+
 test.skipIf(process.platform !== "linux")(
 	"an engine's help that keeps its output open past the time limit is told no at the limit, and asked again next time",
 	async () => {
@@ -290,16 +342,8 @@ test.skipIf(process.platform !== "linux")(
 			expect(performance.now() - started).toBeLessThan(3_000);
 			// What it left is ended with it, at once: nothing of the probe outlives its limit.
 			let pid = Number((await readFile(left, "utf8")).trim());
-			let alive = () => {
-				try {
-					process.kill(pid, 0);
-					return true;
-				} catch {
-					return false;
-				}
-			};
-			for (let tries = 0; tries < 20 && alive(); tries++) await Bun.sleep(25);
-			expect(alive()).toBe(false);
+			for (let tries = 0; tries < 20 && running(pid); tries++) await Bun.sleep(25);
+			expect(running(pid)).toBe(false);
 			// No answer is kept: nothing is said of keys meanwhile, and the next request asks the engine
 			// again, here one that ends.
 			await writeFile(
