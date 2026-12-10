@@ -159,7 +159,7 @@ import {
 	writerRefusal,
 } from "./handover/lease-wait";
 import { DeferredWarm } from "./handover/deferred-warm";
-import { abandonable, Requests } from "./handover/requests";
+import { Requests, routedRequest } from "./handover/requests";
 import { restoreHeldChannels } from "./handover/startup-holds";
 import { type Stopper, stopper } from "./handover/stop";
 import { StandbyWarmup } from "./handover/standby-warmup";
@@ -223,7 +223,7 @@ import { registerMcpRoutes } from "./mcp/routes";
 import { registerNavigationRoutes } from "./navigation/routes";
 import { answerFromInbox, InboxHolds } from "./questions/inbox-answer";
 import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
-import { AI_PROXY_PATH, isAiProvider } from "@chopin/protocol/ai-credentials";
+import { isAiProvider } from "@chopin/protocol/ai-credentials";
 import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { AiCredentials, launchSteps } from "./ai/credentials";
 import { aiAccountRefusal } from "./ai/account-check";
@@ -3692,14 +3692,8 @@ async function route(
 		if ("status" in outcome) return refused(outcome);
 		return upgraded(req, self, outcome.data);
 	}
-	// An MCP call stops its tool work when its caller goes away, and a request to the AI proxy
-	// sends nothing once it does; a request the cut abandons is the same to both.
-	let routed = await router.handle(
-		url.pathname === "/mcp" || url.pathname.startsWith(`${AI_PROXY_PATH}/`)
-			? abandonable(req, abandoned)
-			: req,
-		url,
-	);
+	// A request the cut abandons stops, where its work would go on, as when its caller goes away.
+	let routed = await router.handle(routedRequest(req, url.pathname, abandoned), url);
 	if (routed) return routed;
 	// No other path takes a WebSocket; the web client's fallback page is no answer to one.
 	if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {

@@ -14,7 +14,9 @@ const UNLIMITED_EXACT_PATHS = new Set(["/mcp", "/connector/mcp"]);
  * it does within this (see the report's route). Every other route keeps the server's idle timeout.
  */
 export const BASE_REPORT_SECONDS = 240;
-const BOUNDED_EXACT_PATHS = new Map([["/api/connector/base-build/result", BASE_REPORT_SECONDS]]);
+/** Where a builder reports its base. */
+export const BASE_REPORT_PATH = "/api/connector/base-build/result";
+const BOUNDED_EXACT_PATHS = new Map([[BASE_REPORT_PATH, BASE_REPORT_SECONDS]]);
 
 /**
  * When each request a route bounds arrived, on this process's monotonic clock: its limit runs from
@@ -28,6 +30,13 @@ const arrivals = new WeakMap<Request, number>();
  */
 export function arrivedAt(request: Request): number {
 	return arrivals.get(request) ?? performance.now();
+}
+
+/** `request`, which stands for `original`, as arrived when `original` did. */
+export function arrivedAs(request: Request, original: Request): Request {
+	let at = arrivals.get(original);
+	if (at !== undefined) arrivals.set(request, at);
+	return request;
 }
 const AI_PROXY_PREFIX = `${AI_PROXY_PATH}/`;
 

@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 
 import { RESTARTING } from "../mcp";
-import { fullJitterDelayMs, pacingWindowMs, Requests } from "./requests";
+import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
+import { applyRequestTimeout, arrivedAt } from "../http/timeout";
+import { fullJitterDelayMs, pacingWindowMs, Requests, routedRequest } from "./requests";
 
 function request(path: string, method = "GET", signal?: AbortSignal): Request {
 	return new Request(`http://chopin.test${path}`, { method, signal });
@@ -566,4 +568,26 @@ test("release() clears the standby hold timer so a paced waiter does not spuriou
 	gate.release();
 	let [r1, r2] = await Promise.all([p1, p2]);
 	expect([r1!.status, r2!.status]).toEqual([200, 200]);
+});
+
+test("a builder's report, an MCP call and an AI proxy request stop when the cut abandons them, and keep when they arrived", async () => {
+	let server = { timeout() {} };
+	for (
+		let path of ["/api/connector/base-build/result", "/mcp", `${AI_PROXY_PATH}/openai/v1/responses`]
+	) {
+		let original = request(path, "POST");
+		applyRequestTimeout(original, server);
+		let arrived = arrivedAt(original);
+		await Bun.sleep(20);
+		let cut = new AbortController();
+		let routed = routedRequest(original, path, cut.signal);
+		expect(routed, path).not.toBe(original);
+		expect(routed.signal.aborted, path).toBe(false);
+		cut.abort();
+		expect(routed.signal.aborted, path).toBe(true);
+		if (path === "/api/connector/base-build/result") expect(arrivedAt(routed)).toBe(arrived);
+	}
+	// Any other request is its route's as it came.
+	let other = request("/api/session");
+	expect(routedRequest(other, "/api/session", new AbortController().signal)).toBe(other);
 });

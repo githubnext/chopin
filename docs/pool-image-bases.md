@@ -274,7 +274,7 @@ For a job with `encryption`, the connector never publishes a base that is not se
 
 If a check fails, the connector publishes nothing and reports the build as failed.
 
-Chopin can take up to 4 minutes to answer a report of a sealed base, because it reads the compact image whole. It keeps the connection of a report open for 240 seconds, and stops the read if the connector closes the connection first. The `chopin` connector waits up to 250 seconds for each answer.
+Chopin can take up to 4 minutes to answer a report of a sealed base, because it reads the compact image whole. It keeps the connection of a report open for 240 seconds, counted from when the report arrives. It stops the read if the connector closes the connection first, or if a handover of the server abandons the report. Then the connector sends the report again. The `chopin` connector waits up to 250 seconds for each answer.
 
 If Chopin refuses a report of a base, or does not answer it after three tries, the connector then reports the build as failed with `{ "lease", "failed": true }`, so that the lease closes. That report is tried like any other, and can fail too. Then the lease stays open until it expires. If Chopin recorded the base before, the base stays recorded, and the failure gets `409 run-unknown`.
 
