@@ -1518,6 +1518,7 @@ export async function connect(
 				sandbox,
 				output,
 				...guests ? { guests } : {},
+				...keys ? { keys } : {},
 				...injected.builderBlueprint ? { blueprint: injected.builderBlueprint } : {},
 			})
 			: undefined;

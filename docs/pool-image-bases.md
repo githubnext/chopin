@@ -258,7 +258,18 @@ The following table lists the fields of the signed `builder-lease` payload, in a
 
 #### The report
 
-Send a build report after you upload the base files under the prefix of the job. When the job has `encryption`, upload the base sealed under its base key. The `chopin` connector writes the key to a new file, mode `0600`, in a new `0700` folder of its private folder in memory. Then it runs `atomic snapshots host publish --storage STORE_URL --encryption-key-file KEY_FILE`, where `KEY_FILE` is that file, and deletes the folder when the publish ends. If the machine cannot keep the key only in memory at that time (swap is on, core dumps go to a program, it has no private folder in memory, or its engine cannot read key files), the connector publishes nothing and reports the build as failed. It never publishes a base that is not sealed.
+Send a build report after you upload the base files under the prefix of the job. When the job has `encryption`, upload the base sealed under its base key. The `chopin` connector writes the key to a new file, mode `0600`, in a new `0700` folder of its private folder in memory. Then it runs `atomic snapshots host publish --storage STORE_URL --encryption-key-file KEY_FILE`, where `KEY_FILE` is that file, and deletes the folder when the publish ends.
+
+The connector never publishes a base that is not sealed. It checks that the machine can keep the key only in memory when it gets the job, and again before the publish. These conditions must be true:
+
+- Swap is off.
+- Core dumps go to a file, not to a program.
+- The private folder in memory that `chopin connect` made is there.
+- The snapshot engine reads key files.
+
+If a check fails, the connector publishes nothing and reports the build as failed.
+
+Chopin can take up to 4 minutes to answer a report of a sealed base, because it reads the compact image whole. The `chopin` connector waits up to 5 minutes for each answer. If Chopin refuses a report of a base, or does not answer it after three tries, the connector sends `{ "lease", "failed": true }` one time, so that the lease closes. If Chopin recorded the base before, the base stays recorded, and the failure gets `409 run-unknown`.
 
 A report of a build that succeeded includes these fields:
 
@@ -303,8 +314,8 @@ Chopin records a base only when all of these conditions are true:
   - `os`, `repoUrl`, and `head` match the OS, the repository, and the commit of the lease.
   - The compact image exists at `compactKey`, with the exact size `compactBytes`.
 - With snapshot encryption on, the base is sealed under the base key of its repository, as the snapshot engine seals it:
-  - The descriptor is an `ATENC2` envelope that the engine sealed for the name `bases/CONTENT_ID.json` under that key. Chopin opens it before it does the checks above.
-  - The compact image is stored under its keyed name, `data/keyed/`, not at `compactKey`. Its size is `compactBytes` plus the 44 bytes of the envelope.
+  - The descriptor is an `ATENC2` envelope that the engine sealed for the name `bases/CONTENT_ID.json` under that key. Chopin opens it before it does those checks.
+  - The compact image is stored under its keyed name, `data/keyed/`, not at `compactKey`. Chopin reads it whole and opens its envelope. The envelope must have the ID of that key, and its tag must authenticate the image for the name `compactKey` and the hash `compactSha256`. The image inside must be `compactBytes` long, with the SHA-256 hash `compactSha256`.
 
   No Planner can read a base that was published without the key, or under another key. Chopin refuses such a base with `403 attestation-invalid`.
 

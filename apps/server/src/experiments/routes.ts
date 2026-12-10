@@ -343,8 +343,15 @@ import {
 	type ObjectKeys,
 	objectKeys,
 	openObject,
+	sealedDataObject,
 	storedName,
 } from "../snapshot-store/encrypted-objects";
+
+/**
+ * How long Chopin reads a sealed base's compact image for, whole, to open it before it records the
+ * base: within the time its builder waits for the answer (`BASE_REPORT_MS` in the connector).
+ */
+const BASE_IMAGE_CHECK_MS = 4 * 60_000;
 
 export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
 
@@ -9206,7 +9213,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let store = options.snapshotStore!;
 		// With snapshot encryption on, the builder's engine sealed the base under its repository's base
 		// key: its descriptor in an envelope bound to its name, and its compact image in one, stored under
-		// its keyed name. A base not sealed so is one no Planner could read.
+		// its keyed name and bound to its content. Both are opened here, the image read whole as it
+		// arrives: a base not sealed so is one no Planner could read.
 		let sealed: ObjectKeys | undefined;
 		if (options.snapshotKeys) {
 			let opened = await openBaseKey(options.snapshotKeys, lease.repositoryId);
@@ -9230,9 +9238,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			let compact = publishedBase(text, report, lease);
 			if (typeof compact === "string") return compact;
-			let size = await store.size(prefix, sealed ? storedName(compact.key, sealed) : compact.key);
+			if (sealed) {
+				let keys = sealed;
+				let { key, bytes } = compact;
+				let opened = await store.readStreamed(
+					prefix,
+					storedName(key, keys),
+					body => sealedDataObject(key, bytes, keys, body),
+					BASE_IMAGE_CHECK_MS,
+				);
+				if (opened === undefined) return "missing";
+				return opened
+					? undefined
+					: "its compact image isn't the one its descriptor names, sealed under its repository's base key";
+			}
+			let size = await store.size(prefix, compact.key);
 			if (size === undefined) return "missing";
-			return size === compact.bytes + (sealed ? ENVELOPE_BYTES : 0)
+			return size === compact.bytes
 				? undefined
 				: "its compact image isn't the size its descriptor says";
 		})().catch((error: unknown) => {

@@ -2601,6 +2601,19 @@ test.skipIf(!process.env.TEST_DATABASE_URL)(
 /** When Azure answers a request for a user delegation key: told it's asked, then held to `gate`. */
 type KeyGate = { asked?: () => void; gate?: Promise<void> };
 
+/** `bytes` as a body that arrives a few bytes at a time, as a large blob does. */
+function chunked(bytes: Uint8Array) {
+	let at = 0;
+	return new ReadableStream<Uint8Array>({
+		pull(controller) {
+			if (at >= bytes.length) return controller.close();
+			let size = 1 + (at % 977);
+			controller.enqueue(bytes.slice(at, at + size));
+			at += size;
+		},
+	});
+}
+
 /**
  * A snapshot store on a fake Azure that holds `written`'s blobs alone, by their names in the
  * container: a managed identity's token, a user delegation key (answered as `keys` says), and reads.
@@ -2626,7 +2639,7 @@ function baseStore(written: Map<string, string | Uint8Array>, keys: KeyGate = {}
 				}
 				return init?.method === "HEAD"
 					? new Response(null, { headers: { "content-length": String(Buffer.byteLength(body)) } })
-					: new Response(typeof body === "string" ? body : new Uint8Array(body));
+					: new Response(typeof body === "string" ? body : chunked(body));
 			}
 			let expiry = /<Expiry>([^<]*)</.exec(String(init?.body))![1];
 			keys.asked?.();
@@ -2848,6 +2861,20 @@ test("with snapshot encryption on, a builder's report waits while its repository
 			expect([answer.status, answer.headers.get("retry-after"), (await answer.json()).error])
 				.toEqual([503, "30", "snapshot-keys-unavailable"]);
 			expect(await context.storage.machines.base(job.baseId)).toBeUndefined();
+			// Its builder lets the build go as failed: its lease is closed then, and nothing is recorded.
+			expect(
+				(await ask("/api/connector/base-build/result", { lease: job.leaseId, failed: true }))
+					.status,
+			).toBe(204);
+			vaultDown = false;
+			let again = await ask("/api/connector/base-build/result", {
+				lease: job.leaseId,
+				attestation: attestation(helper, job),
+				setup: { ok: true },
+				...PUBLISHED,
+			});
+			expect([again.status, (await again.json()).error]).toEqual([409, "run-unknown"]);
+			expect(await context.storage.machines.base(job.baseId)).toBeUndefined();
 		} finally {
 			await close();
 		}
@@ -2907,8 +2934,10 @@ test.skipIf(process.platform !== "linux")(
 					...job,
 					encryption: { base: { version: 1, key: new Uint8Array(32).fill(9) } },
 				};
+				let elsewhere: Array<Awaited<ReturnType<typeof build>>> = [];
 				for (let built of [plain, other]) {
-					let refused = await report(await build(built));
+					elsewhere.push(await build(built));
+					let refused = await report(elsewhere.at(-1)!);
 					expect([refused.status, (await refused.json()).error]).toEqual([
 						403,
 						"attestation-invalid",
@@ -2923,12 +2952,21 @@ test.skipIf(process.platform !== "linux")(
 				for (let bytes of sealed.stored.values()) {
 					expect(Buffer.from(bytes.subarray(0, 8)).toString("latin1")).toBe("ATENC2\0\0");
 				}
-				// Its compact image is checked by its keyed name, an envelope's bytes longer than it says.
+				// Its compact image is read whole by its keyed name and opened: anything but that very image,
+				// sealed under the base key for its name and content, isn't recorded, whatever its length.
 				let compact = [...sealed.stored.keys()].find(name => name.startsWith("data/keyed/"))!;
 				let whole = sealed.stored.get(compact)!;
+				let changed = new Uint8Array(whole);
+				changed[changed.length - 1]! ^= 1;
+				let otherKey = [...elsewhere[1]!.stored].find(([name]) =>
+					name.startsWith("data/keyed/")
+				)![1];
+				expect(otherKey.length).toBe(whole.length);
 				for (
 					let [what, stored, status, error] of [
 						["one byte short", whole.subarray(1), 403, "attestation-invalid"],
+						["one byte changed", changed, 403, "attestation-invalid"],
+						["the same image sealed under another key", otherKey, 403, "attestation-invalid"],
 						["missing", undefined, 409, "base-missing"],
 					] as const
 				) {
@@ -2942,6 +2980,15 @@ test.skipIf(process.platform !== "linux")(
 				expect(recorded.status).toBe(200);
 				expect((await recorded.json()).base).toMatchObject({
 					kind: "blueprint",
+					contentId: sealed.base.contentId,
+				});
+				// A failure its builder sends after, as one that never heard back does, changes nothing.
+				let late = await ask("/api/connector/base-build/result", {
+					lease: job.leaseId,
+					failed: true,
+				});
+				expect([late.status, (await late.json()).error]).toEqual([409, "run-unknown"]);
+				expect(await context.storage.machines.base(job.baseId)).toMatchObject({
 					contentId: sealed.base.contentId,
 				});
 				// A Planner's engine reads it back whole with the repository's base key, as its wake is handed

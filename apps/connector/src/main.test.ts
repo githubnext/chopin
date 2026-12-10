@@ -2595,7 +2595,15 @@ test.skipIf(process.platform !== "linux")(
  * memory, with an engine whose help, as on a cold boot, takes a second. The keys header of each
  * connection and base build request, in order.
  */
-async function connectHandingKeys(options: { plannerCommand: string[]; capabilities: string[] }) {
+async function connectHandingKeys(options: {
+	plannerCommand: string[];
+	capabilities: string[];
+	/**
+	 * A base build job Chopin hands the first time it is asked: the service stops once its build's
+	 * end is reported, not at its first wait for work.
+	 */
+	job?: () => Record<string, unknown>;
+}) {
 	let directory = await mkdtemp(join(scratch, "state-keys-"));
 	let home = await realpath(await mkdtemp(join(scratch, "home-keys-")));
 	let root = await realpath(await mkdtemp(join(scratch, "snapshots-")));
@@ -2609,7 +2617,19 @@ async function connectHandingKeys(options: { plannerCommand: string[]; capabilit
 	);
 	await mkdir(join(root, "staging"), { mode: 0o700 });
 	let helper = join(root, "images.sock");
-	await writeFile(helper, "");
+	// The image helper, which records each request and refuses it.
+	let helped: unknown[] = [];
+	let images = Bun.listen({
+		unix: helper,
+		socket: {
+			data(socket, data) {
+				helped.push(JSON.parse(data.toString("utf8").split("\n")[0]!));
+				socket.end('{"ok":false,"op":"create","code":"stand-in","message":"stand-in"}\n');
+			},
+		},
+	});
+	let results: unknown[] = [];
+	let job = options.job;
 	let real = {
 		lstat: HOST_FACTS.lstat,
 		statfs: HOST_FACTS.statfs,
@@ -2657,9 +2677,19 @@ async function connectHandingKeys(options: { plannerCommand: string[]; capabilit
 			}
 			if (path === "/api/connector/connections" || path === "/api/connector/base-build") {
 				keys.push([path, request.headers.get(CONNECTOR_SNAPSHOT_KEYS_HEADER)]);
+				if (path === "/api/connector/base-build" && job) {
+					let answer = job();
+					job = undefined;
+					return Response.json(answer);
+				}
 				return path === "/api/connector/base-build"
 					? new Response(null, { status: 204 })
 					: Response.json({ token: "conn" });
+			}
+			if (path === "/api/connector/base-build/result") {
+				results.push(await request.json());
+				stopService?.();
+				return new Response(null, { status: 204 });
 			}
 			if (path === "/connector/mcp") {
 				let server = new Server({ name: "fake-chopin", version: "1" }, {
@@ -2667,7 +2697,7 @@ async function connectHandingKeys(options: { plannerCommand: string[]; capabilit
 				});
 				server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
 				server.setRequestHandler(CallToolRequestSchema, async request => {
-					if (request.params.name === "wait_for_work") stopService?.();
+					if (request.params.name === "wait_for_work" && !options.job) stopService?.();
 					return { content: [{ type: "text", text: "{}" }] };
 				});
 				let transport = new WebStandardStreamableHTTPServerTransport({
@@ -2759,8 +2789,9 @@ async function connectHandingKeys(options: { plannerCommand: string[]; capabilit
 				report: { engine: "mxc" as const },
 			}),
 		});
-		return { code: process.exitCode ?? 0, keys, said };
+		return { code: process.exitCode ?? 0, keys, said, helped, results };
 	} finally {
+		images.stop(true);
 		for (let listener of process.listeners("SIGINT")) {
 			if (!sigintBefore.includes(listener)) process.removeListener("SIGINT", listener);
 		}
@@ -2807,6 +2838,47 @@ test.skipIf(process.platform !== "linux")(
 		let builds = keys.filter(([path]) => path === "/api/connector/base-build");
 		expect(builds.length, said).toBeGreaterThan(0);
 		expect(builds[0], said).toEqual(["/api/connector/base-build", "memory"]);
+	},
+	60_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a pool connect hands its base builder the key folder it made, so a base Chopin seals under a key is built, not let go of",
+	async () => {
+		let baseId = "0b6c8f1e-2f6d-4a3e-9c1d-7e5f4a3b2c1d";
+		let leaseId = "6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b";
+		let { code, said, helped, results } = await connectHandingKeys({
+			plannerCommand: [],
+			capabilities: ["size:8", "image:v1"],
+			job: () => {
+				let half = new Date(Date.now() + 30 * 60_000).toISOString();
+				return {
+					lease: { v: 1 },
+					leaseId,
+					baseId,
+					commit: "a".repeat(40),
+					os: "linux",
+					image: "v1",
+					expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+					expiresInMs: 60 * 60_000,
+					repository: { id: "R_kgDOabc123", owner: "octo", name: "repo" },
+					github: { token: "ghs_clone", expiresAt: half },
+					store: {
+						url: `https://account.blob.core.windows.net/snapshots/R_kgDOabc123/_bases/${baseId}`,
+						host: "account.blob.core.windows.net",
+						credential: { type: "azure-sas", sas: "sv=1", expiresAt: half },
+					},
+					encryption: {
+						base: { version: 1, key: Buffer.alloc(32, 7).toString("base64url") },
+					},
+				};
+			},
+		});
+		expect(code, said).toBe(0);
+		// Its build began: it asked the image helper for the base's image, which the stand-in refused.
+		expect(helped[0], said).toMatchObject({ op: "create" });
+		expect(said).not.toContain("can't keep Chopin's encryption keys");
+		expect(results).toEqual([{ lease: leaseId, failed: true }]);
 	},
 	60_000,
 );

@@ -322,7 +322,16 @@ test.skipIf(process.platform !== "linux")(
 						{ ...KEEPS_KEYS, corePattern: () => "|/usr/share/apport/apport -p%p -- %E\n" },
 					],
 					["no private folder in memory", keyedHost(dir.path, undefined), KEEPS_KEYS],
-					["a folder on a disk", keyedHost(dir.path, scratch.path), KEEPS_KEYS],
+					// Private and the connector's own, but on ext4, whatever this host's temporary folder is on.
+					[
+						"a folder on a disk",
+						keyedHost(dir.path, scratch.path),
+						{
+							...KEEPS_KEYS,
+							statfs: (path: string) =>
+								path === scratch.path ? { type: 0xef53 } : HOST_FACTS.statfs(path),
+						},
+					],
 					[
 						"an engine that can't read key files",
 						keyedHost(join(dir.path, "old"), keys, "--storage\n"),
@@ -530,15 +539,19 @@ test("a report of a published base counts only when Chopin answers with that ver
 			{ kind: "clone-only" },
 		]
 	) {
-		await using server = chopin([confirmed(wrong)]);
+		await using server = chopin([confirmed(wrong), () => new Response(null, { status: 204 })]);
 		await expect(reportBase(server.url, "machine", BASE, PUBLISHED, signal), JSON.stringify(wrong))
 			.rejects.toThrow(
 				"Chopin didn't confirm the base build result.",
 			);
-		expect(server.posts).toHaveLength(1);
+		// Not taken: let go of as a failed build, so its lease is closed.
+		expect(server.posts).toEqual([PUBLISHED, { lease: PUBLISHED.lease, failed: true }]);
 	}
 	{
-		await using server = chopin([() => new Response(null, { status: 204 })]);
+		await using server = chopin([
+			() => new Response(null, { status: 204 }),
+			() => new Response(null, { status: 204 }),
+		]);
 		await expect(reportBase(server.url, "machine", BASE, PUBLISHED, signal)).rejects.toThrow(
 			"Chopin didn't confirm the base build result.",
 		);
@@ -606,7 +619,6 @@ test("a too-large failure report an older server refuses as invalid-request is r
 			],
 			["409 run-unknown", tooLarge, () => Response.json({ error: "run-unknown" }, { status: 409 })],
 			["plain failure", plain, invalid],
-			["published base", PUBLISHED, invalid],
 		] as const
 	) {
 		await using server = chopin([reply, () => new Response(null, { status: 204 })]);
@@ -654,8 +666,8 @@ test(
 			await reportBase(server.url, "machine", BASE, unusable, signal);
 			expect(server.posts).toEqual([unusable, plain]);
 		}
-		// Only an explicit refusal of what an older server can't read: never a setup it reads, nor
-		// another refusal.
+		// Any other refusal is no older server's answer to what it can't read: the report wasn't taken,
+		// and is let go of as a failed build all the same, so its lease is closed.
 		for (
 			let [label, report, reply] of [
 				["a failed step", { ...PUBLISHED, setup: { ok: false, step: 2, exitCode: 1 } }, invalid],
@@ -670,7 +682,7 @@ test(
 			await using server = chopin([reply, () => new Response(null, { status: 204 })]);
 			await expect(reportBase(server.url, "machine", BASE, report, signal), label).rejects
 				.toThrow();
-			expect(server.posts, label).toEqual([report]);
+			expect(server.posts, label).toEqual([report, plain]);
 		}
 		// No answer at all says nothing of what the server read: the report is tried again as it was.
 		{
@@ -680,6 +692,71 @@ test(
 			]);
 			await reportBase(server.url, "machine", BASE, unusable, signal);
 			expect(server.posts).toEqual([unusable, unusable]);
+		}
+	},
+	20_000,
+);
+
+test(
+	"a base Chopin refuses is let go of as a failed build, once, by its lease, so its lease is closed; one it took, or a stopped build, sends nothing more",
+	async () => {
+		let signal = new AbortController().signal;
+		let failed: BaseBuildReport = { lease: PUBLISHED.lease, failed: true };
+		let taken = () => new Response(null, { status: 204 });
+		for (
+			let [label, refusal] of [
+				[
+					"a base that isn't the one reported",
+					() => Response.json({ error: "attestation-invalid" }, { status: 403 }),
+				],
+				[
+					"a base whose files aren't there",
+					() => Response.json({ error: "base-missing" }, { status: 409 }),
+				],
+			] as const
+		) {
+			await using server = chopin([refusal, taken]);
+			await expect(reportBase(server.url, "machine", BASE, PUBLISHED, signal), label).rejects
+				.toThrow();
+			expect(server.posts, label).toEqual([PUBLISHED, failed]);
+		}
+		// A failure Chopin doesn't take, as one for a lease a base was recorded under, changes nothing more.
+		{
+			await using server = chopin([
+				() => Response.json({ error: "attestation-invalid" }, { status: 403 }),
+				() => Response.json({ error: "run-unknown" }, { status: 409 }),
+			]);
+			await expect(reportBase(server.url, "machine", BASE, PUBLISHED, signal)).rejects.toThrow(
+				"Chopin refused the base build request (HTTP 403).",
+			);
+			expect(server.posts).toEqual([PUBLISHED, failed]);
+		}
+		// Taken at a later try, after an answer that was lost: no failure follows.
+		{
+			await using server = chopin([() => new Response(null, { status: 502 }), confirmed({})]);
+			await reportBase(server.url, "machine", BASE, PUBLISHED, signal);
+			expect(server.posts).toEqual([PUBLISHED, PUBLISHED]);
+		}
+		// A build stopped while Chopin answers sends nothing more.
+		{
+			let stop = new AbortController();
+			let posts: unknown[] = [];
+			let server = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request) {
+					posts.push(await request.json());
+					stop.abort();
+					return Response.json({ error: "attestation-invalid" }, { status: 403 });
+				},
+			});
+			try {
+				await expect(reportBase(server.url.origin, "machine", BASE, PUBLISHED, stop.signal)).rejects
+					.toThrow();
+				expect(posts).toEqual([PUBLISHED]);
+			} finally {
+				server.stop(true);
+			}
 		}
 	},
 	20_000,
@@ -701,9 +778,21 @@ test(
 			expect(performance.now() - started).toBeGreaterThanOrEqual(2_900);
 		}
 		{
-			await using server = chopin([]);
+			let unavailable = () => new Response(null, { status: 503 });
+			await using server = chopin([
+				unavailable,
+				unavailable,
+				unavailable,
+				() => new Response(null, { status: 204 }),
+			]);
 			await expect(reportBase(server.url, "machine", BASE, PUBLISHED, signal)).rejects.toThrow();
-			expect(server.posts).toHaveLength(3);
+			// Never taken: let go of as a failed build, so its lease is closed.
+			expect(server.posts).toEqual([
+				PUBLISHED,
+				PUBLISHED,
+				PUBLISHED,
+				{ lease: PUBLISHED.lease, failed: true },
+			]);
 		}
 		{
 			await using server = chopin([confirmed({})]);
