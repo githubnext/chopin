@@ -3043,7 +3043,8 @@ export class AgentLink {
 
 	/**
 	 * Whether the client will say whether the Planner turn it ran last is saved, and hasn't yet: it
-	 * offers `portable-idle`, it is idle, and that turn has no word yet.
+	 * offers `portable-idle`, it is idle, and that turn has no word yet, or only a report that it is
+	 * saved still being checked.
 	 */
 	get saveWordAwaited(): boolean {
 		if (!this.offersPortable || this.busy) return false;
@@ -4209,11 +4210,20 @@ export class AgentLink {
 					&& (last.session === undefined || last.session === message.session)
 				) {
 					if (this.#options.snapshotFlushed) {
-						let pending = { session: message.session, turn: last.turn, flushed: false };
+						// Until its check settles, a report that the turn is saved is no word yet (`saveWordAwaited`):
+						// what waits for it goes on waiting, and the turn isn't known saved (`portable`).
+						let pending: { session?: string; turn: PlannerTurnId; flushed?: boolean } = {
+							session: message.session,
+							turn: last.turn,
+							...(message.flushed ? {} : { flushed: false }),
+						};
 						this.#lastTurn = pending;
 						void this.#options.snapshotFlushed(message, false).then(saved => {
 							if (this.#lastTurn === pending) pending.flushed = saved;
-						}).catch(error => console.error("[agent] checkpoint could not be recorded", error));
+						}).catch(error => {
+							if (this.#lastTurn === pending) pending.flushed = false;
+							console.error("[agent] checkpoint could not be recorded", error);
+						});
 					} else {
 						this.#lastTurn = { ...last, session: message.session, flushed: message.flushed };
 						this.#options.flushed?.(last.turn, message.flushed, message.omitted);

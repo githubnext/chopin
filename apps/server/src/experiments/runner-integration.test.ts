@@ -1513,9 +1513,9 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 
 	/**
 	 * A runner whose Planner's turn ended with its client's word on it still due, then closed as its
-	 * life is up, and a turn asked of it: held for that word.
+	 * life is up.
 	 */
-	async function heldForSaveWord() {
+	async function closingWithWordDue() {
 		let env = await poolServer();
 		let doc = env.channel.id;
 		let m1 = await env.connectPool("pool-1");
@@ -1542,6 +1542,13 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 		env.advance(POOL_RUNNER_MAX_LIFE_MS + 60_000);
 		await env.req("GET", "/api/pool/demand", { login: "member" });
 		expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", planner: "idle" });
+		return { env, doc, m1, m2, link, turn, session };
+	}
+
+	/** As `closingWithWordDue`, and a turn asked of it: held for that word. */
+	async function heldForSaveWord() {
+		let closing = await closingWithWordDue();
+		let { env, doc, m1, m2 } = closing;
 		// A person's next message: held while the word is due, nothing ends, and no other runner is taken.
 		await env.runtime.plannerAsked(doc, "chat-send", "U_member");
 		await Bun.sleep(20);
@@ -1551,10 +1558,9 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 			vm: "closing",
 			planner: "idle",
 			stopping: false,
-			heldForSave: true,
 		});
 		expect((await m2.poll([])).planners ?? []).toEqual([]);
-		return { env, doc, m1, m2, link, turn };
+		return closing;
 	}
 
 	it("a turn asked of a closing runner while its Planner's save word is due waits for it: the save lands, the Planner stops, and the turn takes a fresh runner", async () => {
@@ -1623,6 +1629,70 @@ describe("what a Planner's client says of its last turn on its next link (F4)", 
 				planner: "idle",
 				stopping: false,
 			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a line told to wait for a closing runner's save word is woken though the wait passes before its turn is asked of the runner", async () => {
+		let { env, doc, m1 } = await closingWithWordDue();
+		try {
+			// The line's check answers held while the word is due; what it asks of the runner then waits
+			// for the pool, and the wait passes meanwhile.
+			let free!: () => void;
+			let pool = env.runtime.connections.locked("pool", () => new Promise<void>(go => free = go));
+			expect(await env.runtime.runnerTurnHeld(doc, "U_member")).toBe(true);
+			env.advance(POOL_RUNNER_SAVE_WAIT_MS + 1_000);
+			free();
+			await pool;
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.resumed).toEqual([doc]);
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(false);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", planner: "idle" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("wakes a document whose check alone was held for a closing runner's save word, with no turn asked, as a Build press's is", async () => {
+		let { env, doc, link, turn } = await closingWithWordDue();
+		try {
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(true);
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: false,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.resumed).toEqual([doc]);
+			expect(await env.runtime.runnerTurnHeld(doc)).toBe(false);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("wakes a document whose turn was refused its start on a closing runner while its Planner's save word was due", async () => {
+		let { env, doc, link, turn, session } = await closingWithWordDue();
+		try {
+			await expect(
+				session.doPromptTurn({ prompt: "more", skills: [], tools: [], emit: () => {} }),
+			).rejects.toThrow();
+			link.send({
+				type: "flushed",
+				session: "s1",
+				turn,
+				flushed: false,
+				snapshot: null,
+				omitted: [],
+			});
+			await Bun.sleep(20);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.resumed).toEqual([doc]);
 		} finally {
 			await env.cleanup();
 		}
