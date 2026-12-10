@@ -987,21 +987,25 @@ export class SnapshotStore {
 		signal?: AbortSignal,
 	): Promise<T | undefined> {
 		blobName(segments, key);
-		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
+		// Its time runs from here: what asking for the identity's token takes comes out of it, and a read
+		// with none left isn't started.
+		let deadline = signal
+			? AbortSignal.any([AbortSignal.timeout(ms), signal])
+			: AbortSignal.timeout(ms);
 		let fix =
 			`Check the storage account's name in SNAPSHOT_STORE_URL, and that this VM can reach ${this.host}.`;
 		let reach = (error: unknown) =>
 			new SnapshotStoreError(
 				`Chopin couldn't reach ${this.host} (${unreached(error, ms)}). ${fix}`,
 			);
+		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
+		if (deadline.aborted) throw reach(deadline.reason);
 		let response: Response;
 		try {
 			response = await this.#fetch()(`${this.config.url}/${segments.join("/")}/${key}`, {
 				headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
 				redirect: "manual",
-				signal: signal
-					? AbortSignal.any([AbortSignal.timeout(ms), signal])
-					: AbortSignal.timeout(ms),
+				signal: deadline,
 			});
 		} catch (error) {
 			throw reach(error);
