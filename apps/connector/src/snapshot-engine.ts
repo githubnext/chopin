@@ -19,7 +19,7 @@ import { readSnapshotJson, snapshotObject } from "./snapshot-json";
 import { redacted, SHOWN_CHARS } from "./terminal-text";
 
 const REPORT_BYTES = 256 * 1024;
-const STDERR_TAIL_BYTES = 16 * 1024;
+export const STDERR_TAIL_BYTES = 16 * 1024;
 const STDERR_DRAIN_GRACE_MS = 200;
 const EXIT_GRACE_MS = 15_000;
 
@@ -550,7 +550,15 @@ async function readStderrTail(
 			start += 1;
 		}
 	}
-	return new TextDecoder("utf-8", { fatal: false }).decode(joined.subarray(start));
+	let decoded = new TextDecoder("utf-8", { fatal: false }).decode(joined.subarray(start));
+	if (truncated) {
+		// Drop the incomplete leading line crossed by the raw capture boundary so a cut credential
+		// fragment can never survive redaction; if no complete line follows, omit stderr altogether.
+		let firstLineBreak = decoded.indexOf("\n");
+		if (firstLineBreak < 0) return "";
+		decoded = decoded.slice(firstLineBreak + 1);
+	}
+	return decoded;
 }
 
 export async function runHostSnapshots(options: {
