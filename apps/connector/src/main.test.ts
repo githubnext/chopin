@@ -22,6 +22,7 @@ import { CONNECTOR_PROTOCOL, VERSION } from "./version";
 import { COMMANDS, refusalWords, runCli } from "./main";
 import { UsageError } from "./args";
 import { SELF } from "./machine";
+import { HOST_FACTS } from "./snapshot-engine";
 
 /** What every mistake in how a command was called ends with. */
 const HINT = `Run \`${SELF} help\` for every command and option.`;
@@ -2585,6 +2586,198 @@ test.skipIf(process.platform !== "linux")(
 			}
 		}
 	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a pool connect that hands Chopin's keys over in memory waits for its snapshot engine's answer on key files, so its first request already says so",
+	async () => {
+		let directory = await mkdtemp(join(scratch, "state-keys-"));
+		let home = await realpath(await mkdtemp(join(scratch, "home-keys-")));
+		let root = await realpath(await mkdtemp(join(scratch, "snapshots-")));
+		let runtime = await realpath(await mkdtemp(join(scratch, "runtime-")));
+		// The pool image's snapshot tools: an engine whose help, as on a cold boot, takes a while.
+		let engine = join(root, "engine", "bin", "atomic");
+		await mkdir(join(root, "engine", "bin"), { recursive: true });
+		await writeFile(
+			engine,
+			"#!/bin/sh\nsleep 1\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
+			{ mode: 0o755 },
+		);
+		await mkdir(join(root, "staging"), { mode: 0o700 });
+		let helper = join(root, "images.sock");
+		await writeFile(helper, "");
+		// This machine as a pool image makes it: the tools root's, swap off, no core dumps, and its
+		// user's runtime folder in memory.
+		let real = {
+			lstat: HOST_FACTS.lstat,
+			statfs: HOST_FACTS.statfs,
+			swaps: HOST_FACTS.swaps,
+			corePattern: HOST_FACTS.corePattern,
+			limits: HOST_FACTS.limits,
+		};
+		let rootOwned = (path: string) =>
+			path === helper || path === engine || root.startsWith(path)
+			|| path.startsWith(`${root}/engine`);
+		Object.assign(HOST_FACTS, {
+			lstat: (path: string) => {
+				let found = real.lstat(path);
+				if (!rootOwned(path) || path.startsWith(`${root}/staging`)) return found;
+				let mode = path === helper ? 0o660 : 0o755;
+				return Object.assign(Object.create(Object.getPrototypeOf(found)), found, {
+					uid: 0,
+					mode: (found.mode & ~0o7777) | mode,
+					isSocket: () => path === helper,
+				});
+			},
+			statfs: (path: string) => ({ type: path.startsWith(runtime) ? 0x01021994 : 0xef53 }),
+			swaps: () => "Filename\tType\tSize\tUsed\tPriority\n",
+			corePattern: () => "core\n",
+			limits: () => "Max core file size        0                    0                    bytes\n",
+		});
+		let firstKeys: Array<string | null> = [];
+		let stopService: (() => void) | undefined;
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/version") {
+					return Response.json({
+						protocol: { min: 2, max: CONNECTOR_PROTOCOL },
+						version: VERSION,
+						snapshotImages: true,
+						snapshotImagesOs: ["linux"],
+					});
+				}
+				if (path === "/api/connector/pairings") {
+					return Response.json({ token: `chopin_m_${"P".repeat(43)}` });
+				}
+				if (path === "/api/connector/connections") {
+					firstKeys.push(request.headers.get(CONNECTOR_SNAPSHOT_KEYS_HEADER));
+					return Response.json({ token: "conn" });
+				}
+				if (path === "/connector/mcp") {
+					let server = new Server({ name: "fake-chopin", version: "1" }, {
+						capabilities: { tools: {} },
+					});
+					server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+					server.setRequestHandler(CallToolRequestSchema, async request => {
+						if (request.params.name === "wait_for_work") stopService?.();
+						return { content: [{ type: "text", text: "{}" }] };
+					});
+					let transport = new WebStandardStreamableHTTPServerTransport({
+						sessionIdGenerator: undefined,
+						enableJsonResponse: true,
+					});
+					await server.connect(transport);
+					return transport.handleRequest(request);
+				}
+				return new Response(null, { status: 404 });
+			},
+		});
+		let url = `http://127.0.0.1:${chopin.port}`;
+		let before = {
+			state: process.env.CHOPIN_HOME,
+			url: process.env.CHOPIN_URL,
+			key: process.env.CHOPIN_POOL_KEY,
+			runtime: process.env.XDG_RUNTIME_DIR,
+		};
+		process.env.CHOPIN_HOME = directory;
+		process.env.CHOPIN_URL = url;
+		process.env.CHOPIN_POOL_KEY = POOL_KEY;
+		process.env.XDG_RUNTIME_DIR = runtime;
+		let settings = {
+			server: url,
+			command: [process.execPath, join(import.meta.dir, "testing", "fake-agent.ts")],
+			install: ["true"],
+			planners: [],
+			plannerCommand: [process.execPath, "--version"],
+			pool: true,
+			capabilities: ["size:8"],
+			env: {},
+			image: { imageHelper: helper, snapshotRoot: root, snapshotImageBytes: 64 * 1024 ** 3 },
+			prepared: { version: VERSION, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
+		};
+		// Installed as a pool image's boot installs it: its service runs that connect.
+		await writeFile(
+			join(directory, "config.json"),
+			JSON.stringify({
+				connect: settings,
+				service: {
+					executable: process.execPath,
+					directory,
+					version: VERSION,
+					installedAt: Date.now(),
+					settings,
+				},
+			}),
+		);
+		let { host } = recordingHost(home, {
+			answer: line =>
+				line === "systemctl --user show --property=Version"
+					? { stdout: "Version=255\n" }
+					: line.startsWith("loginctl show-user")
+					? { stdout: "yes\n" }
+					: line.startsWith("systemctl --user is-active")
+					? { code: 3, stdout: "inactive\n" }
+					: undefined,
+		});
+		let stdout = process.stdout.write.bind(process.stdout);
+		let stderr = process.stderr.write.bind(process.stderr);
+		let said = "";
+		let hear = ((chunk: string | Uint8Array) => {
+			said += String(chunk);
+			return true;
+		}) as typeof process.stderr.write;
+		process.stdout.write = hear;
+		process.stderr.write = hear;
+		let sigintBefore = process.listeners("SIGINT");
+		let stopped = false;
+		stopService = () => {
+			if (stopped) return;
+			stopped = true;
+			process.emit("SIGINT");
+		};
+		try {
+			process.exitCode = undefined;
+			await runCli(["connect", "--service"], {
+				host,
+				executable: process.execPath,
+				cap: () => ({ cpu: true, set() {}, used: () => undefined }),
+				support: { ...SUPPORTED_HOST, platform: "linux" },
+				recipes: hostRecipes,
+				trustHelper: socket => socket === helper,
+				openSandbox: async options => ({
+					...hostSandbox({ work: join(options.directory, "work") }),
+					report: { engine: "mxc" as const },
+				}),
+			});
+			expect(process.exitCode ?? 0, said).toBe(0);
+			expect(firstKeys.length, said).toBeGreaterThan(0);
+			expect(firstKeys[0], said).toBe("memory");
+		} finally {
+			for (let listener of process.listeners("SIGINT")) {
+				if (!sigintBefore.includes(listener)) process.removeListener("SIGINT", listener);
+			}
+			Object.assign(HOST_FACTS, real);
+			process.stdout.write = stdout;
+			process.stderr.write = stderr;
+			process.exitCode = 0;
+			await chopin.stop(true);
+			for (
+				let [name, value] of [
+					["CHOPIN_HOME", before.state],
+					["CHOPIN_URL", before.url],
+					["CHOPIN_POOL_KEY", before.key],
+					["XDG_RUNTIME_DIR", before.runtime],
+				]
+			) {
+				if (value === undefined) delete process.env[name!];
+				else process.env[name!] = value;
+			}
+		}
+	},
+	60_000,
 );
 
 test("a connect whose agent fails its start check lets go of its sandbox and the base dir", async () => {
