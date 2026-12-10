@@ -180,6 +180,11 @@ init)
   printf '{"attached":true,"document":"${DOCUMENT}","slot":"%s","generation":0,"chain":"planner-0","root":true,"work":true,"home":true}' "$s" > fake-attached
   printf '{"chain":"planner-0"}\n' ;;
 restore)
+  if [ -e ../refuse-restore-stderr ]; then
+    cat ../refuse-restore-stderr >&2
+    printf '{"type":"result","error":{"code":"restore-refused"}}\n'
+    exit 1
+  fi
   g=$(printf '%s\n' "$@" | sed -n '/^--generation$/{n;p;}')
   h=$(printf '%s\n' "$@" | sed -n '/^--head-must-be$/{n;p;}')
   # A save Chopin never acknowledged moved the head one past the generation granted.
@@ -1367,6 +1372,63 @@ test.skipIf(process.platform !== "linux")(
 			) => error.message);
 			expect(refused).toContain("(not-mounted)");
 			expect(refused).not.toContain("/srv/private");
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a failed restore logs a bounded, credential-redacted tail of engine stderr without exposing it in the error message",
+	async () => {
+		let f = await fixture();
+		try {
+			let diskKey = Buffer.alloc(32, 0x5a);
+			let baseKey = Buffer.alloc(32, 0x3c);
+			let diskHex = diskKey.toString("hex");
+			let baseB64Url = baseKey.toString("base64url");
+			let docSas = "sv=2024-11-04&sp=rcw&sig=DOC_SAS_SECRET_VALUE_12345";
+			let baseSas = "sv=2024-11-04&sp=r&sig=BASE_SAS_SECRET_VALUE_67890";
+			let bearer = "ghp_TEST_TOKEN_IN_RESTORE_STDERR_12345";
+			let sealedGrant: SnapshotGrant = {
+				...grant,
+				generation: 2,
+				credential: { ...grant.credential, sas: docSas },
+				base: { ...grant.base, credential: { ...grant.base.credential, sas: baseSas } },
+				encryption: {
+					disk: { version: 1, key: new Uint8Array(diskKey) },
+					base: { version: 1, key: new Uint8Array(baseKey) },
+				},
+			};
+			await writeFile(
+				join(f.paths.staging, "refuse-restore-stderr"),
+				`fetching ${sealedGrant.url}?${docSas} base=${baseSas} disk=${diskHex} baseKey=${baseB64Url} token=${bearer}\nrestore failed: corrupted block header at offset 4096\n`,
+			);
+			let logs: string[] = [];
+			let image = new PlannerImage(f.paths, DOCUMENT, NO_SWAP, line => logs.push(line));
+			let refused = await image.wake(sealedGrant, new AbortController().signal, alias).catch((
+				error: Error,
+			) => error.message);
+			expect(refused).toContain("(restore-refused)");
+			expect(refused).not.toContain("corrupted block header");
+			expect(logs.length).toBe(1);
+			expect(logs[0]).toContain("Snapshot restore failed");
+			expect(logs[0]).toContain("(restore-refused)");
+			expect(logs[0]).toContain("corrupted block header at offset 4096");
+			expect(logs[0]).toContain("[redacted]");
+			for (
+				let secret of [
+					docSas,
+					baseSas,
+					"DOC_SAS_SECRET",
+					"BASE_SAS_SECRET",
+					diskHex,
+					baseB64Url,
+					bearer,
+				]
+			) {
+				expect(logs[0]).not.toContain(secret);
+			}
 		} finally {
 			await f.close();
 		}

@@ -7,6 +7,7 @@ import { askImageHelper, imageTooLarge, plainCode } from "./pool-image-helper";
 import {
 	coreDumpsOff,
 	engineReadsKeyFiles,
+	grantSnapshotSecrets,
 	HOST_FACTS,
 	type HostSnapshotPaths,
 	type PathFacts,
@@ -21,6 +22,7 @@ import type {
 	SnapshotServiceResult,
 	SnapshotWakeReport,
 } from "./snapshot-service";
+import { shownText } from "./terminal-text";
 
 const COMMAND_CLEANUP_MS = 75_000;
 const REFUSAL_FIX =
@@ -151,6 +153,7 @@ export class PlannerImage {
 		readonly paths: HostSnapshotPaths,
 		readonly document: string,
 		private readonly facts: PathFacts = HOST_FACTS,
+		private readonly log?: (line: string) => void,
 	) {
 		this.slot = `planner-${createHash("sha256").update(document).digest("hex").slice(0, 48)}`;
 		this.cwd = join(paths.staging, this.slot);
@@ -427,7 +430,15 @@ export class PlannerImage {
 					args: [...args, ...key, "--json"],
 					signal: useSignal,
 					env,
+					secrets: grantSnapshotSecrets(grant),
 				}));
+		let logFailure = (verb: string, answer: Awaited<ReturnType<typeof runHostSnapshots>>) => {
+			if (!answer.stderr) return;
+			let code = plainCode(commandError(answer.value)?.code);
+			this.log?.(
+				`Snapshot ${verb} failed for ${shownText(this.document)} (${code}): ${answer.stderr}`,
+			);
+		};
 		let env = this.#credentials(grant);
 		let baseRecord = join(this.cwd, "base-record.json");
 		let record = join(this.cwd, "record.json");
@@ -454,7 +465,10 @@ export class PlannerImage {
 				"--output",
 				baseImage,
 			]);
-			if (!confirmed(fetched)) throw problem(fetched.value);
+			if (!confirmed(fetched)) {
+				logFailure("fetch", fetched);
+				throw problem(fetched.value);
+			}
 			if (refresh) {
 				let next = await refresh();
 				if (
@@ -538,7 +552,10 @@ export class PlannerImage {
 				if (
 					!confirmed(mounted) || answer?.chain !== grant.chain || typeof published !== "number"
 					|| published !== head + (advanced ? 2 : 1)
-				) throw problem(mounted.value);
+				) {
+					logFailure("rollback", mounted);
+					throw problem(mounted.value);
+				}
 				// What the image holds is kept as soon as the engine published it, before the helper is asked
 				// whether it holds it: a stop, a refusal or a lost answer in between leaves a held image the
 				// next wake knows, which tells Chopin only once the helper says it holds it.
@@ -577,13 +594,19 @@ export class PlannerImage {
 					await alias.finish(begin.generation, signal);
 					recorded = begin.generation;
 					skipped = grant.generation + 1;
-				} else throw problem(mounted.value);
+				} else {
+					logFailure("restore", mounted);
+					throw problem(mounted.value);
+				}
 			}
 			let answer = snapshotObject(mounted.value);
 			if (
 				!confirmed(mounted) || answer?.chain !== grant.chain
 				|| (grant.generation > 0 && answer.generation !== recorded)
-			) throw problem(mounted.value);
+			) {
+				logFailure(grant.generation === 0 ? "init" : rollback ? "rollback" : "restore", mounted);
+				throw problem(mounted.value);
+			}
 			let ledger = {
 				document: this.document,
 				chain: grant.chain,

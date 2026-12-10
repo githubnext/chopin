@@ -3496,4 +3496,56 @@ exit 1
 			expect(existsSync(join(f.paths.staging, `${slot}.owner`))).toBe(true);
 		}
 	});
+
+	test("a failed guest disk restore passes grant secrets and logs redacted stderr to the machine log", async () => {
+		let f = makeFixture();
+		let errorLogs: string[] = [];
+		let seenSecrets: readonly string[] | undefined;
+		let grant = makeGrant({ generation: 2 });
+		await expect(
+			guestWake({
+				url: "https://chopin.example",
+				machine: "m-token",
+				planner: "p-token",
+				document: DOC,
+				paths: f.paths,
+				keysFolder: f.keysFolder,
+				connectorBase: f.root,
+				tokenDirectory: f.tokenDirectory,
+				cpus: 4,
+				memoryMiB: 8192,
+				runner: RUNNER,
+				signal: new AbortController().signal,
+				facts: f.facts,
+				log: { say: () => {}, error: line => errorLogs.push(line) },
+				requestGrant: async () => ({ kind: "image", grant }),
+				runEngine: async opts => {
+					if (opts.args[1] === "restore") {
+						seenSecrets = opts.secrets;
+						return {
+							code: 1,
+							value: { error: { code: "restore-refused" } },
+							stderr: "block checksum mismatch after [redacted]",
+						};
+					}
+					return { code: 0, value: { ok: true } };
+				},
+				askHelper: okHelper,
+				startVm: async () => {
+					throw new Error("should not start VM");
+				},
+				askFence: async () => ({ open: true }),
+				openEgress: async () => {},
+			}),
+		).rejects.toMatchObject({
+			code: "restore-refused",
+			message: "Couldn't restore and attach the Planner's disk image.",
+		});
+		expect(seenSecrets).toContain(grant.credential.sas);
+		expect(seenSecrets).toContain(grant.base.credential.sas);
+		expect(errorLogs.length).toBe(1);
+		expect(errorLogs[0]).toContain("Guest snapshot restore failed");
+		expect(errorLogs[0]).toContain("(restore-refused)");
+		expect(errorLogs[0]).toContain("block checksum mismatch after [redacted]");
+	});
 });

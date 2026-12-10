@@ -573,7 +573,12 @@ async function selectPlannerImage(
 		let answer = await freshGrant(options, planner, id, signal);
 		if (answer.kind === "legacy") return undefined;
 		await reportSnapshotStatus(...args, "restoring", signal);
-		let image = place.image ??= new PlannerImage(options.snapshot, id);
+		let image = place.image ??= new PlannerImage(
+			options.snapshot,
+			id,
+			undefined,
+			line => options.output.error(line),
+		);
 		let wake = await image.wake(answer.grant, signal, snapshotAlias(...args), async () => {
 			let refreshed = await freshGrant(options, planner, id, signal);
 			if (refreshed.kind !== "image") {

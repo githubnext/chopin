@@ -8,6 +8,7 @@ import {
 	hostSnapshotPaths,
 	keysInMemory,
 	type PathFacts,
+	redactSnapshotStderr,
 	runHostSnapshots,
 	snapshotKeyFolder,
 	trustedHelper,
@@ -483,3 +484,129 @@ test.skipIf(process.platform !== "linux")(
 		}
 	},
 );
+
+test.skipIf(process.platform !== "linux")(
+	"a failed snapshot command keeps a bounded, credential-redacted tail of stderr without deadlocking on large output",
+	async () => {
+		let directory = await mkdtemp(join(tmpdir(), "snapshot-stderr-"));
+		let engine = join(directory, "snapshot-engine");
+		let diskKeyHex = "ab".repeat(32);
+		let sasToken = "sv=2024-11-04&sr=d&sp=rcw&sig=SUPER_SECRET_SAS_SIGNATURE_123456%3D";
+		let ghToken = "gho_SECRET_GITHUB_TOKEN_9876543210";
+		let chopinToken = "chopin_m_SECRET_MACHINE_TOKEN_987654";
+		let bearerToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SIGNATURESECRET";
+		try {
+			await writeFile(
+				engine,
+				`#!/bin/sh
+# Emit >80 KiB to stderr before writing JSON on stdout to verify concurrent draining never deadlocks.
+i=0
+while [ "$i" -lt 1200 ]; do
+  printf 'filler line %04d padding padding padding padding padding padding padding padding\\n' "$i" >&2
+  i=$((i + 1))
+done
+printf 'GET https://user:secretpass@storage.example/blob?%s failed\\n' '${sasToken}' >&2
+printf 'auth Bearer %s gho=\\033[31mgho_ANSI_SPLIT\\033[0m_TOKEN_12345678 %s %s key=%s SharedAccessSignature sr=blob&sig=RAW_SIG_99999999\\n' '${bearerToken}' '${ghToken}' '${chopinToken}' '${diskKeyHex}' >&2
+printf 'final cause: helper returned digest-mismatch\\n' >&2
+printf '{"type":"result","error":{"code":"restore-refused"}}\\n'
+exit 1
+`,
+				{ mode: 0o700 },
+			);
+			let result = await runHostSnapshots({
+				engine,
+				cwd: directory,
+				args: ["host", "restore", "--json"],
+				signal: new AbortController().signal,
+				secrets: [sasToken, diskKeyHex],
+			});
+			expect(result.code).toBe(1);
+			expect(result.value).toEqual({ type: "result", error: { code: "restore-refused" } });
+			expect(result.stderr).toBeDefined();
+			expect([...result.stderr!].length).toBeLessThanOrEqual(500);
+			expect(result.stderr).toContain("final cause: helper returned digest-mismatch");
+			expect(result.stderr).toContain("[redacted]");
+			for (
+				let leak of [
+					"SUPER_SECRET_SAS_SIGNATURE",
+					"secretpass",
+					ghToken,
+					chopinToken,
+					bearerToken,
+					"ANSI_SPLIT",
+					diskKeyHex,
+					"RAW_SIG_99999999",
+					"\x1b",
+				]
+			) {
+				expect(result.stderr).not.toContain(leak);
+			}
+
+			// A succeeding command omits stderr even when the engine writes diagnostic noise there.
+			await writeFile(
+				engine,
+				`#!/bin/sh
+printf 'debug stderr %s\\n' '${ghToken}' >&2
+printf '{"chain":"planner-0"}\\n'
+exit 0
+`,
+				{ mode: 0o700 },
+			);
+			let ok = await runHostSnapshots({
+				engine,
+				cwd: directory,
+				args: ["host", "restore", "--json"],
+				signal: new AbortController().signal,
+				secrets: [ghToken],
+			});
+			expect(ok.code).toBe(0);
+			expect(ok.stderr).toBeUndefined();
+
+			// A background grandchild that keeps stderr open after the engine exits does not hang the call.
+			let pidFile = join(directory, "grandchild.pid");
+			await writeFile(
+				engine,
+				`#!/bin/sh
+printf 'orphan child left stderr open %s\\n' '${ghToken}' >&2
+sleep 3 >/dev/null &
+printf '%s' "$!" > '${pidFile}'
+printf '{"type":"result","error":{"code":"restore-refused"}}\\n'
+exit 1
+`,
+				{ mode: 0o700 },
+			);
+			let started = performance.now();
+			let orphaned = await runHostSnapshots({
+				engine,
+				cwd: directory,
+				args: ["host", "restore", "--json"],
+				signal: new AbortController().signal,
+				secrets: [ghToken],
+			});
+			try {
+				let gpid = Number((await readFile(pidFile, "utf8")).trim());
+				if (Number.isInteger(gpid) && gpid > 1) process.kill(gpid, "SIGTERM");
+			} catch {}
+			expect(performance.now() - started).toBeLessThan(1500);
+			expect(orphaned.code).toBe(1);
+			expect(orphaned.stderr).toContain("orphan child left stderr open [redacted]");
+			expect(orphaned.stderr).not.toContain(ghToken);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	},
+);
+
+test("redactSnapshotStderr masks explicit secrets, signed URL params, and ANSI-split tokens while keeping the tail", () => {
+	let encoded = "sv=2024-11-04&sig=abc%2Bdef%2F1234567890%3D";
+	let text = `${
+		"x".repeat(600)
+	} https://a.blob.core.windows.net/c/o?${encoded} Bearer tok_abcdef1234567890 final-detail`;
+	let shown = redactSnapshotStderr(text, [encoded], 120);
+	expect([...shown].length).toBeLessThanOrEqual(120);
+	expect(shown.startsWith("…")).toBe(true);
+	expect(shown).toContain("final-detail");
+	expect(shown).not.toContain("abc%2Bdef");
+	expect(shown).not.toContain("abc+def");
+	expect(shown).not.toContain("tok_abcdef1234567890");
+});
