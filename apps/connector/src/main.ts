@@ -43,6 +43,7 @@ import {
 import { createOutput } from "./output";
 import { commandWords, dispatchedPlanners } from "./planner";
 import {
+	engineReadsKeyFiles,
 	type HostSnapshotPaths,
 	hostSnapshotPaths,
 	keysInMemory,
@@ -1405,6 +1406,10 @@ export async function connect(
 		// connector stopped part way left there.
 		let keys = snapshotTools && snapshotKeyFolder(process.env, directory);
 		let snapshot = snapshotTools && { ...snapshotTools, ...keys ? { keys } : {} };
+		// Whether this machine keeps the keys in memory alone waits on its engine's own help, a few
+		// seconds on a cold boot: asked to its end before the first request, so none says no only for
+		// want of that answer (Chopin refuses a base build or a grant that doesn't say it).
+		if (snapshot && snapshot.keys) await engineReadsKeyFiles(snapshot.engine);
 		snapshotPaths = snapshot || undefined;
 		let machine = stored
 			?? await pair({
