@@ -499,13 +499,17 @@ async function readStderrTail(
 	let chunks: Uint8Array[] = [];
 	let total = 0;
 	let truncated = false;
+	let eof = false;
 	let cancel = () =>
 		background("stop reading snapshot engine stderr", reader.cancel().catch(() => {}));
 	signal.addEventListener("abort", cancel, { once: true });
 	try {
 		while (!signal.aborted) {
 			let chunk = await reader.read();
-			if (chunk.done) break;
+			if (chunk.done) {
+				if (!signal.aborted) eof = true;
+				break;
+			}
 			let value = chunk.value;
 			if (value.byteLength === 0) continue;
 			if (value.byteLength >= maxBytes) {
@@ -557,6 +561,14 @@ async function readStderrTail(
 		let firstLineBreak = decoded.indexOf("\n");
 		if (firstLineBreak < 0) return "";
 		decoded = decoded.slice(firstLineBreak + 1);
+	}
+	if (!eof) {
+		// An interrupted or canceled read (for example a grandchild keeping stderr open past the
+		// post-exit grace window) may end mid-credential: drop any unterminated trailing line so
+		// only complete lines reach redaction.
+		let lastLineBreak = decoded.lastIndexOf("\n");
+		if (lastLineBreak < 0) return "";
+		decoded = decoded.slice(0, lastLineBreak);
 	}
 	return decoded;
 }
