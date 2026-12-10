@@ -338,6 +338,13 @@ import {
 	SnapshotStoreError,
 } from "../snapshot-store/store";
 import type { SnapshotStore } from "../snapshot-store/store";
+import {
+	ENVELOPE_BYTES,
+	type ObjectKeys,
+	objectKeys,
+	openObject,
+	storedName,
+} from "../snapshot-store/encrypted-objects";
 
 export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
 
@@ -8469,6 +8476,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return remaining;
 	}
 	/**
+	 * `repositoryId`'s snapshot base key, which its bases are sealed under, opened for one answer alone
+	 * and never kept: where it can't be opened now, the answer that says so.
+	 */
+	async function openBaseKey(
+		keys: SnapshotKeys,
+		repositoryId: string,
+	): Promise<SnapshotBaseKey | Response> {
+		try {
+			return await keys.baseKey(options.lease(), repositoryId);
+		} catch (error) {
+			console.error(
+				`chopin: could not open the snapshot base key of repository ${repositoryId}: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+			let unavailable = json({
+				error: "snapshot-keys-unavailable",
+				message:
+					"Chopin can't open this repository's snapshot base key just now. Its server's log says why.",
+			}, 503);
+			unavailable.headers.set("retry-after", "30");
+			return unavailable;
+		}
+	}
+	/**
 	 * A builder's job as its connector is handed it, with a fresh credential to its base's prefix:
 	 * checked again once the credential is minted, so none goes out for a lease that ended meanwhile.
 	 */
@@ -8493,22 +8525,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// The base this builder makes is sealed under its repository's base key, and under no other.
 		let baseKey: SnapshotBaseKey | undefined;
 		if (options.snapshotKeys) {
-			try {
-				baseKey = await options.snapshotKeys.baseKey(options.lease(), lease.repositoryId);
-			} catch (error) {
-				console.error(
-					`chopin: could not open the snapshot base key of repository ${lease.repositoryId}: ${
-						error instanceof Error ? error.message : String(error)
-					}`,
-				);
-				let unavailable = json({
-					error: "snapshot-keys-unavailable",
-					message:
-						"Chopin can't open this repository's snapshot base key just now. Its server's log says why.",
-				}, 503);
-				unavailable.headers.set("retry-after", "30");
-				return unavailable;
-			}
+			let opened = await openBaseKey(options.snapshotKeys, lease.repositoryId);
+			if (opened instanceof Response) return opened;
+			baseKey = opened;
 		}
 		let github = await cloneToken(machine, lease);
 		if (!github) fail("repository-forbidden", "Chopin can't read this repository with its App.");
@@ -9185,15 +9204,35 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { digest, kind, guestBase } = attested(report.attestation, report.setup);
 		let prefix = [lease.repositoryId, "_bases", lease.baseId];
 		let store = options.snapshotStore!;
+		// With snapshot encryption on, the builder's engine sealed the base under its repository's base
+		// key: its descriptor in an envelope bound to its name, and its compact image in one, stored under
+		// its keyed name. A base not sealed so is one no Planner could read.
+		let sealed: ObjectKeys | undefined;
+		if (options.snapshotKeys) {
+			let opened = await openBaseKey(options.snapshotKeys, lease.repositoryId);
+			if (opened instanceof Response) return opened;
+			sealed = objectKeys(opened.key);
+		}
 		/** Why the store doesn't hold what was reported, if it doesn't; `missing` where nothing is there. */
 		let problem = await (async () => {
-			let text = await store.read(prefix, `bases/${report.contentId}.json`, BASE_DESCRIPTOR_BYTES);
-			if (text === undefined) return "missing";
+			let name = `bases/${report.contentId}.json`;
+			let text: string | undefined;
+			if (sealed) {
+				let envelope = await store.readBytes(prefix, name, BASE_DESCRIPTOR_BYTES + ENVELOPE_BYTES);
+				if (envelope === undefined) return "missing";
+				text = openObject(name, envelope, sealed)?.toString("utf8");
+				if (text === undefined) {
+					return "its descriptor isn't sealed under its repository's base key";
+				}
+			} else {
+				text = await store.read(prefix, name, BASE_DESCRIPTOR_BYTES);
+				if (text === undefined) return "missing";
+			}
 			let compact = publishedBase(text, report, lease);
 			if (typeof compact === "string") return compact;
-			let size = await store.size(prefix, compact.key);
+			let size = await store.size(prefix, sealed ? storedName(compact.key, sealed) : compact.key);
 			if (size === undefined) return "missing";
-			return size === compact.bytes
+			return size === compact.bytes + (sealed ? ENVELOPE_BYTES : 0)
 				? undefined
 				: "its compact image isn't the size its descriptor says";
 		})().catch((error: unknown) => {

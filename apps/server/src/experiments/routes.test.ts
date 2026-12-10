@@ -83,6 +83,9 @@ import { fakeAzure, fakeSnapshotStore } from "../snapshot-store/fake-azure.test-
 import { SnapshotStore } from "../snapshot-store/store";
 import { storedMachineMay } from "../testing/machine-may";
 import { localWrapper, SnapshotKeys } from "../snapshot-store/data-keys";
+import { type BuilderJob, jobOf } from "../../../connector/src/base-builder";
+import { baseEngine, engineCheckpoint } from "../../../connector/src/base-engine";
+import { atomicSnapshots } from "../../../connector/src/testing/atomic-snapshots";
 import type { SnapshotKeyWrapper } from "../snapshot-store/data-keys";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
@@ -2602,7 +2605,7 @@ type KeyGate = { asked?: () => void; gate?: Promise<void> };
  * A snapshot store on a fake Azure that holds `written`'s blobs alone, by their names in the
  * container: a managed identity's token, a user delegation key (answered as `keys` says), and reads.
  */
-function baseStore(written: Map<string, string>, keys: KeyGate = {}) {
+function baseStore(written: Map<string, string | Uint8Array>, keys: KeyGate = {}) {
 	let container = "https://chopinsnap.blob.core.windows.net/snapshots/";
 	return new SnapshotStore({
 		url: "https://chopinsnap.blob.core.windows.net/snapshots",
@@ -2623,7 +2626,7 @@ function baseStore(written: Map<string, string>, keys: KeyGate = {}) {
 				}
 				return init?.method === "HEAD"
 					? new Response(null, { headers: { "content-length": String(Buffer.byteLength(body)) } })
-					: new Response(body);
+					: new Response(typeof body === "string" ? body : new Uint8Array(body));
 			}
 			let expiry = /<Expiry>([^<]*)</.exec(String(init?.body))![1];
 			keys.asked?.();
@@ -2654,7 +2657,7 @@ const PUBLISHED = {
  * descriptor, with `changes`, and its compact image, of the 64 bytes the descriptor says.
  */
 function publish(
-	written: Map<string, string>,
+	written: Map<string, string | Uint8Array>,
 	job: { baseId: string; commit: string },
 	changes: Record<string, unknown> = {},
 	repository = "repo",
@@ -2702,7 +2705,7 @@ async function builderPool(
 		snapshotKeyWrapper?: SnapshotKeyWrapper;
 	} = {},
 ) {
-	let written = new Map<string, string>();
+	let written = new Map<string, string | Uint8Array>();
 	let keys = await snapshotPairing(fixture);
 	let github = fakeApp();
 	let context = await setup(options.shared, {
@@ -2816,6 +2819,150 @@ test("a builder is handed its repository's snapshot base key while snapshot encr
 			await close();
 		}
 	}));
+
+test("with snapshot encryption on, a builder's report waits while its repository's base key can't be opened, and records nothing meanwhile", () =>
+	withImds(async fixture => {
+		let wrapper = localWrapper(new Uint8Array(32).fill(4));
+		let vaultDown = false;
+		let { context, written, builder, close } = await builderPool(fixture, {
+			snapshotKeyWrapper: {
+				...wrapper,
+				unwrap: async (wrapped, wrapperId, keyContext) => {
+					if (vaultDown) throw new Error("Key Vault answered 503");
+					return await wrapper.unwrap(wrapped, wrapperId, keyContext);
+				},
+			},
+		});
+		try {
+			let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+			await context.runtime.requestBase(machine.id, context.documentId);
+			let job = await (await ask("/api/connector/base-build")).json();
+			publish(written, job);
+			vaultDown = true;
+			let answer = await ask("/api/connector/base-build/result", {
+				lease: job.leaseId,
+				attestation: attestation(helper, job),
+				setup: { ok: true },
+				...PUBLISHED,
+			});
+			expect([answer.status, answer.headers.get("retry-after"), (await answer.json()).error])
+				.toEqual([503, "30", "snapshot-keys-unavailable"]);
+			expect(await context.storage.machines.base(job.baseId)).toBeUndefined();
+		} finally {
+			await close();
+		}
+	}));
+
+test.skipIf(process.platform !== "linux")(
+	"with snapshot encryption on, a builder's engine seals its base under its repository's base key, Chopin records it, and a Planner's engine reads it back with that key",
+	() =>
+		withImds(async fixture => {
+			let { context, written, builder, close } = await builderPool(fixture, {
+				snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(4)),
+			});
+			let engines: Array<Awaited<ReturnType<typeof atomicSnapshots>>> = [];
+			try {
+				let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+				await context.runtime.requestBase(machine.id, context.documentId);
+				let answer = await (await ask("/api/connector/base-build")).json();
+				// The builder reads its job as its connector does, with the key its base is sealed under.
+				let job = jobOf(answer, IMAGE)!;
+				expect(job.encryption?.base.key).toEqual(
+					new Uint8Array(Buffer.from(answer.encryption.base.key, "base64url")),
+				);
+				let image = new Uint8Array(16 * 1024 * 1024);
+				image.set(crypto.getRandomValues(new Uint8Array(8192)), 4096);
+				/** The base the snapshot engine publishes of `image` for `built`, and the files it stored. */
+				let build = async (built: BuilderJob) => {
+					let engine = await atomicSnapshots(image, built.baseId);
+					let scratch = () => engine.scratch;
+					let checkpoint = await engineCheckpoint({
+						host: engine.host,
+						imagePath: engine.imagePath,
+						job: built,
+						scratch,
+						runEngine: baseEngine(engine.host, scratch),
+						renew: async () => engine.grant(),
+						facts: engine.facts,
+					}, AbortSignal.timeout(60_000));
+					let base = await checkpoint.upload(AbortSignal.timeout(60_000));
+					engines.push(engine);
+					return { base, stored: await engine.stored(), fetch: engine.fetch };
+				};
+				let report = async (built: Awaited<ReturnType<typeof build>>) => {
+					written.clear();
+					for (let [name, bytes] of built.stored) {
+						written.set(`repo/_bases/${job.baseId}/${name}`, bytes);
+					}
+					return await ask("/api/connector/base-build/result", {
+						lease: job.leaseId,
+						attestation: attestation(helper, answer),
+						setup: { ok: true },
+						...built.base,
+					});
+				};
+				// A base published plain, or sealed under another key, isn't recorded: no Planner could read it.
+				let { encryption: _, ...plain } = job;
+				let other = {
+					...job,
+					encryption: { base: { version: 1, key: new Uint8Array(32).fill(9) } },
+				};
+				for (let built of [plain, other]) {
+					let refused = await report(await build(built));
+					expect([refused.status, (await refused.json()).error]).toEqual([
+						403,
+						"attestation-invalid",
+					]);
+				}
+				let sealed = await build(job);
+				// Its descriptor and its compact image are the engine's envelopes, the image under its keyed name.
+				expect([...sealed.stored.keys()].sort()).toEqual([
+					`bases/${sealed.base.contentId}.json`,
+					expect.stringMatching(/^data\/keyed\/[0-9a-f]{2}\/[0-9a-f]{64}$/),
+				]);
+				for (let bytes of sealed.stored.values()) {
+					expect(Buffer.from(bytes.subarray(0, 8)).toString("latin1")).toBe("ATENC2\0\0");
+				}
+				// Its compact image is checked by its keyed name, an envelope's bytes longer than it says.
+				let compact = [...sealed.stored.keys()].find(name => name.startsWith("data/keyed/"))!;
+				let whole = sealed.stored.get(compact)!;
+				for (
+					let [what, stored, status, error] of [
+						["one byte short", whole.subarray(1), 403, "attestation-invalid"],
+						["missing", undefined, 409, "base-missing"],
+					] as const
+				) {
+					let changed = new Map(sealed.stored);
+					if (stored) changed.set(compact, stored);
+					else changed.delete(compact);
+					let refused = await report({ ...sealed, stored: changed });
+					expect([refused.status, (await refused.json()).error], what).toEqual([status, error]);
+				}
+				let recorded = await report(sealed);
+				expect(recorded.status).toBe(200);
+				expect((await recorded.json()).base).toMatchObject({
+					kind: "blueprint",
+					contentId: sealed.base.contentId,
+				});
+				// A Planner's engine reads it back whole with the repository's base key, as its wake is handed
+				// it, and with no other.
+				let keys = new SnapshotKeys(
+					localWrapper(new Uint8Array(32).fill(4)),
+					context.storage.machines,
+				);
+				let lease = context.lease as Parameters<typeof keys.baseKey>[0];
+				let baseKey = await keys.baseKey(lease, "repo");
+				expect(await sealed.fetch(sealed.base, baseKey.key)).toEqual({ image });
+				expect(await sealed.fetch(sealed.base, new Uint8Array(32).fill(9))).toMatchObject({
+					error: { error: { code: "invalid-setting" } },
+				});
+			} finally {
+				await close();
+				for (let engine of engines) await engine[Symbol.asyncDispose]();
+			}
+		}),
+	120_000,
+);
 
 test("a pool machine with a helper key is leased as a builder for a waiting base build, and handed its signed lease and its base's prefix alone", () =>
 	withImds(async fixture => {

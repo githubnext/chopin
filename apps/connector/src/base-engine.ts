@@ -1,10 +1,20 @@
-import { rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BaseBuildReport, BaseCheckpoint } from "./base-build";
 import { baseBuildRequest, classifyConnectorError } from "./machine";
 import { ConnectorError } from "./mcp";
 import { delay } from "./reconnect";
-import { type hostSnapshotPaths, runHostSnapshots } from "./snapshot-engine";
+import {
+	coreDumpsOff,
+	engineReadsKeyFiles,
+	HOST_FACTS,
+	type hostSnapshotPaths,
+	type PathFacts,
+	privateMemoryFolder,
+	runHostSnapshots,
+	swapOff,
+} from "./snapshot-engine";
+import type { SnapshotKey } from "./snapshot-grant";
 import { snapshotObject } from "./snapshot-json";
 
 /**
@@ -74,19 +84,54 @@ export function baseEngine(host: HostTools, scratch: () => string | undefined) {
 }
 
 /**
+ * Runs `use` with the arguments that hand the engine the repository's base key, which Chopin seals
+ * the base under: none where it sent none; else `--encryption-key-file`, a file 0600 in a fresh 0700
+ * folder of the machine's private folder in memory (`host.keys`), removed once `use` ends, whatever
+ * it came to. Never in an argument's text or an environment, and never on a disk: where this machine
+ * can't keep a key in memory alone now, the base isn't published, never published unsealed.
+ */
+async function withBaseKey<T>(
+	host: HostTools,
+	key: SnapshotKey | undefined,
+	facts: PathFacts,
+	use: (args: string[]) => Promise<T>,
+): Promise<T> {
+	if (!key) return await use([]);
+	let keys = host.keys;
+	if (
+		!coreDumpsOff(facts) || !swapOff(facts) || !keys || !privateMemoryFolder(keys, facts)
+		|| !await engineReadsKeyFiles(host.engine)
+	) {
+		throw new Error(
+			"This pool machine can't keep Chopin's encryption keys in memory alone, so it didn't publish the repository's base. Turn swap off and send core dumps to a file in the pool image, and run the connector as its user's systemd service.",
+		);
+	}
+	let folder = await mkdtemp(join(keys, "key-"));
+	try {
+		let file = join(folder, "base.key");
+		await writeFile(file, key.key, { mode: 0o600, flag: "wx" });
+		return await use(["--encryption-key-file", file]);
+	} finally {
+		await rm(folder, { recursive: true, force: true });
+	}
+}
+
+/**
  * The helper's checkpoint of a base build's image, through Atomic's engine, and the upload that
- * publishes it. With `secrets`, the publish reads the whole base for each value first and refuses
- * a base that holds one.
+ * publishes it, sealed under the repository's base key where the job names one. With `secrets`, the
+ * publish reads the whole base for each value first and refuses a base that holds one.
  */
 export async function engineCheckpoint(
 	step: {
 		host: HostTools;
 		imagePath: string;
-		job: { repository: string; commit: string };
+		job: { repository: string; commit: string; encryption?: { base: SnapshotKey } };
 		scratch: () => string | undefined;
 		runEngine: ReturnType<typeof baseEngine>;
 		renew: (signal: AbortSignal) => Promise<StoreGrant>;
 		secrets?: readonly string[];
+		/** What is read of this machine to decide it can hold the key (`HOST_FACTS`). */
+		facts?: PathFacts;
 	},
 	signal: AbortSignal,
 ): Promise<BaseCheckpoint> {
@@ -120,20 +165,27 @@ export async function engineCheckpoint(
 						flag: "wx",
 					});
 				}
-				let value = await runEngine([
-					"publish",
-					"--handle",
-					handle,
-					"--storage",
-					grant.url,
-					"--credential-file",
-					path,
-					"--repo-url",
-					`https://github.com/${job.repository}.git`,
-					"--head",
-					job.commit,
-					...scanned,
-				], AbortSignal.any([signal, AbortSignal.timeout(credentialTime)]));
+				let value = await withBaseKey(
+					host,
+					job.encryption?.base,
+					step.facts ?? HOST_FACTS,
+					key =>
+						runEngine([
+							"publish",
+							"--handle",
+							handle,
+							"--storage",
+							grant.url,
+							"--credential-file",
+							path,
+							"--repo-url",
+							`https://github.com/${job.repository}.git`,
+							"--head",
+							job.commit,
+							...key,
+							...scanned,
+						], AbortSignal.any([signal, AbortSignal.timeout(credentialTime)])),
+				);
 				let base = snapshotObject(value.base);
 				if (
 					typeof base?.baseId !== "string" || typeof base.rawSha256 !== "string"

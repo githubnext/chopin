@@ -4,6 +4,7 @@ import { baseBuildRequest, errorCode, serverBuildsBases } from "./machine";
 import { askImageHelper } from "./pool-image-helper";
 import { hostSnapshotPaths } from "./snapshot-engine";
 import { snapshotObject } from "./snapshot-json";
+import { readKey } from "./snapshot-grant";
 import { BUILDER_SETUP, builderBlueprint, setupOutcome } from "./builder-blueprint";
 import { type BaseBuildReport, runBaseBuild } from "./base-build";
 import { guestRepositoryPath } from "./launch-spec";
@@ -64,7 +65,8 @@ function date(value: unknown) {
  * A base build job Chopin sent, or none when it is unusable. Its lease's end is read only from how
  * long Chopin said the lease has left as it answered (`expiresInMs`), counted from `receivedAt` on
  * this process's monotonic clock, never from this machine's clock: so are its clone and store
- * credentials' ends, by Chopin's own times for them.
+ * credentials' ends, by Chopin's own times for them. With Chopin's snapshot encryption on, it names
+ * the repository's base key, which its base is sealed under (`encryption.base`).
  */
 export function jobOf(value: unknown, expectedImage: string, receivedAt = performance.now()) {
 	let job = snapshotObject(value);
@@ -82,6 +84,10 @@ export function jobOf(value: unknown, expectedImage: string, receivedAt = perfor
 	let storeExpiry = date(credential.expiresAt);
 	let cloneExpiry = date(github.expiresAt);
 	let { expiresInMs } = job;
+	// A key Chopin handed out that can't be read is a job this builder can't use, never one without.
+	let sealed = job.encryption === undefined ? undefined : snapshotObject(job.encryption);
+	let baseKey = sealed && readKey(sealed.base);
+	if (job.encryption !== undefined && (!baseKey || Object.keys(sealed!).length !== 1)) return;
 	// Chopin's clock as it answered, from which its other times are read.
 	let answeredAt = expiresAt - (expiresInMs as number);
 	let cloneLeft = cloneExpiry - answeredAt;
@@ -122,6 +128,7 @@ export function jobOf(value: unknown, expectedImage: string, receivedAt = perfor
 			credential: { type: "azure-sas", sas, expiresAt: new Date(storeExpiry).toISOString() },
 			deadline: receivedAt + storeLeft,
 		},
+		...(baseKey ? { encryption: { base: baseKey } } : {}),
 	};
 }
 

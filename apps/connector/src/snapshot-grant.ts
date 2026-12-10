@@ -88,8 +88,11 @@ export type SnapshotGrant = StorageGrant & {
 /** A 32-byte snapshot key Chopin handed out, and its version. */
 export type SnapshotKey = { version: number; key: Uint8Array };
 
-/** A key as a wake answers it, `{ version, key }` with the key in base64url: none where it isn't one. */
-function readKey(value: unknown): SnapshotKey | undefined {
+/**
+ * A key as a wake or a base build job answers it, `{ version, key }` with the key in base64url: none
+ * where it isn't one.
+ */
+export function readKey(value: unknown): SnapshotKey | undefined {
 	let data = snapshotObject(value);
 	if (!data || Object.keys(data).length !== 2) return undefined;
 	let { version, key } = data;

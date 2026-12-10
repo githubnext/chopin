@@ -973,6 +973,12 @@ export class SnapshotStore {
 		return text === TOO_LARGE ? undefined : text;
 	}
 
+	/** As `read`, the blob's bytes. */
+	async readBytes(segments: string[], key: string, cap: number): Promise<Uint8Array | undefined> {
+		let bytes = await this.#readWholeBytes(segments, key, cap);
+		return bytes === TOO_LARGE ? undefined : bytes;
+	}
+
 	/** As `read`, but a blob that is there and longer than `cap` bytes is `TOO_LARGE`, never none. */
 	async #readWhole(
 		segments: string[],
