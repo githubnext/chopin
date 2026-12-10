@@ -140,6 +140,8 @@ export type PoolBuilderOptions = {
 	 * built inside a guest machine, from the image's prepared guest disk, instead of on the host.
 	 */
 	guests?: GuestMachines;
+	/** What checks the host's blueprint runner (`builderBlueprint`), which a stand-in answers. */
+	blueprint?: typeof builderBlueprint;
 };
 
 export function poolBaseBuilder(options: PoolBuilderOptions) {
@@ -169,7 +171,7 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 		}
 		tools = hostSnapshotPaths(options.image);
 		if (!tools) return;
-		if (!guests) blueprint = builderBlueprint(root);
+		if (!guests) blueprint = (options.blueprint ?? builderBlueprint)(root);
 	} catch (error) {
 		output.error(
 			error instanceof Error ? error.message : "The pool image's base tools aren't set up.",

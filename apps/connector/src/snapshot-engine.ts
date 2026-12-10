@@ -347,10 +347,11 @@ function lists(help: string, flag: string) {
  * Whether the snapshot engine at `engine` reads both of Chopin's keys from files of their own, the
  * document's (`--encryption-key-file`) and its base's (`--base-encryption-key-file`), as its own help
  * for `host save` lists them: with no store, no key and nothing of this machine's in its environment.
- * An answer is kept once the help ran to its end; a help that couldn't start or didn't end in time
- * is asked again next time.
+ * An answer is kept once the help ran to its end; a help that couldn't start or didn't end within
+ * `withinMs`, its output included (something it left may hold that open), is told no then, and is
+ * asked again next time.
  */
-export function engineReadsKeyFiles(engine: string): Promise<boolean> {
+export function engineReadsKeyFiles(engine: string, withinMs = EXIT_GRACE_MS): Promise<boolean> {
 	let known = keyFileEngines.get(engine);
 	if (known) return known;
 	let asking: Promise<boolean> = (async () => {
@@ -361,13 +362,20 @@ export function engineReadsKeyFiles(engine: string): Promise<boolean> {
 			stdout: "pipe",
 			stderr: "ignore",
 		});
+		let reader = child.stdout.getReader();
 		let stopped = false;
-		let timer = later("stop a snapshot engine's help that didn't end", EXIT_GRACE_MS, () => {
+		let timer = later("stop a snapshot engine's help that didn't end", withinMs, () => {
 			stopped = true;
 			child.kill("SIGKILL");
+			void reader.cancel().catch(() => {});
 		});
 		try {
-			let help = await new Response(child.stdout).text();
+			let chunks: Uint8Array[] = [];
+			for (let read = await reader.read(); !read.done; read = await reader.read()) {
+				chunks.push(read.value);
+			}
+			if (stopped) throw new Error("The snapshot engine's help didn't end in time.");
+			let help = new TextDecoder().decode(Buffer.concat(chunks));
 			let code = await child.exited;
 			if (stopped) throw new Error("The snapshot engine's help didn't end in time.");
 			let reads = code === 0 && lists(help, "--encryption-key-file")

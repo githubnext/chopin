@@ -88,6 +88,7 @@ import {
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { imageSizeBytes, poolBaseBuilder } from "./base-builder";
+import type { builderBlueprint } from "./builder-blueprint";
 import { guestSizeArgument, poolGuests } from "./guest-vms";
 import type { SupportHost } from "./launch-spec";
 import { machineStores, provideMachineStore, storeReport } from "./machine-store";
@@ -182,6 +183,11 @@ export type Injected = {
 	 * stand-in answers for a socket a test made as the test's own user.
 	 */
 	trustHelper?: (socket: string) => boolean;
+	/**
+	 * What checks the host's blueprint runner for base builds (`builderBlueprint`), which a stand-in
+	 * answers for one a test made as the test's own user.
+	 */
+	builderBlueprint?: typeof builderBlueprint;
 };
 
 /**
@@ -885,6 +891,15 @@ function connectArguments(args: string[], mode: "connect" | "init") {
  * `chopin connect`, which pairs this machine and runs Chopin's work; or, with `mode` "init",
  * `chopin init`, which stages a pool machine's image with the same settings and pairs nothing.
  */
+/** The pool image's snapshot tools for its base builds, none where they aren't usable. */
+function baseSnapshotTools(image: PoolImage | undefined) {
+	try {
+		return hostSnapshotPaths(image);
+	} catch {
+		return undefined;
+	}
+}
+
 export async function connect(
 	args: string[],
 	injected: Injected = {},
@@ -1399,16 +1414,22 @@ export async function connect(
 		if (!stored && !attestPairing && !poolPairing) poolKey();
 		let audience = attestPairing;
 		let helperPath = activeHelper;
-		let snapshotTools = !installing && plannerCommand.length && report.engine === "mxc"
+		// The snapshot tools its Planners use, or, with no Planner command, those its base builds use
+		// (`poolBaseBuilder`, which says itself where they aren't usable): either way each request
+		// says whether it keeps Chopin's keys in memory alone.
+		let snapshotTools = installing || report.engine !== "mxc"
+			? undefined
+			: plannerCommand.length
 			? hostSnapshotPaths(activeImage)
-			: undefined;
+			: baseSnapshotTools(activeImage);
 		// Where Chopin's keys are handed to the engine: a private folder in memory, emptied of what a
 		// connector stopped part way left there.
 		let keys = snapshotTools && snapshotKeyFolder(process.env, directory);
 		let snapshot = snapshotTools && { ...snapshotTools, ...keys ? { keys } : {} };
 		// Whether this machine keeps the keys in memory alone waits on its engine's own help, a few
-		// seconds on a cold boot: asked to its end before the first request, so none says no only for
-		// want of that answer (Chopin refuses a base build or a grant that doesn't say it).
+		// seconds on a cold boot: asked before it connects, within the help's time limit, so its first
+		// base build or key request doesn't say no only for want of that answer (Chopin refuses one
+		// that doesn't say it). An answer not in by then is asked for again by the next request.
 		if (snapshot && snapshot.keys) await engineReadsKeyFiles(snapshot.engine);
 		snapshotPaths = snapshot || undefined;
 		let machine = stored
@@ -1497,6 +1518,7 @@ export async function connect(
 				sandbox,
 				output,
 				...guests ? { guests } : {},
+				...injected.builderBlueprint ? { blueprint: injected.builderBlueprint } : {},
 			})
 			: undefined;
 		// No base is built while a guest machine an earlier start left may still run.
