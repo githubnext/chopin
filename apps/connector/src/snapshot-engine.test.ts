@@ -11,6 +11,7 @@ import {
 	redactSnapshotStderr,
 	runHostSnapshots,
 	snapshotKeyFolder,
+	STDERR_TAIL_BYTES,
 	trustedHelper,
 } from "./snapshot-engine";
 
@@ -591,6 +592,68 @@ exit 1
 			expect(orphaned.code).toBe(1);
 			expect(orphaned.stderr).toContain("orphan child left stderr open [redacted]");
 			expect(orphaned.stderr).not.toContain(ghToken);
+
+			// A credential crossing the raw STDERR_TAIL_BYTES capture boundary is dropped with its
+			// truncated line rather than leaking an unredacted suffix fragment.
+			let boundaryToken = "gho_BOUNDARY_CREDENTIAL_SUFFIX_9988776655";
+			let boundaryExactScript = join(directory, "boundary-exact.mjs");
+			let tailAfterCut = "complete-after-cut\n";
+			let cutSuffix = "SUFFIX_9988776655";
+			let cutPrefix = "gho_BOUNDARY_CREDENTIAL_";
+			let padBetween = `${
+				"q".repeat(STDERR_TAIL_BYTES - cutSuffix.length - 1 - tailAfterCut.length - 1)
+			}\n`;
+			await writeFile(
+				boundaryExactScript,
+				`process.stderr.write("p".repeat(64) + ${JSON.stringify(cutPrefix + cutSuffix + "\n")});\n`
+					+ `process.stderr.write(${JSON.stringify(padBetween)});\n`
+					+ `process.stderr.write(${JSON.stringify(tailAfterCut)});\n`
+					+ `process.stdout.write('{"type":"result","error":{"code":"restore-refused"}}\\n');\n`
+					+ `process.exit(1);\n`,
+			);
+			await writeFile(
+				engine,
+				`#!/bin/sh\nexec "${process.execPath}" "${boundaryExactScript}"\n`,
+				{ mode: 0o700 },
+			);
+			let cutLine = await runHostSnapshots({
+				engine,
+				cwd: directory,
+				args: ["host", "restore", "--json"],
+				signal: new AbortController().signal,
+				secrets: [boundaryToken],
+			});
+			expect(cutLine.code).toBe(1);
+			expect(cutLine.stderr).toContain("complete-after-cut");
+			expect(cutLine.stderr).not.toContain(cutSuffix);
+
+			// An oversized (>STDERR_TAIL_BYTES) line whose credential prefix ("sig=") falls before
+			// the raw capture boundary — with or without a trailing newline — cannot be classified
+			// safely and is omitted altogether so its suffix never reaches the log.
+			for (let ending of ["", "\n"]) {
+				let oversizedScript = join(directory, `oversized-${ending ? "nl" : "eof"}.mjs`);
+				await writeFile(
+					oversizedScript,
+					`process.stderr.write("sig=" + "A".repeat(${
+						STDERR_TAIL_BYTES - 20
+					}) + "SECRET_TAIL_END_776655" + ${JSON.stringify(ending)});\n`
+						+ `process.stdout.write('{"type":"result","error":{"code":"restore-refused"}}\\n');\n`
+						+ `process.exit(1);\n`,
+				);
+				await writeFile(
+					engine,
+					`#!/bin/sh\nexec "${process.execPath}" "${oversizedScript}"\n`,
+					{ mode: 0o700 },
+				);
+				let omitted = await runHostSnapshots({
+					engine,
+					cwd: directory,
+					args: ["host", "restore", "--json"],
+					signal: new AbortController().signal,
+				});
+				expect(omitted.code).toBe(1);
+				expect(omitted.stderr).toBeUndefined();
+			}
 		} finally {
 			await rm(directory, { recursive: true, force: true });
 		}
