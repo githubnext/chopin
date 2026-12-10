@@ -6,6 +6,8 @@ import { JobService } from "./service";
 import { versionSummaryDefinition } from "./version-summary";
 import { MemoryStorage } from "../storage/memory/adapter";
 
+import type { Payer } from "../ai/payer";
+
 async function history(
 	unpaid:
 		| Map<string, "no-ai-account" | "unavailable">
@@ -47,24 +49,32 @@ async function history(
 		wake: () => {},
 		...(now ? { now } : {}),
 	});
-	return { storage, channelId, lease, summaries };
+	/** The document's sessions without a summary, as a request reads them when it arrives. */
+	let sessions = { current: [] as { id: string; sourceHash: string }[] };
+	let read = async () => sessions.current;
+	/** A viewer opens History on `versions`, the document's sessions now. */
+	let ask = async (versions: { id: string; sourceHash: string }[], by: Payer) => {
+		sessions.current = versions;
+		return await summaries.ask(channelId, await summaries.arrive(channelId, read), by, read);
+	};
+	return { storage, channelId, lease, summaries, sessions, read, ask };
 }
 
 it("writes History's summaries on the accounts of whoever asked first, and a viewer with no account waits for those already on their way", async () => {
-	let { storage, channelId, summaries } = await history(new Map([["U_cy", "no-ai-account"]]));
+	let { storage, channelId, ask } = await history(new Map([["U_cy", "no-ai-account"]]));
 	let versions = [{ id: "v1", sourceHash: "h1" }];
 	let ana = { userId: "U_ana", handle: "ana" };
 	let cy = { userId: "U_cy", handle: "cy" };
 	// Cy has no AI account, and nobody has asked yet: they're told to add one.
-	expect(await summaries.ask(channelId, versions, cy, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, cy)).toBe(
 		"no-ai-account",
 	);
 	expect((await storage.jobs.list(channelId, 10))!.jobs).toEqual([]);
-	expect(await summaries.ask(channelId, versions, ana, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, ana)).toBe(
 		"pending",
 	);
 	// Ana's are on their way, so cy waits for them too, and pays for nothing.
-	expect(await summaries.ask(channelId, versions, cy, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, cy)).toBe(
 		"pending",
 	);
 	let queued = (await storage.jobs.list(channelId, 10))!.jobs;
@@ -73,39 +83,21 @@ it("writes History's summaries on the accounts of whoever asked first, and a vie
 		payerId: "U_ana",
 	});
 	// Other sessions are another request: cy, with no account, is told so.
-	expect(
-		await summaries.ask(
-			channelId,
-			[{ id: "v2", sourceHash: "h2" }],
-			cy,
-			await summaries.arrived(channelId),
-		),
-	).toBe(
-		"no-ai-account",
-	);
+	expect(await ask([{ id: "v2", sourceHash: "h2" }], cy)).toBe("no-ai-account");
 	await storage.close();
 });
 
 it("tells a viewer whose sign-in reaches no Copilot, under the Copilot SDK, that summaries are unavailable, and queues nothing on them", async () => {
-	let { storage, channelId, summaries } = await history(new Map([["U_cy", "unavailable"]]));
+	let { storage, channelId, ask } = await history(new Map([["U_cy", "unavailable"]]));
 	let versions = [{ id: "v1", sourceHash: "h1" }];
-	expect(
-		await summaries.ask(
-			channelId,
-			versions,
-			{ userId: "U_cy", handle: "cy" },
-			await summaries.arrived(channelId),
-		),
-	).toBe(
-		"unavailable",
-	);
+	expect(await ask(versions, { userId: "U_cy", handle: "cy" })).toBe("unavailable");
 	expect((await storage.jobs.list(channelId, 10))!.jobs).toEqual([]);
 	await storage.close();
 });
 
 it("asks again for summaries whose job failed once a while has passed since, longer each time, and never while one is on its way", async () => {
 	let now = new Date("2026-12-10T12:00:00Z");
-	let { storage, channelId, lease, summaries } = await history(new Map(), () => now);
+	let { storage, channelId, lease, ask } = await history(new Map(), () => now);
 	let versions = [{ id: "v1", sourceHash: "h1" }];
 	let ana = { userId: "U_ana", handle: "ana" };
 	let minutes = (count: number) => {
@@ -132,22 +124,22 @@ it("asks again for summaries whose job failed once a while has passed since, lon
 		});
 	};
 	let queued = async () => (await storage.jobs.list(channelId, 10))!.jobs;
-	expect(await summaries.ask(channelId, versions, ana, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, ana)).toBe(
 		"pending",
 	);
 	await fail();
 	// Just after it failed: nothing more is asked of anyone's account yet.
 	minutes(1);
-	expect(await summaries.ask(channelId, versions, ana, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, ana)).toBe(
 		"unavailable",
 	);
 	expect(await queued()).toHaveLength(1);
 	// Ten minutes after: asked again, once, however often History is opened meanwhile.
 	minutes(9);
-	expect(await summaries.ask(channelId, versions, ana, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, ana)).toBe(
 		"pending",
 	);
-	expect(await summaries.ask(channelId, versions, ana, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, ana)).toBe(
 		"pending",
 	);
 	expect((await queued()).filter(job => job.state === "pending")).toHaveLength(1);
@@ -155,12 +147,12 @@ it("asks again for summaries whose job failed once a while has passed since, lon
 	// A second failure waits twice as long.
 	await fail();
 	minutes(10);
-	expect(await summaries.ask(channelId, versions, ana, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, ana)).toBe(
 		"unavailable",
 	);
 	expect(await queued()).toHaveLength(2);
 	minutes(10);
-	expect(await summaries.ask(channelId, versions, ana, await summaries.arrived(channelId))).toBe(
+	expect(await ask(versions, ana)).toBe(
 		"pending",
 	);
 	expect(await queued()).toHaveLength(3);
@@ -170,17 +162,19 @@ it("asks again for summaries whose job failed once a while has passed since, lon
 it("never lets a retry for sessions a newer request has since asked about supersede that request's job", async () => {
 	let now = new Date("2026-12-10T12:00:00Z");
 	// The older viewer's check of their account is held until the newer request's job is queued.
-	let held: PromiseWithResolvers<void> | undefined;
-	let { storage, channelId, lease, summaries } = await history(async () => {
-		await held?.promise;
-		return undefined;
-	}, () => now);
+	let gate = Promise.withResolvers<void>();
+	let { storage, channelId, lease, summaries, sessions, read, ask } = await history(
+		async userId => {
+			if (userId === "U_bo") await gate.promise;
+			return undefined;
+		},
+		() => now,
+	);
 	let ana = { userId: "U_ana", handle: "ana" };
+	let bo = { userId: "U_bo", handle: "bo" };
 	let older = [{ id: "v1", sourceHash: "h1" }];
 	let newer = [{ id: "v2", sourceHash: "h2" }, { id: "v1", sourceHash: "h1" }];
-	expect(await summaries.ask(channelId, older, ana, await summaries.arrived(channelId))).toBe(
-		"pending",
-	);
+	expect(await ask(older, ana)).toBe("pending");
 	let [claimed] = await storage.jobs.claim({
 		channelId,
 		claimOwner: "worker",
@@ -199,52 +193,73 @@ it("never lets a retry for sessions a newer request has since asked about supers
 		lease,
 	});
 	now = new Date(now.getTime() + 11 * 60_000);
-	held = Promise.withResolvers<void>();
-	let late = summaries.ask(channelId, older, ana, await summaries.arrived(channelId));
+	// The older request arrives, and waits on its viewer's account.
+	sessions.current = older;
+	let olderRequest = await summaries.arrive(channelId, read);
+	let late = summaries.ask(channelId, olderRequest, bo, read);
 	// A newer session is asked about meanwhile: its job is History's latest.
-	let gate = held;
-	held = undefined;
-	expect(await summaries.ask(channelId, newer, ana, await summaries.arrived(channelId))).toBe(
-		"pending",
-	);
+	expect(await ask(newer, ana)).toBe("pending");
 	gate.resolve();
-	// The older request, let go only now, queues nothing over it.
-	expect(await late).toBe("unavailable");
+	// The older request, let go only now, queues nothing over it: read again, its sessions are the
+	// newer ones, whose job it then waits for.
+	expect(await late).toBe("pending");
 	let jobs = (await storage.jobs.list(channelId, 10))!.jobs;
 	expect(jobs.map(job => job.state).sort()).toEqual(["failed", "pending"]);
-	expect(await summaries.ask(channelId, newer, ana, await summaries.arrived(channelId))).toBe(
-		"pending",
-	);
+	let pending = jobs.find(job => job.state === "pending")!;
+	expect((await storage.jobs.get(channelId, pending.id))!.job.input).toMatchObject({
+		versions: newer,
+	});
 	await storage.close();
 });
 
 it("never lets a request that arrived before a newer one's job was queued, asking for the first time, supersede that job", async () => {
 	// The older viewer's check of their account is held until the newer request's job is queued.
-	let held: PromiseWithResolvers<void> | undefined;
-	let { storage, channelId, summaries } = await history(async () => {
-		await held?.promise;
+	let gate = Promise.withResolvers<void>();
+	let { storage, channelId, summaries, sessions, read, ask } = await history(async userId => {
+		if (userId === "U_bo") await gate.promise;
 		return undefined;
 	});
 	let ana = { userId: "U_ana", handle: "ana" };
+	let bo = { userId: "U_bo", handle: "bo" };
 	let older = [{ id: "v1", sourceHash: "h1" }];
 	let newer = [{ id: "v2", sourceHash: "h2" }, { id: "v1", sourceHash: "h1" }];
 	// The older request arrives, reads its sessions, and waits on its viewer's account.
-	let olderArrived = await summaries.arrived(channelId);
-	held = Promise.withResolvers<void>();
-	let late = summaries.ask(channelId, older, ana, olderArrived);
-	let gate = held;
-	held = undefined;
+	sessions.current = older;
+	let olderRequest = await summaries.arrive(channelId, read);
+	let late = summaries.ask(channelId, olderRequest, bo, read);
 	// A newer request arrives after it and queues its job first.
-	expect(await summaries.ask(channelId, newer, ana, await summaries.arrived(channelId))).toBe(
-		"pending",
-	);
+	expect(await ask(newer, ana)).toBe("pending");
 	gate.resolve();
-	// The older one, let go only now, queues nothing over it.
-	expect(await late).toBe("unavailable");
+	// The older one, let go only now, queues nothing over it, and waits for the newer job.
+	expect(await late).toBe("pending");
 	let jobs = (await storage.jobs.list(channelId, 10))!.jobs;
 	expect(jobs.map(job => job.state)).toEqual(["pending"]);
-	expect(await summaries.ask(channelId, newer, ana, await summaries.arrived(channelId))).toBe(
-		"pending",
-	);
+	expect((await storage.jobs.get(channelId, jobs[0]!.id))!.job.input).toMatchObject({
+		versions: newer,
+	});
+	await storage.close();
+});
+
+it("queues the newer of two requests that arrived at the same point, even when the older one queues its job first", async () => {
+	let { storage, channelId, summaries, sessions, read } = await history(new Map());
+	let ana = { userId: "U_ana", handle: "ana" };
+	let older = [{ id: "v1", sourceHash: "h1" }];
+	let newer = [{ id: "v2", sourceHash: "h2" }, { id: "v1", sourceHash: "h1" }];
+	// Both arrive before either queues anything: the older reads its sessions, then an edit lands,
+	// and the newer reads the newer sessions.
+	sessions.current = older;
+	let olderRequest = await summaries.arrive(channelId, read);
+	sessions.current = newer;
+	let newerRequest = await summaries.arrive(channelId, read);
+	expect(newerRequest.arrived).toBe(olderRequest.arrived);
+	// The older queues first; the newer is still queued, never dropped.
+	expect(await summaries.ask(channelId, olderRequest, ana, read)).toBe("pending");
+	expect(await summaries.ask(channelId, newerRequest, ana, read)).toBe("pending");
+	let jobs = (await storage.jobs.list(channelId, 10))!.jobs;
+	expect(jobs.map(job => job.state).sort()).toEqual(["pending", "superseded"]);
+	let pending = jobs.find(job => job.state === "pending")!;
+	expect((await storage.jobs.get(channelId, pending.id))!.job.input).toMatchObject({
+		versions: newer,
+	});
 	await storage.close();
 });

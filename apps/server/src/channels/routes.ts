@@ -345,12 +345,15 @@ export function registerChannelRoutes(
 		 * Planner owner can write them now, and "no-ai-account" when `by` has no AI account to write
 		 * them on. Absent when the hosted agent or background jobs are off.
 		 */
-		onVersionSummaries?: (channelId: string) => Promise<
-			(
-				versions: { id: string; sourceHash: string }[],
+		onVersionSummaries?: (
+			channelId: string,
+			read: () => Promise<{ id: string; sourceHash: string }[]>,
+		) => Promise<{
+			versions: { id: string; sourceHash: string }[];
+			ask: (
 				by: { userId: string; handle: string },
-			) => Promise<"pending" | "unavailable" | "no-ai-account">
-		>;
+			) => Promise<"pending" | "unavailable" | "no-ai-account" | "complete">;
+		}>;
 		random?: () => number;
 		references?: GitHubReferences;
 	},
@@ -646,16 +649,18 @@ export function registerChannelRoutes(
 				let readable = await readableChannel(auth, request, params.channelId!);
 				if (readable instanceof Response) return readable;
 				if (!options.onVersionSummaries) return json({ state: "unavailable" });
-				// Taken as the request arrives, before its sessions are read: its summaries are then queued
-				// only where no request that read them after it has queued its own meanwhile.
-				let ask = await options.onVersionSummaries(readable.id);
-				let wanted = (await auth.storage.versions.list(readable.id, MAX_SUMMARIZED_VERSIONS))
-					.filter(version => !version.summary)
-					.map(version => ({ id: version.id, sourceHash: version.sourceHash }));
-				if (wanted.length === 0) return json({ state: "complete" });
+				let channelId = readable.id;
+				let read = async () =>
+					(await auth.storage.versions.list(channelId, MAX_SUMMARIZED_VERSIONS))
+						.filter(version => !version.summary)
+						.map(version => ({ id: version.id, sourceHash: version.sourceHash }));
+				// History's jobs are read as the request arrives, then its sessions: its summaries are queued
+				// only where no request that read its sessions after it has queued its own meanwhile.
+				let summaries = await options.onVersionSummaries(channelId, read);
+				if (summaries.versions.length === 0) return json({ state: "complete" });
 				let session = await auth.sessions.authenticate(request);
 				if (!session) return json({ error: "authentication required" }, 401);
-				let state = await ask(wanted, { userId: session.user.id, handle: session.user.login });
+				let state = await summaries.ask({ userId: session.user.id, handle: session.user.login });
 				return json(
 					state === "no-ai-account"
 						? { state: "unavailable", reason: "no-ai-account" }

@@ -291,9 +291,15 @@ async function setup(
 			restored.push({ id, changed: result.changed });
 			return result;
 		},
-		onVersionSummaries: async id => async (versions, by) => {
-			summaryRequests.push({ id, versions, by });
-			return summaries.answer;
+		onVersionSummaries: async (id, read) => {
+			let versions = await read();
+			return {
+				versions,
+				ask: async by => {
+					summaryRequests.push({ id, versions, by });
+					return summaries.answer;
+				},
+			};
 		},
 		onVersionRestore: async (id, source, author) => {
 			versionRestores.push({ id, source, author });
