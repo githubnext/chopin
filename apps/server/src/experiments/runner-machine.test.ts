@@ -552,9 +552,15 @@ describe("a pool runner", () => {
 		expect(turnHeldAt(closing, 21, true, 21)).toBe(true);
 		// Asked, then begun: held both times, and nothing ends or is spent while the word is due.
 		let asked = step(closing, { type: "turn-asked" }, 21);
-		expect(asked.effects).toEqual([{ type: "hold-turn", forSaveWord: true }]);
+		expect(asked.effects).toEqual([{
+			type: "hold-turn",
+			saveWordDue: 11 + POOL_RUNNER_SAVE_WAIT_MS,
+		}]);
 		let begun = step(asked.state, { type: "turn-begin" }, 22);
-		expect(begun.effects).toEqual([{ type: "hold-turn", forSaveWord: true }]);
+		expect(begun.effects).toEqual([{
+			type: "hold-turn",
+			saveWordDue: 11 + POOL_RUNNER_SAVE_WAIT_MS,
+		}]);
 		expect(begun.state).toMatchObject({ vm: "closing", planner: "idle", stopping: false });
 		expect(begun.state.pending).toEqual([]);
 		// The save lands: the Planner stops and the runner is spent. Its held turn waits for the
@@ -603,6 +609,13 @@ describe("a pool runner", () => {
 		let due = 11 + POOL_RUNNER_SAVE_WAIT_MS;
 		let over = step(closing, { type: "tick" }, due);
 		expect(over.effects).toContainEqual({ type: "resume-turns", document: "d" });
+	});
+
+	test("ends a wait for the word that has passed before it admits a turn, though no tick came, and says so", () => {
+		let due = 11 + POOL_RUNNER_SAVE_WAIT_MS;
+		let begun = step(closingAwaitingWord(), { type: "turn-begin" }, due);
+		expect(begun.effects).toContainEqual({ type: "resume-turns", document: "d" });
+		expect(begun.state).toMatchObject({ vm: "closing", planner: "running-turn" });
 	});
 
 	test("gives an unsent turn's Planner back its wait for the word on the turn before, so one that passed isn't waited for again and one still due keeps its deadline", () => {

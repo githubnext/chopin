@@ -447,14 +447,15 @@ export type RunnerEffect =
 	/** A Planner just placed has nothing unsaved: so stored, as its runner's Planner's saved state. */
 	| { type: "persist-placed" }
 	/**
-	 * A turn asked of its Planner waits: for its document's next runner, or, `forSaveWord`, for its
-	 * Planner's word on its last turn, on a runner that Planner keeps (`awaitsSaveWord`).
+	 * A turn asked of its Planner waits: for its document's next runner, or for its Planner's word on
+	 * its last turn, on a runner that Planner keeps (`awaitsSaveWord`), till the wait due by
+	 * `saveWordDue` ends.
 	 */
-	| { type: "hold-turn"; forSaveWord?: true }
+	| { type: "hold-turn"; saveWordDue?: number }
 	/**
-	 * The wait for its Planner's word on the turn before ended with no save: its Planner keeps it, so
-	 * what a check held for that word (`turnHeldAt`) may run there now (`document`, filled in as the
-	 * step ends).
+	 * The wait for its Planner's word on the turn before ended with no save (no word came in time, the
+	 * word says unsaved, or another turn or link took over): what a check held for that word
+	 * (`turnHeldAt`) may run there now (`document`, filled in as the step ends).
 	 */
 	| { type: "resume-turns"; document?: string }
 	/**
@@ -815,6 +816,15 @@ export function awaitsSaveWord(state: RunnerState, mono: number): boolean {
 }
 
 /**
+ * The deadline, on the monotonic clock, of the wait for a runner's Planner's word on its last turn,
+ * while that wait is under way and the Planner keeps the runner (`keepsTurns`): the wait a check held
+ * for that word is held for. None otherwise.
+ */
+export function saveWordWait(state: RunnerState): number | undefined {
+	return keepsTurns(state) ? state.saveWordDue : undefined;
+}
+
+/**
  * Whether a turn asked of a runner's Planner waits: the runner starts nothing new now
  * (`closingAt`), and its Planner doesn't keep it (`keepsTurns`), so the turn waits for its
  * document's next runner; or the Planner keeps it but its word on its last turn is due
@@ -1059,9 +1069,10 @@ export function step(
 	};
 	/**
 	 * A turn of the Planner runs or ends, or it attaches on a new link: what was waited for of a turn
-	 * before is over.
+	 * before is over, and a wait still under way ends with no save.
 	 */
 	let forgetSaveWait = () => {
+		if (state.saveWordDue !== undefined) effects.push({ type: "resume-turns" });
 		delete state.saveWordDue;
 		delete state.saveWaitDone;
 	};
@@ -1076,8 +1087,9 @@ export function step(
 		// A Planner that keeps its closing runner runs the turn there, once its word on its last turn
 		// isn't due: until then the turn is held, and nothing stops or is spent, as the save may land.
 		if (keepsTurns(state)) {
-			if (!awaitsSaveWord(state, mono)) return false;
-			effects.push({ type: "hold-turn", forSaveWord: true });
+			let due = state.saveWordDue;
+			if (due === undefined || !awaitsSaveWord(state, mono)) return false;
+			effects.push({ type: "hold-turn", saveWordDue: due });
 			return true;
 		}
 		effects.push({ type: "hold-turn" });
@@ -1086,6 +1098,12 @@ export function step(
 		return true;
 	};
 	if (USED.has(event.type)) delete state.unused;
+	// The wait for the Planner's word on its last turn passed with none: it ends first, whatever this
+	// step is, so what it held is told before a turn is admitted, though no tick came between. What
+	// is observed is heard step by step, each of which does so.
+	if (event.type !== "observed" && state.saveWordDue !== undefined && mono >= state.saveWordDue) {
+		endSaveWait();
+	}
 	switch (event.type) {
 		case "connected":
 			state.connected = true;
@@ -1266,8 +1284,6 @@ export function step(
 			break;
 		case "tick": {
 			if (state.vm === "spent") break;
-			// The wait for the Planner's word on its last turn passed with none: a turn held for it runs.
-			if (state.saveWordDue !== undefined && mono >= state.saveWordDue) endSaveWait();
 			// Away past the recovery time: gone.
 			if (
 				(state.lease || state.builder) && !state.gone && !state.connected
