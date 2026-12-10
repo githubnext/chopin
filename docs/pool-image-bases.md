@@ -199,7 +199,7 @@ This section is for connector implementers. It describes the builder HTTP reques
 
 ### Requests
 
-Poll for base builds only when `GET /api/connector/version` returns both `snapshotImages: true` and `"baseBuilds": true`. With snapshot encryption on, `base-build` also needs the connector to report that it keeps keys only in memory. If not, it returns `409 snapshot-keys-unfit`. Before its first request to Chopin, the `chopin` connector waits until its snapshot engine says that it reads keys from files. As a result, the first requests after a cold boot already report the keys. Authenticate both requests with the machine bearer token and the standard protocol headers of the connector.
+Poll for base builds only when `GET /api/connector/version` returns both `snapshotImages: true` and `"baseBuilds": true`. With snapshot encryption on, `base-build` also needs the connector to report that it keeps keys only in memory. If not, it returns `409 snapshot-keys-unfit`. Before it connects, the `chopin` connector waits up to 15 seconds for its snapshot engine to say that it reads keys from files. This applies to connectors with or without a Planner command. When the engine confirms it in time, the first `base-build` request after a cold boot already reports the keys. If the engine does not confirm it, the connector reports no keys, and asks the engine again before a later request. Authenticate both requests with the machine bearer token and the standard protocol headers of the connector.
 
 The following table lists the two builder requests in sequence:
 

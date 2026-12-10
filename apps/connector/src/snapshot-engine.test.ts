@@ -259,6 +259,51 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"an engine's help that keeps its output open past the time limit is told no at the limit, and asked again next time",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "key-files-open-"));
+		try {
+			let engine = join(root, "engine");
+			// It answers, then leaves something of its own holding its output open long after.
+			await writeFile(
+				engine,
+				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\nsleep 10 &\n",
+				{ mode: 0o700 },
+			);
+			let keys = "/run/user/1000/chopin-snapshot-keys";
+			let facts = {
+				...machine(
+					{
+						"/run/user": { kind: "folder", uid: 0, mode: 0o755 },
+						"/run/user/1000": { kind: "folder", uid: 1000, mode: 0o700 },
+						[keys]: { kind: "folder", uid: 1000, mode: 0o700 },
+					},
+					{},
+					{ [keys]: 0x01021994 },
+				),
+				swaps: () => "Filename\tType\tSize\tUsed\tPriority\n",
+			};
+			let paths = { engine, keys } as Parameters<typeof keysInMemory>[0];
+			let started = performance.now();
+			expect(await engineReadsKeyFiles(engine, 300)).toBe(false);
+			expect(performance.now() - started).toBeLessThan(3_000);
+			// No answer is kept: nothing is said of keys meanwhile, and the next request asks the engine
+			// again, here one that ends.
+			await writeFile(
+				engine,
+				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
+				{ mode: 0o700 },
+			);
+			expect(keysInMemory(paths, facts)).toBe(false);
+			expect(await engineReadsKeyFiles(engine)).toBe(true);
+			expect(keysInMemory(paths, facts)).toBe(true);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
 	"each request says the machine keeps keys in memory alone only while swap is off, the key folder is private in memory, and the engine reads key files",
 	async () => {
 		let root = await mkdtemp(join(tmpdir(), "keys-in-memory-"));
