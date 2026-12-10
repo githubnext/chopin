@@ -7,7 +7,9 @@ import { versionSummaryDefinition } from "./version-summary";
 import { MemoryStorage } from "../storage/memory/adapter";
 
 async function history(
-	unpaid: Map<string, "no-ai-account" | "unavailable">,
+	unpaid:
+		| Map<string, "no-ai-account" | "unavailable">
+		| ((userId: string) => Promise<"no-ai-account" | "unavailable" | undefined>),
 	now?: () => Date,
 ) {
 	let storage = new MemoryStorage();
@@ -41,7 +43,7 @@ async function history(
 	let summaries = new HistorySummaries({
 		jobs,
 		perPerson: () => true,
-		unpaid: async userId => unpaid.get(userId),
+		unpaid: typeof unpaid === "function" ? unpaid : async userId => unpaid.get(userId),
 		wake: () => {},
 		...(now ? { now } : {}),
 	});
@@ -130,5 +132,50 @@ it("asks again for summaries whose job failed once a while has passed since, lon
 	minutes(10);
 	expect(await summaries.ask(channelId, versions, ana)).toBe("pending");
 	expect(await queued()).toHaveLength(3);
+	await storage.close();
+});
+
+it("never lets a retry for sessions a newer request has since asked about supersede that request's job", async () => {
+	let now = new Date("2026-12-10T12:00:00Z");
+	// The older viewer's check of their account is held until the newer request's job is queued.
+	let held: PromiseWithResolvers<void> | undefined;
+	let { storage, channelId, lease, summaries } = await history(async () => {
+		await held?.promise;
+		return undefined;
+	}, () => now);
+	let ana = { userId: "U_ana", handle: "ana" };
+	let older = [{ id: "v1", sourceHash: "h1" }];
+	let newer = [{ id: "v2", sourceHash: "h2" }, { id: "v1", sourceHash: "h1" }];
+	expect(await summaries.ask(channelId, older, ana)).toBe("pending");
+	let [claimed] = await storage.jobs.claim({
+		channelId,
+		claimOwner: "worker",
+		count: 1,
+		ttlMs: 30_000,
+		now,
+		lease,
+	});
+	await storage.jobs.fail({
+		channelId,
+		jobId: claimed!.id,
+		claimOwner: "worker",
+		claimGeneration: claimed!.claimGeneration,
+		reason: "attempts-exhausted:attempt-error",
+		now,
+		lease,
+	});
+	now = new Date(now.getTime() + 11 * 60_000);
+	held = Promise.withResolvers<void>();
+	let late = summaries.ask(channelId, older, ana);
+	// A newer session is asked about meanwhile: its job is History's latest.
+	let gate = held;
+	held = undefined;
+	expect(await summaries.ask(channelId, newer, ana)).toBe("pending");
+	gate.resolve();
+	// The older request, let go only now, queues nothing over it.
+	expect(await late).toBe("unavailable");
+	let jobs = (await storage.jobs.list(channelId, 10))!.jobs;
+	expect(jobs.map(job => job.state).sort()).toEqual(["failed", "pending"]);
+	expect(await summaries.ask(channelId, newer, ana)).toBe("pending");
 	await storage.close();
 });

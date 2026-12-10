@@ -1,4 +1,4 @@
-import { conflict, corrupt, missing } from "../errors";
+import { conflict, corrupt, missing, TargetMovedOn } from "../errors";
 import { appendProgress, progress } from "../progress";
 
 import type { SQL, TransactionSQL } from "bun";
@@ -303,6 +303,16 @@ export class PostgresBackgroundJobStore implements BackgroundJobStore {
 				}
 				if (!Number.isSafeInteger(input.version) || input.version < 1) {
 					throw conflict("background job version must be a positive integer");
+				}
+				if (input.whileGeneration !== undefined) {
+					// Read under the channel's lock, held since before the key was looked up.
+					let [current] = await transaction<{ generation: number }[]>`
+						SELECT generation FROM background_job_targets
+						WHERE channel_id = ${input.channelId} AND target_key = ${input.targetKey}
+					`;
+					if (Number(current?.generation ?? 0) !== input.whileGeneration) {
+						throw new TargetMovedOn(`background job target ${input.targetKey} has moved on`);
+					}
 				}
 				let revision = await this.#bump(transaction, input.channelId);
 				let [savedTarget] = await transaction<TargetRow[]>`

@@ -44,6 +44,11 @@ export type EnqueueJob = {
 	 * which runs on nobody's. A repeated request keeps the first one's.
 	 */
 	payerId?: string | null;
+	/**
+	 * Enqueue only while the target's latest job is of this generation (`TargetMovedOn` otherwise):
+	 * for a retry, which must never supersede a newer request's job.
+	 */
+	whileGeneration?: number;
 };
 
 export type JobMutation = {
@@ -553,6 +558,9 @@ export class JobService {
 			availableAt: requestedAt ?? now,
 			now,
 			lease: this.#lease(),
+			...(request.whileGeneration === undefined
+				? {}
+				: { whileGeneration: request.whileGeneration }),
 		});
 		if (!saved.repeated) this.#didChange(saved.job);
 		if (!saved.repeated) await this.#changed(request.channelId);
