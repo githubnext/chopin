@@ -777,9 +777,9 @@ export async function snapshotPairingEnabled(
 export const IMAGE_REQUEST_MS = 30_000;
 /**
  * How long a base build's report waits for Chopin's answer: Chopin reads a base sealed under a key
- * whole, for up to 4 minutes, before it answers.
+ * whole before it answers, and keeps the report's connection 4 minutes for that.
  */
-const BASE_REPORT_MS = 5 * 60_000;
+const BASE_REPORT_MS = 250_000;
 const IMAGE_CHALLENGE_WAIT_MS = 120_000;
 const IMAGE_REPLY_BYTES = 16 * 1024;
 const SNAPSHOT_GRANT_REPLY_BYTES = 32 * 1024;

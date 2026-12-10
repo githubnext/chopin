@@ -27,7 +27,7 @@ describe("HTTP server idle timeouts", () => {
 		expect(isUnlimitedTimeoutPath("/api/v1/agent")).toBe(false);
 	});
 
-	test("applies timeout(req, 0) only to exempt paths", () => {
+	test("applies timeout(req, 0) only to exempt paths, and a builder's report its own bound", () => {
 		let calls: Array<{ path: string; seconds: number }> = [];
 		let server = {
 			timeout(request: Request, seconds: number) {
@@ -47,11 +47,20 @@ describe("HTTP server idle timeouts", () => {
 			server,
 		);
 		applyRequestTimeout(new Request("http://chopin.test/api/session"), server);
+		applyRequestTimeout(
+			new Request("http://chopin.test/api/connector/base-build/result", { method: "POST" }),
+			server,
+		);
+		applyRequestTimeout(
+			new Request("http://chopin.test/api/connector/base-build", { method: "POST" }),
+			server,
+		);
 
 		expect(calls).toEqual([
 			{ path: `${AI_PROXY_PATH}/github-copilot/chat/completions`, seconds: 0 },
 			{ path: "/mcp", seconds: 0 },
 			{ path: "/connector/mcp", seconds: 0 },
+			{ path: "/api/connector/base-build/result", seconds: 240 },
 		]);
 	});
 

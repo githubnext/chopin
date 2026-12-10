@@ -976,13 +976,15 @@ export class SnapshotStore {
 	/**
 	 * The blob `key` under `segments`, as Chopin's own identity reads it, handed to `read` as it
 	 * arrives, never whole in memory: what `read` makes of it, or undefined where there's no such blob.
-	 * Rejects with a `SnapshotStoreError` where the store can't be read, or isn't read within `ms`.
+	 * Rejects with a `SnapshotStoreError` where the store can't be read, isn't read within `ms`, or
+	 * `signal` stops the read first, as the request it is for ending does.
 	 */
 	async readStreamed<T>(
 		segments: string[],
 		key: string,
 		read: (body: ReadableStream<Uint8Array>) => Promise<T>,
 		ms: number,
+		signal?: AbortSignal,
 	): Promise<T | undefined> {
 		blobName(segments, key);
 		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
@@ -997,7 +999,9 @@ export class SnapshotStore {
 			response = await this.#fetch()(`${this.config.url}/${segments.join("/")}/${key}`, {
 				headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
 				redirect: "manual",
-				signal: AbortSignal.timeout(ms),
+				signal: signal
+					? AbortSignal.any([AbortSignal.timeout(ms), signal])
+					: AbortSignal.timeout(ms),
 			});
 		} catch (error) {
 			throw reach(error);

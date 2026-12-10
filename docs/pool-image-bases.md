@@ -207,7 +207,12 @@ This section is for connector implementers. It describes the builder HTTP reques
 
 ### Requests
 
-Poll for base builds only when `GET /api/connector/version` returns both `snapshotImages: true` and `"baseBuilds": true`. With snapshot encryption on, `base-build` also needs the connector to report that it keeps keys only in memory. If not, it returns `409 snapshot-keys-unfit`. Authenticate both requests with the machine bearer token and the standard protocol headers of the connector.
+Poll for base builds only when `GET /api/connector/version` returns both `snapshotImages: true` and `"baseBuilds": true`. With snapshot encryption on, `base-build` also has these requirements:
+
+- The connector speaks connector protocol 10 or later, which seals the bases it builds. An older connector gets `204` and no job, so it never uploads a base that is not sealed.
+- The connector reports that it keeps keys only in memory. If not, `base-build` returns `409 snapshot-keys-unfit`.
+
+Authenticate both requests with the machine bearer token and the standard protocol headers of the connector.
 
 Before it connects, the `chopin` connector waits up to 15 seconds for its snapshot engine to say that it reads keys from files. This applies to connectors with or without a Planner command. When the engine confirms it in time, the first `base-build` request after a cold boot already reports the keys. If the help times out or cannot start, the connector reports no keys and asks again before a later request. If the help ends without the key file options, or exits with an error, the connector reports no keys until it restarts.
 
@@ -258,9 +263,9 @@ The following table lists the fields of the signed `builder-lease` payload, in a
 
 #### The report
 
-Send a build report after you upload the base files under the prefix of the job. When the job has `encryption`, upload the base sealed under its base key. The `chopin` connector writes the key to a new file, mode `0600`, in a new `0700` folder of its private folder in memory. Then it runs `atomic snapshots host publish --storage STORE_URL --encryption-key-file KEY_FILE`, where `KEY_FILE` is that file, and deletes the folder when the publish ends.
+Send a build report after you upload the base files under the prefix of the job. When snapshot encryption is off, the job has no `encryption`, and the base is published unsealed. When the job has `encryption`, upload the base sealed under its base key. The `chopin` connector writes the key to a new file, mode `0600`, in a new `0700` folder of its private folder in memory. Then it runs `atomic snapshots host publish --storage STORE_URL --encryption-key-file KEY_FILE`, where `KEY_FILE` is that file, and deletes the folder when the publish ends.
 
-The connector never publishes a base that is not sealed. It checks that the machine can keep the key only in memory when it gets the job, and again before the publish. These conditions must be true:
+For a job with `encryption`, the connector never publishes a base that is not sealed. It checks that the machine can keep the key only in memory when it gets the job, and again before the publish. These conditions must be true:
 
 - Swap is off.
 - Core dumps go to a file, not to a program.
@@ -269,7 +274,9 @@ The connector never publishes a base that is not sealed. It checks that the mach
 
 If a check fails, the connector publishes nothing and reports the build as failed.
 
-Chopin can take up to 4 minutes to answer a report of a sealed base, because it reads the compact image whole. The `chopin` connector waits up to 5 minutes for each answer. If Chopin refuses a report of a base, or does not answer it after three tries, the connector sends `{ "lease", "failed": true }` one time, so that the lease closes. If Chopin recorded the base before, the base stays recorded, and the failure gets `409 run-unknown`.
+Chopin can take up to 4 minutes to answer a report of a sealed base, because it reads the compact image whole. It keeps the connection of a report open for 240 seconds, and stops the read if the connector closes the connection first. The `chopin` connector waits up to 250 seconds for each answer.
+
+If Chopin refuses a report of a base, or does not answer it after three tries, the connector then reports the build as failed with `{ "lease", "failed": true }`, so that the lease closes. That report is tried like any other, and can fail too. Then the lease stays open until it expires. If Chopin recorded the base before, the base stays recorded, and the failure gets `409 run-unknown`.
 
 A report of a build that succeeded includes these fields:
 
