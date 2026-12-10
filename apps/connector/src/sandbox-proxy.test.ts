@@ -922,3 +922,161 @@ test("a head its destination could read another way is refused before any destin
 		"POST /a HTTP/1.1\r\nhost: x\r\nX-Spaced: v w\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello",
 	);
 });
+
+function slotWsHead(scheme: "http" | "ws", auth: string, targetPort: number) {
+	return `GET ${scheme}://host.chopin.internal:${targetPort}/ws?v=26 HTTP/1.1\r\n`
+		+ `host: host.chopin.internal:${targetPort}\r\n`
+		+ auth
+		+ "upgrade: websocket\r\nconnection: keep-alive, Upgrade\r\nproxy-connection: keep-alive\r\n"
+		+ `sec-websocket-key: ${Buffer.from("slot-ws-16-bytes").toString("base64")}\r\n`
+		+ "sec-websocket-version: 13\r\n\r\n";
+}
+
+test("an authorization-authenticated slot proxy forwards absolute-form GET WebSocket upgrades (http:// and ws://) both ways and enforces allowlist, auth, and teardown", async () => {
+	let asked: Array<
+		{ path: string; auth: string | null; connection: string | null; upgrade: string | null }
+	> = [];
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request, server) {
+			let url = new URL(request.url);
+			asked.push({
+				path: url.pathname + url.search,
+				auth: request.headers.get("proxy-authorization"),
+				connection: request.headers.get("connection"),
+				upgrade: request.headers.get("upgrade"),
+			});
+			return server.upgrade(request) ? undefined : new Response("not a socket", { status: 426 });
+		},
+		websocket: {
+			message(ws, message) {
+				ws.send(`echo:${message}`);
+				ws.close();
+			},
+		},
+	});
+	let heldServer = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request, server) {
+			return server.upgrade(request) ? undefined : new Response("no", { status: 426 });
+		},
+		websocket: {
+			open(ws) {
+				ws.send("ready");
+			},
+			message() {},
+		},
+	});
+	try {
+		let port = server.port!;
+		let launches = launchSecrets();
+		let proxy = await startProxy({
+			hosts: [`127.0.0.1:${port}`],
+			launches,
+			secretIn: "authorization",
+		});
+		proxies.push(proxy);
+		let secret = launches.issue();
+
+		for (let scheme of ["http", "ws"] as const) {
+			let said = await upgrade(
+				proxy,
+				slotWsHead(scheme, authorization(secret), port),
+				textFrame(`hello-${scheme}`),
+			);
+			let text = said.toString("latin1");
+			expect(text, `${scheme} slot proxy upgrade`).toStartWith("HTTP/1.1 101 ");
+			expect(text.toLowerCase()).toContain("upgrade: websocket");
+			let body = said.subarray(said.indexOf("\r\n\r\n") + 4);
+			expect(body[0]).toBe(0x81);
+			let reply = `echo:hello-${scheme}`;
+			expect(body[1]).toBe(reply.length);
+			expect(body.subarray(2, 2 + reply.length).toString("utf8")).toBe(reply);
+			expect(asked.at(-1)).toEqual({
+				path: "/ws?v=26",
+				auth: null,
+				connection: "Upgrade",
+				upgrade: "websocket",
+			});
+		}
+
+		// Missing or wrong proxy secret still returns 407 before opening upstream.
+		let unauth = await ask(proxy, slotWsHead("http", "", port));
+		expect(unauth).toStartWith("HTTP/1.1 407 Proxy Authentication Required");
+		// Unlisted destination port still returns 403.
+		let blocked = await ask(proxy, slotWsHead("http", authorization(secret), port + 1));
+		expect(blocked).toStartWith("HTTP/1.1 403 Forbidden");
+		// Non-websocket upgrades, non-zero Content-Length, and chunked framing remain refused with 411.
+		for (
+			let extra of [
+				"upgrade: h2c\r\nconnection: Upgrade\r\n",
+				"upgrade: websocket\r\nconnection: Upgrade\r\ncontent-length: 5\r\n",
+				"upgrade: websocket\r\nconnection: Upgrade\r\ntransfer-encoding: chunked\r\n",
+			]
+		) {
+			let refused = await ask(
+				proxy,
+				`GET http://host.chopin.internal:${port}/ws HTTP/1.1\r\nhost: x\r\n${
+					authorization(secret)
+				}${extra}\r\n`,
+			);
+			expect(refused, extra).toStartWith("HTTP/1.1 411 Length Required");
+		}
+
+		// Ending the launch closes an active upgraded WebSocket immediately.
+		let heldProxy = await startProxy({
+			hosts: [`127.0.0.1:${heldServer.port}`],
+			launches,
+			secretIn: "authorization",
+		});
+		proxies.push(heldProxy);
+		let activeSecret = launches.issue();
+		let openWs = await connection(heldProxy);
+		openWs.socket.write(slotWsHead("http", authorization(activeSecret), heldServer.port!));
+		await openWs.hears("HTTP/1.1 101 ");
+		await openWs.hears("ready");
+		launches.end(activeSecret);
+		await openWs.closes();
+	} finally {
+		server.stop(true);
+		heldServer.stop(true);
+	}
+});
+
+test("a rejected GET WebSocket upgrade under authorization never forwards pipelined bytes to upstream", async () => {
+	let heard = "";
+	let upstream = createServer(socket => {
+		socket.on("data", chunk => {
+			heard += chunk.toString("latin1");
+			if (heard.includes("\r\n\r\n")) {
+				socket.end(
+					"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno",
+				);
+			}
+		});
+	}).listen(0, "127.0.0.1");
+	servers.push(upstream);
+	let port = (upstream.address() as { port: number }).port;
+	let launches = launchSecrets();
+	let proxy = await startProxy({
+		hosts: [`127.0.0.1:${port}`],
+		launches,
+		secretIn: "authorization",
+	});
+	proxies.push(proxy);
+	let secret = launches.issue();
+	let upgradeReq = `GET http://host.chopin.internal:${port}/reject HTTP/1.1\r\n`
+		+ `host: host.chopin.internal:${port}\r\n`
+		+ authorization(secret)
+		+ "upgrade: websocket\r\nconnection: Upgrade\r\n\r\n";
+	let smuggled = `GET /smuggled HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\n\r\n`;
+	let answer = await ask(proxy, [upgradeReq + smuggled, "GET /later HTTP/1.1\r\n\r\n"]);
+	expect(answer).toStartWith("HTTP/1.1 426 Upgrade Required");
+	expect(answer).toEndWith("\r\n\r\nno");
+	expect(heard).toStartWith("GET /reject HTTP/1.1\r\n");
+	expect(heard).not.toContain("/smuggled");
+	expect(heard).not.toContain("/later");
+	expect(heard.toLowerCase()).not.toContain("proxy-authorization");
+});
