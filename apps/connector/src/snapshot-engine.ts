@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { background, later } from "./background";
+import { signalProcessGroup } from "./processes";
 import type { PoolImage } from "./config";
 import { readSnapshotJson, snapshotObject } from "./snapshot-json";
 
@@ -356,17 +357,19 @@ export function engineReadsKeyFiles(engine: string, withinMs = EXIT_GRACE_MS): P
 	if (known) return known;
 	let asking: Promise<boolean> = (async () => {
 		if (!isAbsolute(engine)) return false;
+		// In a process group of its own, so what it leaves behind ends with it at the limit.
 		let child = Bun.spawn([engine, "snapshots", "host", "save", "--help"], {
 			env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "ignore",
+			detached: true,
 		});
 		let reader = child.stdout.getReader();
 		let stopped = false;
 		let timer = later("stop a snapshot engine's help that didn't end", withinMs, () => {
 			stopped = true;
-			child.kill("SIGKILL");
+			if (!signalProcessGroup(child.pid, "SIGKILL")) child.kill("SIGKILL");
 			return reader.cancel();
 		});
 		try {

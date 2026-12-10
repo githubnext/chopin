@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -264,10 +264,11 @@ test.skipIf(process.platform !== "linux")(
 		let root = await mkdtemp(join(tmpdir(), "key-files-open-"));
 		try {
 			let engine = join(root, "engine");
+			let left = join(root, "left");
 			// It answers, then leaves something of its own holding its output open long after.
 			await writeFile(
 				engine,
-				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\nsleep 10 &\n",
+				`#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\nsleep 10 &\necho $! > ${left}\n`,
 				{ mode: 0o700 },
 			);
 			let keys = "/run/user/1000/chopin-snapshot-keys";
@@ -287,6 +288,18 @@ test.skipIf(process.platform !== "linux")(
 			let started = performance.now();
 			expect(await engineReadsKeyFiles(engine, 300)).toBe(false);
 			expect(performance.now() - started).toBeLessThan(3_000);
+			// What it left is ended with it, at once: nothing of the probe outlives its limit.
+			let pid = Number((await readFile(left, "utf8")).trim());
+			let alive = () => {
+				try {
+					process.kill(pid, 0);
+					return true;
+				} catch {
+					return false;
+				}
+			};
+			for (let tries = 0; tries < 20 && alive(); tries++) await Bun.sleep(25);
+			expect(alive()).toBe(false);
 			// No answer is kept: nothing is said of keys meanwhile, and the next request asks the engine
 			// again, here one that ends.
 			await writeFile(
