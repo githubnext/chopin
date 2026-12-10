@@ -5,6 +5,7 @@
  * else asked for are already on their way, which every viewer then waits for.
  */
 import { versionSummaryKey } from "./version-summary";
+import { TargetMovedOn } from "../storage/errors";
 
 import type { Payer } from "../ai/payer";
 import type { JobService } from "./service";
@@ -58,16 +59,27 @@ export class HistorySummaries {
 		}
 		let now = (this.#deps.now ?? (() => new Date()))().getTime();
 		// The request's first job, then one more for each that failed once its wait passed: each under a
-		// key of its own, so a request has at most one job on its way, however many ask at once.
+		// key of its own, so a request has at most one job on its way, however many ask at once. A retry
+		// is enqueued only while the job it follows is still History's latest, in the same write: one for
+		// sessions a newer request has since asked about never supersedes that request's job.
+		let follows: number | undefined;
 		for (let retry = 0;; retry++) {
-			let { job, repeated } = await this.#deps.jobs.enqueueScheduler({
-				channelId,
-				type: "version-summary",
-				targetKey: "history",
-				idempotencyKey: retry ? `${key}:retry-${retry}` : key,
-				input: { generatorVersion: 1, versions },
-				payerId: by.userId,
-			});
+			let enqueued;
+			try {
+				enqueued = await this.#deps.jobs.enqueueScheduler({
+					channelId,
+					type: "version-summary",
+					targetKey: "history",
+					idempotencyKey: retry ? `${key}:retry-${retry}` : key,
+					input: { generatorVersion: 1, versions },
+					payerId: by.userId,
+					...(follows === undefined ? {} : { whileGeneration: follows }),
+				});
+			} catch (error) {
+				if (error instanceof TargetMovedOn) return "unavailable";
+				throw error;
+			}
+			let { job, repeated } = enqueued;
 			if (!repeated) {
 				this.#asked.set(key, job.id);
 				for (let oldest of this.#asked.keys()) {
@@ -76,7 +88,10 @@ export class HistorySummaries {
 				}
 			}
 			let wait = Math.min(RETRY_AFTER_MS * 2 ** retry, MAX_RETRY_AFTER_MS);
-			if (job.state === "failed" && job.updatedAt.getTime() + wait <= now) continue;
+			if (job.state === "failed" && job.updatedAt.getTime() + wait <= now) {
+				follows = job.targetGeneration;
+				continue;
+			}
 			this.#deps.wake();
 			// A job that completed, or failed too lately to ask again yet, leaves its missing rows plain.
 			return job.state === "pending" || job.state === "running" ? "pending" : "unavailable";

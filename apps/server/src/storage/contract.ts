@@ -3465,6 +3465,57 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("enqueues a job that follows a target's generation only while that generation is still the target's latest", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let start = Date.parse("2026-01-07T03:04:00.000Z");
+				let at = (ms: number) => new Date(start + ms);
+				let first = await storage.jobs.enqueue(backgroundJob(channelId, lease, {
+					id: id("first-job"),
+					idempotencyKey: id("first-key"),
+					fingerprint: "sha256:first",
+					now: at(0),
+				}));
+				let newer = await storage.jobs.enqueue(backgroundJob(channelId, lease, {
+					id: id("newer-job"),
+					idempotencyKey: id("newer-key"),
+					fingerprint: "sha256:newer",
+					now: at(1),
+				}));
+				expect(newer.job.targetGeneration).toBe(2);
+				// One that follows the first, which a newer job has since followed: nothing is written.
+				let stale = backgroundJob(channelId, lease, {
+					id: id("stale-job"),
+					idempotencyKey: id("stale-key"),
+					fingerprint: "sha256:stale",
+					now: at(2),
+					whileGeneration: first.job.targetGeneration,
+				});
+				await expect(storage.jobs.enqueue(stale)).rejects.toMatchObject({
+					name: "TargetMovedOn",
+					failure: "conflict",
+				});
+				expect((await storage.jobs.get(channelId, newer.job.id))!.job.state).toBe("pending");
+				expect(await storage.jobs.get(channelId, id("stale-job"))).toBeUndefined();
+				// One that follows the latest is enqueued, and supersedes it as any other does.
+				let follows = await storage.jobs.enqueue({
+					...stale,
+					whileGeneration: newer.job.targetGeneration,
+					now: at(3),
+				});
+				expect(follows.job).toMatchObject({ state: "pending", targetGeneration: 3 });
+				expect((await storage.jobs.get(channelId, newer.job.id))!.job.state).toBe("superseded");
+				// Its key again answers as ever, whatever generation it names.
+				expect(await storage.jobs.enqueue({ ...stale, whileGeneration: 1, now: at(4) })).toEqual({
+					job: follows.job,
+					repeated: true,
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("enqueues background targets idempotently without collaboration side effects", async () => {
 			let storage = await opened(factory);
 			try {

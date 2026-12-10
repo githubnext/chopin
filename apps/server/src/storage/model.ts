@@ -1618,6 +1618,12 @@ export type EnqueueBackgroundJob = {
 	availableAt: Date;
 	now: Date;
 	lease: Lease;
+	/**
+	 * Where set, the job is enqueued only while its target's latest generation is still this one, in
+	 * the same write, so a retry never supersedes a newer request's job: otherwise nothing is written
+	 * and enqueue rejects with `TargetMovedOn`. A repeat of the same key answers as ever.
+	 */
+	whileGeneration?: number;
 };
 
 export type ClaimBackgroundJobs = {

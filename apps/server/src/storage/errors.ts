@@ -11,6 +11,17 @@ export class StorageError extends Error {
 	}
 }
 
+/**
+ * A job enqueued only while its target's latest generation was the one it named
+ * (`EnqueueBackgroundJob.whileGeneration`) found a newer one: nothing was written.
+ */
+export class TargetMovedOn extends StorageError {
+	constructor(message: string) {
+		super("conflict", message);
+		this.name = "TargetMovedOn";
+	}
+}
+
 export class WriterLeaseLost extends StorageError {
 	constructor(lease: string) {
 		super("conflict", `storage lease ${lease} is no longer held`);
