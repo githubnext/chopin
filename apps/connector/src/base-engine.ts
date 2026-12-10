@@ -246,15 +246,23 @@ export async function reportBase(
 	try {
 		await sendBaseReport(url, machine, baseId, report, signal);
 	} catch (error) {
+		if (signal.aborted) throw error;
+		let failed = { lease: report.lease, failed: true } as const;
 		// What an older server can't read (a too-large failure, or a setup that couldn't be used), it
 		// refuses whole: told so, the build ends there as a plain failure, so its lease is closed.
 		let newer = "failed" in report ? report.reason !== undefined : "unusable" in report.setup;
 		if (
-			newer && !signal.aborted && error instanceof ConnectorError && error.status === 400
+			newer && error instanceof ConnectorError && error.status === 400
 			&& error.code === "invalid-request"
 		) {
-			await sendBaseReport(url, machine, baseId, { lease: report.lease, failed: true }, signal);
+			await sendBaseReport(url, machine, baseId, failed, signal);
 			return;
+		}
+		// A base Chopin didn't take, refused or not answered for, is let go of as a failed build, once,
+		// by its lease, so its lease is closed rather than left open until it runs out. A base Chopin
+		// recorded meanwhile stays recorded: that spent the lease, so the failure changes nothing.
+		if (!("failed" in report)) {
+			await sendBaseReport(url, machine, baseId, failed, signal).catch(() => {});
 		}
 		throw error;
 	}

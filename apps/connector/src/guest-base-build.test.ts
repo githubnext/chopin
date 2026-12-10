@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
@@ -15,6 +16,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type BaseCheckpoint, runBaseBuild } from "./base-build";
 import { engineCheckpoint } from "./base-engine";
+import { poolBaseBuilder } from "./base-builder";
+import { engineReadsKeyFiles, HOST_FACTS } from "./snapshot-engine";
 import {
 	GUEST_CLONE,
 	guestBaseRuntime,
@@ -1418,3 +1421,149 @@ test("a step no connection can confirm was killed and forgotten makes the call s
 	).rejects.toBeInstanceOf(GuestStepUnconfirmed);
 	expect(log.some(entry => entry.startsWith("fresh"))).toBe(false);
 });
+
+test.skipIf(process.platform !== "linux")(
+	"a pool builder given connect's key folder builds a base Chopin seals under a key, the key handed to the engine's publish in a file of that folder alone",
+	async () => {
+		let dir = realpathSync(mkdtempSync(join(tmpdir(), "chopin-sealed-base-")));
+		let keys = mkdtempSync("/dev/shm/chopin-sealed-base-keys-");
+		let root = join(dir, "snapshots");
+		mkdirSync(join(root, "engine", "bin"), { recursive: true });
+		mkdirSync(join(root, "staging"), { mode: 0o700 });
+		let engine = join(root, "engine", "bin", "atomic");
+		let published = join(dir, "published");
+		// The engine: its help lists the key files, and its publish says where its key was, and what.
+		writeFileSync(
+			engine,
+			[
+				"#!/bin/sh",
+				'case "$3" in',
+				"  save) printf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n' ;;",
+				`  checkpoint) n=$(($(cat '${join(dir, "n")}' 2>/dev/null || echo 0) + 1)); echo $n > '${
+					join(dir, "n")
+				}'`,
+				'    printf \'{"handle":"h-%s","attestation":{"n":%s},"position":%s}\\n\' $n $n $n ;;',
+				'  publish) key=; while [ $# -gt 0 ]; do [ "$1" = --encryption-key-file ] && key=$2; shift; done',
+				`    [ -n "$key" ] && printf '%s %s %s\\n' "$key" "$(stat -c %a "$key")" "$(od -An -v -tx1 "$key" | tr -d ' \\n')" > '${published}'`,
+				`    printf '{"base":{"baseId":"base-${
+					"c".repeat(32)
+				}","rawSha256":"${SHA}","compactSha256":"${SHA}"}}\\n' ;;`,
+				"  *) echo '{}' ;;",
+				"esac",
+				"",
+			].join("\n"),
+		);
+		chmodSync(engine, 0o755);
+		let helper = join(root, "images.sock");
+		let server = createServer(socket => {
+			socket.once("data", data => {
+				let request = JSON.parse(data.toString()) as Record<string, unknown>;
+				let extra = request.op === "create-disk" ? { imageId: BASE, attachment: ATTACHMENT } : {};
+				socket.end(`${JSON.stringify({ ok: true, op: request.op, ...extra })}\n`);
+			});
+		});
+		await new Promise<void>(done => server.listen(helper, done));
+		let key = Buffer.alloc(32, 7);
+		let half = new Date(Date.now() + 30 * 60_000).toISOString();
+		// The same job each time it is asked, as a lease renewed is.
+		let job = {
+			lease: { signed: "lease" },
+			leaseId: LEASE,
+			baseId: BASE,
+			commit: COMMIT,
+			os: "linux",
+			image: "v1",
+			expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+			expiresInMs: 60 * 60_000,
+			repository: { id: "R_kgDOabc123", owner: "octocat", name: "Hello-World" },
+			github: { token: TOKEN, expiresAt: half },
+			store: {
+				url: `https://acct.blob.core.windows.net/c/R_kgDOabc123/_bases/${BASE}`,
+				host: "acct.blob.core.windows.net",
+				credential: { type: "azure-sas", sas: "sv=1", expiresAt: half },
+			},
+			encryption: { base: { version: 1, key: key.toString("base64url") } },
+		};
+		let reports: Array<Record<string, unknown>> = [];
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/version") {
+					return Response.json({ snapshotImages: true, baseBuilds: true });
+				}
+				if (path === "/api/connector/base-build") return Response.json(job);
+				let report = await request.json() as Record<string, unknown>;
+				reports.push(report);
+				if ("failed" in report) return new Response(null, { status: 204 });
+				return Response.json({
+					base: {
+						id: BASE,
+						contentId: report.contentId,
+						rawSha256: SHA,
+						compactSha256: SHA,
+						kind: "blueprint",
+					},
+				});
+			},
+		});
+		// This machine as a pool image keeps it: its snapshot tools root's, swap off, no core dumps,
+		// and its key folder in memory.
+		let { lstat, statfs, swaps, corePattern, limits } = HOST_FACTS;
+		let real = { lstat, statfs, swaps, corePattern, limits };
+		let rootOwned = (path: string) =>
+			path === helper || path === engine || root.startsWith(path)
+			|| path.startsWith(`${root}/engine`);
+		Object.assign(HOST_FACTS, {
+			lstat: (path: string) => {
+				let found = real.lstat(path);
+				if (!rootOwned(path)) return found;
+				return Object.assign(Object.create(Object.getPrototypeOf(found)), found, {
+					uid: 0,
+					mode: (found.mode & ~0o7777) | (path === helper ? 0o660 : 0o755),
+					isSocket: () => path === helper,
+				});
+			},
+			statfs: (path: string) => ({ type: path.startsWith(keys) ? 0x01021994 : 0xef53 }),
+			swaps: () => "Filename\tType\tSize\tUsed\tPriority\n",
+			corePattern: () => "core\n",
+			limits: () => "Max core file size        0                    0                    bytes\n",
+		});
+		let text = "";
+		let stream = { isTTY: false, write: (value: string) => text += value };
+		let log: string[] = [];
+		let guest = launcher(log, { setup: SETUP_OK });
+		try {
+			// As connect does: its engine's answer on key files is in before it claims anything.
+			expect(await engineReadsKeyFiles(engine)).toBe(true);
+			let builder = poolBaseBuilder({
+				url: chopin.url.origin,
+				machine: "machine-credential",
+				image: { snapshotRoot: root, imageHelper: helper },
+				capabilities: ["image:v1"],
+				sandbox: { report: { engine: "mxc" } } as never,
+				output: createOutput(stream, stream, {}),
+				guests: { cpus: 2, memoryMiB: 2048, startVm: async () => session(log, guest.fake) },
+				keys,
+			});
+			expect(builder, text).toBeDefined();
+			let signal = new AbortController().signal;
+			let build = await builder!(signal);
+			await withGitHubApi(() => new Response(null, { status: 204 }), () => build!(signal));
+			expect(text).toBe("");
+			let [file, mode, hex] = readFileSync(published, "utf8").trim().split(" ");
+			expect(dirname(dirname(file!))).toBe(keys);
+			expect([mode, hex]).toEqual(["600", key.toString("hex")]);
+			expect(readdirSync(keys), "its key file goes with the publish").toEqual([]);
+			expect(reports).toEqual([expect.objectContaining({ lease: LEASE, setup: { ok: true } })]);
+		} finally {
+			Object.assign(HOST_FACTS, real);
+			await chopin.stop(true);
+			server.close();
+			rmSync(dir, { recursive: true, force: true });
+			rmSync(keys, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);

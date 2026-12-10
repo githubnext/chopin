@@ -775,6 +775,11 @@ export async function snapshotPairingEnabled(
 }
 
 export const IMAGE_REQUEST_MS = 30_000;
+/**
+ * How long a base build's report waits for Chopin's answer: Chopin reads a base sealed under a key
+ * whole, for up to 4 minutes, before it answers.
+ */
+const BASE_REPORT_MS = 5 * 60_000;
 const IMAGE_CHALLENGE_WAIT_MS = 120_000;
 const IMAGE_REPLY_BYTES = 16 * 1024;
 const SNAPSHOT_GRANT_REPLY_BYTES = 32 * 1024;
@@ -1189,7 +1194,10 @@ export async function baseBuildRequest(
 	body: unknown,
 	signal: AbortSignal,
 ) {
-	let deadline = AbortSignal.any([signal, AbortSignal.timeout(IMAGE_REQUEST_MS)]);
+	let deadline = AbortSignal.any([
+		signal,
+		AbortSignal.timeout(path === "base-build/result" ? BASE_REPORT_MS : IMAGE_REQUEST_MS),
+	]);
 	let response = await postResponse(
 		`${url}/api/connector/${path}`,
 		JSON.stringify(body),

@@ -973,6 +973,64 @@ export class SnapshotStore {
 		return text === TOO_LARGE ? undefined : text;
 	}
 
+	/**
+	 * The blob `key` under `segments`, as Chopin's own identity reads it, handed to `read` as it
+	 * arrives, never whole in memory: what `read` makes of it, or undefined where there's no such blob.
+	 * Rejects with a `SnapshotStoreError` where the store can't be read, or isn't read within `ms`.
+	 */
+	async readStreamed<T>(
+		segments: string[],
+		key: string,
+		read: (body: ReadableStream<Uint8Array>) => Promise<T>,
+		ms: number,
+	): Promise<T | undefined> {
+		blobName(segments, key);
+		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
+		let fix =
+			`Check the storage account's name in SNAPSHOT_STORE_URL, and that this VM can reach ${this.host}.`;
+		let reach = (error: unknown) =>
+			new SnapshotStoreError(
+				`Chopin couldn't reach ${this.host} (${unreached(error, ms)}). ${fix}`,
+			);
+		let response: Response;
+		try {
+			response = await this.#fetch()(`${this.config.url}/${segments.join("/")}/${key}`, {
+				headers: { authorization: `Bearer ${token}`, "x-ms-version": SAS_VERSION },
+				redirect: "manual",
+				signal: AbortSignal.timeout(ms),
+			});
+		} catch (error) {
+			throw reach(error);
+		}
+		if (response.status !== 200 || !response.body) {
+			let { status, statusText, headers } = response;
+			let { bytes, whole } = await capped(response, 64 * 1024).catch(() => ({
+				bytes: new Uint8Array(0),
+				whole: false,
+			}));
+			let answer = {
+				status,
+				statusText,
+				headers,
+				text: Buffer.from(bytes).toString("utf8"),
+				bytes,
+				whole,
+			};
+			if (status >= 300 && status < 400) {
+				throw new SnapshotStoreError(
+					`${this.host} answered with a redirect (${status}), which Chopin doesn't follow. ${fix}`,
+				);
+			}
+			if (blobMissing(answer)) return undefined;
+			throw this.#refused(`to read ${key}`, answer, DATA);
+		}
+		try {
+			return await read(response.body);
+		} catch (error) {
+			throw reach(error);
+		}
+	}
+
 	/** As `read`, the blob's bytes. */
 	async readBytes(segments: string[], key: string, cap: number): Promise<Uint8Array | undefined> {
 		let bytes = await this.#readWholeBytes(segments, key, cap);
@@ -1022,12 +1080,7 @@ export class SnapshotStore {
 
 	/** Asks for the blob `key` under `segments`, reading at most `cap` bytes of it. */
 	async #blob(method: "GET" | "HEAD", segments: string[], key: string, cap = 0): Promise<Answer> {
-		if (
-			!segments.length || !segments.every(segment => SEGMENT.test(segment))
-			|| !key.split("/").every(part => /^[A-Za-z0-9._-]{1,128}$/.test(part) && !/^\.+$/.test(part))
-		) {
-			throw new SnapshotStoreError("A snapshot blob is named by plain ids only.");
-		}
+		blobName(segments, key);
 		let token = await managedIdentityToken(this.#fetch(), this.config.clientId);
 		return await this.#ask(
 			`${this.config.url}/${segments.join("/")}/${key}`,
@@ -1315,6 +1368,16 @@ async function ask(
 		);
 	}
 	return answer;
+}
+
+/** Refuses a blob named other than by plain ids. */
+function blobName(segments: string[], key: string) {
+	if (
+		!segments.length || !segments.every(segment => SEGMENT.test(segment))
+		|| !key.split("/").every(part => /^[A-Za-z0-9._-]{1,128}$/.test(part) && !/^\.+$/.test(part))
+	) {
+		throw new SnapshotStoreError("A snapshot blob is named by plain ids only.");
+	}
 }
 
 /** Whether Azure says the blob asked for isn't there, as against its container. */

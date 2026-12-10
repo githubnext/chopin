@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { baseBuildRequest, errorCode, serverBuildsBases } from "./machine";
 import { askImageHelper } from "./pool-image-helper";
-import { hostSnapshotPaths } from "./snapshot-engine";
+import { hostSnapshotPaths, keysInMemory } from "./snapshot-engine";
 import { snapshotObject } from "./snapshot-json";
 import { readKey } from "./snapshot-grant";
 import { BUILDER_SETUP, builderBlueprint, setupOutcome } from "./builder-blueprint";
@@ -149,6 +149,11 @@ export type PoolBuilderOptions = {
 	guests?: GuestMachines;
 	/** What checks the host's blueprint runner (`builderBlueprint`), which a stand-in answers. */
 	blueprint?: typeof builderBlueprint;
+	/**
+	 * The private folder in memory `connect` made for Chopin's keys (`snapshotKeyFolder`), which a
+	 * base's key is handed to the engine in: without it, no base is built under a key.
+	 */
+	keys?: string;
 };
 
 export function poolBaseBuilder(options: PoolBuilderOptions) {
@@ -185,7 +190,7 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 		);
 		return;
 	}
-	let host = tools;
+	let host: HostTools = { ...tools, ...options.keys ? { keys: options.keys } : {} };
 	let { url, machine } = options;
 	let discovery: { enabled: boolean; until: number } | undefined;
 	return async (signal: AbortSignal) => {
@@ -203,6 +208,16 @@ export function poolBaseBuilder(options: PoolBuilderOptions) {
 			return async (signal: AbortSignal) => {
 				output.error(
 					"Chopin sent an unusable base build job. Check the server and pool connector releases.",
+				);
+				await refuseBaseBuild(url, machine, answer, signal);
+			};
+		}
+		// A base sealed under a key is built only where its key can be kept in memory alone now: one
+		// that couldn't be published is let go of at once, rather than built for nothing.
+		if (job.encryption && !keysInMemory(host)) {
+			return async (signal: AbortSignal) => {
+				output.error(
+					"This pool machine can't keep Chopin's encryption keys in memory alone, so it didn't build the repository's base. Turn swap off and send core dumps to a file in the pool image, and run the connector as its user's systemd service.",
 				);
 				await refuseBaseBuild(url, machine, answer, signal);
 			};
