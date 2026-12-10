@@ -82,6 +82,37 @@ test.skipIf(process.platform !== "linux")(
 	},
 );
 
+test.skipIf(process.platform !== "linux")(
+	"a setup that fails at a step past the hundredth still leaves the clean checkout, as one that failed another way",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "chopin-blueprint-"));
+		try {
+			let home = join(root, "home");
+			await mkdir(home);
+			await mkdir(join(root, ".atomic"));
+			await writeFile(
+				join(root, ".atomic", "blueprint.yaml"),
+				["initialize:", ...Array(100).fill('  - run: "true"'), "  - run: exit 7"].join("\n"),
+			);
+			let result = await node("node", [
+				"--input-type=module",
+				"--eval",
+				BUILDER_SETUP,
+				entry,
+				"test/example",
+			], {
+				cwd: root,
+				env: { HOME: home, PATH: process.env.PATH },
+				timeout: 30_000,
+			});
+			expect(setupOutcome(result.stdout)).toEqual({ ok: false, unusable: "failed" });
+		} finally {
+			await rm(root, { force: true, recursive: true });
+		}
+	},
+	40_000,
+);
+
 test("a setup's answer names why it couldn't be used only in Chopin's own words", () => {
 	for (let unusable of ["invalid", "unsupported", "failed"] as const) {
 		expect(setupOutcome(JSON.stringify({ ok: false, unusable }))).toEqual({ ok: false, unusable });

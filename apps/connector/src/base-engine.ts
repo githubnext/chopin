@@ -194,9 +194,11 @@ export async function reportBase(
 	try {
 		await sendBaseReport(url, machine, baseId, report, signal);
 	} catch (error) {
+		// What an older server can't read (a too-large failure, or a setup that couldn't be used), it
+		// refuses whole: told so, the build ends there as a plain failure, so its lease is closed.
+		let newer = "failed" in report ? report.reason !== undefined : "unusable" in report.setup;
 		if (
-			"failed" in report && report.reason !== undefined && !signal.aborted
-			&& error instanceof ConnectorError && error.status === 400
+			newer && !signal.aborted && error instanceof ConnectorError && error.status === 400
 			&& error.code === "invalid-request"
 		) {
 			await sendBaseReport(url, machine, baseId, { lease: report.lease, failed: true }, signal);

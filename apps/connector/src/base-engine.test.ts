@@ -501,6 +501,56 @@ test("a too-large failure report an older server refuses as invalid-request is r
 });
 
 test(
+	"a report of a setup that couldn't be used, which an older server refuses as invalid-request, is sent again once as a plain failure, so its lease is closed",
+	async () => {
+		let signal = new AbortController().signal;
+		let unusable: BaseBuildReport = {
+			...PUBLISHED,
+			setup: { ok: false, unusable: "invalid" },
+		};
+		let plain: BaseBuildReport = { lease: PUBLISHED.lease, failed: true };
+		let invalid = () =>
+			Response.json(
+				{ error: "invalid-request", message: "The request has a field this route doesn't take." },
+				{ status: 400 },
+			);
+		{
+			await using server = chopin([invalid, () => new Response(null, { status: 204 })]);
+			await reportBase(server.url, "machine", BASE, unusable, signal);
+			expect(server.posts).toEqual([unusable, plain]);
+		}
+		// Only an explicit refusal of what an older server can't read: never a setup it reads, nor
+		// another refusal.
+		for (
+			let [label, report, reply] of [
+				["a failed step", { ...PUBLISHED, setup: { ok: false, step: 2, exitCode: 1 } }, invalid],
+				["a setup that timed out", { ...PUBLISHED, setup: { ok: false, timedOut: true } }, invalid],
+				[
+					"409 run-unknown",
+					unusable,
+					() => Response.json({ error: "run-unknown" }, { status: 409 }),
+				],
+			] as const
+		) {
+			await using server = chopin([reply, () => new Response(null, { status: 204 })]);
+			await expect(reportBase(server.url, "machine", BASE, report, signal), label).rejects
+				.toThrow();
+			expect(server.posts, label).toEqual([report]);
+		}
+		// No answer at all says nothing of what the server read: the report is tried again as it was.
+		{
+			await using server = chopin([
+				() => new Response(null, { status: 503 }),
+				confirmed({ kind: "clone-only" }),
+			]);
+			await reportBase(server.url, "machine", BASE, unusable, signal);
+			expect(server.posts).toEqual([unusable, unusable]);
+		}
+	},
+	20_000,
+);
+
+test(
 	"a report Chopin can't take yet is tried three times, a second and then two apart, and a stopped build reports nothing",
 	async () => {
 		let signal = new AbortController().signal;

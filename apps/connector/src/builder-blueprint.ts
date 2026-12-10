@@ -49,7 +49,10 @@ try {
   if (outcome.status === 'none' || outcome.status === 'success') status = { ok: true };
   else {
     let error = outcome.failures[0]?.error;
-    if (error?.code === 'blueprint-step-failed' && error.exitStatus !== null) {
+    let named = error?.code === 'blueprint-step-failed' && Number.isInteger(error.index)
+      && error.index >= 0 && error.index < 100 && Number.isInteger(error.exitStatus)
+      && error.exitStatus >= 1 && error.exitStatus <= 255;
+    if (named) {
       status = { ok: false, step: error.index + 1, exitCode: error.exitStatus };
     } else if (error?.code === 'blueprint-step-timed-out') {
       status = { ok: false, timedOut: true };
