@@ -7,6 +7,10 @@
  * bound passes, each one left is abandoned: its connection is closed without an answer, whatever
  * its handler goes on to do, and no request is answered after that.
  */
+import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
+
+import { arrivedAs, BASE_REPORT_PATH } from "../http/timeout";
+
 const ABANDONED = Symbol("abandoned");
 
 export type Exempt = (request: Request, url: URL) => boolean | Promise<boolean>;
@@ -395,4 +399,19 @@ function closedWithoutAnswer(): Response {
  */
 export function abandonable(request: Request, signal: AbortSignal): Request {
 	return new Request(request, { signal: AbortSignal.any([request.signal, signal]) });
+}
+
+/**
+ * The request a route at `pathname` is handed: where its work would go on once its answer is lost,
+ * one that stops when the cut abandons it (`abandoned`), as when its caller goes away, and that
+ * arrived when it did. An MCP call stops its tool work, a request to the AI proxy sends nothing more,
+ * and a builder's report stops reading its base, which its builder sends again to the next process.
+ */
+export function routedRequest(request: Request, pathname: string, abandoned: AbortSignal): Request {
+	if (
+		pathname === "/mcp" || pathname.startsWith(`${AI_PROXY_PATH}/`) || pathname === BASE_REPORT_PATH
+	) {
+		return arrivedAs(abandonable(request, abandoned), request);
+	}
+	return request;
 }

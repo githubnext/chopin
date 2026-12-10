@@ -87,6 +87,7 @@ import { type BuilderJob, jobOf } from "../../../connector/src/base-builder";
 import { baseEngine, engineCheckpoint } from "../../../connector/src/base-engine";
 import { atomicSnapshots } from "../../../connector/src/testing/atomic-snapshots";
 import { applyRequestTimeout, BASE_REPORT_SECONDS } from "../http/timeout";
+import { Requests, routedRequest } from "../handover/requests";
 import type { SnapshotKeyWrapper } from "../snapshot-store/data-keys";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
@@ -2957,6 +2958,8 @@ test.skipIf(process.platform !== "linux")(
 			let clock = spyOn(globalThis.performance, "now");
 			/** How long a handover holds the next request before its route runs, as this clock sees it. */
 			let held = 0;
+			/** This process's requests, which a handover's cut abandons; a later process has its own. */
+			let requests = new Requests({ holdMs: 0, exempt: () => false });
 			let listener = Bun.serve({
 				hostname: "127.0.0.1",
 				port: 0,
@@ -2967,7 +2970,13 @@ test.skipIf(process.platform !== "linux")(
 						let hold = held;
 						clock.mockImplementation(() => now() + hold);
 					}
-					return (await context.router.handle(request))!;
+					let path = new URL(request.url).pathname;
+					let answer = await requests.handle(
+						request,
+						async abandoned =>
+							(await context.router.handle(routedRequest(request, path, abandoned)))!,
+					);
+					return answer ?? new Response(null, { status: 404 });
 				},
 			});
 			try {
@@ -3104,11 +3113,21 @@ test.skipIf(process.platform !== "linux")(
 				gone.abort();
 				await abandoned;
 				for (let tries = 0; tries < 200 && !reads.stopped.includes(stored); tries++) {
-					await Bun
-						.sleep(10);
+					await Bun.sleep(10);
 				}
 				expect(reads.stopped).toEqual([stored]);
 				expect(await context.storage.machines.base(job.baseId)).toBeUndefined();
+				// A handover's cut that abandons the report part way through the read stops it too, though
+				// its builder's connection is still open; the builder sends it again to the next process.
+				let cutOff = sent().catch(() => undefined);
+				for (let tries = 0; tries < 200 && reads.started.length < 2; tries++) await Bun.sleep(10);
+				expect(reads.started).toEqual([stored, stored]);
+				expect(await requests.finish(0)).toEqual(["POST /api/connector/base-build/result"]);
+				for (let tries = 0; tries < 200 && reads.stopped.length < 2; tries++) await Bun.sleep(10);
+				expect(reads.stopped).toEqual([stored, stored]);
+				expect((await cutOff)?.ok).not.toBe(true);
+				expect(await context.storage.machines.base(job.baseId)).toBeUndefined();
+				requests = new Requests({ holdMs: 0, exempt: () => false });
 				let recorded = await sent();
 				expect(recorded.status).toBe(200);
 				expect((await recorded.json()).base).toMatchObject({
