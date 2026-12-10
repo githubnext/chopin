@@ -133,8 +133,8 @@ Configure `chopin-cli-release` through **Settings > Environments** in GitHub, or
 
 When a connector change breaks compatibility with deployed servers, do these steps:
 
-1. Increase `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` (set to `9`).
-2. Update `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts` (`{ min: 2, max: 9 }`). The sandbox enforcement needs protocol `>= 8` for pool work.
+1. Increase `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` (set to `10`).
+2. Update `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts` (`{ min: 2, max: 10 }`). The sandbox enforcement needs protocol `>= 8` for pool work.
 
 Servers refuse connectors that are not compatible, and report which `chopin` release to put into the pool VM image.
 

@@ -11,9 +11,10 @@ declare const CHOPIN_CLI_VERSION: string | undefined;
  * connects; a machine that can't run them says why (`/api/connector/capability`). Protocol 9
  * withholds GitHub App tokens from launches that declare `github-tools` when the launch's relay
  * pushes through Chopin's git proxy (`gitPush`) and the server advertises `githubTools`, and sets
- * `CHOPIN_GITHUB_TOOLS=1` so they use `/mcp`'s pull request tools instead.
+ * `CHOPIN_GITHUB_TOOLS=1` so they use `/mcp`'s pull request tools instead. Protocol 10 seals each
+ * repository base it builds under the key its job names (`encryption.base`).
  */
-export const CONNECTOR_PROTOCOL = 9;
+export const CONNECTOR_PROTOCOL = 10;
 
 /** Embedded by the binary build with `--define`; a source or `/connector.js` run has none. */
 export const VERSION = typeof CHOPIN_CLI_VERSION === "string" ? CHOPIN_CLI_VERSION : "dev";

@@ -338,6 +338,7 @@ import {
 	SnapshotStoreError,
 } from "../snapshot-store/store";
 import type { SnapshotStore } from "../snapshot-store/store";
+import { BASE_REPORT_SECONDS } from "../http/timeout";
 import {
 	ENVELOPE_BYTES,
 	type ObjectKeys,
@@ -348,10 +349,11 @@ import {
 } from "../snapshot-store/encrypted-objects";
 
 /**
- * How long Chopin reads a sealed base's compact image for, whole, to open it before it records the
- * base: within the time its builder waits for the answer (`BASE_REPORT_MS` in the connector).
+ * How long Chopin has to answer a builder's report, its base key, its descriptor and its sealed
+ * compact image read whole, leaving time to record it before its connection's own limit
+ * (`BASE_REPORT_SECONDS`) closes it.
  */
-const BASE_IMAGE_CHECK_MS = 4 * 60_000;
+const BASE_REPORT_ANSWER_MS = (BASE_REPORT_SECONDS - 20) * 1_000;
 
 export type ExperimentRuntime = ReturnType<typeof registerExperimentRoutes>;
 
@@ -725,13 +727,16 @@ const VOUCHED_MS = 30_000;
  * Protocol 9 withholds GitHub App tokens from launches that declare `github-tools` when this
  * server advertises `githubTools`, and sets `CHOPIN_GITHUB_TOOLS=1` so they use `/mcp`'s pull
  * request tools; `/api/connector/github-token` refuses protocol 9+ requests for `github-tools`
- * launches.
+ * launches. Protocol 10 seals each repository base it builds under the key its job names: with
+ * snapshot encryption on, an older builder is leased nothing (`SEALED_BASE_PROTOCOL`).
  */
 /** Cached App bot commit identity per GitHubApp, so `/oauth/token` git renewals need no GitHub lookup. */
 const botIdentities = new WeakMap<GitHubApp, GitHubIdentity>();
 
-export const CONNECTOR_PROTOCOLS: { min: number; max: number } = { min: 2, max: 9 };
+export const CONNECTOR_PROTOCOLS: { min: number; max: number } = { min: 2, max: 10 };
 const GITHUB_TOOLS_PROTOCOL = 9;
+/** The first connector protocol whose builder seals the base it builds under its job's key. */
+const SEALED_BASE_PROTOCOL = 10;
 
 /** A document's people read why a Planner backend keeps failing from this launch in a row on. */
 export const PLANNER_FAILURE_SHOWN_AT = 2;
@@ -8482,6 +8487,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		askedAs.delete(request);
 		return remaining;
 	}
+	/** The builders told once, in this server's log, that their connector seals no bases. */
+	let unsealing = new Set<string>();
 	/**
 	 * `repositoryId`'s snapshot base key, which its bases are sealed under, opened for one answer alone
 	 * and never kept: where it can't be opened now, the answer that says so.
@@ -8647,6 +8654,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/connector/base-build", async request => {
 		let { machine, helperPublicKey } = await builderMachine(request);
 		z.object({}).strict().parse(await body(request));
+		// With snapshot encryption on, a builder whose connector doesn't seal bases is leased nothing,
+		// so it never uploads one unsealed: it takes no build, as a machine with nothing to build.
+		if (options.snapshotKeys && protocolOf(request) < SEALED_BASE_PROTOCOL) {
+			if (!unsealing.has(machine.id)) {
+				unsealing.add(machine.id);
+				console.info(
+					`chopin: pool builder leased nothing machine=${machine.id} reason=its connector speaks protocol ${
+						protocolOf(request)
+					}, which doesn't seal bases`,
+				);
+			}
+			return new Response(null, { status: 204 });
+		}
 		// Nothing is leased to a builder that can't take its base's key now.
 		let unfit = keysUnfit(request);
 		if (unfit) return unfit;
@@ -9112,6 +9132,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * that base.
 	 */
 	route("POST", "/api/connector/base-build/result", async request => {
+		let answerBy = performance.now() + BASE_REPORT_ANSWER_MS;
 		let { machine, helperPublicKey } = await builderMachine(request);
 		let report = builderReport.parse(await body(request, 32 * 1024));
 		let found = await auth.storage.machines.builderLease(report.lease);
@@ -9245,7 +9266,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					prefix,
 					storedName(key, keys),
 					body => sealedDataObject(key, bytes, keys, body),
-					BASE_IMAGE_CHECK_MS,
+					// What is left of the time to answer: a read that can't finish in it is a store not reached.
+					Math.max(1, answerBy - performance.now()),
+					// A builder that stopped waiting, as one that sends its report again does, stops the read.
+					request.signal,
 				);
 				if (opened === undefined) return "missing";
 				return opened

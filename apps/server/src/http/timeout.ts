@@ -7,6 +7,14 @@ const MAX_IDLE_TIMEOUT_SECONDS = 255;
 const HANDOVER_IDLE_MARGIN_SECONDS = 10;
 
 const UNLIMITED_EXACT_PATHS = new Set(["/mcp", "/connector/mcp"]);
+
+/**
+ * How long a builder's report of its base may go unanswered before its connection is closed: with
+ * snapshot encryption on, Chopin reads a sealed base's compact image whole before it answers, which
+ * it does within this (see the report's route). Every other route keeps the server's idle timeout.
+ */
+export const BASE_REPORT_SECONDS = 240;
+const BOUNDED_EXACT_PATHS = new Map([["/api/connector/base-build/result", BASE_REPORT_SECONDS]]);
 const AI_PROXY_PREFIX = `${AI_PROXY_PATH}/`;
 
 export function serverIdleTimeoutSeconds(holdMs: number): number {
@@ -29,4 +37,6 @@ export function applyRequestTimeout(
 		return;
 	}
 	if (isUnlimitedTimeoutPath(pathname)) server.timeout(request, 0);
+	let bounded = BOUNDED_EXACT_PATHS.get(pathname);
+	if (bounded !== undefined) server.timeout(request, bounded);
 }

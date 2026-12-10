@@ -86,6 +86,7 @@ import { localWrapper, SnapshotKeys } from "../snapshot-store/data-keys";
 import { type BuilderJob, jobOf } from "../../../connector/src/base-builder";
 import { baseEngine, engineCheckpoint } from "../../../connector/src/base-engine";
 import { atomicSnapshots } from "../../../connector/src/testing/atomic-snapshots";
+import { applyRequestTimeout } from "../http/timeout";
 import type { SnapshotKeyWrapper } from "../snapshot-store/data-keys";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
@@ -2618,7 +2619,12 @@ function chunked(bytes: Uint8Array) {
  * A snapshot store on a fake Azure that holds `written`'s blobs alone, by their names in the
  * container: a managed identity's token, a user delegation key (answered as `keys` says), and reads.
  */
-function baseStore(written: Map<string, string | Uint8Array>, keys: KeyGate = {}) {
+function baseStore(
+	written: Map<string, string | Uint8Array>,
+	keys: KeyGate = {},
+	slow = new Map<string, number>(),
+	reads: { started: string[]; stopped: string[] } = { started: [], stopped: [] },
+) {
 	let container = "https://chopinsnap.blob.core.windows.net/snapshots/";
 	return new SnapshotStore({
 		url: "https://chopinsnap.blob.core.windows.net/snapshots",
@@ -2637,9 +2643,27 @@ function baseStore(written: Map<string, string | Uint8Array>, keys: KeyGate = {}
 						headers: { "x-ms-error-code": "BlobNotFound" },
 					});
 				}
-				return init?.method === "HEAD"
-					? new Response(null, { headers: { "content-length": String(Buffer.byteLength(body)) } })
-					: new Response(typeof body === "string" ? body : chunked(body));
+				if (init?.method === "HEAD") {
+					return new Response(null, {
+						headers: { "content-length": String(Buffer.byteLength(body)) },
+					});
+				}
+				let name = url.slice(container.length);
+				let pause = slow.get(name);
+				if (pause) {
+					reads.started.push(name);
+					let signal = init?.signal ?? undefined;
+					await new Promise<void>(done => {
+						let timer = setTimeout(done, pause);
+						signal?.addEventListener("abort", () => {
+							clearTimeout(timer);
+							reads.stopped.push(name);
+							done();
+						}, { once: true });
+					});
+					signal?.throwIfAborted();
+				}
+				return new Response(typeof body === "string" ? body : chunked(body));
 			}
 			let expiry = /<Expiry>([^<]*)</.exec(String(init?.body))![1];
 			keys.asked?.();
@@ -2719,13 +2743,17 @@ async function builderPool(
 	} = {},
 ) {
 	let written = new Map<string, string | Uint8Array>();
+	/** How long the store takes to answer a read of a blob, by its name, where it is slow. */
+	let slow = new Map<string, number>();
+	/** The slow reads begun, and those their reader stopped before they ended. */
+	let reads = { started: [] as string[], stopped: [] as string[] };
 	let keys = await snapshotPairing(fixture);
 	let github = fakeApp();
 	let context = await setup(options.shared, {
 		...keys.config,
 		...(options.snapshotKeyWrapper ? { snapshotKeyWrapper: options.snapshotKeyWrapper } : {}),
 		app: github.app,
-		snapshotStore: baseStore(written, options.keys),
+		snapshotStore: baseStore(written, options.keys, slow, reads),
 		plannerNotice: options.plannerNotice ?? ((document, text, id) => {
 			options.notices?.push([document, text]);
 			options.noticeIds?.push([document, text, id]);
@@ -2774,7 +2802,7 @@ async function builderPool(
 	let close = async () => {
 		if (controller) await context.storage.pool.revokeScalerToken(controller.id, new Date());
 	};
-	return { context, keys, written, builder, close, github };
+	return { context, keys, written, slow, reads, builder, close, github };
 }
 
 /**
@@ -2833,6 +2861,41 @@ test("a builder is handed its repository's snapshot base key while snapshot encr
 		}
 	}));
 
+test("with snapshot encryption on, a builder whose connector doesn't seal bases is leased nothing, so it uploads no base unsealed", () =>
+	withImds(async fixture => {
+		let older = { ...CURRENT, [CONNECTOR_PROTOCOL_HEADER]: "9" };
+		{
+			let { context, builder, close } = await builderPool(fixture, {
+				snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(4)),
+			});
+			try {
+				let { machine, token, ask } = await builder("vm-builder", crypto.randomUUID());
+				await context.runtime.requestBase(machine.id, context.documentId);
+				let asked = await context.request("/api/connector/base-build", {}, undefined, token, older);
+				expect(asked.status).toBe(204);
+				expect(context.runtime.runnerState(machine.id).builder).toBeUndefined();
+				// The same build waits for a builder that seals it.
+				let job = await (await ask("/api/connector/base-build")).json();
+				expect(job.encryption).toEqual({ base: { version: 1, key: expect.any(String) } });
+			} finally {
+				await close();
+			}
+		}
+		// Without encryption, a base is built unsealed whatever the builder's connector.
+		{
+			let { context, builder, close } = await builderPool(fixture);
+			try {
+				let { machine, token } = await builder("vm-builder", crypto.randomUUID());
+				await context.runtime.requestBase(machine.id, context.documentId);
+				let asked = await context.request("/api/connector/base-build", {}, undefined, token, older);
+				expect(asked.status).toBe(200);
+				expect((await asked.json()).encryption).toBeUndefined();
+			} finally {
+				await close();
+			}
+		}
+	}));
+
 test("with snapshot encryption on, a builder's report waits while its repository's base key can't be opened, and records nothing meanwhile", () =>
 	withImds(async fixture => {
 		let wrapper = localWrapper(new Uint8Array(32).fill(4));
@@ -2884,12 +2947,23 @@ test.skipIf(process.platform !== "linux")(
 	"with snapshot encryption on, a builder's engine seals its base under its repository's base key, Chopin records it, and a Planner's engine reads it back with that key",
 	() =>
 		withImds(async fixture => {
-			let { context, written, builder, close } = await builderPool(fixture, {
+			let { context, written, slow, reads, builder, close } = await builderPool(fixture, {
 				snapshotKeyWrapper: localWrapper(new Uint8Array(32).fill(4)),
 			});
 			let engines: Array<Awaited<ReturnType<typeof atomicSnapshots>>> = [];
+			// Chopin's listener as it serves, its idle timeout cut to a second: a request unanswered for
+			// a few seconds is closed, but a builder's report has a limit of its own.
+			let listener = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				idleTimeout: 1,
+				fetch: async (request, server) => {
+					applyRequestTimeout(request, server);
+					return (await context.router.handle(request))!;
+				},
+			});
 			try {
-				let { machine, helper, ask } = await builder("vm-builder", crypto.randomUUID());
+				let { machine, helper, ask, token } = await builder("vm-builder", crypto.randomUUID());
 				await context.runtime.requestBase(machine.id, context.documentId);
 				let answer = await (await ask("/api/connector/base-build")).json();
 				// The builder reads its job as its connector does, with the key its base is sealed under.
@@ -2976,7 +3050,47 @@ test.skipIf(process.platform !== "linux")(
 					let refused = await report({ ...sealed, stored: changed });
 					expect([refused.status, (await refused.json()).error], what).toEqual([status, error]);
 				}
-				let recorded = await report(sealed);
+				// Recorded through Chopin's listener, though the store takes longer to read the image than
+				// the listener lets any other request go unanswered.
+				written.clear();
+				for (let [name, bytes] of sealed.stored) {
+					written.set(`repo/_bases/${job.baseId}/${name}`, bytes);
+				}
+				let stored = `repo/_bases/${job.baseId}/${compact}`;
+				slow.set(stored, 7_000);
+				let sent = (signal?: AbortSignal) =>
+					fetch(`${listener.url}api/connector/base-build/result`, {
+						method: "POST",
+						headers: {
+							"content-type": "application/json",
+							origin: context.config.origin,
+							authorization: `Bearer ${token}`,
+							...CURRENT,
+						},
+						body: JSON.stringify({
+							lease: job.leaseId,
+							attestation: attestation(helper, answer),
+							setup: { ok: true },
+							...sealed.base,
+						}),
+						...(signal ? { signal } : {}),
+					});
+				// A builder that stops waiting part way through the read stops the read, which records
+				// nothing.
+				let gone = new AbortController();
+				let abandoned = sent(gone.signal).catch(() => undefined);
+				for (let tries = 0; tries < 200 && !reads.started.includes(stored); tries++) {await Bun
+						.sleep(10);}
+				expect(reads.started).toEqual([stored]);
+				gone.abort();
+				await abandoned;
+				for (let tries = 0; tries < 200 && !reads.stopped.includes(stored); tries++) {
+					await Bun
+						.sleep(10);
+				}
+				expect(reads.stopped).toEqual([stored]);
+				expect(await context.storage.machines.base(job.baseId)).toBeUndefined();
+				let recorded = await sent();
 				expect(recorded.status).toBe(200);
 				expect((await recorded.json()).base).toMatchObject({
 					kind: "blueprint",
@@ -3004,6 +3118,7 @@ test.skipIf(process.platform !== "linux")(
 					error: { error: { code: "invalid-setting" } },
 				});
 			} finally {
+				await listener.stop(true);
 				await close();
 				for (let engine of engines) await engine[Symbol.asyncDispose]();
 			}
@@ -12814,7 +12929,7 @@ test("protocol 9 refuses /api/connector/github-token only for launches that decl
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
-	expect(CONNECTOR_PROTOCOLS.max).toBe(9);
+	expect(CONNECTOR_PROTOCOLS.max).toBe(10);
 	expect(await (await on.request("/api/connector/version")).json()).toMatchObject({
 		protocol: CONNECTOR_PROTOCOLS,
 		gitRelay: true,
