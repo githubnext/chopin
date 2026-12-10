@@ -1067,16 +1067,89 @@ test("a rejected GET WebSocket upgrade under authorization never forwards pipeli
 	});
 	proxies.push(proxy);
 	let secret = launches.issue();
-	let upgradeReq = `GET http://host.chopin.internal:${port}/reject HTTP/1.1\r\n`
-		+ `host: host.chopin.internal:${port}\r\n`
-		+ authorization(secret)
-		+ "upgrade: websocket\r\nconnection: Upgrade\r\n\r\n";
+	let upgradeReq = slotWsHead("http", authorization(secret), port);
 	let smuggled = `GET /smuggled HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\n\r\n`;
 	let answer = await ask(proxy, [upgradeReq + smuggled, "GET /later HTTP/1.1\r\n\r\n"]);
 	expect(answer).toStartWith("HTTP/1.1 426 Upgrade Required");
 	expect(answer).toEndWith("\r\n\r\nno");
-	expect(heard).toStartWith("GET /reject HTTP/1.1\r\n");
+	expect(heard).toStartWith("GET /ws?v=26 HTTP/1.1\r\n");
 	expect(heard).not.toContain("/smuggled");
 	expect(heard).not.toContain("/later");
 	expect(heard.toLowerCase()).not.toContain("proxy-authorization");
+
+	// Missing or invalid Sec-WebSocket-Key / Sec-WebSocket-Version is refused with 400 before upstream.
+	for (
+		let badReq of [
+			`GET http://host.chopin.internal:${port}/ws HTTP/1.1\r\nhost: x\r\n${
+				authorization(secret)
+			}upgrade: websocket\r\nconnection: Upgrade\r\n\r\n`,
+			`GET http://host.chopin.internal:${port}/ws HTTP/1.1\r\nhost: x\r\n${
+				authorization(secret)
+			}upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: not-16-bytes\r\nsec-websocket-version: 13\r\n\r\n`,
+			`GET http://host.chopin.internal:${port}/ws HTTP/1.1\r\nhost: x\r\n${
+				authorization(secret)
+			}upgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: ${
+				Buffer.from("slot-ws-16-bytes").toString("base64")
+			}\r\nsec-websocket-version: 12\r\n\r\n`,
+		]
+	) {
+		let bad = await ask(proxy, badReq);
+		expect(bad, badReq).toStartWith("HTTP/1.1 400 Bad Request");
+	}
+});
+
+test("invalid, hyphenated-Connection, wrong-Accept, or oversized 101 responses stay gated and never release buffered client bytes", async () => {
+	let validAccept = new Bun.CryptoHasher("sha1")
+		.update(
+			`${Buffer.from("slot-ws-16-bytes").toString("base64")}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`,
+		)
+		.digest("base64");
+	let oversizedPad = `x-pad: ${"a".repeat(17 * 1024)}\r\n`;
+	let cases: Array<[string, string]> = [
+		[
+			"missing Sec-WebSocket-Accept",
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+		],
+		[
+			"wrong Sec-WebSocket-Accept",
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n",
+		],
+		[
+			"hyphenated Connection token (x-upgrade)",
+			`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: x-upgrade\r\nSec-WebSocket-Accept: ${validAccept}\r\n\r\n`,
+		],
+		[
+			"completed 101 head exceeding HEAD_LIMIT",
+			`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${validAccept}\r\n${oversizedPad}\r\n`,
+		],
+	];
+	for (let [label, reply] of cases) {
+		let heard = "";
+		let upstream = createServer(socket => {
+			socket.on("data", chunk => {
+				heard += chunk.toString("latin1");
+				if (heard.includes("\r\n\r\n")) {
+					socket.end(reply);
+				}
+			});
+		}).listen(0, "127.0.0.1");
+		servers.push(upstream);
+		let port = (upstream.address() as { port: number }).port;
+		let launches = launchSecrets();
+		let proxy = await startProxy({
+			hosts: [`127.0.0.1:${port}`],
+			launches,
+			secretIn: "authorization",
+		});
+		proxies.push(proxy);
+		let secret = launches.issue();
+		let smuggled = `GET /smuggled-after-bad-101 HTTP/1.1\r\nhost: x\r\n\r\n`;
+		let answer = await ask(
+			proxy,
+			[slotWsHead("http", authorization(secret), port) + smuggled, "GET /later HTTP/1.1\r\n\r\n"],
+		);
+		expect(answer, label).toStartWith("HTTP/1.1 101 Switching Protocols");
+		expect(heard, label).not.toContain("/smuggled-after-bad-101");
+		expect(heard, label).not.toContain("/later");
+	}
 });

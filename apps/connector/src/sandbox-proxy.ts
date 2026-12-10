@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { connect, createServer, isIP, type Server, type Socket } from "node:net";
 import ipaddr from "ipaddr.js";
@@ -153,17 +153,52 @@ function checkedHead(line: string, fields: string[]): string[] | undefined {
 	return checked;
 }
 
-/** Whether an upstream response head accepted a WebSocket upgrade (`101 Switching Protocols`). */
-function isWebSocketUpgradeAccepted(head: string) {
+const WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WEBSOCKET_KEY = /^[A-Za-z0-9+/]{22}==$/;
+
+/** Whether any `Connection` header in `headers` lists `token` as an exact comma-separated item. */
+function hasConnectionToken(headers: readonly string[], token: string) {
+	let want = token.toLowerCase();
+	for (let header of headers) {
+		if (!/^connection:/i.test(header)) continue;
+		let value = header.slice(header.indexOf(":") + 1);
+		if (value.split(",").some(part => part.trim().toLowerCase() === want)) return true;
+	}
+	return false;
+}
+
+/**
+ * Extracts and validates the RFC 6455 `Sec-WebSocket-Key` (exact 16-byte base64) and
+ * `Sec-WebSocket-Version: 13` headers from a `GET` upgrade request, returning the expected
+ * `Sec-WebSocket-Accept` hash or `undefined` if invalid.
+ */
+function expectedWebSocketAccept(headers: readonly string[]): string | undefined {
+	let keys = headers.filter(header => /^sec-websocket-key:/i.test(header));
+	let versions = headers.filter(header => /^sec-websocket-version:/i.test(header));
+	if (keys.length !== 1 || versions.length !== 1) return undefined;
+	if (!/^sec-websocket-version:\s*13\s*$/i.test(versions[0]!)) return undefined;
+	let key = keys[0]!.slice(keys[0]!.indexOf(":") + 1).trim();
+	if (!WEBSOCKET_KEY.test(key)) return undefined;
+	let decoded = Buffer.from(key, "base64");
+	if (decoded.byteLength !== 16 || decoded.toString("base64") !== key) return undefined;
+	return createHash("sha1").update(key + WEBSOCKET_GUID).digest("base64");
+}
+
+/**
+ * Whether an upstream response head is a valid RFC 6455 `101 Switching Protocols` WebSocket
+ * handshake matching `expectedAccept`, with exact `Upgrade: websocket` and `Connection: Upgrade`
+ * tokens.
+ */
+function isWebSocketUpgradeAccepted(head: string, expectedAccept: string) {
 	let [statusLine = "", ...headers] = head.split("\r\n");
 	if (!/^HTTP\/1\.1 101(?:\s|$)/.test(statusLine)) return false;
-	let hasUpgrade = false;
-	let hasConnection = false;
-	for (let header of headers) {
-		if (/^upgrade:\s*websocket\s*$/i.test(header)) hasUpgrade = true;
-		else if (/^connection:.*\bupgrade\b/i.test(header)) hasConnection = true;
-	}
-	return hasUpgrade && hasConnection;
+	let upgrades = headers.filter(header => /^upgrade:/i.test(header));
+	if (upgrades.length !== 1 || !/^upgrade:\s*websocket\s*$/i.test(upgrades[0]!)) return false;
+	if (!hasConnectionToken(headers, "upgrade")) return false;
+	let accepts = headers.filter(header => /^sec-websocket-accept:/i.test(header));
+	if (accepts.length !== 1) return false;
+	let accept = accepts[0]!.slice(accepts[0]!.indexOf(":") + 1).trim();
+	return accept === expectedAccept;
 }
 
 /** The launch secret a request's `Proxy-Authorization: Basic …` header names, or none. */
@@ -418,11 +453,11 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			 */
 			let framed: number | undefined;
 			/**
-			 * For a `GET` WebSocket upgrade authenticated by `Proxy-Authorization`, hold any bytes after
-			 * the request head until the destination confirms `101 Switching Protocols` for `websocket`,
-			 * so a refused upgrade can never carry a second unchecked HTTP request.
+			 * For a `GET` WebSocket upgrade authenticated by `Proxy-Authorization`, holds the expected
+			 * RFC 6455 `Sec-WebSocket-Accept` hash until the destination confirms a valid `101`
+			 * handshake, so a refused or spoofed upgrade can never carry unchecked client bytes.
 			 */
-			let awaitUpgrade = false;
+			let expectedAccept: string | undefined;
 			if (method === "CONNECT") {
 				let match = target.match(/^(\[[0-9a-f:]+\]|[^:]+):(\d{1,5})$/i);
 				if (!match) {
@@ -453,10 +488,10 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 				// carries the upgraded protocol both ways. Any other request is one and done, so the
 				// next is checked against the list too.
 				let upgrading = kept.some(header => /^upgrade:\s*\S/i.test(header))
-					&& headers.some(header => /^connection:.*\bupgrade\b/i.test(header));
+					&& hasConnectionToken(headers, "upgrade");
 				if (options.secretIn === "authorization") {
 					// One request, framed by its length, or a body-less GET WebSocket upgrade gated on the
-					// destination's 101 Switching Protocols reply: any other framing, non-WebSocket upgrade,
+					// destination's verified RFC 6455 101 handshake: any other framing, non-WebSocket upgrade,
 					// or request sent after a non-upgraded head could carry work unchecked.
 					let upgradeHeaders = kept.filter(header => /^upgrade:/i.test(header));
 					let wsUpgrade = upgrading && method === "GET" && upgradeHeaders.length === 1
@@ -477,7 +512,13 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 					}
 					kept = kept.filter(header => !/^content-length:/i.test(header));
 					if (wsUpgrade) {
-						awaitUpgrade = true;
+						expectedAccept = expectedWebSocketAccept(kept);
+						if (!expectedAccept) {
+							client.end(
+								"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+							);
+							return;
+						}
 					} else {
 						let bytes = length ? Number(length[1]) : 0;
 						framed = bytes - Math.min(bytes, rest.length);
@@ -492,7 +533,7 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 					}\r\n\r\n`,
 					"latin1",
 				);
-				forward = awaitUpgrade ? requestHead : Buffer.concat([requestHead, rest]);
+				forward = expectedAccept ? requestHead : Buffer.concat([requestHead, rest]);
 			}
 			let upstream = await open(client, host, port);
 			if (!upstream) return;
@@ -507,7 +548,7 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			upstream.on("error", () => client.destroy());
 			client.once("close", () => upstream.destroy());
 			upstream.once("close", () => client.destroy());
-			if (awaitUpgrade) {
+			if (expectedAccept) {
 				let respBuf: Buffer = Buffer.alloc(0);
 				let settled = false;
 				let onUpstreamEnd = () => {
@@ -529,8 +570,11 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 						return;
 					}
 					client.write(respBuf);
-					let accepted = respEnd >= 0
-						&& isWebSocketUpgradeAccepted(respBuf.subarray(0, respEnd).toString("latin1"));
+					let accepted = respEnd >= 0 && respEnd <= HEAD_LIMIT
+						&& isWebSocketUpgradeAccepted(
+							respBuf.subarray(0, respEnd).toString("latin1"),
+							expectedAccept!,
+						);
 					if (accepted) {
 						if (launches && !launches.live(secret!)) {
 							upstream.destroy();
