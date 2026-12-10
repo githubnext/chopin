@@ -367,23 +367,28 @@ export function engineReadsKeyFiles(engine: string, withinMs = EXIT_GRACE_MS): P
 		});
 		let reader = child.stdout.getReader();
 		let stopped = false;
+		// The limit is the answer's, whatever stopping the help comes to: no at the limit, and asked again.
+		let limit = Promise.withResolvers<never>();
 		let timer = later("stop a snapshot engine's help that didn't end", withinMs, () => {
 			stopped = true;
-			// Its answer is no at the limit whatever stopping it comes to: the read ends first, and its help
-			// is stopped alone where its group can't be, the group's refusal logged after.
+			limit.reject(new Error("The snapshot engine's help didn't end in time."));
+			// The read ends first, and the help is stopped alone where its group can't be; any refusal is
+			// logged after.
 			let cancelled = reader.cancel();
-			let refused: unknown;
+			let refused: unknown[] = [];
 			try {
 				if (signalProcessGroup(child.pid, "SIGKILL")) return cancelled;
 			} catch (error) {
-				refused = error;
+				refused.push(error);
 			}
-			child.kill("SIGKILL");
-			return refused === undefined ? cancelled : cancelled.then(() => {
-				throw refused;
-			});
+			try {
+				child.kill("SIGKILL");
+			} catch (error) {
+				refused.push(error);
+			}
+			return refused.length ? cancelled.then(() => Promise.reject(refused[0])) : cancelled;
 		});
-		try {
+		let answer = (async () => {
 			let chunks: Uint8Array[] = [];
 			for (let read = await reader.read(); !read.done; read = await reader.read()) {
 				chunks.push(read.value);
@@ -396,6 +401,11 @@ export function engineReadsKeyFiles(engine: string, withinMs = EXIT_GRACE_MS): P
 				&& lists(help, "--base-encryption-key-file");
 			keyFileAnswers.set(engine, reads);
 			return reads;
+		})();
+		// What the help comes to after the limit is no one's answer.
+		answer.catch(() => {});
+		try {
+			return await Promise.race([answer, limit.promise]);
 		} finally {
 			clearTimeout(timer);
 		}
