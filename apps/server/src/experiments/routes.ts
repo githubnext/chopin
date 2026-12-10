@@ -218,6 +218,7 @@ import {
 	canTransmitTurn,
 	closingAt,
 	holds,
+	keepsTurns,
 	launched,
 	live,
 	mayRevoke,
@@ -1751,8 +1752,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					if (effect.document) options.runnerChanged?.(effect.document);
 					break;
 				case "resume-turns":
-					// Its Planner no longer waits for a word: the turn it held asks no other runner, and runs.
-					if (!effect.document) break;
+					// Its Planner no longer waits for a word: what was told to wait for it asks no other
+					// runner, and runs there.
+					if (!effect.document || !saveWordHolds.delete(effect.document)) break;
 					plannerChanged(effect.document);
 					options.resumeTurns?.(effect.document);
 					break;
@@ -1969,6 +1971,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return documentOs(needs, options.poolDefaultNeeds);
 	}
 	let plannerRequests = new Map<string, string | undefined>();
+	/**
+	 * The documents a check told to wait for their Planner's word on its last turn, on a closing
+	 * runner its Planner keeps (`turnHeldAt`): a turn's, a Build press's, or any other. Each is
+	 * kept as it is told, so the end of that wait (`resume-turns`) finds it, however soon it comes,
+	 * and wakes what waits.
+	 */
+	let saveWordHolds = new Set<string>();
 	/**
 	 * Each document's Planner's start, as one record, so it all ends at once (`forgetStart`): how
 	 * many runners in a row it didn't start on, and why it last didn't where its machine said
@@ -11043,6 +11052,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			runnerDocument(state) !== documentId
 			|| !turnHeldAt(state, auth.clock().getTime(), covered, monotonic())
 		) return false;
+		// Held for its Planner's word on its last turn: kept with the answer, so the wait's end wakes it.
+		if (keepsTurns(state)) saveWordHolds.add(documentId);
 		// Its runner hears what its Planner did since the last settle before it closes, so a turn under
 		// way, or one not saved, is kept until it saves; then the turn asked.
 		if (requestedBy !== undefined) {
@@ -11095,6 +11106,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let machineId = attachedRunner(documentId);
 			if (machineId === undefined) return undefined;
 			let effects = await runnerEvent(machineId, { type: "turn-begin", turn: start.turn });
+			// Held for its Planner's word on its last turn: kept as the step says, so the wait's end wakes it.
+			if (effects && effects.some(effect => effect.type === "hold-turn" && effect.forSaveWord)) {
+				saveWordHolds.add(documentId);
+			}
 			return {
 				machineId,
 				effects,

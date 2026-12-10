@@ -153,8 +153,6 @@ export type RunnerState = {
 	saveWordDue?: number;
 	/** The wait for the word on the Planner's last turn is over: it isn't waited for again. */
 	saveWaitDone?: true;
-	/** A turn asked of the Planner is held while its word is due: its line is woken once it isn't. */
-	heldForSave?: true;
 	turnAsked: boolean;
 	turnEndedAt?: number;
 	idleSince?: number;
@@ -164,6 +162,9 @@ export type RunnerState = {
 		savedUnknown?: true;
 		turnEndedAt?: number;
 		idleSince?: number;
+		/** The wait for the word on the turn before, as it was: an unsent turn gives it back. */
+		saveWordDue?: number;
+		saveWaitDone?: true;
 	};
 	/** What it owes, in order, until each is done (`effect-done`). */
 	pending: PendingEffect[];
@@ -445,10 +446,15 @@ export type RunnerEffect =
 	| { type: "persist-drain"; draining: boolean }
 	/** A Planner just placed has nothing unsaved: so stored, as its runner's Planner's saved state. */
 	| { type: "persist-placed" }
-	| { type: "hold-turn" }
 	/**
-	 * A turn held while its Planner's word on the turn before was due may run there now: its
-	 * document's line is woken for it (`document`, filled in as the step ends).
+	 * A turn asked of its Planner waits: for its document's next runner, or, `forSaveWord`, for its
+	 * Planner's word on its last turn, on a runner that Planner keeps (`awaitsSaveWord`).
+	 */
+	| { type: "hold-turn"; forSaveWord?: true }
+	/**
+	 * The wait for its Planner's word on the turn before ended with no save: its Planner keeps it, so
+	 * what a check held for that word (`turnHeldAt`) may run there now (`document`, filled in as the
+	 * step ends).
 	 */
 	| { type: "resume-turns"; document?: string }
 	/**
@@ -1043,14 +1049,12 @@ export function step(
 		return true;
 	};
 	/**
-	 * The wait for the Planner's word on its last turn is over: a turn held for it may run there now,
-	 * so its document's line is woken, once.
+	 * The wait for the Planner's word on its last turn ended with no save: once, what it held may run
+	 * there now.
 	 */
 	let endSaveWait = () => {
 		delete state.saveWordDue;
 		state.saveWaitDone = true;
-		if (!state.heldForSave) return;
-		delete state.heldForSave;
 		effects.push({ type: "resume-turns" });
 	};
 	/**
@@ -1060,7 +1064,6 @@ export function step(
 	let forgetSaveWait = () => {
 		delete state.saveWordDue;
 		delete state.saveWaitDone;
-		delete state.heldForSave;
 	};
 	/**
 	 * A turn asked of its Planner: one a runner that starts nothing new holds (g), unless its Planner
@@ -1074,8 +1077,7 @@ export function step(
 		// isn't due: until then the turn is held, and nothing stops or is spent, as the save may land.
 		if (keepsTurns(state)) {
 			if (!awaitsSaveWord(state, mono)) return false;
-			effects.push({ type: "hold-turn" });
-			state.heldForSave = true;
+			effects.push({ type: "hold-turn", forSaveWord: true });
 			return true;
 		}
 		effects.push({ type: "hold-turn" });
@@ -1184,6 +1186,8 @@ export function step(
 					savedUnknown: state.savedUnknown,
 					turnEndedAt: state.turnEndedAt,
 					idleSince: state.idleSince,
+					...(state.saveWordDue === undefined ? {} : { saveWordDue: state.saveWordDue }),
+					...(state.saveWaitDone ? { saveWaitDone: true as const } : {}),
 				};
 			}
 			state.planner = "running-turn";
@@ -1200,6 +1204,11 @@ export function step(
 			state.savedUnknown = state.unsentTurn.savedUnknown;
 			state.turnEndedAt = state.unsentTurn.turnEndedAt;
 			state.idleSince = state.unsentTurn.idleSince;
+			// The wait for the word on the turn before goes on as it was: one over isn't waited for again.
+			if (state.unsentTurn.saveWordDue !== undefined) {
+				state.saveWordDue = state.unsentTurn.saveWordDue;
+			}
+			if (state.unsentTurn.saveWaitDone) state.saveWaitDone = true;
 			delete state.unsentTurn;
 			break;
 		case "turn-sent":
@@ -1236,8 +1245,7 @@ export function step(
 			if (state.planner !== "idle") break;
 			state.saved = event.flushed || state.saved;
 			if (state.saved) {
-				// Saved, a held turn waits for the document's next runner: nothing wakes it here.
-				delete state.heldForSave;
+				// Saved, what was held waits for the document's next runner: nothing is resumed here.
 				delete state.saveWordDue;
 				state.saveWaitDone = true;
 			} else if (state.saveWordDue !== undefined) endSaveWait();

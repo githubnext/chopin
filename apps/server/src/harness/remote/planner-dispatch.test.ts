@@ -3823,6 +3823,83 @@ describe("the pool", () => {
 		});
 	}
 
+	it("keeps a closing runner's next turn held while its Planner's report that the turn is saved is checked, and stops that Planner once it is recorded", async () => {
+		let signing = snapshotTestKey();
+		let store = fakeSnapshotStore();
+		let { first, channel, server, visit, send, storage, runtime, skew } = await pooled(undefined, {
+			snapshotImages: { signing, openssl: "openssl" },
+			snapshotStore: store,
+		});
+		await visit();
+		await first.poll([]);
+		let granted = await send("/api/connector/snapshot-store", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner: await first.credential() },
+		});
+		expect(granted.status).toBe(200);
+		let { chain, base } = await granted.json();
+		let link = await first.backend(AGENT_FEATURES.portableIdle);
+		await link.next("attached");
+		let opening = link.next("start").then(start =>
+			link.send({ type: "started", session: start.session })
+		);
+		let session = await server.links.at(-1)!.startSession("planner-session", {
+			channelId: channel.id,
+			isolated: false,
+		});
+		cleanups.push(() => session.doDestroy?.());
+		await opening;
+		let running = session.doPromptTurn({ prompt: "edit", skills: [], tools: [], emit: () => {} });
+		let { turn } = await link.next("turn");
+		link.send({ type: "turn-end", session: "planner-session", turn, status: "finished" });
+		await running;
+		// Its client's word on the turn is due when the runner's life is up by the clock: the runner
+		// closes, the Planner keeps it, and a turn asked of it waits for that word.
+		await first.poll([channel.id], 50);
+		skew.wall = POOL_RUNNER_MAX_LIFE_MS + 60_000;
+		await first.poll([channel.id], 50);
+		expect(runtime.runnerState(first.id)).toMatchObject({ vm: "closing", planner: "idle" });
+		expect(await runtime.runnerTurnHeld(channel.id)).toBe(true);
+		// Its client says the turn is saved, and the store is slow to answer the check of that.
+		let snapshotId = "snap-" + "1".repeat(32);
+		// Signed to expire a minute from the server's clock, which is past the runner's life.
+		let attestation = first.helper!.sign("checkpoint", Date.now() + skew.wall + 60_000, {
+			document: channel.id,
+			chain,
+			baseId: base.id,
+			generation: 1,
+			digest: "b".repeat(64),
+			turn,
+		});
+		store.objects.set(
+			`manifests/${snapshotId}.json`,
+			JSON.stringify(savedManifest({ chain, generation: 1, snapshotId, attestation }, base)),
+		);
+		let slow = Promise.withResolvers<void>();
+		store.waits.set(`manifests/${snapshotId}.json`, slow.promise);
+		link.send({
+			type: "flushed",
+			session: "planner-session",
+			turn,
+			generation: 1,
+			flushed: true,
+			snapshot: snapshotId,
+			attestation,
+		});
+		await Bun.sleep(25);
+		await first.poll([channel.id], 50);
+		expect(await runtime.runnerTurnHeld(channel.id)).toBe(true);
+		expect(runtime.runnerState(first.id)).toMatchObject({ vm: "closing", planner: "idle" });
+		// Recorded: the Planner stops there, and the turn waits for the document's next runner.
+		slow.resolve();
+		for (let i = 0; i < 40 && !(await storage.machines.get(first.id))?.plannerSaved; i++) {
+			await Bun.sleep(5);
+		}
+		await first.poll([channel.id], 50);
+		expect(runtime.runnerState(first.id).planner).not.toBe("idle");
+	});
+
 	/** A saved generation's manifest, as an image save writes it to the store. */
 	function savedManifest(
 		fields: { chain: string; generation: number; snapshotId: string; attestation: unknown },

@@ -5315,11 +5315,21 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		),
 	plannerStatus: announcePlanner,
 	runnerChanged: announceRunner,
-	// A turn held on a closing runner for its Planner's save word runs there once no save is coming.
-	resumeTurns: channelId =>
-		void resumeLine(channelId).catch(err =>
-			console.error("chopin: could not start a document's waiting messages -", err)
-		),
+	// What a closing runner's Planner held for its save word runs there once no save is coming: what
+	// waited for that Planner wakes as when it attaches (its line, then a Build handed to it, a Build
+	// press kept for it, kept comments, and what waits for its owner).
+	resumeTurns: channelId => {
+		void ownerAvailable(channelId).catch(err =>
+			console.error("chopin: could not wake work for a Planner kept on a closing runner -", err)
+		);
+		void resumeComments(channelId).catch(err =>
+			console.error("chopin: could not send a document's kept comments again -", err)
+		);
+		void resumeLine(channelId).then(() => handBuildToPlanner(buildHandoffDeps(), channelId)).catch(
+			err => console.error("chopin: could not start a document's waiting messages -", err),
+		);
+		void buildHoldService?.run(channelId);
+	},
 	operatorNotice: (id, notice) =>
 		announceBuildNotice(id, notice).then(outcome => outcome === "posted" ? "posted" : "skipped"),
 	snapshotNotice: async (id, notice) => {
