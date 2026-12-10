@@ -259,6 +259,11 @@ test.skipIf(process.platform !== "linux")(
 	},
 );
 
+/** A signal the kernel refuses to send, as to a process of another user's. */
+function eperm() {
+	return Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+}
+
 /**
  * Whether `pid` still runs: not gone, and not stopped and waiting to be reaped (`Z`, `X`), as a
  * process a subreaper is slow to reap is.
@@ -281,7 +286,7 @@ test.skipIf(process.platform !== "linux")(
 		let kill = process.kill.bind(process);
 		let refused = spyOn(process, "kill").mockImplementation(
 			(pid: number, signal?: string | number) => {
-				if (pid < 0) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+				if (pid < 0) throw eperm();
 				return kill(pid, signal);
 			},
 		);
@@ -305,6 +310,53 @@ test.skipIf(process.platform !== "linux")(
 			expect(await engineReadsKeyFiles(engine)).toBe(true);
 		} finally {
 			refused.mockRestore();
+			await rm(root, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"an engine's help that closed its output but can't be stopped, its group nor itself, is still told no at the limit, and asked again next time",
+	async () => {
+		let root = await mkdtemp(join(tmpdir(), "key-files-unstoppable-"));
+		// Neither the help's process group nor the help itself can be signalled.
+		let kill = process.kill.bind(process);
+		let groups = spyOn(process, "kill").mockImplementation(
+			(pid: number, signal?: string | number) => {
+				if (pid < 0) throw eperm();
+				return kill(pid, signal);
+			},
+		);
+		let spawn = Bun.spawn;
+		let helps = spyOn(Bun, "spawn").mockImplementation(
+			((...args: Parameters<typeof spawn>) => {
+				let child = spawn(...args);
+				Object.defineProperty(child, "kill", {
+					value: () => {
+						throw eperm();
+					},
+				});
+				return child;
+			}) as typeof spawn,
+		);
+		try {
+			let engine = join(root, "engine");
+			// Its output ends at once; it goes on a second, past the limit.
+			await writeFile(engine, "#!/bin/sh\nexec >&-\nsleep 1\n", { mode: 0o700 });
+			let started = performance.now();
+			expect(await engineReadsKeyFiles(engine, 100)).toBe(false);
+			expect(performance.now() - started).toBeLessThan(600);
+			groups.mockRestore();
+			helps.mockRestore();
+			await writeFile(
+				engine,
+				"#!/bin/sh\nprintf '  [--encryption-key-file <path>] [--base-encryption-key-file <path>]\\n'\n",
+				{ mode: 0o700 },
+			);
+			expect(await engineReadsKeyFiles(engine)).toBe(true);
+		} finally {
+			groups.mockRestore();
+			helps.mockRestore();
 			await rm(root, { recursive: true, force: true });
 		}
 	},
