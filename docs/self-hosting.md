@@ -39,7 +39,7 @@ Admission does not give repository access. These rules apply:
 | ------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
 | `copilot-sdk` | Inside the Chopin server through `@github/copilot-sdk` (default)         | Isolated: read-only GitHub and repository tools, and document edits. No shell and no host files.                    |
 | `remote`      | On the hosted runner pool, or on an external client over `/api/v1/agent` | Runs in isolated pool VMs. Chopin keeps the documents, Decisions, and AI proxy keys.                                |
-| `atomic`      | Inside the Chopin server through the Atomic `0.12.2` headless SDK        | **No OS sandbox:** reads host files and loads extensions and MCP as the server user (`bash`/`edit`/`write` blocked) |
+| `atomic`      | Inside the Chopin server through the Atomic `0.12.4` headless SDK        | **No OS sandbox:** reads host files and loads extensions and MCP as the server user (`bash`/`edit`/`write` blocked) |
 
 ### `copilot-sdk` (default)
 

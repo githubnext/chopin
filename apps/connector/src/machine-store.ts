@@ -37,7 +37,7 @@ export const STORE_ADAPTER_RANGE = "^0.12.0";
  * The adapter release an install asks npm for, exactly: a version in `STORE_ADAPTER_RANGE` with no
  * range character in it, so whatever runs npm, cmd.exe included, takes the argument as written.
  */
-export const STORE_ADAPTER_VERSION = "0.12.2";
+export const STORE_ADAPTER_VERSION = "0.12.4";
 export const STORE_ADAPTER_SPEC = `${MACHINE_STORE_ADAPTER}@${STORE_ADAPTER_VERSION}`;
 export const STORE_MAX_CONNECTIONS = 4;
 export const UNUSABLE_STORE_URL =
