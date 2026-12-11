@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -35,3 +35,37 @@ test("a run leaves none of the stand-ins' work folders behind, when a test fails
 		rmSync(temporary, { recursive: true, force: true });
 	}
 });
+
+// A folder a user can't empty fails to be removed whatever the cleanup does; root can empty it, so the case can't fail there.
+test.skipIf(process.getuid?.() === 0)(
+	"a work folder that can't be removed is reported, and the folders after it are still removed",
+	() => {
+		let temporary = mkdtempSync(join(tmpdir(), "chopin-host-sandbox-test-"));
+		let locked = "";
+		try {
+			// The shared stand-in's folder, made on import, then one holding a folder its user can't empty, then one more.
+			let script = [
+				`import { hostSandbox } from ${JSON.stringify(helper)};`,
+				`import { chmodSync, mkdirSync, writeFileSync } from "node:fs";`,
+				"let stuck = hostSandbox().work;",
+				"mkdirSync(`${stuck}/locked`);",
+				'writeFileSync(`${stuck}/locked/file`, "");',
+				"chmodSync(`${stuck}/locked`, 0o555);",
+				"let free = hostSandbox().work;",
+				"console.log(JSON.stringify({ stuck, free }));",
+			].join("\n");
+			let run = Bun.spawnSync([process.execPath, "-e", script], {
+				env: { ...process.env, TMPDIR: temporary },
+			});
+			let { stuck, free } = JSON.parse(run.stdout.toString()) as { stuck: string; free: string };
+			locked = join(stuck, "locked");
+			expect(run.exitCode).toBe(0);
+			expect(run.stderr.toString()).toContain(`couldn't remove the stand-in work folder ${stuck}`);
+			expect(workFolders(temporary)).toEqual([stuck.slice(temporary.length + 1)]);
+			expect(free.startsWith(temporary)).toBe(true);
+		} finally {
+			if (locked) chmodSync(locked, 0o755);
+			rmSync(temporary, { recursive: true, force: true });
+		}
+	},
+);

@@ -6,7 +6,10 @@ import { machineRecipes } from "../machine-sandbox";
 import { PREPARE, programAt, type SupportHost } from "../launch-spec";
 import type { Launch, Sandbox, Spawned } from "../sandbox";
 
-/** The `/work` folders the stand-ins made, each removed when the process exits, after a failed test too. */
+/**
+ * The `/work` folders the stand-ins made, each removed when the process exits, after a failed test
+ * too. A folder that can't be removed is reported, and the rest are still removed.
+ */
 const madeWork = new Set<string>();
 
 /** A new `/work` folder for a stand-in, which the process removes as it exits. */
@@ -14,7 +17,13 @@ function newWork(): string {
 	let work = mkdtempSync(join(tmpdir(), "chopin-work-"));
 	if (!madeWork.size) {
 		process.once("exit", () => {
-			for (let made of madeWork) rmSync(made, { recursive: true, force: true });
+			for (let made of madeWork) {
+				try {
+					rmSync(made, { recursive: true, force: true });
+				} catch (error) {
+					console.error(`couldn't remove the stand-in work folder ${made}: ${String(error)}`);
+				}
+			}
 		});
 	}
 	madeWork.add(work);
