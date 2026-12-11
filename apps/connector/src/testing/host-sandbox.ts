@@ -6,12 +6,27 @@ import { machineRecipes } from "../machine-sandbox";
 import { PREPARE, programAt, type SupportHost } from "../launch-spec";
 import type { Launch, Sandbox, Spawned } from "../sandbox";
 
+/** The `/work` folders the stand-ins made, each removed when the process exits, after a failed test too. */
+const madeWork = new Set<string>();
+
+/** A new `/work` folder for a stand-in, which the process removes as it exits. */
+function newWork(): string {
+	let work = mkdtempSync(join(tmpdir(), "chopin-work-"));
+	if (!madeWork.size) {
+		process.once("exit", () => {
+			for (let made of madeWork) rmSync(made, { recursive: true, force: true });
+		});
+	}
+	madeWork.add(work);
+	return work;
+}
+
 /**
  * A stand-in for the machine's sandboxes that starts each launch on the host, for tests of what
  * the connector does around an agent: never part of a connector, which starts nothing but in its
  * sandboxes. A launch with a guest repository has it made as its guest would, by the same script,
- * in a folder of the stand-in's own standing in for the guest's `/work`, where it lasts as long as
- * the stand-in. Its bridge is the guest's, run by Bun from source, and its programs are found on
+ * in a folder of the stand-in's own standing in for the guest's `/work`, where it lasts until the
+ * process exits. Its bridge is the guest's, run by Bun from source, and its programs are found on
  * the connector's PATH where a launch's environment names none, as its tools' are in a guest.
  */
 export function hostSandbox(
@@ -22,7 +37,7 @@ export function hostSandbox(
 	 */
 	stand: { bootMs?: number; heard?: (event: "boot" | "booted", launch: Launch) => void } = {},
 ): Sandbox {
-	let work = overrides.work ?? mkdtempSync(join(tmpdir(), "chopin-work-"));
+	let work = overrides.work ?? newWork();
 	mkdirSync(work, { recursive: true });
 	return {
 		report: { engine: "mxc" },
