@@ -8,7 +8,9 @@ import type { Launch, Sandbox, Spawned } from "../sandbox";
 
 /**
  * The `/work` folders the stand-ins made, each removed when the process exits, after a failed test
- * too. A folder that can't be removed is reported, and the rest are still removed.
+ * too. A folder that can't be removed is reported, and the rest are still removed. Only the
+ * process's own exit removes them: an `exit` a test emits itself, as `exit.test.ts` does through
+ * `endWhole`, leaves them to the tests still using them.
  */
 const madeWork = new Set<string>();
 
@@ -16,7 +18,10 @@ const madeWork = new Set<string>();
 function newWork(): string {
 	let work = mkdtempSync(join(tmpdir(), "chopin-work-"));
 	if (!madeWork.size) {
-		process.once("exit", () => {
+		process.on("exit", () => {
+			// Bun sets `_exiting` just before the process's own `exit` event (dispatchExitInternal in its
+			// src/jsc/bindings/BunProcess.cpp), never for one a test emits; host-sandbox.test.ts checks it.
+			if (!(process as { _exiting?: boolean })._exiting) return;
 			for (let made of madeWork) {
 				try {
 					rmSync(made, { recursive: true, force: true });

@@ -25,12 +25,37 @@ test("a run leaves none of the stand-ins' work folders behind, when a test fails
 				ending,
 			].join("\n");
 			let run = Bun.spawnSync([process.execPath, "-e", script], {
-				env: { ...process.env, TMPDIR: temporary },
+				env: { ...process.env, TMPDIR: temporary, TEMP: temporary, TMP: temporary },
 			});
 			expect(run.stdout.toString().trim(), run.stderr.toString()).toBe("3");
 			expect(run.exitCode).toBe(exitCode);
 			expect(workFolders(temporary)).toEqual([]);
 		}
+	} finally {
+		rmSync(temporary, { recursive: true, force: true });
+	}
+});
+
+test("an exit a test emits itself leaves the stand-ins' work folders to the tests still using them", () => {
+	let temporary = mkdtempSync(join(tmpdir(), "chopin-host-sandbox-test-"));
+	try {
+		// As exit.test.ts does through endWhole: the process emits `exit` and goes on running its tests.
+		let script = [
+			`import { hostSandbox } from ${JSON.stringify(helper)};`,
+			`import { readdirSync } from "node:fs";`,
+			"hostSandbox();",
+			'process.emit("exit", 3010);',
+			"hostSandbox();",
+			`console.log(readdirSync(${
+				JSON.stringify(temporary)
+			}).filter(name => name.startsWith("chopin-work-")).length);`,
+		].join("\n");
+		let run = Bun.spawnSync([process.execPath, "-e", script], {
+			env: { ...process.env, TMPDIR: temporary, TEMP: temporary, TMP: temporary },
+		});
+		expect(run.stdout.toString().trim(), run.stderr.toString()).toBe("3");
+		expect(run.exitCode).toBe(0);
+		expect(workFolders(temporary)).toEqual([]);
 	} finally {
 		rmSync(temporary, { recursive: true, force: true });
 	}
@@ -55,7 +80,7 @@ test.skipIf(process.getuid?.() === 0)(
 				"console.log(JSON.stringify({ stuck, free }));",
 			].join("\n");
 			let run = Bun.spawnSync([process.execPath, "-e", script], {
-				env: { ...process.env, TMPDIR: temporary },
+				env: { ...process.env, TMPDIR: temporary, TEMP: temporary, TMP: temporary },
 			});
 			let { stuck, free } = JSON.parse(run.stdout.toString()) as { stuck: string; free: string };
 			locked = join(stuck, "locked");
