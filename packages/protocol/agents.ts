@@ -79,14 +79,14 @@ export const AGENTS: readonly CodingAgent[] = [
 			["npm", "install", "-g", "@bastani/atomic-acp"],
 		],
 		signIn: { command: ["atomic"], afterward: "sign in with /login, then quit" },
-		image: ["atomic@0.12.8", "@bastani/atomic-acp@0.0.37"],
+		image: ["atomic@0.12.9", "@bastani/atomic-acp@0.0.38"],
 		imageInstall: [
-			'curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | ATOMIC_INSTALL_DIR="$npm_config_prefix/atomic" ATOMIC_BIN_DIR="$npm_config_prefix/bin" sh -s -- --ref 0.12.8',
+			'curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | ATOMIC_INSTALL_DIR="$npm_config_prefix/atomic" ATOMIC_BIN_DIR="$npm_config_prefix/bin" sh -s -- --ref 0.12.9',
 			'ln -sfn ../atomic/current/atomic "$npm_config_prefix/bin/atomic"',
-			"npm install -g @bastani/atomic-acp@0.0.37",
+			"npm install -g @bastani/atomic-acp@0.0.38",
 		],
 		imageInstallWindows: [
-			"npm install -g '@bastani/atomic@0.12.8' '@bastani/atomic-acp@0.0.37'",
+			"npm install -g '@bastani/atomic@0.12.9' '@bastani/atomic-acp@0.0.38'",
 		],
 		imagePrograms: ["atomic"],
 		acp: ["atomic-acp"],
